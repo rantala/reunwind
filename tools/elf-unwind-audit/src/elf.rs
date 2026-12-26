@@ -671,14 +671,14 @@ pub fn machine_name(machine: u16, is64: bool) -> String {
 pub fn decompress_section(
     elf: &Elf,
     s: &Section,
-    raw: &[u8],
+    raw: Vec<u8>,
 ) -> Result<(Vec<u8>, &'static str), String> {
     let (out, encoding, expected) = if s.flags & SHF_COMPRESSED != 0 {
         let e = elf.endian;
         let (ch_type, ch_size, hdr) = if elf.is64 {
-            (e.u32(raw, 0), e.u64(raw, 8), 24usize)
+            (e.u32(&raw, 0), e.u64(&raw, 8), 24usize)
         } else {
-            (e.u32(raw, 0), e.u32(raw, 4).map(u64::from), 12usize)
+            (e.u32(&raw, 0), e.u32(&raw, 4).map(u64::from), 12usize)
         };
         let (Some(ch_type), Some(ch_size)) = (ch_type, ch_size) else {
             return Err("truncated Chdr".into());
@@ -699,7 +699,7 @@ pub fn decompress_section(
         let payload = raw.get(12..).ok_or("truncated ZLIB header")?;
         (zlib_decompress(payload, size)?, "zlib-gnu", size)
     } else {
-        return Ok((raw.to_vec(), "none"));
+        return Ok((raw, "none"));
     };
     if out.len() as u64 != expected {
         return Err(format!(

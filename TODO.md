@@ -598,11 +598,6 @@ Measure the CPU time and peak RSS impact of cache changes with the
       reference on insertion to avoid staging another roughly 1 KiB on
       a miss. Keep the shard lock scoped to cache access.
       [Register-state cache](crates/reunwind-cabi-common/src/cache.rs#L391)
-- [ ] Borrow `.eh_frame` directly from its image. For `.debug_frame`, reuse
-      the input buffer when uncompressed and move the decoded buffer into
-      `Image`, then borrow its bytes for the audit.
-      [Section loading](tools/elf-unwind-audit/src/analyze.rs#L370),
-      [decompression](tools/elf-unwind-audit/src/elf.rs#L588)
 - [ ] Compare borrowed rows in the LLVM oracle path. Normalize owned rows
       for `readelf`, which filters register rules and truncates CFA offsets.
       [Oracle row comparison](tools/elf-unwind-audit/src/oracle.rs#L709)

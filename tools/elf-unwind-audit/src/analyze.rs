@@ -389,14 +389,13 @@ fn audit_elf(ctx: &mut Ctx, path: &Path, elf: &Elf, opts: &Opts) {
     if let Some((addr, size)) = eh_extent {
         match img.slice(addr, size) {
             Some(bytes) => {
-                let bytes = bytes.to_vec();
                 let s = audit_cfi_section(
                     ctx,
                     elf,
                     &img,
                     Kind::Eh,
                     addr,
-                    &bytes,
+                    bytes,
                     bases,
                     None,
                     &exec,
@@ -421,12 +420,13 @@ fn audit_elf(ctx: &mut Ctx, path: &Path, elf: &Elf, opts: &Opts) {
         match elf
             .section_data(s)
             .ok_or_else(|| "unreadable".to_string())
-            .and_then(|raw| elf::decompress_section(elf, s, &raw))
+            .and_then(|raw| elf::decompress_section(elf, s, raw))
         {
             Ok((bytes, how)) => {
                 ctx.count(format!("debug_frame:compression:{how}"), 1);
                 let size = bytes.len() as u64;
-                debug_img.add(DEBUG_BASE, bytes.clone());
+                debug_img.add(DEBUG_BASE, bytes);
+                let bytes = debug_img.slice(DEBUG_BASE, size).unwrap_or(&[]);
                 let dbg = DebugFrameSection {
                     start: DEBUG_BASE,
                     len: size,
@@ -443,7 +443,7 @@ fn audit_elf(ctx: &mut Ctx, path: &Path, elf: &Elf, opts: &Opts) {
                     &debug_img,
                     Kind::Debug,
                     DEBUG_BASE,
-                    &bytes,
+                    bytes,
                     dbases,
                     Some(dbg),
                     &exec,

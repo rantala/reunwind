@@ -245,6 +245,16 @@ impl DynListWalk {
     }
 }
 
+/// Only a successful miss rules out a local registration. In particular,
+/// a contended reader lock says nothing about coverage.
+pub(crate) fn has_entry(ip: u64) -> Result<bool, UnwindError> {
+    #[cfg(target_pointer_width = "32")]
+    let Ok(ip) = UnwWord::try_from(ip) else {
+        return Ok(false);
+    };
+    Ok(with_entry(ip, |_| ())?.is_some())
+}
+
 /// Inspect a matching live registration under the reader try-lock. Report contention
 /// separately so a transient miss cannot populate the register-state cache.
 /// The visitor must not call user code or reenter the registry.
@@ -437,7 +447,7 @@ mod tests {
         });
         // Model a signal interrupting a writer with the registration still linked.
         let mut contended = Ok(false);
-        update_dyn_list(|_| contended = with_entry(12, |_| ()).map(|di| di.is_some()));
+        update_dyn_list(|_| contended = has_entry(12));
         // SAFETY: This test still owns the live registration.
         unsafe { dyn_cancel(&raw mut entry) };
         assert_eq!(contended, Err(UnwindError::Unspecified));

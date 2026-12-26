@@ -66,6 +66,14 @@ struct RsCacheShard {
     locked: AtomicBool,
     /// Only reached through an [`RsCacheShardGuard`], i.e. while `locked` is held.
     entries: UnsafeCell<[RsCacheEntry; RS_CACHE_SHARD_ENTRIES]>,
+    dyn_list: UnsafeCell<Option<DynListAddress>>,
+}
+
+#[derive(Debug, Copy, Clone)]
+struct DynListAddress {
+    epoch: RsCacheEpoch,
+    thread_tag: u64,
+    address: u64,
 }
 
 // SAFETY: Both cells are only accessed through `RsCacheShardGuard`, which exists only while its
@@ -79,6 +87,7 @@ impl RsCacheShard {
         Self {
             locked: AtomicBool::new(false),
             entries: UnsafeCell::new([RsCacheEntry::empty(); RS_CACHE_SHARD_ENTRIES]),
+            dyn_list: UnsafeCell::new(None),
         }
     }
 
@@ -99,6 +108,11 @@ struct RsCacheShardGuard<'a> {
 }
 
 impl RsCacheShardGuard<'_> {
+    fn dyn_list(&mut self) -> &mut Option<DynListAddress> {
+        // SAFETY: Only this guard holds the shard lock. The borrow cannot outlive it.
+        unsafe { &mut *self.shard.dyn_list.get() }
+    }
+
     #[inline]
     fn entry_mut(&mut self, idx: usize) -> &mut RsCacheEntry {
         // SAFETY: This guard owns `shard.locked` until it is dropped, so no other guard can
@@ -327,6 +341,40 @@ impl RsCache {
             0
         };
         Some((epoch, thread_tag))
+    }
+
+    /// unw_create_addr_space(3), GET_DYN_INFO_LIST_ADDR. Cache successful
+    /// addresses (including zero) under the same policy and flush epoch as
+    /// the rows. Never hold the shard across a user callback.
+    pub(crate) fn dyn_list_address(
+        &self,
+        policy: &AtomicI32,
+        fetch: impl FnOnce() -> Result<Option<u64>, UnwindError>,
+    ) -> Result<Option<u64>, UnwindError> {
+        let Some((epoch, thread_tag)) = self.lookup_context(policy) else {
+            return fetch();
+        };
+        let shard = &self.shards[Self::first_shard(thread_tag)];
+        if let Some(mut guard) = shard.try_lock()
+            && let Some(hit) = *guard.dyn_list()
+            && hit.epoch == epoch
+            && hit.thread_tag == thread_tag
+        {
+            return Ok(Some(hit.address));
+        }
+        let Some(address) = fetch()? else {
+            return Ok(None);
+        };
+        if let Some(mut guard) = shard.try_lock()
+            && self.epoch() == epoch
+        {
+            *guard.dyn_list() = Some(DynListAddress {
+                epoch,
+                thread_tag,
+                address,
+            });
+        }
+        Ok(Some(address))
     }
 
     /// Configure the active power-of-two cache slot count (`1..=RS_CACHE_ENTRIES`)

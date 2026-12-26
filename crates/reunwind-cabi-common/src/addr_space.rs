@@ -11,7 +11,8 @@ use reunwind_core::{ByteOrder, MemoryAccess, UnwindError};
 use reunwind_os_linux::mmap_pool::{alloc_zeroed, free_mapped};
 
 use crate::abi::{
-    CAbiWord, UnwAccessors, UnwAddrSpace, UnwAddrSpacePtr, UnwFpreg, UnwIteratePhdrFunc, UnwWord,
+    CAbiWord, UnwAccessors, UnwAddrSpace, UnwAddrSpacePtr, UnwFpreg, UnwIteratePhdrFunc,
+    UnwProcInfo, UnwWord,
 };
 
 /// Standard little-endian marker (`__LITTLE_ENDIAN = 1234`, glibc `<endian.h>`).
@@ -249,6 +250,66 @@ pub unsafe fn set_caching_policy<const N: usize, W: CAbiWord, F: Copy>(
     UnwindError::Success.to_c_return()
 }
 
+/// Fetch procedure info for an arbitrary `ip` (`unw_get_proc_info_by_ip`).
+///
+/// # Safety
+///
+/// `as_ptr` and `pip` must be valid pointers.
+pub unsafe fn get_proc_info_by_ip<const N: usize, W: CAbiWord, F: Copy>(
+    as_ptr: UnwAddrSpacePtr<N, W, F>,
+    ip: W,
+    pip: *mut UnwProcInfo<W>,
+    arg: *mut c_void,
+) -> c_int {
+    // SAFETY: Forward the caller's live space, argument and writable output.
+    unsafe {
+        get_proc_info_by_ip_with(
+            as_ptr,
+            ip,
+            pip,
+            arg,
+            crate::dwarf::dwarf_search_unwind_table,
+        )
+    }
+}
+
+/// Look up metadata with the backend's registration table search.
+///
+/// # Safety
+/// SAFETY: The caller must supply a live address space, argument and
+/// writable output. The search must obey remote_proc_info's contract.
+pub unsafe fn get_proc_info_by_ip_with<const N: usize, W: CAbiWord, F: Copy>(
+    as_ptr: UnwAddrSpacePtr<N, W, F>,
+    ip: W,
+    pip: *mut UnwProcInfo<W>,
+    arg: *mut c_void,
+    search: crate::dwarf::TableSearch<N, W, F>,
+) -> c_int {
+    if as_ptr.is_null() || pip.is_null() {
+        return UnwindError::Invalid.to_c_return();
+    }
+    // SAFETY: `as_ptr` validated non-null.
+    let acc = unsafe { (*as_ptr).accessors };
+    // SAFETY: The caller supplies a live address space and argument, and
+    // the DWARF search reads the registration through target accessors.
+    match unsafe { crate::dwarf::remote_proc_info(as_ptr, ip, 0, arg, search) } {
+        Ok(Some(info)) => {
+            // SAFETY: The caller supplies one writable procedure record.
+            unsafe { pip.write(info) };
+            return 0;
+        }
+        Ok(None) => {}
+        Err(e) => return e.to_c_return(),
+    }
+    let find_pi = match acc.find_proc_info {
+        Some(f) => f,
+        None => return UnwindError::NoInfo.to_c_return(),
+    };
+    // SAFETY: Invokes caller callback with valid `pip`.
+    // Pass the callback's return through verbatim, positive codes included.
+    unsafe { find_pi(as_ptr, ip, pip, 0, arg) }
+}
+
 /// Common prologue of the name and filename lookups: reject an empty buffer, which cannot hold
 /// even the NUL terminator, with the truncation error (`-UNW_ENOMEM`,
 /// `unw_get_proc_name_by_ip(3)` ERRORS) before touching `buf`, `offp` or any accessor. Otherwise
@@ -292,6 +353,38 @@ pub unsafe fn get_proc_name_by_ip<const N: usize, W: CAbiWord, F: Copy>(
     if let Some(rc) = unsafe { start_name_lookup(buf, len) } {
         return rc;
     }
+    // A remote JIT registration resolves before the optional static
+    // callback, mirroring the local lookup order (registered name first,
+    // then the address space's own name source).
+    // DEVIATION(remote-dyn-names, unw_get_proc_name_by_ip man page): Name
+    // remote registrations of every format, and fall back to the
+    // get_proc_name accessor after an unreadable or cancelled registered
+    // name. The pin names only remote DYNAMIC registrations, skipping
+    // TABLE and REMOTE_TABLE ones to the accessor or -UNW_ENOINFO, and
+    // returns -UNW_EINVAL with junk in the buffer for an unreadable
+    // DYNAMIC name. Interop impact: a JIT that registers tables is named.
+    // Why: libunwind-dynamic(3) gives every format a name_ptr, and a
+    // registration whose name cannot be read names no procedure, so the
+    // address space's own source still applies. Measured on x86-64
+    // against the pin (commit 9bec6eea).
+    //
+    // SAFETY: The caller supplies a live address space, the `(buf, len)`
+    // validated above, and an optional writable offset.
+    match unsafe { crate::dwarf::remote_dyn_proc_name(as_ptr, ip, buf, len, offp, arg) } {
+        Ok(Some(rc)) => return rc,
+        Ok(None) => {}
+        Err(error) => {
+            // Partial bytes may have been copied before a stop; restore the
+            // empty-string guarantee.
+            // SAFETY: `buf` holds at least one writable byte (start_name_lookup).
+            unsafe { *buf = 0 };
+            return error.to_c_return();
+        }
+    }
+    // A discarded attempt may have copied name bytes before its
+    // generation check failed; keep the empty-string guarantee.
+    // SAFETY: `buf` holds at least one writable byte (start_name_lookup).
+    unsafe { *buf = 0 };
     // SAFETY: `as_ptr` validated non-null above; the accessor table is the
     // public prefix of every implementation's space.
     let acc = unsafe { (*as_ptr).accessors };
@@ -577,8 +670,35 @@ mod tests {
     }
 
     #[test]
+    fn proc_info_by_ip_passes_positive_callback_rc_through() {
+        unsafe extern "C" fn find_pi(
+            _as_ptr: UnwAddrSpacePtr<1>,
+            _ip: UnwWord,
+            _pip: *mut UnwProcInfo,
+            _need: c_int,
+            _arg: *mut c_void,
+        ) -> c_int {
+            7
+        }
+        let mut accessors = UnwAccessors::empty();
+        accessors.find_proc_info = Some(find_pi);
+        let mut space = UnwAddrSpace::new_remote(accessors, ByteOrder::Little);
+        // SAFETY: All fields admit zero (integers, null pointer, POD extra).
+        let mut pi: UnwProcInfo = unsafe { core::mem::zeroed() };
+        // SAFETY: `space` and `pi` are live for the call.
+        let rc = unsafe {
+            get_proc_info_by_ip::<1, UnwWord, UnwFpreg>(
+                &mut space,
+                0x1000,
+                &raw mut pi,
+                core::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 7);
+    }
+
+    #[test]
     fn set_cache_size_rejects_requests_above_capacity_on_local_and_remote_spaces() {
-        use crate::abi::UnwProcInfo;
         use crate::cache::RS_CACHE_ENTRIES;
         use reunwind_dwarf::CfiRegState;
 

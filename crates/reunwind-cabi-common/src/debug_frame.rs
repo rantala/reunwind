@@ -40,6 +40,19 @@ struct Descriptor {
 const TABLE_WORDS: usize =
     (core::mem::offset_of!(Descriptor, next) + size_of::<*mut Descriptor>()) / size_of::<UnwWord>();
 
+/// Read the retained template's load bias across the local/generic library
+/// boundary. The registry itself is private to the library that published it.
+#[cfg(target_pointer_width = "32")]
+pub(crate) fn alias_bias(section: u64) -> Result<u64, UnwindError> {
+    let offset = size_of::<Descriptor>() - core::mem::offset_of!(Descriptor, bias);
+    let at = section
+        .checked_sub(offset as u64)
+        .ok_or(UnwindError::BadFrame)?;
+    reunwind_os_linux::mem_validate::read_u32(at)
+        .map(u64::from)
+        .ok_or(UnwindError::BadFrame)
+}
+
 static HEAD: AtomicPtr<Descriptor> = AtomicPtr::new(ptr::null_mut());
 
 impl Descriptor {
@@ -134,6 +147,16 @@ enum Index {
     Required,
     #[cfg(target_arch = "loongarch64")]
     Optional,
+    Raw,
+}
+
+/// The public ELF discovery ABI has no release callback for a second
+/// mapping. Share identical immutable sections across loads and biases.
+/// The target may have a different byte order, so leave parsing to search.
+pub(crate) fn retain_raw(bytes: &[u8]) -> Option<&'static [u8]> {
+    let node = retain(bytes, 0, 0, 0, Index::Raw)?;
+    // SAFETY: Published descriptors and their adjacent bytes are immortal.
+    Some(unsafe { &*node }.bytes())
 }
 
 fn retain(
@@ -161,7 +184,11 @@ fn retain(
         return Some(ptr::from_ref(node).cast_mut());
     }
     // Each DWARF FDE contains at least its length and CIE pointer (DWARF 5 §6.4.1).
-    let capacity = bytes.len() / 8;
+    let capacity = if mode == Index::Raw {
+        0
+    } else {
+        bytes.len() / 8
+    };
     let index_at = size_of::<Descriptor>().checked_add(bytes.len().next_multiple_of(8))?;
     let total = index_at.checked_add(capacity * 8)?;
     if total > isize::MAX as usize {
@@ -179,47 +206,49 @@ fn retain(
         )
     };
     let mut count = 0;
-    let mut representable = true;
-    let result = visit_section_fdes(
-        &SliceMemory::new(0, frame),
-        0,
-        bytes.len() as u64,
-        true,
-        0,
-        &PointerBases {
-            addr_size: size_of::<UnwWord>() as u8,
-            ..PointerBases::new_64(None)
-        },
-        |fde| {
-            // An empty range covers no PC (DWARF 5 §6.4.1). Leave it out
-            // so that it cannot displace an enclosing function.
-            if fde.start_ip >= fde.end_ip {
-                return true;
-            }
-            if count >= capacity {
-                representable = false;
-                return false;
-            }
-            if let Ok(ip) = u32::try_from(fde.start_ip) {
-                index[count] = [ip, fde.fde_addr as u32];
-                count += 1;
-                true
-            } else {
-                representable = false;
-                false
-            }
-        },
-    );
-    if !representable && mode != Index::Required {
-        count = 0;
-    } else if !representable || count == 0 || result.is_err() {
-        // SAFETY: The unpublished allocation is exclusively owned by this call.
-        unsafe { mmap_pool::free_bytes(allocation, total) };
-        return None;
+    if mode != Index::Raw {
+        let mut representable = true;
+        let result = visit_section_fdes(
+            &SliceMemory::new(0, frame),
+            0,
+            bytes.len() as u64,
+            true,
+            0,
+            &PointerBases {
+                addr_size: size_of::<UnwWord>() as u8,
+                ..PointerBases::new_64(None)
+            },
+            |fde| {
+                // An empty range covers no PC (DWARF 5 §6.4.1). Leave it out
+                // so that it cannot displace an enclosing function.
+                if fde.start_ip >= fde.end_ip {
+                    return true;
+                }
+                if count >= capacity {
+                    representable = false;
+                    return false;
+                }
+                if let Ok(ip) = u32::try_from(fde.start_ip) {
+                    index[count] = [ip, fde.fde_addr as u32];
+                    count += 1;
+                    true
+                } else {
+                    representable = false;
+                    false
+                }
+            },
+        );
+        if !representable && mode != Index::Required {
+            count = 0;
+        } else if !representable || count == 0 || result.is_err() {
+            // SAFETY: The unpublished allocation is exclusively owned by this call.
+            unsafe { mmap_pool::free_bytes(allocation, total) };
+            return None;
+        }
+        // DEVIATION(overlapping-fdes, DWARF 5 §6.4.1): Prefer the first record of a start.
+        // The search takes the last of equal starts, so sort the first record there.
+        index[..count].sort_unstable_by_key(|&[ip, offset]| (ip, core::cmp::Reverse(offset)));
     }
-    // DEVIATION(overlapping-fdes, DWARF 5 §6.4.1): Prefer the first record of a start.
-    // The search takes the last of equal starts, so sort the first record there.
-    index[..count].sort_unstable_by_key(|&[ip, offset]| (ip, core::cmp::Reverse(offset)));
     // SAFETY: The descriptor header is separate from the initialized data.
     unsafe {
         node.write(Descriptor {

@@ -437,12 +437,6 @@ Row-retention and buffer-copy items remain under
 [Avoidable copies in the crates](#avoidable-copies-in-the-crates), and
 decoder crate upgrades under [Tooling and environment](#tooling-and-environment).
 
-- [ ] **Fix Arm EXIDX Thumb handling, terminal sentinels and compact bounds
-      in [`exidx.rs`](tools/elf-unwind-audit/src/exidx.rs).** Clear Thumb bit
-      0 consistently on EXIDX starts before range/sort/coverage checks,
-      recognize LLD's terminal `CANTUNWIND` sentinel at executable segment
-      end, validate PR1/compact additional-word counts against `.ARM.extab`,
-      and flag generic entries when `.ARM.extab` is absent.
 - [ ] **Propagate output I/O failures, malformed summary lines and CLI
       validation in [`main.rs`](tools/elf-unwind-audit/src/main.rs).** Fail
       on write/flush errors (such as `/dev/full`) in `file` and `scan`,

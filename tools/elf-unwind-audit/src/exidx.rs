@@ -31,6 +31,15 @@ fn compact_kind(word: u32) -> String {
     }
 }
 
+/// Words that follow the first word of a compact `.ARM.extab` entry (EHABI32, "The
+/// Arm-defined compact model"). Personality routines 1 and 2 give the number in bits 16-23.
+fn additional_words(word: u32) -> u8 {
+    match (word >> 24) & 0x0f {
+        1 | 2 => (word >> 16) as u8,
+        _ => 0,
+    }
+}
+
 pub fn audit_exidx(
     ctx: &mut Ctx,
     elf: &Elf,
@@ -117,11 +126,18 @@ pub fn audit_exidx(
                 &[],
             );
         }
-        let f = prel31(e, w0);
-        if f & 1 != 0 {
+        let cant = w1 == EXIDX_CANTUNWIND;
+        let fn_word = prel31(e, w0);
+        if fn_word & 1 != 0 {
             ctx.count("arm:exidx-fn-address-odd(thumb-bit)", 1);
         }
-        if !exec.iter().any(|&(s, en)| f >= s && f < en) {
+        // Compare code addresses. Bit 0 only selects the instruction set.
+        let f = fn_word & !1;
+        // Linkers end the table with a CANTUNWIND entry for the end of the code.
+        let sentinel = cant && i + 1 == n && exec.iter().any(|&(_, end)| f == end);
+        if sentinel {
+            ctx.count("arm:exidx-terminal-sentinel", 1);
+        } else if !exec.iter().any(|&(s, en)| f >= s && f < en) {
             ctx.anom(
                 "arm-exidx-fn-outside-exec",
                 e,
@@ -147,7 +163,6 @@ pub fn audit_exidx(
             }
         }
         prev = Some(f);
-        let cant = w1 == EXIDX_CANTUNWIND;
         fns.push((f, cant));
         let kind = if cant {
             "cantunwind".to_string()
@@ -164,18 +179,38 @@ pub fn audit_exidx(
             format!("inline:{k}")
         } else {
             let t = prel31(e + 4, w1);
-            if let Some(x) = extab
-                && !(t >= x.addr && t < x.addr_end())
-            {
-                ctx.anom(
+            match extab {
+                Some(x) if t < x.addr || t >= x.addr_end() => ctx.anom(
                     "arm-exidx-extab-pointer-outside-extab",
                     e,
                     format!("entry {i}: -> {t:#x}"),
                     &[],
-                );
+                ),
+                None if !elf.sections.is_empty() => ctx.anom(
+                    "arm-exidx-extab-pointer-without-extab",
+                    e,
+                    format!("entry {i}: -> {t:#x}"),
+                    &[],
+                ),
+                _ => {}
             }
             match img.read_u32(t) {
-                Ok(h) if h & 0x8000_0000 != 0 => format!("extab:compact:{}", compact_kind(h)),
+                Ok(h) if h & 0x8000_0000 != 0 => {
+                    let words = u64::from(additional_words(h));
+                    // Offset of the last word. Addresses are 32 bits, so this cannot overflow.
+                    let last = t + 4 * words;
+                    if extab.is_some_and(|x| last.saturating_add(4) > x.addr_end())
+                        || img.read_u32(last).is_err()
+                    {
+                        ctx.anom(
+                            "arm-extab-entry-truncated",
+                            e,
+                            format!("entry {i}: {h:#010x} at {t:#x} has {words} more words"),
+                            &[],
+                        );
+                    }
+                    format!("extab:compact:{}", compact_kind(h))
+                }
                 Ok(h) => {
                     let pr = prel31(t, h);
                     let name = syms

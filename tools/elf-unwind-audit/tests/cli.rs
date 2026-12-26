@@ -101,6 +101,50 @@ fn elf64_sections(sections: &[(&[u8], u32, &[u8])]) -> Vec<u8> {
     out
 }
 
+/// A little-endian Arm shared object. One segment at address 0 holds `.text` (32 bytes at
+/// 0x100), `.ARM.exidx` at 0x120 and, if given, `.ARM.extab` at 0x160.
+fn arm_elf(exidx: &[u32], extab: Option<&[u32]>) -> Vec<u8> {
+    let words = |words: &[u32]| {
+        words
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let names = b"\0.text\0.ARM.exidx\0.ARM.extab\0.shstrtab\0";
+    let extab = extab.map(words);
+    let end = 0x160 + extab.as_ref().map_or(0, Vec::len) as u32;
+    let mut out = b"\x7fELF\x01\x01\x01".to_vec();
+    out.resize(0x200, 0);
+    let mut put = |at: usize, data: &[u8]| {
+        out.resize(out.len().max(at + data.len()), 0);
+        out[at..at + data.len()].copy_from_slice(data);
+    };
+    put(16, &words(&[3 | 40 << 16, 1, 0, 52, 0x300, 0x0500_0000]));
+    put(40, &words(&[52 | 32 << 16, 1 | 40 << 16, 5 | 4 << 16]));
+    // PT_LOAD: offset, vaddr, paddr, filesz, memsz, flags. The code ends the RX segment.
+    put(52, &words(&[PT_LOAD, 0, 0, 0, 0x200, 0x200, 4, 4]));
+    let exidx = words(exidx);
+    put(0x120, &exidx);
+    put(0x160, extab.as_deref().unwrap_or(&[]));
+    put(0x200, names);
+    let extab_type = if extab.is_some() { 1 } else { 0 };
+    let extab_name = if extab.is_some() { 18 } else { 0 };
+    for (i, header) in [
+        [0; 6],
+        [1, 1, 6, 0x100, 0x100, 0x20],
+        [7, 0x7000_0001, 2, 0x120, 0x120, exidx.len() as u32],
+        [extab_name, extab_type, 2, 0x160, 0x160, end - 0x160],
+        [29, 3, 0, 0, 0x200, names.len() as u32],
+    ]
+    .iter()
+    .enumerate()
+    {
+        put(0x300 + 40 * i, &words(header));
+        put(0x300 + 40 * i + 24, &[0; 16]);
+    }
+    out
+}
+
 fn audit(args: &[&str], paths: &[&Path]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_elf-unwind-audit"))
         .args(args)
@@ -286,6 +330,66 @@ fn malformed_metadata_is_reported() {
     ] {
         let text = records(&dir.write(name, &file));
         assert!(text.contains(expected), "{name}: {text}");
+    }
+}
+
+/// EHABI32: function addresses without the Thumb bit, a terminal entry, and `.ARM.extab`
+/// entries that end inside the section.
+#[test]
+fn arm_exidx_entries_are_checked() {
+    let dir = TempDir::new("exidx");
+    let prel31 = |place: u32, target: u32| target.wrapping_sub(place) & 0x7fff_ffff;
+    // Entry `i` for `function`, with an inline "finish" program or a pointer to extab.
+    let entry = |i: u32, function: u32, extab: Option<u32>| {
+        let place = 0x120 + 8 * i;
+        let second = extab.map_or(0x80b0_b0b0, |target| prel31(place + 4, target));
+        [prel31(place, function), second]
+    };
+    let end = [prel31(0x130, 0x120), 1];
+    let table = |first, second| [first, second, end].concat();
+    let inline = table(entry(0, 0x101, None), entry(1, 0x110, None));
+    let unsorted = table(entry(0, 0x110, None), entry(1, 0x101, None));
+    let same = table(entry(0, 0x110, None), entry(1, 0x111, None));
+    let extab = table(entry(0, 0x100, None), entry(1, 0x110, Some(0x160)));
+    let one_more = Some(&[0x8101_b0b0, 0xb0b0_b0b0][..]);
+    for (name, file, expected) in [
+        ("inline", arm_elf(&inline, None), None),
+        (
+            "unsorted",
+            arm_elf(&unsorted, None),
+            Some("anom:arm-exidx-unsorted"),
+        ),
+        (
+            "same",
+            arm_elf(&same, None),
+            Some("anom:arm-exidx-duplicate-fn"),
+        ),
+        ("extab", arm_elf(&extab, one_more), None),
+        (
+            "short",
+            arm_elf(&extab, one_more.map(|words| &words[..1])),
+            Some("anom:arm-extab-entry-truncated"),
+        ),
+        (
+            "missing",
+            arm_elf(&extab, None),
+            Some("anom:arm-exidx-extab-pointer-without-extab"),
+        ),
+    ] {
+        let text = records(&dir.write(name, &file));
+        assert!(
+            text.contains("arm:exidx-terminal-sentinel\t1"),
+            "{name}: {text}"
+        );
+        let found: Vec<_> = text
+            .lines()
+            .filter_map(|line| {
+                line.split('\t')
+                    .find(|field| field.starts_with("anom:arm-ex"))
+            })
+            .filter(|&class| class != "anom:arm-exidx-without-pt-arm-exidx")
+            .collect();
+        assert_eq!(found, Vec::from_iter(expected), "{name}: {text}");
     }
 }
 

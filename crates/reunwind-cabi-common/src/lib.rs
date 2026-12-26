@@ -5,6 +5,7 @@
 
 pub mod abi;
 pub mod cache;
+pub mod cursor_claim;
 pub mod registry;
 
 /// Error values returned by libunwind-compatible entry points.

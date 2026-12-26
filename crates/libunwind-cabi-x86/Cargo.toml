@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+
+[package]
+name = "libunwind-cabi-x86"
+description = "i386 generic libunwind C ABI for native Linux and x86-64 hosts"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "unwind_x86"
+crate-type = ["cdylib", "staticlib"]
+test = false
+doctest = false
+
+[build-dependencies]
+reunwind-cabi-build.workspace = true
+
+[dependencies]
+reunwind-common-x86.workspace = true
+reunwind-cabi-common.workspace = true
+reunwind-core.workspace = true
+reunwind-panic.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+
+[package]
+name = "reunwind-common-x86"
+description = "Shared i386 libunwind C ABI types and entry points"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+reunwind-cabi-common.workspace = true
+reunwind-core.workspace = true
+reunwind-arch-x86.workspace = true
+reunwind-dwarf.workspace = true
+
+[target.'cfg(target_arch = "x86")'.dependencies]
+reunwind-os-linux.workspace = true
+reunwind-native-debug.workspace = true
+
+[lints]
+workspace = true

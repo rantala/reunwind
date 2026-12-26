@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+
+[package]
+name = "reunwind-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "=0.4.13"
+reunwind-core = { path = "../crates/reunwind-core" }
+reunwind-dwarf = { path = "../crates/reunwind-dwarf" }
+reunwind-elf = { path = "../crates/reunwind-elf" }
+
+[workspace]
+
+[[bin]]
+name = "leb128"
+path = "fuzz_targets/leb128.rs"
+
+[[bin]]
+name = "eh_pe"
+path = "fuzz_targets/eh_pe.rs"
+
+[[bin]]
+name = "eh_frame_hdr"
+path = "fuzz_targets/eh_frame_hdr.rs"
+
+[[bin]]
+name = "cie_fde"
+path = "fuzz_targets/cie_fde.rs"
+
+[[bin]]
+name = "cfi_eval"
+path = "fuzz_targets/cfi_eval.rs"
+
+[[bin]]
+name = "expr_eval"
+path = "fuzz_targets/expr_eval.rs"
+
+[[bin]]
+name = "elf_parse"
+path = "fuzz_targets/elf_parse.rs"

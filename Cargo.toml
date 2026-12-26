@@ -3,6 +3,7 @@
 
 [workspace]
 resolver = "3"
+exclude = ["fuzz"]
 members = [
     "crates/reunwind-core",
     "crates/reunwind-cabi-build",

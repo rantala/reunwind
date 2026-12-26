@@ -224,11 +224,6 @@ kernels and retain the existing paths where the interfaces are unavailable.
       `c-gcc-O2-debugframe-gz` of `perf-backtrace-test-progs` against
       `libdw`. Their zlib `.debug_frame` used to be skipped, so the chains
       stopped at `runtime.main`.
-- [ ] **Cross-sample ELF identity caching.** Key cached remote ELF images by
-      `(dev, ino, mtime)` in addition to path/mapping metadata (analogous to
-      elfutils's `dwflst_tracker_find_elf`) and precompute per-architecture
-      perf-register lookup tables once per address space rather than per
-      sample where hot.
 - [ ] Extend the [Ubuntu replay matrix](docs/perf-ubuntu-replay.md) to
       32-bit, musl, SFrame, MiniDebugInfo and the remaining toolchain-only
       cases, plus `dynamic-corner`.

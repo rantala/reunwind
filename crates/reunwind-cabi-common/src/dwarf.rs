@@ -591,7 +591,7 @@ pub unsafe fn dwarf_find_unwind_table<const N: usize, F: Copy>(
             return None;
         }
         reunwind_os_linux::maps::open_separate_debuginfo(name, &elf)
-            .and_then(|debug| crate::debug_frame::retain_raw(frame_bytes(&debug.elf()?)?))
+            .and_then(|debug| crate::debug_frame::kept_section(&debug))
             .or_else(|| crate::decoded::embedded_debug_frame(elf.gnu_debugdata()?))
     });
     if let Some(section) = section {

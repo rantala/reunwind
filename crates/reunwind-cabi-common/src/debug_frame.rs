@@ -19,7 +19,8 @@ use reunwind_core::{SliceMemory, UnwDynInfoFormat, UnwDynInfoUnion, UnwDynTableI
 use reunwind_dwarf::eh_frame::{search_entries, visit_section_fdes};
 use reunwind_dwarf::{DebugFrameSection, FdeInfo, PointerBases, parse_fde};
 use reunwind_elf::CompressedSection;
-use reunwind_os_linux::{maps::MappedElf, mmap_pool};
+use reunwind_os_linux::maps::{FileId, MappedElf};
+use reunwind_os_linux::mmap_pool;
 
 // Arm and AArch64 libunwind.abi: unw_debug_frame_list and its eight-byte table_entry.
 #[repr(C)]
@@ -31,7 +32,9 @@ struct Descriptor {
     index: *mut [u32; 2],
     index_size: usize,
     next: *mut Descriptor,
-    // Outside the public descriptor. On i386 and Arm, UNW_DYN_ALIAS can
+    // Outside the public descriptor. The kept section that this one was made from, if any.
+    source: *const u8,
+    // On i386 and Arm, UNW_DYN_ALIAS can
     // replace both runtime PCs before the generic library parses the FDE.
     #[cfg(target_pointer_width = "32")]
     bias: u32,
@@ -160,8 +163,74 @@ pub(crate) fn retain_raw(bytes: &[u8]) -> Option<&'static [u8]> {
     Some(unsafe { &*node }.bytes())
 }
 
+/// The sections that perf-style discovery has found, by file. It names the file again for
+/// each frame, and the ABI has no handle to keep instead.
+struct FileSection {
+    next: *mut Self,
+    file: FileId,
+    section: &'static [u8],
+}
+
+static FILES: AtomicPtr<FileSection> = AtomicPtr::new(ptr::null_mut());
+
+fn known_section(file: FileId) -> Option<&'static [u8]> {
+    let head = FILES.load(Ordering::Acquire);
+    // SAFETY: Published nodes are immutable and kept for the process lifetime.
+    core::iter::successors(unsafe { head.as_ref() }, |node| unsafe {
+        node.next.as_ref()
+    })
+    .find(|node| node.file == file)
+    .map(|node| node.section)
+}
+
+/// Return a kept copy of the `.debug_frame` in `image` itself, decompressed if needed.
+pub(crate) fn kept_section(image: &MappedElf) -> Option<&'static [u8]> {
+    let file = image.file_id();
+    if let Some(section) = file.and_then(known_section) {
+        return Some(section);
+    }
+    let section = match section(image) {
+        Some(bytes) => retain_raw(bytes)?,
+        None => decompressed_section(image)?,
+    };
+    if let Some(file) = file
+        && let Some(node) = mmap_pool::alloc_zeroed::<FileSection>()
+    {
+        let mut next = FILES.load(Ordering::Acquire);
+        loop {
+            // SAFETY: This call owns the node until its publication. Another thread may
+            // publish the same file, which is harmless.
+            unsafe {
+                node.write(FileSection {
+                    next,
+                    file,
+                    section,
+                });
+            }
+            match FILES.compare_exchange(next, node, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(head) => next = head,
+            }
+        }
+    }
+    Some(section)
+}
+
 fn retain(
     bytes: &[u8],
+    start: UnwWord,
+    end: UnwWord,
+    bias: UnwWord,
+    mode: Index,
+) -> Option<*mut Descriptor> {
+    retain_from(bytes, ptr::null(), start, end, bias, mode)
+}
+
+/// Publish a descriptor of `bytes`. A non-null `source` is their address, and tells that they
+/// are kept for the process lifetime, so equal contents need no comparison.
+fn retain_from(
+    bytes: &[u8],
+    source: *const u8,
     start: UnwWord,
     end: UnwWord,
     _bias: UnwWord,
@@ -179,18 +248,24 @@ fn retain(
         (mode != Index::Required || d.index_size != 0)
             && d.start == start
             && d.end == end
-            && d.bytes() == bytes
+            && d.source == source
+            && (!source.is_null() || d.bytes() == bytes)
     };
     if let Some(node) = descriptors(head).find(same) {
         return Some(ptr::from_ref(node).cast_mut());
     }
+    // On 32-bit targets, alias_bias expects the section behind the descriptor.
+    let share = cfg!(target_pointer_width = "64") && !source.is_null();
+    let copied = if share { 0 } else { bytes.len() };
+    // Another load of the same section has the same index of link-time addresses.
+    let indexed = descriptors(head).find(|d| share && d.source == source && d.index_size != 0);
     // Each DWARF FDE contains at least its length and CIE pointer (DWARF 5 §6.4.1).
-    let capacity = if mode == Index::Raw {
+    let capacity = if mode == Index::Raw || indexed.is_some() {
         0
     } else {
         bytes.len() / 8
     };
-    let index_at = size_of::<Descriptor>().checked_add(bytes.len().next_multiple_of(8))?;
+    let index_at = size_of::<Descriptor>().checked_add(copied.next_multiple_of(8))?;
     let total = index_at.checked_add(capacity * 8)?;
     if total > isize::MAX as usize {
         return None;
@@ -199,15 +274,20 @@ fn retain(
     let node = allocation.cast::<Descriptor>();
     // SAFETY: Section and index occupy disjoint, aligned extents of the new mapping.
     let (frame, index) = unsafe {
-        let frame = node.add(1).cast::<u8>();
-        ptr::copy_nonoverlapping(bytes.as_ptr(), frame, bytes.len());
+        let frame = if share {
+            source
+        } else {
+            let frame = node.add(1).cast::<u8>();
+            ptr::copy_nonoverlapping(bytes.as_ptr(), frame, bytes.len());
+            frame.cast_const()
+        };
         (
             slice::from_raw_parts(frame, bytes.len()),
             slice::from_raw_parts_mut(allocation.add(index_at).cast::<[u32; 2]>(), capacity),
         )
     };
     let mut count = 0;
-    if mode != Index::Raw {
+    if mode != Index::Raw && indexed.is_none() {
         let mut representable = true;
         let result = visit_section_fdes(
             &SliceMemory::new(0, frame),
@@ -257,9 +337,10 @@ fn retain(
             end,
             frame: frame.as_ptr().cast_mut(),
             size: bytes.len(),
-            index: index.as_mut_ptr(),
-            index_size: count * 8,
+            index: indexed.map_or(index.as_mut_ptr(), |d| d.index),
+            index_size: indexed.map_or(count * 8, |d| d.index_size),
             next: head,
+            source,
             #[cfg(target_pointer_width = "32")]
             bias: _bias,
         })
@@ -296,13 +377,15 @@ pub(crate) fn section(image: &MappedElf) -> Option<&[u8]> {
 
 /// Like [`section`], and decompress the section if needed. Not for a local step.
 pub(crate) fn any_section(image: &MappedElf) -> Option<&[u8]> {
-    section(image).or_else(|| {
-        #[cfg(target_pointer_width = "32")]
-        let elf = image.elf32()?;
-        #[cfg(target_pointer_width = "64")]
-        let elf = image.elf()?;
-        compressed_contents(elf.compressed_debug_frame())
-    })
+    section(image).or_else(|| decompressed_section(image))
+}
+
+fn decompressed_section(image: &MappedElf) -> Option<&'static [u8]> {
+    #[cfg(target_pointer_width = "32")]
+    let elf = image.elf32()?;
+    #[cfg(target_pointer_width = "64")]
+    let elf = image.elf()?;
+    compressed_contents(elf.compressed_debug_frame())
 }
 
 /// The `.debug_frame` of the MiniDebugInfo in `image`, for a file without separate debuginfo.
@@ -345,14 +428,28 @@ pub unsafe fn find_debug_frame(
     if di.is_null() || name.is_null() {
         return found;
     }
-    // SAFETY: The caller supplies a readable path.
-    let Some(image) = (unsafe { MappedElf::open_cstr(name) }) else {
-        return found;
-    };
-    // SAFETY: The path remains valid for this call.
-    let path = unsafe { CStr::from_ptr(name) }.to_bytes();
+    // SAFETY: The caller supplies a readable path, which remains valid for this call.
+    let path = unsafe { CStr::from_ptr(name) };
+    let section = FileId::of_path(path).and_then(known_section).or_else(|| {
+        // SAFETY: As above.
+        let image = unsafe { MappedElf::open_cstr(name) }?;
+        kept_section(&image)
+            .or_else(|| kept_section(&separate_debuginfo(path.to_bytes(), &image)?))
+            .or_else(|| embedded_section(&image))
+    });
+    let node = section.and_then(|section| {
+        let source = section.as_ptr();
+        retain_from(section, source, start, end, segbase, Index::Required)
+    });
     // SAFETY: The caller provides writable descriptor storage.
-    unsafe { fill_with(found, di, segbase, start, end, path, &image, true) }
+    node.map_or(found, |node| unsafe { fill(di, node, segbase, start, end) })
+}
+
+fn separate_debuginfo(path: &[u8], image: &MappedElf) -> Option<MappedElf> {
+    #[cfg(target_pointer_width = "64")]
+    return reunwind_os_linux::maps::open_separate_debuginfo(path, &image.elf()?);
+    #[cfg(target_pointer_width = "32")]
+    reunwind_os_linux::maps::open_separate_debuginfo32(path, &image.elf32()?)
 }
 
 /// Populate a table from a mapped ELF image or its separate debug file, for a local step.
@@ -369,53 +466,20 @@ pub unsafe fn fill_from_image(
     path: &[u8],
     image: &MappedElf,
 ) -> c_int {
-    // SAFETY: The caller provides writable descriptor storage.
-    unsafe { fill_with(found, di, segbase, start, end, path, image, false) }
-}
-
-// SAFETY: `di` points to writable table storage throughout the lookup.
-#[allow(clippy::too_many_arguments)]
-unsafe fn fill_with(
-    found: c_int,
-    di: *mut UnwDynInfo,
-    segbase: UnwWord,
-    start: UnwWord,
-    end: UnwWord,
-    path: &[u8],
-    image: &MappedElf,
-    decompress: bool,
-) -> c_int {
-    with_section(path, image, decompress, |bytes| {
+    with_section(path, image, |bytes| {
         // SAFETY: The caller provides writable descriptor storage.
         unsafe { fill_from_section(found, di, segbase, start, end, bytes) }
     })
     .unwrap_or(found)
 }
 
-fn with_section<R>(
-    path: &[u8],
-    image: &MappedElf,
-    decompress: bool,
-    visit: impl FnOnce(&[u8]) -> R,
-) -> Option<R> {
-    let section = if decompress { any_section } else { section };
+fn with_section<R>(path: &[u8], image: &MappedElf, visit: impl FnOnce(&[u8]) -> R) -> Option<R> {
     let separate;
     let bytes = if let Some(bytes) = section(image) {
         bytes
     } else {
-        #[cfg(target_pointer_width = "64")]
-        let debug = image
-            .elf()
-            .and_then(|elf| reunwind_os_linux::maps::open_separate_debuginfo(path, &elf));
-        #[cfg(target_pointer_width = "32")]
-        let debug = image
-            .elf32()
-            .and_then(|elf| reunwind_os_linux::maps::open_separate_debuginfo32(path, &elf));
-        separate = debug;
-        separate
-            .as_ref()
-            .and_then(section)
-            .or_else(|| decompress.then(|| embedded_section(image)).flatten())?
+        separate = separate_debuginfo(path, image);
+        separate.as_ref().and_then(section)?
     };
     Some(visit(bytes))
 }
@@ -435,6 +499,18 @@ pub unsafe fn fill_from_section(
     let Some(node) = retain(bytes, start, end, segbase, Index::Required) else {
         return found;
     };
+    // SAFETY: Forward the writable registration.
+    unsafe { fill(di, node, segbase, start, end) }
+}
+
+// SAFETY: `di` points to writable table storage, and `node` is published.
+unsafe fn fill(
+    di: *mut UnwDynInfo,
+    node: *mut Descriptor,
+    segbase: UnwWord,
+    start: UnwWord,
+    end: UnwWord,
+) -> c_int {
     // SAFETY: Update the table fields of the caller's descriptor. Published data outlives it.
     unsafe {
         (*di).start_ip = start;
@@ -490,7 +566,7 @@ pub unsafe fn local_fde(
             .pltgot()
             .and_then(|got| got.checked_add_signed(bias as i64))
             .unwrap_or(0);
-        with_section(path, image, false, |bytes| {
+        with_section(path, image, |bytes| {
             let node =
                 retain(bytes, start, end, bias, Index::Optional).ok_or(UnwindError::NoInfo)?;
             // SAFETY: retain publishes immutable, process-lifetime descriptors.
@@ -571,5 +647,93 @@ mod tests {
                 "{ip:#x}"
             );
         }
+    }
+
+    /// One CIE and one FDE for `0x1000..0x1000 + len`, in an ELF file with only that section.
+    #[cfg(all(target_pointer_width = "64", target_endian = "little"))]
+    fn debug_frame_file(len: u64) -> std::vec::Vec<u8> {
+        let mut frame = std::vec![9, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 3, 0, 1, 0x78, 16];
+        frame.extend(20u32.to_le_bytes());
+        frame.extend(0u32.to_le_bytes());
+        frame.extend(0x1000u64.to_le_bytes());
+        frame.extend(len.to_le_bytes());
+        let names = b"\0.debug_frame\0.shstrtab\0";
+        let names_at = 64 + frame.len() as u64;
+        let headers_at = (names_at + names.len() as u64).next_multiple_of(8);
+        // System V gABI Ch. 4: ELF header with three section headers.
+        let mut file = std::vec![0x7f, b'E', b'L', b'F', 2, 1, 1];
+        file.resize(16, 0);
+        file.extend(3u16.to_le_bytes());
+        file.extend(62u16.to_le_bytes());
+        file.extend(1u32.to_le_bytes());
+        for word in [0, 0, headers_at] {
+            file.extend(word.to_le_bytes());
+        }
+        file.extend(0u32.to_le_bytes());
+        for half in [64u16, 56, 0, 64, 3, 2] {
+            file.extend(half.to_le_bytes());
+        }
+        file.extend(&frame);
+        file.extend(names);
+        file.resize(headers_at as usize + 64, 0);
+        for (name, kind, at, size) in [
+            (1u32, 1u32, 64, frame.len() as u64),
+            (14, 3, names_at, names.len() as u64),
+        ] {
+            file.extend(name.to_le_bytes());
+            file.extend(kind.to_le_bytes());
+            for word in [0, 0, at, size, 0, 1, 0] {
+                file.extend(word.to_le_bytes());
+            }
+        }
+        file
+    }
+
+    #[test]
+    #[cfg(all(target_pointer_width = "64", target_endian = "little"))]
+    #[cfg_attr(miri, ignore = "maps a file")]
+    fn repeated_file_lookups_reuse_the_section_until_the_file_changes() {
+        let path = std::env::temp_dir().join(std::format!("debug-frame-{}", std::process::id()));
+        let name = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // The descriptor and the end of the FDE that covers its first PC.
+        let find = |base: u64| {
+            let mut di = core::mem::MaybeUninit::<UnwDynInfo>::zeroed();
+            // SAFETY: di is writable storage, a zeroed descriptor is valid and name is a string.
+            let (found, ti) = unsafe {
+                let end = base + 0x4000;
+                let ip = base + 0x1000;
+                let found =
+                    find_debug_frame(-7, di.as_mut_ptr(), ip, base, name.as_ptr(), base, end);
+                (found, core::ptr::read(&raw const (*di.as_ptr()).u.ti))
+            };
+            (found == 1).then(|| {
+                let (fde, ..) = lookup(&ti, base + 0x1000).unwrap().unwrap();
+                // SAFETY: The successful lookup returned a published descriptor.
+                let node = unsafe { &*(ti.table_data as *const Descriptor) };
+                (node, fde.end_ip - base)
+            })
+        };
+        assert!(find(0).is_none(), "the file does not exist yet");
+
+        std::fs::write(&path, debug_frame_file(0x10)).unwrap();
+        assert!(FileId::of_path(&name).and_then(known_section).is_none());
+        let (first, end) = find(0x10_0000).unwrap();
+        assert_eq!(end, 0x1010);
+        assert!(FileId::of_path(&name).and_then(known_section).is_some());
+        let (again, _) = find(0x10_0000).unwrap();
+        assert!(ptr::eq(first, again));
+        // Another process loads the file elsewhere: a new descriptor, but no new data.
+        let (moved, end) = find(0x50_0000).unwrap();
+        assert_eq!(end, 0x1010);
+        assert!(!ptr::eq(first, moved));
+        assert_eq!((first.frame, first.index), (moved.frame, moved.index));
+
+        // A package upgrade renames a new file to the old path.
+        let new = path.with_extension("new");
+        std::fs::write(&new, debug_frame_file(0x20)).unwrap();
+        std::fs::rename(&new, &path).unwrap();
+        assert_eq!(find(0x10_0000).unwrap().1, 0x1020);
+        std::fs::remove_file(&path).unwrap();
+        assert!(find(0x10_0000).is_none());
     }
 }

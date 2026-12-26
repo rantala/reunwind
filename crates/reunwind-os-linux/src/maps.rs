@@ -13,6 +13,7 @@ mod open;
 use core::ffi::{CStr, c_char, c_int, c_void};
 use core::mem::MaybeUninit;
 use core::ptr::null_mut;
+use core::sync::atomic::{AtomicPtr, Ordering};
 
 pub use embedded::{closer_symbol, open_embedded_debuginfo};
 use open::{Fd, TaskFiles};
@@ -101,32 +102,103 @@ pub struct MappedElf {
     ptr: *mut c_void,
     size: usize,
     embedded: bool,
+    id: Option<FileId>,
 }
 
-/// Check the descriptor we will map, even if its pathname has been replaced.
-fn regular_file_size(fd: c_int) -> Option<usize> {
-    // fstat(2): use the large-file layout on 32-bit glibc as well as musl.
-    let mut stat = MaybeUninit::<libc::stat64>::uninit();
-    // SAFETY: stat has the target libc's layout and is writable for the call.
-    if unsafe { libc::fstat64(fd, stat.as_mut_ptr()) } != 0 {
-        return None;
+/// Identity and state of a regular file, from inode(7). A file that is written, replaced or
+/// restored from a copy gets another one, since ctime cannot be set.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct FileId {
+    device: u64,
+    inode: u64,
+    size: usize,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl FileId {
+    /// Identify the file that `path` names now.
+    pub fn of_path(path: &CStr) -> Option<Self> {
+        // SAFETY: The path is terminated and the callback forwards writable storage.
+        Self::read(|stat| unsafe { libc::stat64(path.as_ptr(), stat) })
     }
-    // SAFETY: fstat64 succeeded, so the fields it reports are initialized.
-    // Read only st_mode and st_size through their field pointers instead
-    // of assuming the whole struct was filled.
-    let (mode, size) = unsafe {
-        let ptr = stat.as_ptr();
-        (
-            core::ptr::addr_of!((*ptr).st_mode).read(),
-            core::ptr::addr_of!((*ptr).st_size).read(),
-        )
-    };
-    // inode(7): S_IFMT masks the file type, S_IFREG denotes a regular file.
-    if mode & libc::S_IFMT != libc::S_IFREG {
-        return None;
+
+    /// Check the descriptor we will map, even if its pathname has been replaced.
+    fn of_descriptor(fd: c_int) -> Option<Self> {
+        // SAFETY: The callback forwards writable storage.
+        Self::read(|stat| unsafe { libc::fstat64(fd, stat) })
     }
-    let size = usize::try_from(size).ok()?;
-    (size != 0 && size <= isize::MAX as usize).then_some(size)
+
+    /// Return the identity of a mappable regular file that a stat(2) call describes.
+    #[allow(
+        clippy::unnecessary_cast,
+        clippy::useless_conversion,
+        reason = "the C library decides the field types"
+    )]
+    fn read(call: impl FnOnce(*mut libc::stat64) -> c_int) -> Option<Self> {
+        // stat(2): use the large-file layout on 32-bit glibc as well as musl.
+        let mut stat = MaybeUninit::<libc::stat64>::zeroed();
+        if call(stat.as_mut_ptr()) != 0 {
+            return None;
+        }
+        // SAFETY: The structure holds integers only, and all of them are initialized.
+        let stat = unsafe { stat.assume_init() };
+        // inode(7): S_IFMT masks the file type, S_IFREG denotes a regular file.
+        if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
+            return None;
+        }
+        let size = usize::try_from(stat.st_size).ok()?;
+        (size != 0 && size <= isize::MAX as usize).then_some(Self {
+            device: stat.st_dev as u64,
+            inode: stat.st_ino as u64,
+            size,
+            modified: (stat.st_mtime as i64, stat.st_mtime_nsec as i64),
+            changed: (stat.st_ctime as i64, stat.st_ctime_nsec as i64),
+        })
+    }
+}
+
+/// The checksum of one debug file, kept for the process lifetime.
+struct Checksum {
+    next: *mut Self,
+    file: FileId,
+    crc32: u32,
+}
+
+static CHECKSUMS: AtomicPtr<Checksum> = AtomicPtr::new(null_mut());
+
+/// Return the `.gnu_debuglink` checksum of a mapped file. perf looks a separate file up again
+/// for each frame, so do not read all of it every time.
+fn debuglink_crc32(mapped: &MappedElf) -> u32 {
+    let mut head = CHECKSUMS.load(Ordering::Acquire);
+    // SAFETY: Published nodes are immutable and never unmapped.
+    let mut nodes = core::iter::successors(unsafe { head.as_ref() }, |node| unsafe {
+        node.next.as_ref()
+    });
+    if let Some(known) = nodes.find(|node| Some(node.file) == mapped.id) {
+        return known.crc32;
+    }
+    let crc32 = gnu_debuglink_crc32(mapped.as_slice());
+    if let Some(file) = mapped.id
+        && let Some(node) = crate::mmap_pool::alloc_zeroed::<Checksum>()
+    {
+        loop {
+            // SAFETY: This call owns the node until its publication. Another thread may
+            // publish the same file, which is harmless.
+            unsafe {
+                node.write(Checksum {
+                    next: head,
+                    file,
+                    crc32,
+                });
+            }
+            match CHECKSUMS.compare_exchange(head, node, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(new_head) => head = new_head,
+            }
+        }
+    }
+    crc32
 }
 
 impl MappedElf {
@@ -155,7 +227,8 @@ impl MappedElf {
     }
 
     fn map_file(fd: Fd) -> Option<Self> {
-        let size = regular_file_size(fd.raw())?;
+        let id = FileId::of_descriptor(fd.raw())?;
+        let size = id.size;
         // SAFETY: fd holds the checked regular file through mmap(2).
         // The mapping keeps its own reference after the descriptor closes.
         let ptr = unsafe {
@@ -176,6 +249,7 @@ impl MappedElf {
             ptr,
             size,
             embedded: false,
+            id: Some(id),
         })
     }
 
@@ -241,6 +315,7 @@ impl MappedElf {
             ptr,
             size,
             embedded: false,
+            id: None,
         };
         // SAFETY: The new mapping is writable, `size` bytes long, and not otherwise referenced
         // while `dst` lives.
@@ -249,6 +324,12 @@ impl MappedElf {
             return None;
         }
         ((!requires_elf32 && mapped.elf().is_some()) || mapped.elf32().is_some()).then_some(mapped)
+    }
+
+    /// The identity of the mapped file when it was opened, or `None` for a copy.
+    #[inline]
+    pub fn file_id(&self) -> Option<FileId> {
+        self.id
     }
 
     /// Borrow the mapped ELF bytes.
@@ -891,7 +972,7 @@ fn open_debuglink_at_path(
             // SAFETY: `candidate_buf` is NUL-terminated by `join_path_nul`.
             let mapped = unsafe { MappedElf::open_cstr(candidate_buf.as_ptr().cast::<c_char>()) };
             if let Some(mapped) = mapped
-                && gnu_debuglink_crc32(mapped.as_slice()) == link.crc32
+                && debuglink_crc32(&mapped) == link.crc32
             {
                 return Some(mapped);
             }
@@ -1411,7 +1492,7 @@ mod tests {
 
         for path in ["/dev/null", "/tmp"] {
             let file = std::fs::File::open(path).unwrap();
-            assert_eq!(regular_file_size(file.as_raw_fd()), None);
+            assert_eq!(FileId::of_descriptor(file.as_raw_fd()), None);
         }
     }
 

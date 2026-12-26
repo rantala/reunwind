@@ -98,6 +98,7 @@ pub fn open_embedded_debuginfo(stream: &[u8]) -> Result<MappedElf, UnwindError> 
         ptr: ptr.cast::<c_void>(),
         size,
         embedded: true,
+        id: None,
     };
     // SAFETY: The new mapping is writable, and nothing reads it while `out` lives.
     let out = unsafe { core::slice::from_raw_parts_mut(ptr, size) };

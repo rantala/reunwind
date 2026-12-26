@@ -193,6 +193,11 @@ static void check_threads(struct UCD_info *core)
     unw_word_t unmapped_word;
     assert(_UCD_access_fpreg(NULL, -1, &unmapped, 0, core) == -UNW_EBADREG);
     assert(_UCD_access_reg(NULL, -1, &unmapped_word, 0, core) == -UNW_EBADREG);
+    /* A core is not writable (docs/intended-behaviour.md). */
+    unmapped_word = 0;
+    assert(_UCD_access_reg(NULL, UNW_REG_SP, &unmapped_word, 1, core) == -UNW_EINVAL);
+    assert(_UCD_access_reg(NULL, -1, &unmapped_word, 1, core) == -UNW_EINVAL);
+    assert(_UCD_access_mem(NULL, 0x10000, &unmapped_word, 1, core) == -UNW_EINVAL);
     /* unw_create_addr_space(3): zero means that no list address is available. */
     unw_word_t list = 1;
     assert(_UCD_get_dyn_info_list_addr(NULL, &list, core) == -UNW_ENOINFO && list == 0);

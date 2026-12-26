@@ -200,13 +200,6 @@ access, three recovered frames and a second stop after resume.
       already reads separate debuginfo on both classes. Generalize separate
       `.debug_frame` discovery to ELF32 and allow fallback after a main
       `.debug_frame` miss.
-- [ ] **Align coredump accessor error codes, output clearing and backing-file
-      order.**
-  - [ ] **Verify** coredump write-rejection error codes: coredump returns
-        `-UNW_EINVAL` for all writes (matching system libunwind), whereas
-        ptrace returns `-UNW_EREADONLYREG` for architectural-zero, VG and
-        VLENB registers; align or document in
-        [intended-behaviour.md](docs/intended-behaviour.md).
 - [ ] **x86 extended registers.** Parse Linux 6.12's core-wide
       [`NT_X86_XSAVE_LAYOUT`](https://github.com/torvalds/linux/commit/ba386777a30b)
       for APX and opmask registers. Check component offsets and sizes

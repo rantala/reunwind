@@ -152,3 +152,14 @@ Code: [i386 `cursor_name`](../crates/reunwind-common-x86/src/remote.rs),
 [LoongArch64 `cursor_name`](../crates/libunwind-cabi-loongarch64/src/remote.rs),
 [s390x `cursor_name`](../crates/libunwind-cabi-s390x/src/remote.rs),
 [native64 `cursor_name`](../crates/libunwind-cabi/src/native64/metadata.rs)
+
+## Core accessors reject every write with `-UNW_EINVAL`
+
+A core file has no writable registers or memory, so the `_UCD` accessors
+refuse the operation before they look at the register number. The `_UPT`
+accessors write to a live thread and return `-UNW_EREADONLYREG` only for the
+registers that cannot change, such as a hardwired zero or a vector length.
+libunwind's core accessors return `-UNW_EINVAL` for valid and invalid
+registers alike.
+
+Code: [`_UCD_access_reg`](../crates/libunwind-coredump-cabi/src/lib.rs)

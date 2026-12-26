@@ -140,6 +140,9 @@ for fixture in test_eh_frame_hdr test_expression_stack test_native_cache test_pl
     extra=()
     # The address of an IFUNC is its .iplt stub only in a non-PIE.
     if [[ $fixture == test_plt_entry ]]; then extra=(-fuse-ld=lld -no-pie); fi
+    # GNU ld 2.42 does not adjust a PC-relative operand in a CFI expression when it merges
+    # CIEs, so the operand no longer points to its symbol.
+    if [[ $fixture == test_expression_stack ]]; then extra=(-fuse-ld=lld); fi
     if [[ $fixture == test_overlapping_fdes ]]; then
         extra=(-fuse-ld=lld "$ROOT/tests/c-abi/overlapping_fdes.S")
     fi

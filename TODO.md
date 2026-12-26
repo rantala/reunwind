@@ -78,12 +78,6 @@ compatibility decisions.
       [s390x](crates/libunwind-cabi-s390x/src/remote.rs). RV64 and
       LoongArch64 accept odd DWARF return PCs in `unw_step` (s390x already
       rejects them), and all three resume to odd target IPs.
-- [ ] Honor the aligned-word `access_mem` contract in memory-backed
-      `unw_set_reg` writes for unaligned expression locations on
-      [RV64](crates/libunwind-cabi-riscv/src/remote.rs),
-      [LoongArch64](crates/libunwind-cabi-loongarch64/src/remote.rs) and
-      [s390x](crates/libunwind-cabi-s390x/src/remote.rs) (split aligned
-      read-modify-write or reject before invoking the callback).
 - [ ] **Verify** [i386 `_Ux86_set_fpreg`](crates/libunwind-cabi-x86/src/lib.rs)
       taking [`UnwFpreg([u8; 16])`](crates/reunwind-common-x86/src/lib.rs) by
       value when a C caller initializes only the 10-byte `val80` union

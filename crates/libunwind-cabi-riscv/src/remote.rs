@@ -125,12 +125,11 @@ impl Target {
         }
     }
 
-    fn write_memory(self, address: UnwWord, mut value: UnwWord) -> c_int {
-        let Some(access) = self.accessors().access_mem else {
-            return UnwindError::Invalid.to_c_return();
-        };
-        // SAFETY: The initialized target's accessor receives a valid word pointer.
-        unsafe { access(self.as_ptr, address, &mut value, 1, self.arg) }
+    fn write_memory(self, address: UnwWord, value: UnwWord) -> c_int {
+        self.memory()
+            .map_or_else(UnwindError::to_c_return, |memory| {
+                memory.write_word(address, value)
+            })
     }
 }
 

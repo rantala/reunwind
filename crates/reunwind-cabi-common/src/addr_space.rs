@@ -506,6 +506,55 @@ impl<const N: usize, W: CAbiWord, F: Copy> AccessorMemory<N, W, F> {
         self.cached_word.set(Some((aligned_addr, val)));
         Ok(val)
     }
+
+    fn write_raw_word(&self, addr: u64, value: u64) -> c_int {
+        let mut word = W::from_u64(value);
+        // SAFETY: Invokes caller-supplied `access_mem` callback with a valid pointer.
+        unsafe { (self.access_mem)(self.as_ptr, W::from_u64(addr), &mut word, 1, self.arg) }
+    }
+
+    /// Store a target word and return the callback's status. unw_create_addr_space(3)
+    /// passes aligned words, so an unaligned one updates its bytes in the two words that
+    /// hold it. A failure to store the second puts the first back.
+    pub fn write_word(&self, addr: u64, value: W) -> c_int {
+        self.cached_word.set(None);
+        let value: u64 = value.into();
+        let low = addr & !Self::WORD_MASK;
+        if addr == low {
+            return self.write_raw_word(addr, value);
+        }
+        if addr > W::MAX_ADDRESS - Self::WORD_MASK {
+            return UnwindError::Invalid.to_c_return();
+        }
+        let high = low + Self::WORD_SIZE;
+        let (first, second) = match (self.read_raw_word(low), self.read_raw_word(high)) {
+            (Ok(first), Ok(second)) => (first, second),
+            (Err(error), _) | (_, Err(error)) => return error.to_c_return(),
+        };
+        // The callback exchanges integers. `shift` counts the bits of the first word
+        // that keep their value, and `rest` those it takes from `value`.
+        let shift = (addr - low) * 8;
+        let rest = Self::WORD_SIZE * 8 - shift;
+        let (new_first, new_second) = match self.byte_order {
+            ByteOrder::Little => (
+                (first & !(u64::MAX << shift)) | (value << shift),
+                ((second >> shift) << shift) | (value >> rest),
+            ),
+            ByteOrder::Big => (
+                ((first >> rest) << rest) | (value >> shift),
+                (second & !(u64::MAX << rest)) | (value << rest),
+            ),
+        };
+        let rc = self.write_raw_word(low, new_first);
+        if rc != 0 {
+            return rc;
+        }
+        let rc = self.write_raw_word(high, new_second);
+        if rc != 0 {
+            self.write_raw_word(low, first);
+        }
+        rc
+    }
 }
 
 impl<const N: usize, W: CAbiWord, F: Copy> MemoryAccess for AccessorMemory<N, W, F> {
@@ -605,6 +654,121 @@ mod tests {
         }
         check::<u32>();
         check::<u64>();
+    }
+
+    #[test]
+    fn unaligned_words_are_written_through_aligned_accesses() {
+        const BASE: u64 = 0x1000;
+        struct Target {
+            bytes: [u8; 24],
+            order: ByteOrder,
+            reject: Option<u64>,
+        }
+        // SAFETY: The test passes a valid word and a live exclusive target.
+        unsafe extern "C" fn access_mem<W: CAbiWord>(
+            _: UnwAddrSpacePtr<1, W>,
+            addr: W,
+            value: *mut W,
+            write: c_int,
+            arg: *mut c_void,
+        ) -> c_int {
+            // SAFETY: Each synchronous invocation gets exclusive outputs.
+            let target = unsafe { &mut *arg.cast::<Target>() };
+            let size = size_of::<W>();
+            let addr = addr.into();
+            assert_eq!(addr % size as u64, 0);
+            if write != 0 && target.reject == Some(addr) {
+                return UnwindError::ReadOnlyReg.to_c_return();
+            }
+            let start = (addr - BASE) as usize;
+            let Some(slot) = target.bytes.get_mut(start..start + size) else {
+                return UnwindError::Invalid.to_c_return();
+            };
+            // The byte at position i of the word in target memory.
+            let shift = |i: usize| match target.order {
+                ByteOrder::Little => i * 8,
+                ByteOrder::Big => (size - 1 - i) * 8,
+            };
+            if write != 0 {
+                // SAFETY: The caller supplies an initialized word.
+                let word: u64 = unsafe { *value }.into();
+                for (i, byte) in slot.iter_mut().enumerate() {
+                    *byte = (word >> shift(i)) as u8;
+                }
+            } else {
+                let word = slot
+                    .iter()
+                    .enumerate()
+                    .fold(0, |word, (i, byte)| word | u64::from(*byte) << shift(i));
+                // SAFETY: This is the caller's writable word.
+                unsafe { *value = W::from_u64(word) };
+            }
+            0
+        }
+
+        fn check<W: CAbiWord>(order: ByteOrder) {
+            let size = size_of::<W>();
+            let filler: [u8; 24] = core::array::from_fn(|i| i as u8);
+            let value = W::from_u64(0xf1e2_d3c4_b5a6_9788);
+            let word: u64 = value.into();
+            let mut accessors = UnwAccessors::empty();
+            accessors.access_mem = Some(access_mem::<W>);
+            let mut space = UnwAddrSpace::new_remote(accessors, order);
+            for offset in 0..=size {
+                for reject in [None, Some(BASE), Some(BASE + size as u64)] {
+                    let mut target = Target {
+                        bytes: filler,
+                        order,
+                        reject,
+                    };
+                    // SAFETY: Both space and target remain live until the write returns.
+                    let mem = unsafe {
+                        AccessorMemory::from_addr_space(&mut space, (&raw mut target).cast())
+                            .unwrap()
+                    };
+                    let rc = mem.write_word(BASE + offset as u64, value);
+                    let touched = |addr: u64| {
+                        let start = (addr - BASE) as usize;
+                        offset < start + size && start < offset + size
+                    };
+                    let mut expected = filler;
+                    if reject.is_some_and(touched) {
+                        assert_eq!(rc, UnwindError::ReadOnlyReg.to_c_return());
+                    } else {
+                        assert_eq!(rc, 0);
+                        for i in 0..size {
+                            let shift = match order {
+                                ByteOrder::Little => i,
+                                ByteOrder::Big => size - 1 - i,
+                            };
+                            expected[offset + i] = (word >> (shift * 8)) as u8;
+                        }
+                    }
+                    assert_eq!(target.bytes, expected, "{order:?} {offset} {reject:?}");
+                }
+            }
+            let mut target = Target {
+                bytes: filler,
+                order,
+                reject: None,
+            };
+            // SAFETY: Both space and target remain live until the write returns.
+            let mem = unsafe {
+                AccessorMemory::from_addr_space(&mut space, (&raw mut target).cast()).unwrap()
+            };
+            // Past the mapping or the address limit, before any byte changes.
+            for addr in [BASE + 24 - size as u64 + 1, W::MAX_ADDRESS] {
+                assert_eq!(
+                    mem.write_word(addr, value),
+                    UnwindError::Invalid.to_c_return()
+                );
+            }
+            assert_eq!(target.bytes, filler);
+        }
+        for order in [ByteOrder::Little, ByteOrder::Big] {
+            check::<u32>(order);
+            check::<u64>(order);
+        }
     }
 
     #[test]

@@ -306,13 +306,11 @@ impl RemoteCursor {
                 unsafe { target.fpreg(src, &mut vector, 1) }
             }
             RegisterLocation::Reg(reg) => target.register(reg, &mut value, 1),
-            RegisterLocation::Mem(address) => {
-                let Some(access) = target.accessors().access_mem else {
-                    return UnwindError::Invalid.to_c_return();
-                };
-                // SAFETY: The initialized target's accessor receives a valid word pointer.
-                unsafe { access(target.as_ptr, address, &mut value, 1, target.arg) }
-            }
+            RegisterLocation::Mem(address) => target
+                .memory()
+                .map_or_else(UnwindError::to_c_return, |memory| {
+                    memory.write_word(address, value)
+                }),
             RegisterLocation::Val(_) => UnwindError::ReadOnlyReg.to_c_return(),
             RegisterLocation::Null => UnwindError::BadReg.to_c_return(),
         };

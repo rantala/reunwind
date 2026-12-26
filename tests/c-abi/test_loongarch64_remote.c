@@ -10,6 +10,7 @@
    - A get_proc_name stop returns its error (`fallback-stop-unwind`).
    - A signal trampoline whose saved PC is unreadable returns that error. After the
      step the IP is the saved PC, apart from `$ra` (`loongarch64-signal-ip`).
+     Register writes to a misaligned frame reach access_mem as aligned words.
    - Leaf rows and an unreadable r1 spill end the walk with 0.
    - A registered DYNAMIC procedure is reported by IP and for a cursor
      (test_remote_dynamic.h, `remote-dyn-cursor-proc-info`).
@@ -233,7 +234,7 @@ static void check_ip(unw_cursor_t *cursor, struct capture *capture)
 
 struct signal_sample {
     unw_word_t regs[UNW_LOONGARCH64_PC + 1];
-    unw_word_t frame[SC_WORD + 33];
+    unw_word_t frame[SC_WORD + 34];
     unw_word_t hidden; /* an address that access_mem does not have */
     unsigned lookups, resumes;
 };
@@ -242,6 +243,7 @@ static int signal_mem(unw_addr_space_t as, unw_word_t addr, unw_word_t *v, int w
 {
     (void)as;
     struct signal_sample *s = arg;
+    assert(addr % sizeof(*v) == 0);
     if (addr == s->hidden)
         return -UNW_ENOINFO;
     if (addr == CODE && !write) {
@@ -316,6 +318,17 @@ static void check_signal(void)
     assert(s.frame[SC_WORD + 2] == 0x1010);
     assert(unw_resume(&c) == 0 && s.resumes == 1);
     assert(s.regs[UNW_LOONGARCH64_PC] == INTERRUPTED + 4 && s.regs[1] == 0x1010);
+
+    /* unw_create_addr_space(3): a slot across two words is written as aligned words. */
+    unsigned char *bytes = (unsigned char *)s.frame;
+    memmove(bytes + 4, bytes, sizeof(s.frame) - 4);
+    s.regs[3] = STACK + 4;
+    s.regs[UNW_LOONGARCH64_PC] = CODE;
+    assert(unw_init_remote(&c, as, &s) == 0 && unw_step(&c) == 1);
+    assert(get(&c, 22) == 0x1000 + 22 * 16);
+    assert(unw_set_reg(&c, 22, UINT64_C(0x1122334455667788)) == 0);
+    assert(get(&c, 21) == 0x1000 + 21 * 16 && get(&c, 23) == 0x1000 + 23 * 16);
+    assert(get(&c, 22) == UINT64_C(0x1122334455667788));
     unw_destroy_addr_space(as);
 }
 

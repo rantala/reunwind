@@ -119,6 +119,29 @@ fn misaligned_ordinary_callers_are_rejected() {
 }
 
 #[test]
+fn a_return_address_in_an_fp_register_ends_a_remote_walk() {
+    // LoongArch DWARF ABI, "DWARF Register Numbers": f24 is column 56. The first row spills it
+    // and the second returns through it.
+    let stack = 0x3300u64.to_le_bytes();
+    let memory = SliceMemory::new(0x8000, &stack);
+    let mut regs = [0u64; 34];
+    regs[RA as usize] = 0x2200;
+    let mut cursor = Cursor::new(0x1100, 0x8000);
+    let mut row = CfiRegState::new(RA, 8, false);
+    row.cfa = CfaRule::RegisterOffset { reg: SP, offset: 8 };
+    row.set_reg_rule(56, RegRule::Offset(-8)).unwrap();
+    assert_eq!(
+        cursor.step_dwarf_remote(&row, &memory, &memory, &regs),
+        Ok(true)
+    );
+    row.set_reg_rule(RA, RegRule::Register(56)).unwrap();
+    assert_eq!(
+        cursor.step_dwarf_remote(&row, &memory, &memory, &regs),
+        Ok(false)
+    );
+}
+
+#[test]
 fn public_leaf_ip_is_writable_but_cannot_be_consumed_twice() {
     let mut regs = [0; 34];
     regs[RA as usize] = 0x2200;

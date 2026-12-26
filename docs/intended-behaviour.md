@@ -43,6 +43,28 @@ the same. CFI evaluation does treat `$r0` as zero.
 Code: [`read_public_reg`](../crates/reunwind-arch-loongarch64/src/lib.rs),
 [`get_reg`](../crates/libunwind-cabi-loongarch64/src/remote.rs)
 
+## LoongArch return addresses kept in a floating-point register
+
+A CFI rule can keep the return address in `$f24`, but the first frame of a
+walk then has no caller: neither `unw_getcontext` nor
+`libunwind-loongarch64.h`, which numbers no FP registers for the accessors,
+supplies its value. A remote cursor also does not follow an earlier spill of
+`$f24` to the stack. The walk ends there instead of using a stale address.
+Compilers save `$r1` on the stack.
+
+Code: [`apply_row`](../crates/reunwind-arch-loongarch64/src/lib.rs)
+
+## LoongArch resume from a signal context passed to `unw_init_local2`
+
+A cursor initialized from a signal context with `UNW_INIT_SIGNAL_FRAME`
+resumes the integer registers and leaves `fs0`–`fs7` as they are. The kernel
+saves FP registers in records after the `ucontext_t`, and a copy that a program
+passes in does not include them. Stepping through the signal trampoline to the
+same frame restores them with `sigreturn`
+([`loongarch64-resume-fp`](deviations.md)).
+
+Code: [`LocalCursor::from_context`](../crates/reunwind-arch-loongarch64/src/local.rs)
+
 ## i386 resume from a signal context passed to `unw_init_local2`
 
 A cursor initialized from a signal context with `UNW_INIT_SIGNAL_FRAME`

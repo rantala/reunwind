@@ -83,17 +83,6 @@ compatibility decisions.
 
 ### Register recovery and incomplete unwind data
 
-- [ ] **Verify** LoongArch64 resume from a supplied signal context.
-      [LocalCursor::from_context](crates/reunwind-arch-loongarch64/src/local.rs)
-      omits saved FP state, leaving live fs0–fs7 in place as libunwind
-      does. Compare with stepping through the trampoline and check
-      `loongarch64-resume-fp`.
-      A copied context need not be a live kernel signal frame.
-- [ ] **Verify** [LoongArch64 CFI](crates/reunwind-arch-loongarch64/src/lib.rs)
-      that recovers the return address from `$f24` on the first frame
-      and after an FP spill on a remote step. Initial FP locations are
-      absent and remote steps track only integer rules. The public header
-      assigns no FP register numbers.
 - [ ] **Verify** [i386 EBP fallback](crates/reunwind-common-x86/src/remote.rs)
       after `-UNW_ENOINFO` while decoding an already located FDE. Losing
       the rule saving EIP in ESI selects an unrelated EBP caller in both

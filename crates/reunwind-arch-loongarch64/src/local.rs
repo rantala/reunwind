@@ -35,6 +35,7 @@ impl LocalCursor {
         frame.set_activation(signal);
         // A caller may supply a copy of the ucontext. Only stepping a
         // signal trampoline establishes the address of a live kernel frame.
+        // Intended: the FP records after it are not used. See docs/intended-behaviour.md.
         Ok(Self {
             frame,
             context,

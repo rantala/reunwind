@@ -1845,6 +1845,15 @@ static void test_resume_writes(void) {
     }
 }
 
+/* Compare registers, because the cursor itself has uninitialized padding. */
+static void check_same_frame(unw_cursor_t *a, unw_cursor_t *b) {
+    for (int reg = UNW_X86_64_RAX; reg <= UNW_X86_64_RIP; ++reg) {
+        unw_word_t left = 0, right = 0;
+        assert(unw_get_reg(a, reg, &left) == unw_get_reg(b, reg, &right));
+        assert(left == right);
+    }
+}
+
 /* fallback-stop-unwind: stop each accessor call of a step without CFI in turn.
    The cursor must keep its frame, and a retry must recover the same caller.
    access_mem takes aligned words (unw_create_addr_space(3)). */
@@ -1861,8 +1870,8 @@ static void check_stops(struct remote_ctx *ctx, unw_word_t caller) {
         const int rc = unw_step(&cursor);
         if (stop) {
             assert(rc == -UNW_ESTOPUNWIND);
-            assert(memcmp(&cursor, &start, sizeof(cursor)) == 0);
             ctx->stop_call = 0;
+            check_same_frame(&cursor, &start);
             assert(unw_step(&cursor) == 1);
         } else {
             assert(rc == 1);

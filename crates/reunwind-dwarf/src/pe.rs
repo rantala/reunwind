@@ -92,6 +92,29 @@ impl PointerBases {
     }
 }
 
+// LSB Core 5.0 §§10.5.1, 10.6.1.2 and 10.6.2. Counts and lengths
+// are nonnegative scalars. Keep the entire value for bounds checks,
+// including when an ELF32 object uses an eight-byte or LEB128 field.
+pub(crate) fn read_encoded_scalar<M: MemoryAccess + ?Sized>(
+    mem: &M,
+    addr: &mut u64,
+    end: Option<u64>,
+    encoding: u8,
+    addr_size: u8,
+) -> Result<Option<u64>, UnwindError> {
+    if encoding == DW_EH_PE_OMIT {
+        return Ok(None);
+    }
+    if !matches!(addr_size, 4 | 8) {
+        return Err(UnwindError::Invalid);
+    }
+    let raw = read_format(mem, addr, end, encoding, u64::from(addr_size))?;
+    if encoding & DW_EH_PE_SIGNED != 0 && (raw as i64) < 0 {
+        return Err(UnwindError::BadFrame);
+    }
+    Ok(Some(raw))
+}
+
 fn read_format<M: MemoryAccess + ?Sized>(
     mem: &M,
     addr: &mut u64,

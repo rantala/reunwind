@@ -1,0 +1,2153 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+
+//! `.eh_frame_hdr` binary search table and CIE/FDE parsing (LSB Core 5.0 §10.6, DWARF 5 §6.4.1).
+
+use reunwind_core::{MemoryAccess, UnwindError};
+
+use crate::leb128::{read_sleb128, read_uleb128};
+use crate::pe::{
+    DW_EH_PE_ABSPTR, DW_EH_PE_FORMAT_MASK, DW_EH_PE_OMIT, PointerBases, read_encoded_pointer,
+    read_encoded_scalar,
+};
+
+/// 32-bit DWARF sentinel indicating a 64-bit initial length follows (DWARF 5 §7.4).
+const DWARF64_LENGTH_SENTINEL: u32 = 0xffff_ffff;
+
+/// CIE identifier in `.debug_frame` for 32-bit DWARF (DWARF 5 §6.4.1).
+const DEBUG_FRAME_CIE_ID_32: u64 = 0xffff_ffff;
+
+/// CIE identifier in `.debug_frame` for 64-bit DWARF (DWARF 5 §6.4.1).
+const DEBUG_FRAME_CIE_ID_64: u64 = 0xffff_ffff_ffff_ffff;
+
+/// Maximum CIE augmentation string length accepted (defensive bound against corrupt memory).
+const MAX_AUGMENTATION_LEN: usize = 32;
+
+/// Table entry encoding for `.eh_frame_hdr` / `unw_dyn_info_t` searches.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum TableFormat {
+    /// 32-bit signed `(start_ip_offset, fde_offset)` pairs relative to `segbase`
+    /// (`UNW_INFO_FORMAT_REMOTE_TABLE` / `UNW_INFO_FORMAT_TABLE`, LSB Core 5.0 §10.6.2).
+    Sdata4Segbase,
+    /// 64-bit signed `(start_ip_offset, fde_offset)` pairs relative to `segbase`
+    /// (`UNW_INFO_FORMAT_REMOTE_TABLE_64`, `libunwind` 1.11 ABI).
+    Sdata8Segbase,
+    /// 32-bit signed `(start_ip_offset, fde_offset)` pairs relative to `start_ip`
+    /// (`UNW_INFO_FORMAT_IP_OFFSET`, `libunwind` ABI).
+    Sdata4IpOffset,
+}
+
+/// Extent of a `.debug_frame` section, whose FDEs name their CIE by `CIE_pointer`, an offset
+/// from the start of the section (DWARF 5 §6.4.1).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct DebugFrameSection {
+    /// Address of the first byte of the section.
+    pub start: u64,
+    /// Size of the section in bytes.
+    pub len: u64,
+}
+
+impl DebugFrameSection {
+    fn end(&self) -> Result<u64, UnwindError> {
+        self.start
+            .checked_add(self.len)
+            .ok_or(UnwindError::BadFrame)
+    }
+}
+
+/// Parsed Common Information Entry (CIE) metadata (DWARF 5 §6.4.1, LSB Core 5.0 §10.6.1).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct CieInfo {
+    /// CIE format version (`1`, `3`, `4`, or `5`).
+    pub version: u8,
+    /// Target pointer size in bytes (`4` or `8`).
+    pub addr_size: u8,
+    /// Segment selector size in bytes (DWARF 4/5 §6.4.1; `0` on flat address spaces).
+    pub segment_size: u8,
+    /// Code alignment factor (`ULEB128`, DWARF 5 §6.4.1).
+    pub code_align_factor: u64,
+    /// Data alignment factor (`SLEB128`, DWARF 5 §6.4.1).
+    pub data_align_factor: i64,
+    /// Return address register column number (DWARF 5 §6.4.1).
+    pub return_addr_reg: u64,
+    /// Whether augmentation starts with `'z'` (LSB Core 5.0 §10.6.1).
+    pub has_z_augmentation: bool,
+    /// Whether augmentation contains `'S'` (signal trampoline frame, GCC/LSB convention).
+    pub is_signal_frame: bool,
+    /// Whether augmentation contains `'B'` (AArch64 PAC B-key signing, AADWARF64).
+    pub is_b_key_frame: bool,
+    /// Pointer encoding for FDE `initial_location` and `address_range` (`'R'`).
+    pub fde_encoding: u8,
+    /// Pointer encoding for FDE LSDA pointer (`'L'`).
+    pub lsda_encoding: u8,
+    /// Decoded personality routine address (`'P'`), or `0` if absent.
+    pub handler: u64,
+    /// Start address of the CIE initial CFI instruction byte stream.
+    pub initial_insns_start: u64,
+    /// Exclusive end address of the CIE initial CFI instruction byte stream.
+    pub initial_insns_end: u64,
+}
+
+/// Parsed Frame Description Entry (FDE) metadata (DWARF 5 §6.4.1, LSB Core 5.0 §10.6.1).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct FdeInfo {
+    /// Address of the FDE itself in the unwind table memory space.
+    pub fde_addr: u64,
+    /// First instruction address covered by this FDE (inclusive).
+    pub start_ip: u64,
+    /// First instruction address after this FDE (exclusive).
+    pub end_ip: u64,
+    /// The FDE's `initial_location` as decoded from the table (DWARF 5 §6.4.1), which is
+    /// `start_ip` until a caller moves `start_ip` and `end_ip` to where the code runs: by
+    /// the load offset of a `.debug_frame` FDE, which holds link-time addresses, or to an
+    /// `UNW_DYN_ALIAS` copy of the function. `DW_CFA_set_loc` operands use the same
+    /// addresses as `initial_location`, so the CFI interpreter moves them by
+    /// `start_ip - initial_location` as well.
+    pub initial_location: u64,
+    /// Object bias for DW_OP_addr in unrelocated .debug_frame data.
+    /// Moving a dynamic alias alone does not move its data references.
+    pub expression_bias: u64,
+    /// Decoded LSDA address, or `0` if absent.
+    pub lsda: u64,
+    /// Associated CIE metadata.
+    pub cie: CieInfo,
+    /// Start address of the FDE CFI instruction byte stream.
+    pub insns_start: u64,
+    /// Exclusive end address of the FDE CFI instruction byte stream.
+    pub insns_end: u64,
+}
+
+/// Binary-search a sorted `.eh_frame_hdr` table for the FDE covering `ip`
+/// (LSB Core 5.0 §10.6.2).
+///
+/// Returns the target address of the candidate FDE (the caller must still parse the FDE
+/// and confirm `fde.start_ip <= ip < fde.end_ip`).
+pub fn search_unwind_table<M: MemoryAccess + ?Sized>(
+    mem: &M,
+    table_data: u64,
+    entry_count: u64,
+    base: u64,
+    format: TableFormat,
+    ip: u64,
+) -> Result<u64, UnwindError> {
+    search_unwind_table_sized(mem, table_data, entry_count, base, format, ip, 8)
+}
+
+/// Search a table whose relative offsets are added at the target's address width.
+/// LSB Core 5.0 §10.6.2 defines the table offsets relative to their designated base.
+pub fn search_unwind_table_sized<M: MemoryAccess + ?Sized>(
+    mem: &M,
+    table_data: u64,
+    entry_count: u64,
+    base: u64,
+    format: TableFormat,
+    ip: u64,
+    addr_size: u8,
+) -> Result<u64, UnwindError> {
+    search_unwind_table_sized_with(
+        mem,
+        table_data,
+        entry_count,
+        base,
+        format,
+        ip,
+        addr_size,
+        Ok,
+    )
+}
+
+/// As in [search_unwind_table_sized], validating the candidate against the
+/// FDE in the caller's address space. A coverage miss permits bounded recovery.
+#[allow(clippy::too_many_arguments)]
+pub fn search_unwind_table_sized_with<M: MemoryAccess + ?Sized, T>(
+    mem: &M,
+    table_data: u64,
+    entry_count: u64,
+    base: u64,
+    format: TableFormat,
+    ip: u64,
+    addr_size: u8,
+    resolve: impl FnMut(u64) -> Result<T, UnwindError>,
+) -> Result<T, UnwindError> {
+    if !matches!(addr_size, 4 | 8) {
+        return Err(UnwindError::Invalid);
+    }
+    let mask = crate::address_mask(addr_size);
+    let entry_size = match format {
+        TableFormat::Sdata4Segbase | TableFormat::Sdata4IpOffset => 8,
+        TableFormat::Sdata8Segbase => 16,
+    };
+    search_entries(
+        entry_count,
+        ip,
+        // The descriptor cannot tell whether the linker dropped entries.
+        true,
+        |idx| read_segbased_entry(mem, table_data, entry_size, base, format, mask, idx),
+        resolve,
+    )
+}
+
+fn read_segbased_entry<M: MemoryAccess + ?Sized>(
+    mem: &M,
+    table_data: u64,
+    entry_size: u64,
+    base: u64,
+    format: TableFormat,
+    mask: u64,
+    idx: u64,
+) -> Result<(u64, u64), UnwindError> {
+    let off = idx.checked_mul(entry_size).ok_or(UnwindError::BadFrame)?;
+    let entry_addr = table_data.checked_add(off).ok_or(UnwindError::BadFrame)?;
+    match format {
+        TableFormat::Sdata4Segbase | TableFormat::Sdata4IpOffset => {
+            let ip_off = i64::from(mem.read_i32(entry_addr)?) as u64;
+            let fde_word = entry_addr.checked_add(4).ok_or(UnwindError::BadFrame)?;
+            let fde_off = i64::from(mem.read_i32(fde_word)?) as u64;
+            Ok((
+                base.wrapping_add(ip_off) & mask,
+                base.wrapping_add(fde_off) & mask,
+            ))
+        }
+        TableFormat::Sdata8Segbase => {
+            let ip_off = mem.read_i64(entry_addr)? as u64;
+            let fde_word = entry_addr.checked_add(8).ok_or(UnwindError::BadFrame)?;
+            let fde_off = mem.read_i64(fde_word)? as u64;
+            Ok((
+                base.wrapping_add(ip_off) & mask,
+                base.wrapping_add(fde_off) & mask,
+            ))
+        }
+    }
+}
+
+/// Search `count` index entries sorted by start for the FDE covering `ip`
+/// (LSB Core 5.0 §10.6.2). `read` returns the start and record address of an
+/// entry. `resolve` returns `NoInfo` for a record that does not cover `ip`.
+/// A miss checks a few neighbors for an enclosing or misplaced record. Pass
+/// `complete = false` if the index may lack records. An enclosing record is
+/// then not a match, because the nearest one can be among those missing.
+// Upper bound by initial location. Keep the last predecessor so successful
+// searches never reread the selected entry.
+pub fn search_entries<T>(
+    count: u64,
+    ip: u64,
+    complete: bool,
+    read: impl Fn(u64) -> Result<(u64, u64), UnwindError>,
+    mut resolve: impl FnMut(u64) -> Result<T, UnwindError>,
+) -> Result<T, UnwindError> {
+    let (mut lo, mut hi) = (0, count);
+    let mut candidate = None;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let entry = read(mid)?;
+        if entry.0 > ip {
+            hi = mid;
+        } else {
+            candidate = Some(entry);
+            lo = mid + 1;
+        }
+    }
+    if let Some((_, addr)) = candidate {
+        match resolve(addr) {
+            Err(UnwindError::NoInfo) => {}
+            result => return result,
+        }
+    }
+    search_neighbors(count, ip, complete, lo, candidate, read, resolve)
+}
+
+/// Entries read on each side of the insertion point after a miss.
+const NEIGHBORS: u64 = 4;
+
+// Keep the miss path and its window out of the frame of a successful search.
+#[inline(never)]
+fn search_neighbors<T>(
+    count: u64,
+    ip: u64,
+    complete: bool,
+    insertion: u64,
+    candidate: Option<(u64, u64)>,
+    read: impl Fn(u64) -> Result<(u64, u64), UnwindError>,
+    mut resolve: impl FnMut(u64) -> Result<T, UnwindError>,
+) -> Result<T, UnwindError> {
+    // DEVIATION(eh-frame-hdr-scan-fallback, LSB 5.0 §10.6.2): On a miss,
+    // check nearby entries for a misplaced predecessor. This recovers the
+    // swapped entries in `eh-hdr-unsorted` even through perf. A remote
+    // table alone cannot recover entries omitted by `eh-hdr-short`.
+    // Why: The pinned binary search (commit f020b240) assumes sorted
+    // entries. Bound speculative reads independently of the caller's
+    // count so gaps in large tables still cost O(log n).
+    let mut nearby = [None; 2 * NEIGHBORS as usize];
+    let window =
+        insertion.saturating_sub(NEIGHBORS)..count.min(insertion.saturating_add(NEIGHBORS));
+    for (slot, idx) in nearby.iter_mut().zip(window) {
+        // The immediate predecessor and successor were already compared.
+        if idx == insertion || idx.checked_add(1) == Some(insertion) {
+            continue;
+        }
+        *slot = match read(idx) {
+            Ok((start, addr))
+                if start <= ip
+                    && (complete || candidate.is_none_or(|(nearest, _)| start > nearest)) =>
+            {
+                Some((start, addr))
+            }
+            // Nothing has matched yet, so a request to stop still counts.
+            Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+            // An optional probe must not erase a better candidate or
+            // turn an ordinary gap into an accessor error.
+            _ => None,
+        };
+    }
+    // DEVIATION(overlapping-fdes, DWARF 5 §6.4.1): When a nested FDE ends
+    // before the PC, continue with the entries before it, greatest start
+    // first, so the rest of an enclosing function keeps its rows.
+    while let Some((slot, (start, addr))) = nearby
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, entry)| Some((slot, (*entry)?)))
+        // The last of equal starts, matching the binary search.
+        .max_by_key(|&(_, (start, _))| start)
+    {
+        nearby[slot] = None;
+        if candidate.is_some_and(|(_, tried)| tried == addr) {
+            continue;
+        }
+        match resolve(addr) {
+            Err(UnwindError::NoInfo) => {}
+            // An enclosing record is a guess. Only a nearer entry, which
+            // replaces the candidate, can report that its record is bad.
+            Err(error)
+                if error != UnwindError::StopUnwind
+                    && candidate.is_some_and(|(nearest, _)| start <= nearest) => {}
+            result => return result,
+        }
+    }
+    Err(UnwindError::NoInfo)
+}
+
+/// A decoded `.eh_frame_hdr` search table (LSB Core 5.0 §10.6.2): `count`
+/// entries at `addr`, each two values in `encoding` form (§10.5.1).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct EhFrameSearchTable {
+    /// Address of the first table entry.
+    pub addr: u64,
+    /// Entry count, already clamped to the entries that fit the header.
+    pub count: u64,
+    /// Entry count declared by the header before clamping. It exceeds
+    /// `count` when the header claims entries past its supplied extent;
+    /// callers that treat that extent as an API bound can reject it.
+    pub declared_count: u64,
+    /// Complete entries that fit the supplied header extent, excluding
+    /// any trailing padding shorter than one pair.
+    pub capacity: u64,
+    /// `table_enc` byte from the header.
+    pub encoding: u8,
+}
+
+impl EhFrameSearchTable {
+    /// Whether the declared pairs fill the header (LSB Core 5.0 §10.6.2).
+    /// LLD can omit duplicate starts with or without leaving spare slots.
+    /// Even a full index can therefore lack records.
+    pub const fn is_complete(&self) -> bool {
+        self.declared_count >= self.capacity
+    }
+}
+
+/// A parsed `.eh_frame_hdr` header (LSB Core 5.0 §10.6.2, Table 10-11).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct EhFrameHdr {
+    /// Base for data-relative table entries, independent of the FDE's data base.
+    pub hdr_addr: u64,
+    /// Decoded pointer to the start of the `.eh_frame` section.
+    pub eh_frame_ptr: u64,
+    /// The binary search table, or `None` when it is absent or uses an
+    /// encoding whose entries have no fixed size.
+    pub table: Option<EhFrameSearchTable>,
+}
+
+/// Byte size of one search-table entry (two encoded values) for the
+/// fixed-size formats of LSB Core 5.0 §10.5.1, or `None` for the
+/// variable-size formats, which cannot be index-searched.
+fn table_entry_size(encoding: u8, addr_size: u8) -> Option<u64> {
+    use crate::pe::{
+        DW_EH_PE_ALIGNED, DW_EH_PE_APPL_MASK, DW_EH_PE_SDATA2, DW_EH_PE_SDATA4, DW_EH_PE_SDATA8,
+        DW_EH_PE_UDATA2, DW_EH_PE_UDATA4, DW_EH_PE_UDATA8,
+    };
+    // An aligned value may start after padding, so entries do not have a
+    // fixed stride even when the value format itself is fixed-size.
+    if encoding & DW_EH_PE_APPL_MASK == DW_EH_PE_ALIGNED {
+        return None;
+    }
+    let value_size = match encoding & DW_EH_PE_FORMAT_MASK {
+        DW_EH_PE_ABSPTR => u64::from(addr_size),
+        DW_EH_PE_UDATA2 | DW_EH_PE_SDATA2 => 2,
+        DW_EH_PE_UDATA4 | DW_EH_PE_SDATA4 => 4,
+        DW_EH_PE_UDATA8 | DW_EH_PE_SDATA8 => 8,
+        _ => return None,
+    };
+    Some(2 * value_size)
+}
+
+/// Parse the `.eh_frame_hdr` at `hdr_addr`, whose bytes end at `hdr_end`
+/// (LSB Core 5.0 §10.6.2). `bases.data_base` is the header address, the
+/// base for `DW_EH_PE_datarel` fields.
+///
+/// A `version` other than 1 is not interpreted and returns
+/// `Err(UnwindError::BadVersion)`; callers that know where `.eh_frame`
+/// lies by other means may then scan it. An `fde_count` claiming entries
+/// past `hdr_end` is clamped to the complete entries that fit; if it is
+/// nonzero and no complete entry fits, the header is truncated and
+/// returns `Err(UnwindError::BadFrame)`.
+// DEVIATION(eh-frame-hdr-encodings, LSB 5.0 §10.6.2): Decode both the
+// pointer and table with their stated encodings (§10.5.1). Direct x86-64
+// range lookup recovers `eh-hdr-pcrel` where pinned libunwind fails.
+// Both libraries handle `eh-hdr-datarel` in that API.
+// Why: The remote table ABI (commit f020b240) describes segment-relative
+// pairs. Perf 7.4.rc5 rejects the data-relative pointer and discards the
+// table encoding before lookup, so this decoder cannot fix those replays.
+pub fn parse_eh_frame_hdr<M: MemoryAccess + ?Sized>(
+    mem: &M,
+    hdr_addr: u64,
+    hdr_end: u64,
+    bases: &PointerBases,
+) -> Result<EhFrameHdr, UnwindError> {
+    parse_eh_frame_hdr_if_supported(mem, hdr_addr, hdr_end, bases)?.ok_or(UnwindError::BadVersion)
+}
+
+/// Parse a loaded header, distinguishing an unsupported header version
+/// (LSB Core 5.0 §10.6.2) from an unsupported encoding in a version-1
+/// header. Only the former returns `Ok(None)`.
+pub fn parse_eh_frame_hdr_if_supported<M: MemoryAccess + ?Sized>(
+    mem: &M,
+    hdr_addr: u64,
+    hdr_end: u64,
+    bases: &PointerBases,
+) -> Result<Option<EhFrameHdr>, UnwindError> {
+    if hdr_end.checked_sub(hdr_addr).is_none_or(|len| len < 4)
+        || hdr_end > crate::address_mask(bases.addr_size).saturating_add(1)
+    {
+        return Err(UnwindError::BadFrame);
+    }
+    let mut encoding = [0; 4];
+    mem.read_bytes(hdr_addr, &mut encoding)?;
+    let [version, eh_frame_ptr_enc, fde_count_enc, table_enc] = encoding;
+    // LSB Core 5.0 §10.6.2: the version value shall be 1.
+    if version != 1 {
+        return Ok(None);
+    }
+    let mut cur = hdr_addr + 4;
+    let limit = Some(hdr_end);
+    let eh_frame_ptr = read_encoded_pointer(mem, &mut cur, limit, eh_frame_ptr_enc, bases)?
+        .ok_or(UnwindError::NoInfo)?;
+    let table = match read_encoded_scalar(mem, &mut cur, limit, fde_count_enc, bases.addr_size)? {
+        Some(count) => match table_entry_size(table_enc, bases.addr_size) {
+            Some(entry_size) => {
+                let fits = hdr_end.saturating_sub(cur) / entry_size;
+                if count != 0 && fits == 0 {
+                    return Err(UnwindError::BadFrame);
+                }
+                Some(EhFrameSearchTable {
+                    addr: cur,
+                    count: count.min(fits),
+                    declared_count: count,
+                    capacity: fits,
+                    encoding: table_enc,
+                })
+            }
+            None => None,
+        },
+        None => None,
+    };
+    Ok(Some(EhFrameHdr {
+        hdr_addr,
+        eh_frame_ptr,
+        table,
+    }))
+}
+
+fn read_table_entry<M: MemoryAccess + ?Sized>(
+    mem: &M,
+    table: &EhFrameSearchTable,
+    entry_size: u64,
+    index: u64,
+    bases: &PointerBases,
+) -> Result<(u64, u64), UnwindError> {
+    let mut cur = table
+        .addr
+        .checked_add(index.checked_mul(entry_size).ok_or(UnwindError::BadFrame)?)
+        .ok_or(UnwindError::BadFrame)?;
+    let end = Some(cur.checked_add(entry_size).ok_or(UnwindError::BadFrame)?);
+    let start_ip = read_encoded_pointer(mem, &mut cur, end, table.encoding, bases)?
+        .ok_or(UnwindError::BadFrame)?;
+    let fde_addr = read_encoded_pointer(mem, &mut cur, end, table.encoding, bases)?
+        .ok_or(UnwindError::BadFrame)?;
+    Ok((start_ip, fde_addr))
+}
+
+/// Search a decoded table. The caller must still check FDE coverage.
+pub fn search_eh_frame_table<M: MemoryAccess + ?Sized>(
+    mem: &M,
+    table: &EhFrameSearchTable,
+    bases: &PointerBases,
+    ip: u64,
+) -> Result<u64, UnwindError> {
+    let size = table_entry_size(table.encoding, bases.addr_size).ok_or(UnwindError::NoInfo)?;
+    search_entries(
+        table.count,
+        ip,
+        table.is_complete(),
+        |idx| read_table_entry(mem, table, size, idx, bases),
+        Ok,
+    )
+}
+
+/// Decode and search an ELF header with its object bounds, or a caller-supplied
+/// index with an exact extent (`None`). `bases` describes the CIE and FDE fields.
+pub fn find_fde_in_eh_frame_hdr<M: MemoryAccess + ?Sized>(
+    mem: &M,
+    hdr_addr: u64,
+    hdr_end: u64,
+    scan_range: Option<(u64, u64)>,
+    bases: &PointerBases,
+    ip: u64,
+) -> Result<FdeInfo, UnwindError> {
+    let header_bases = PointerBases {
+        data_base: Some(hdr_addr),
+        ..*bases
+    };
+    parse_eh_frame_hdr(mem, hdr_addr, hdr_end, &header_bases)?.find_fde(mem, scan_range, bases, ip)
+}
+
+impl EhFrameHdr {
+    /// Search an already validated header without rereading its fields.
+    /// With ELF bounds, use complete pairs and permit bounded record recovery.
+    /// A caller-supplied index (`None`) must contain all declared pairs. Its
+    /// extent says nothing about the end of the separate `.eh_frame` records.
+    pub fn find_fde<M: MemoryAccess + ?Sized>(
+        &self,
+        mem: &M,
+        scan_range: Option<(u64, u64)>,
+        bases: &PointerBases,
+        ip: u64,
+    ) -> Result<FdeInfo, UnwindError> {
+        let target_end = crate::address_mask(bases.addr_size).saturating_add(1);
+        let (start, end) = scan_range.unwrap_or((0, target_end));
+        if !(start..end).contains(&self.eh_frame_ptr) || end > target_end {
+            return Err(UnwindError::BadFrame);
+        }
+        let records = self.eh_frame_ptr..end;
+        let table_error = if let Some(table) = &self.table {
+            if scan_range.is_none() && table.declared_count > table.count {
+                return Err(UnwindError::BadFrame);
+            }
+            // LSB Core 5.0 §10.6.2. Only the index uses the header as
+            // its data base. For example, i386 FDEs use the object's GOT.
+            let header_bases = PointerBases {
+                data_base: Some(self.hdr_addr),
+                ..*bases
+            };
+            let size =
+                table_entry_size(table.encoding, bases.addr_size).ok_or(UnwindError::NoInfo)?;
+            let mut first_start = None;
+            let result = search_entries(
+                table.count,
+                ip,
+                table.is_complete(),
+                |idx| read_table_entry(mem, table, size, idx, &header_bases),
+                |addr| {
+                    let fde =
+                        parse_fde_within(mem, addr, records.clone(), false, bases, &mut None)?;
+                    first_start.get_or_insert(fde.start_ip);
+                    (fde.start_ip..fde.end_ip)
+                        .contains(&ip)
+                        .then_some(fde)
+                        .ok_or(UnwindError::NoInfo)
+                },
+            );
+            // DEVIATION(eh-frame-hdr-scan-fallback, LSB 5.0 §10.6.2): A
+            // short count can leave a sorted index with a complete pair
+            // unaccounted for. Only scan intact records for a missing or
+            // suspect index. Ordinary gaps in a full table are final.
+            match result {
+                // DEVIATION(overlapping-fdes, DWARF 5 §6.4.1): A compact
+                // index may hide a wider FDE at the missed start. Verify an
+                // enclosing match when the caller supplied record bounds.
+                Ok(fde)
+                    if scan_range.is_some() && first_start.is_some_and(|s| fde.start_ip < s) =>
+                {
+                    UnwindError::NoInfo
+                }
+                Ok(fde) => return Ok(fde),
+                Err(UnwindError::NoInfo)
+                    if table.count != 0 && table.declared_count == table.capacity =>
+                {
+                    return Err(UnwindError::NoInfo);
+                }
+                // The accessor asked for the walk to end, not for recovery.
+                Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+                Err(error) => error,
+            }
+        } else {
+            UnwindError::NoInfo
+        };
+        if scan_range.is_none() {
+            return Err(table_error);
+        }
+        // Keep a concrete index error if recovery fails. An index miss
+        // alone must not hide a malformed or unreadable record.
+        match scan_section_for_fde(
+            mem,
+            records.start,
+            records.end - records.start,
+            false,
+            0,
+            bases,
+            ip,
+        ) {
+            Err(_) if table_error != UnwindError::NoInfo => Err(table_error),
+            result => result,
+        }
+    }
+}
+
+/// Read the DWARF initial length header (DWARF 5 §7.4) of a record that must end at or
+/// before `limit` (`u64::MAX` when the extent of the surrounding section is unknown).
+///
+/// Returns `(record_end, is_dwarf64)`. Returns `Err(UnwindError::NoInfo)` on a zero terminator
+/// and `Err(UnwindError::BadFrame)` if the length field or the record crosses `limit`.
+fn read_initial_length<M: MemoryAccess + ?Sized>(
+    mem: &M,
+    addr: &mut u64,
+    limit: u64,
+) -> Result<(u64, bool), UnwindError> {
+    let field_end = |at: u64, size: u64| match at.checked_add(size) {
+        Some(end) if end <= limit => Ok(end),
+        _ => Err(UnwindError::BadFrame),
+    };
+    let len_end = field_end(*addr, 4)?;
+    let len32 = mem.read_u32(*addr)?;
+    *addr = len_end;
+    if len32 == 0 {
+        return Err(UnwindError::NoInfo);
+    }
+    let (len, is_dwarf64) = if len32 == DWARF64_LENGTH_SENTINEL {
+        let len_end = field_end(*addr, 8)?;
+        let len64 = mem.read_u64(*addr)?;
+        *addr = len_end;
+        (len64, true)
+    } else {
+        (u64::from(len32), false)
+    };
+    Ok((field_end(*addr, len)?, is_dwarf64))
+}
+
+/// LSB Core 5.0 §§10.6.1.1–2: extended lengths leave both CIE fields
+/// four bytes wide in .eh_frame. Only DWARF64 .debug_frame widens them
+/// (DWARF 5 §§6.4.1 and 7.4). None identifies a CIE, Some an FDE.
+fn read_cie_reference<M: MemoryAccess + ?Sized>(
+    mem: &M,
+    cur: &mut u64,
+    end: u64,
+    debug: bool,
+    extended: bool,
+) -> Result<Option<u64>, UnwindError> {
+    let wide = debug && extended;
+    let next = cur
+        .checked_add(if wide { 8 } else { 4 })
+        .filter(|&next| next <= end)
+        .ok_or(UnwindError::BadFrame)?;
+    let (value, sentinel) = if wide {
+        (mem.read_u64(*cur)?, DEBUG_FRAME_CIE_ID_64)
+    } else {
+        (
+            u64::from(mem.read_u32(*cur)?),
+            if debug { DEBUG_FRAME_CIE_ID_32 } else { 0 },
+        )
+    };
+    *cur = next;
+    Ok((value != sentinel).then_some(value))
+}
+
+/// Parse a CIE starting at `cie_addr` (DWARF 5 §6.4.1, LSB Core 5.0 §10.6.1).
+pub fn parse_cie<M: MemoryAccess + ?Sized>(
+    mem: &M,
+    cie_addr: u64,
+    is_debug_frame: bool,
+    bases: &PointerBases,
+) -> Result<CieInfo, UnwindError> {
+    parse_cie_within(mem, cie_addr, u64::MAX, is_debug_frame, bases)
+}
+
+/// Parse a CIE at `cie_addr` whose record must end at or before `limit`, so that a corrupt
+/// length cannot make the parser read beyond the bytes known to hold call frame information.
+fn parse_cie_within<M: MemoryAccess + ?Sized>(
+    mem: &M,
+    cie_addr: u64,
+    limit: u64,
+    is_debug_frame: bool,
+    bases: &PointerBases,
+) -> Result<CieInfo, UnwindError> {
+    let mut cur = cie_addr;
+    let (cie_end, is_dwarf64) = read_initial_length(mem, &mut cur, limit)?;
+
+    if read_cie_reference(mem, &mut cur, cie_end, is_debug_frame, is_dwarf64)?.is_some() {
+        return Err(UnwindError::BadFrame);
+    }
+
+    if cur >= cie_end {
+        return Err(UnwindError::BadFrame);
+    }
+    let version = mem.read_u8(cur)?;
+    cur += 1;
+
+    // Supported CIE versions: 1 (.eh_frame / DWARF 2), 3 (DWARF 3), 4 (DWARF 4), 5 (DWARF 5).
+    if !matches!(version, 1 | 3 | 4 | 5) {
+        return Err(UnwindError::BadVersion);
+    }
+
+    // Read NUL-terminated augmentation string.
+    let mut aug_buf = [0u8; MAX_AUGMENTATION_LEN];
+    let mut aug_len = 0usize;
+    loop {
+        if cur >= cie_end {
+            return Err(UnwindError::BadFrame);
+        }
+        let b = mem.read_u8(cur)?;
+        cur += 1;
+        if b == 0 {
+            break;
+        }
+        if aug_len >= MAX_AUGMENTATION_LEN {
+            return Err(UnwindError::BadFrame);
+        }
+        aug_buf[aug_len] = b;
+        aug_len += 1;
+    }
+    let aug = &aug_buf[..aug_len];
+
+    // Legacy GCC "eh" augmentation carries a pointer-sized field before alignment factors.
+    if aug.starts_with(b"eh") {
+        if !matches!(bases.addr_size, 4 | 8) {
+            return Err(UnwindError::BadVersion);
+        }
+        cur = cur
+            .checked_add(u64::from(bases.addr_size))
+            .ok_or(UnwindError::BadFrame)?;
+        if cur > cie_end {
+            return Err(UnwindError::BadFrame);
+        }
+    }
+
+    let mut addr_size = bases.addr_size;
+    let mut segment_size = 0u8;
+    if version >= 4 {
+        if cur.checked_add(2).ok_or(UnwindError::BadFrame)? > cie_end {
+            return Err(UnwindError::BadFrame);
+        }
+        addr_size = mem.read_u8(cur)?;
+        segment_size = mem.read_u8(cur + 1)?;
+        cur += 2;
+        if !matches!(addr_size, 4 | 8) {
+            return Err(UnwindError::BadVersion);
+        }
+    }
+
+    let code_align_factor = read_uleb128(mem, &mut cur, Some(cie_end))?;
+    let data_align_factor = read_sleb128(mem, &mut cur, Some(cie_end))?;
+
+    // DWARF 2 / .eh_frame v1 encodes return_address_register as ubyte; DWARF 3+ uses ULEB128.
+    let return_addr_reg = if version == 1 {
+        if cur >= cie_end {
+            return Err(UnwindError::BadFrame);
+        }
+        let r = u64::from(mem.read_u8(cur)?);
+        cur += 1;
+        r
+    } else {
+        read_uleb128(mem, &mut cur, Some(cie_end))?
+    };
+
+    let mut cie_bases = *bases;
+    cie_bases.addr_size = addr_size;
+
+    let has_z = aug.first() == Some(&b'z');
+    let mut fde_encoding = DW_EH_PE_ABSPTR;
+    let mut lsda_encoding = DW_EH_PE_OMIT;
+    let mut handler = 0u64;
+    let mut is_signal_frame = false;
+    let mut is_b_key_frame = false;
+
+    // DEVIATION(sized-cie-augmentation, LSB 5.0 §10.6.1.1): Use the declared 'z' length
+    // to bound the CIE augmentation fields and locate the first CFI instruction. The
+    // pinned libunwind starts CFI where it stopped parsing the augmentation, so unknown
+    // sized payload bytes can be interpreted as instructions and change the unwind row.
+    // Why: libunwind's CIE parser reads the length without applying it to the instruction
+    // start (commit 46b7b819).
+    if has_z {
+        let aug_data_len = read_uleb128(mem, &mut cur, Some(cie_end))?;
+        let aug_data_end = cur.checked_add(aug_data_len).ok_or(UnwindError::BadFrame)?;
+        if aug_data_end > cie_end {
+            return Err(UnwindError::BadFrame);
+        }
+
+        for &ch in &aug[1..] {
+            match ch {
+                b'R' => {
+                    if cur >= aug_data_end {
+                        return Err(UnwindError::BadFrame);
+                    }
+                    fde_encoding = mem.read_u8(cur)?;
+                    cur += 1;
+                }
+                b'L' => {
+                    if cur >= aug_data_end {
+                        return Err(UnwindError::BadFrame);
+                    }
+                    lsda_encoding = mem.read_u8(cur)?;
+                    cur += 1;
+                }
+                b'P' => {
+                    if cur >= aug_data_end {
+                        return Err(UnwindError::BadFrame);
+                    }
+                    let pers_enc = mem.read_u8(cur)?;
+                    cur += 1;
+                    handler = read_encoded_pointer(
+                        mem,
+                        &mut cur,
+                        Some(aug_data_end),
+                        pers_enc,
+                        &cie_bases,
+                    )?
+                    .unwrap_or(0);
+                }
+                b'S' => {
+                    is_signal_frame = true;
+                }
+                b'B' => {
+                    is_b_key_frame = true;
+                }
+                // AADWARF64 §4.3: MTE stack tagging and PAuth_LR signing.
+                // Neither has augmentation data or changes how a row unwinds.
+                b'G' | b'N' => {}
+                _ => {
+                    // Forward-compatible: unknown augmentation characters terminate parsing;
+                    // the 'z' length skips any remaining augmentation payload bytes.
+                    break;
+                }
+            }
+        }
+        cur = aug_data_end;
+    } else {
+        // DEVIATION(augmentation-without-z, DWARF 5 §6.4.1): Without a leading 'z' a CIE has
+        // no augmentation data, and 'L', 'P' and 'R' may only appear after 'z' (LSB Core 5.0
+        // §10.6.1.1.1), so only augmentation characters that carry no data can be understood:
+        // 'S' (signal frame; GNU as emits a bare "S" `.debug_frame` CIE for `.cfi_signal_frame`)
+        // and 'B', 'G' and 'N' (AADWARF64 §4.3). Anything else is an unexpected
+        // augmentation, after which DWARF 5 §6.4.1 allows reading no further CIE fields, so
+        // the CIE is rejected with UNW_EINVAL, as libunwind rejects unknown characters.
+        // libunwind instead reads 'L', 'P' and 'R' arguments after the return address column
+        // even without 'z', and for 'S' reads a 16-bit ABI/tag pair from the start of every
+        // FDE's instructions, skipping the first 4 bytes of the CFA program of a `.debug_frame`
+        // signal frame. Interop impact: such signal frames unwind correctly here; CIEs with
+        // 'L', 'P' or 'R' but no 'z', which no known producer emits, get no unwind info.
+        // Why: libunwind has read the 'L', 'P' and 'R' arguments regardless of 'z' since its
+        // initial revision (commit 32f3a1e5), and added the ABI/tag pair together with 'S'
+        // (commit 46b7b819) for `.eh_frame`, where the end of the 'z' augmentation data resets
+        // the FDE instruction start, so the extra read went unnoticed there.
+        let flags = aug.strip_prefix(b"eh").unwrap_or(aug);
+        for &ch in flags {
+            match ch {
+                b'S' => is_signal_frame = true,
+                b'B' => is_b_key_frame = true,
+                b'G' | b'N' => {}
+                _ => return Err(UnwindError::Invalid),
+            }
+        }
+    }
+
+    Ok(CieInfo {
+        version,
+        addr_size,
+        segment_size,
+        code_align_factor,
+        data_align_factor,
+        return_addr_reg,
+        has_z_augmentation: has_z,
+        is_signal_frame,
+        is_b_key_frame,
+        fde_encoding,
+        lsda_encoding,
+        handler,
+        initial_insns_start: cur,
+        initial_insns_end: cie_end,
+    })
+}
+
+/// Parse an FDE at `fde_addr` together with its referenced CIE (LSB Core 5.0 §10.6.1, DWARF 5 §6.4.1).
+///
+/// For `.debug_frame`, `debug_frame` gives the extent of the section, which must contain the FDE
+/// and its CIE; for `.eh_frame` it is `None`.
+pub fn parse_fde<M: MemoryAccess + ?Sized>(
+    mem: &M,
+    fde_addr: u64,
+    debug_frame: Option<DebugFrameSection>,
+    bases: &PointerBases,
+) -> Result<FdeInfo, UnwindError> {
+    let bounds = match debug_frame {
+        Some(section) => section.start..section.end()?,
+        None => 0..u64::MAX,
+    };
+    parse_fde_within(
+        mem,
+        fde_addr,
+        bounds,
+        debug_frame.is_some(),
+        bases,
+        &mut None,
+    )
+}
+
+/// The last CIE a walk parsed, with its address. The FDEs of one input section
+/// usually share a CIE, so a walk need not decode it again for each of them.
+type LastCie = Option<(u64, CieInfo)>;
+
+// Bound the record bytes, leaving indirect pointer targets (such as a
+// personality slot in the GOT) in the caller's address space.
+fn parse_fde_within<M: MemoryAccess + ?Sized>(
+    mem: &M,
+    fde_addr: u64,
+    bounds: core::ops::Range<u64>,
+    is_debug_frame: bool,
+    bases: &PointerBases,
+    last_cie: &mut LastCie,
+) -> Result<FdeInfo, UnwindError> {
+    if !bounds.contains(&fde_addr) {
+        return Err(UnwindError::BadFrame);
+    }
+    let mut cur = fde_addr;
+    let (fde_end, is_dwarf64) = read_initial_length(mem, &mut cur, bounds.end)?;
+    let cie_ptr_addr = cur;
+    let cie_ptr = read_cie_reference(mem, &mut cur, fde_end, is_debug_frame, is_dwarf64)?
+        .ok_or(UnwindError::NoInfo)?;
+
+    let (cie_addr, cie_limit) = if is_debug_frame {
+        // DWARF 5 §6.4.1. A .debug_frame CIE pointer is a section offset.
+        if cie_ptr >= bounds.end - bounds.start {
+            return Err(UnwindError::BadFrame);
+        }
+        (bounds.start + cie_ptr, bounds.end)
+    } else {
+        // LSB Core 5.0 §10.6.1.2: the CIE Pointer is subtracted from the address of the field
+        // itself, so the CIE precedes this FDE and, as records do not overlap, ends before it.
+        let cie_addr = cie_ptr_addr
+            .checked_sub(cie_ptr)
+            .filter(|addr| (bounds.start..fde_addr).contains(addr))
+            .ok_or(UnwindError::BadFrame)?;
+        (cie_addr, fde_addr)
+    };
+
+    let cie = match *last_cie {
+        // The record must still end before the limit for this FDE.
+        Some((addr, cie)) if addr == cie_addr && cie.initial_insns_end <= cie_limit => cie,
+        _ => {
+            let cie = parse_cie_within(mem, cie_addr, cie_limit, is_debug_frame, bases)?;
+            *last_cie = Some((cie_addr, cie));
+            cie
+        }
+    };
+
+    let mut fde_bases = *bases;
+    fde_bases.addr_size = cie.addr_size;
+
+    // Skip optional segment selector if present (DWARF 4/5 §6.4.1).
+    if cie.segment_size != 0 {
+        cur = cur
+            .checked_add(u64::from(cie.segment_size))
+            .ok_or(UnwindError::BadFrame)?;
+        if cur > fde_end {
+            return Err(UnwindError::BadFrame);
+        }
+    }
+
+    let start_ip =
+        read_encoded_pointer(mem, &mut cur, Some(fde_end), cie.fde_encoding, &fde_bases)?
+            .ok_or(UnwindError::BadFrame)?;
+
+    // Address range uses only the value format nibble (no pcrel/datarel/indirect, LSB Core 5.0 §10.6.1).
+    let range_enc = cie.fde_encoding & DW_EH_PE_FORMAT_MASK;
+    let addr_range = read_encoded_scalar(mem, &mut cur, Some(fde_end), range_enc, cie.addr_size)?
+        .ok_or(UnwindError::BadFrame)?;
+    let end_ip = start_ip
+        .checked_add(addr_range)
+        .filter(|&end| end <= crate::address_mask(cie.addr_size))
+        .ok_or(UnwindError::BadFrame)?;
+
+    fde_bases.func_base = Some(start_ip);
+
+    let mut lsda = 0u64;
+    // DEVIATION(augmentation-without-z, DWARF 5 §6.4.1): An FDE has augmentation data, such
+    // as an 'S' ABI/tag pair, only when its CIE's augmentation starts with 'z'; otherwise the
+    // instructions follow address_range.
+    if cie.has_z_augmentation {
+        let fde_aug_len = read_uleb128(mem, &mut cur, Some(fde_end))?;
+        let fde_aug_end = cur.checked_add(fde_aug_len).ok_or(UnwindError::BadFrame)?;
+        if fde_aug_end > fde_end {
+            return Err(UnwindError::BadFrame);
+        }
+        if cie.lsda_encoding != DW_EH_PE_OMIT && cur < fde_aug_end {
+            lsda = read_encoded_pointer(
+                mem,
+                &mut cur,
+                Some(fde_aug_end),
+                cie.lsda_encoding,
+                &fde_bases,
+            )?
+            .unwrap_or(0);
+        }
+        cur = fde_aug_end;
+    }
+
+    Ok(FdeInfo {
+        fde_addr,
+        start_ip,
+        end_ip,
+        initial_location: start_ip,
+        expression_bias: 0,
+        lsda,
+        cie,
+        insns_start: cur,
+        insns_end: fde_end,
+    })
+}
+
+/// Linearly scan a `.eh_frame` or `.debug_frame` section for the FDE covering `ip`
+/// (DWARF 5 §6.4.1, LSB Core 5.0 §10.6.1).
+///
+/// Overlapping FDEs resolve to the greatest covering start, then to the first
+/// record in section order. A malformed later record does not discard a match.
+///
+/// - For `.debug_frame`, pass `is_debug_frame = true` and `ip_load_offset` equal to the
+///   containing ELF object's runtime load bias (`runtime_addr - elf_vaddr`), since
+///   `.debug_frame` FDEs store link-time virtual addresses.
+/// - For `.eh_frame`, pass `is_debug_frame = false` and `ip_load_offset = 0`.
+pub fn scan_section_for_fde<M: MemoryAccess + ?Sized>(
+    mem: &M,
+    section_start: u64,
+    section_len: u64,
+    is_debug_frame: bool,
+    ip_load_offset: u64,
+    bases: &PointerBases,
+    ip: u64,
+) -> Result<FdeInfo, UnwindError> {
+    let mut found: Option<FdeInfo> = None;
+    let walked = visit_section_fdes(
+        mem,
+        section_start,
+        section_len,
+        is_debug_frame,
+        ip_load_offset,
+        bases,
+        |fde| {
+            // DEVIATION(overlapping-fdes, DWARF 5 §6.4.1): Read on for a
+            // nested FDE with a greater start. An exact start is final.
+            if (fde.start_ip..fde.end_ip).contains(&ip)
+                && found.is_none_or(|best| fde.start_ip > best.start_ip)
+            {
+                found = Some(fde);
+            }
+            found.is_none_or(|best| best.start_ip != ip)
+        },
+    );
+    // Reads past the first match are optional, so no error there discards it.
+    found.ok_or_else(|| walked.err().unwrap_or(UnwindError::NoInfo))
+}
+
+/// Skip whole blocks of zero padding from `cur`. Zero-filled sections can be
+/// large, and four bytes at a time would make them slow to reject.
+fn skip_zero_blocks<M: MemoryAccess + ?Sized>(mem: &M, mut cur: u64, end: u64) -> u64 {
+    let mut block = [0u8; 64];
+    while end - cur >= block.len() as u64
+        && mem.read_bytes(cur, &mut block).is_ok()
+        && block == [0; 64]
+    {
+        cur += block.len() as u64;
+    }
+    cur
+}
+
+/// Visit each decodable FDE in section order (DWARF 5 §6.4.1).
+/// Returning false stops the walk.
+pub fn visit_section_fdes<M: MemoryAccess + ?Sized>(
+    mem: &M,
+    section_start: u64,
+    section_len: u64,
+    is_debug_frame: bool,
+    ip_load_offset: u64,
+    bases: &PointerBases,
+    mut visit: impl FnMut(FdeInfo) -> bool,
+) -> Result<(), UnwindError> {
+    let section_end = section_start
+        .checked_add(section_len)
+        .ok_or(UnwindError::BadFrame)?;
+    let mut cur = section_start;
+    let mut last_cie = None;
+    // Every pass consumes at least the four-byte length, so the section size
+    // bounds the walk. Stopping at a record count would hide later FDEs.
+    while cur < section_end {
+        let rec_start = cur;
+        let mut hdr_cur = cur;
+        let (rec_end, is_dwarf64) = match read_initial_length(mem, &mut hdr_cur, section_end) {
+            Ok((end, is_dwarf64)) if end > hdr_cur => (end, is_dwarf64),
+            Err(UnwindError::NoInfo) => {
+                // Zero-length terminator ends `.eh_frame` (LSB Core 5.0 §10.6.1);
+                // in `.debug_frame` skip 4-byte zero padding if bytes remain.
+                if is_debug_frame {
+                    cur = skip_zero_blocks(mem, hdr_cur, section_end);
+                    continue;
+                }
+                break;
+            }
+            // As in libunwind (commit 10cd681a), a `.debug_frame` record that does not fit
+            // in the section ends the search.
+            _ if is_debug_frame => break,
+            Ok(_) => return Err(UnwindError::BadFrame),
+            Err(e) => return Err(e),
+        };
+
+        if read_cie_reference(mem, &mut hdr_cur, rec_end, is_debug_frame, is_dwarf64)?.is_some() {
+            let mut fde = match parse_fde_within(
+                mem,
+                rec_start,
+                section_start..section_end,
+                is_debug_frame,
+                bases,
+                &mut last_cie,
+            ) {
+                Ok(fde) => fde,
+                // As in libunwind (commit 10cd681a), skip a `.debug_frame` FDE that cannot be
+                // parsed, such as one whose CIE pointer leaves the section.
+                Err(_) if is_debug_frame => {
+                    cur = rec_end;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            if is_debug_frame {
+                fde.expression_bias = ip_load_offset;
+            }
+            if ip_load_offset != 0 {
+                // DWARF 5 §6.4.1 and System V gABI Ch. 5, Base Address.
+                // Relocate at the same width used to decode this FDE.
+                let mask = crate::address_mask(fde.cie.addr_size);
+                fde.start_ip = fde.start_ip.wrapping_add(ip_load_offset) & mask;
+                fde.end_ip = fde.end_ip.wrapping_add(ip_load_offset) & mask;
+            }
+            if !visit(fde) {
+                return Ok(());
+            }
+        }
+
+        cur = rec_end;
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+    use crate::pe::{DW_EH_PE_PCREL, DW_EH_PE_SDATA4};
+    use reunwind_core::SliceMemory;
+
+    #[test]
+    fn elf32_counts_and_ranges_keep_high_bits() {
+        use crate::pe::{DW_EH_PE_UDATA8, DW_EH_PE_ULEB128};
+        let bases = PointerBases {
+            addr_size: 4,
+            ..PointerBases::new_64(None)
+        };
+        let wide = 0x1_0000_0001_u64;
+        for (enc, bytes, pc) in [
+            (
+                DW_EH_PE_UDATA8,
+                &wide.to_le_bytes()[..],
+                &[1, 0, 0, 0, 0, 0, 0, 0][..],
+            ),
+            (DW_EH_PE_ULEB128, &[0x81, 0x80, 0x80, 0x80, 0x10], &[1]),
+        ] {
+            // LSB Core 5.0 §10.6.2. One complete pair cannot satisfy
+            // the declared count. A caller-supplied index must fail.
+            let mut hdr = [0; 24];
+            hdr[..8].copy_from_slice(&[1, 0, enc, 0, 0, 1, 0, 0]);
+            hdr[8..8 + bytes.len()].copy_from_slice(bytes);
+            let mem = SliceMemory::new(0, &hdr);
+            let parsed = parse_eh_frame_hdr(&mem, 0, (16 + bytes.len()) as u64, &bases).unwrap();
+            let table = parsed.table.unwrap();
+            assert_eq!((table.declared_count, table.count), (wide, 1));
+            assert_eq!(
+                parsed.find_fde(&mem, None, &bases, 1),
+                Err(UnwindError::BadFrame)
+            );
+            // LSB Core 5.0 §10.6.1.2. The same scalar as an FDE length
+            // cannot be truncated to a one-byte range.
+            let mut frame = [0; 48];
+            frame[..28].copy_from_slice(&[
+                16, 0, 0, 0, 0, 0, 0, 0, 1, b'z', b'R', 0, 1, 0x7c, 8, 1, enc, 0, 0, 0, 24, 0, 0,
+                0, 24, 0, 0, 0,
+            ]);
+            frame[28..28 + pc.len()].copy_from_slice(pc);
+            let at = 28 + pc.len();
+            frame[at..at + bytes.len()].copy_from_slice(bytes);
+            assert_eq!(
+                parse_fde(&SliceMemory::new(0, &frame), 20, None, &bases),
+                Err(UnwindError::BadFrame)
+            );
+            frame[at..at + bytes.len()].fill(0);
+            frame[at] = 1;
+            assert_eq!(
+                parse_fde(&SliceMemory::new(0, &frame), 20, None, &bases)
+                    .unwrap()
+                    .end_ip,
+                2
+            );
+        }
+    }
+
+    #[test]
+    fn signed_counts_and_ranges_reject_negative_values() {
+        use crate::pe::{DW_EH_PE_SLEB128, DW_EH_PE_UDATA4};
+        let bases = PointerBases::new_64(None);
+        for (enc, negative, width) in [
+            (DW_EH_PE_SDATA4, &[0xff; 4][..], 4),
+            (DW_EH_PE_SLEB128, &[0x7f][..], 1),
+        ] {
+            // LSB Core 5.0 §10.6.2. A negative count is invalid even
+            // when the table has room for a complete entry.
+            let mut hdr = [0; 32];
+            hdr[..8].copy_from_slice(&[1, DW_EH_PE_UDATA4, enc, DW_EH_PE_SDATA4, 1, 0, 0, 0]);
+            hdr[8..8 + width].copy_from_slice(negative);
+            assert_eq!(
+                parse_eh_frame_hdr(&SliceMemory::new(0, &hdr), 0, hdr.len() as u64, &bases),
+                Err(UnwindError::BadFrame)
+            );
+
+            // LSB Core 5.0 §10.6.1.2. A zero PC isolates the negative
+            // range check from overflow when adding it to a nonzero PC.
+            let mut frame = [0; 48];
+            frame[..28].copy_from_slice(&[
+                16, 0, 0, 0, 0, 0, 0, 0, 1, b'z', b'R', 0, 1, 0x78, 16, 1, enc, 0, 0, 0, 24, 0, 0,
+                0, 24, 0, 0, 0,
+            ]);
+            frame[28 + width..28 + 2 * width].copy_from_slice(negative);
+            let parse = |bytes: &[u8]| parse_fde(&SliceMemory::new(0, bytes), 20, None, &bases);
+            assert_eq!(parse(&frame), Err(UnwindError::BadFrame));
+            frame[28 + width..28 + 2 * width].fill(0);
+            frame[28 + width] = 1;
+            assert_eq!(parse(&frame).unwrap().end_ip, 1);
+        }
+    }
+
+    #[test]
+    fn extended_record_lengths_and_cie_reference_widths_are_independent() {
+        // LSB Core 5.0 §§10.6.1.1–2 and DWARF 5 §6.4.1. A v1 CIE
+        // without augmentation and an FDE with two absolute addresses.
+        fn length(out: &mut [u8], extended: bool, len: u8) -> usize {
+            if extended {
+                out[..4].fill(0xff);
+                out[4] = len;
+                12
+            } else {
+                out[0] = len;
+                4
+            }
+        }
+        for (debug, cie64, fde64) in [
+            (false, true, false),
+            (false, false, true),
+            (false, true, true),
+            (true, true, true),
+        ] {
+            let mut buf = [0; 80];
+            let width = if debug { 8 } else { 4 };
+            let id = length(&mut buf, cie64, width as u8 + 8);
+            if debug {
+                buf[id..id + width].fill(0xff);
+            }
+            buf[id + width..id + width + 5].copy_from_slice(&[1, 0, 1, 0x78, 16]);
+            let fde = id + width + 8;
+            let ptr = fde + length(&mut buf[fde..], fde64, width as u8 + 16);
+            if !debug {
+                buf[ptr] = ptr as u8;
+            }
+            let start = ptr + width;
+            buf[start + 1] = 0x11;
+            buf[start + 8] = 0x40;
+            let size = (start + 16) as u64;
+            let mem = SliceMemory::new(0, &buf);
+            let bases = PointerBases::new_64(None);
+            let found = scan_section_for_fde(&mem, 0, size, debug, 0, &bases, 0x1101).unwrap();
+            assert_eq!(
+                (found.fde_addr, found.start_ip, found.end_ip),
+                (fde as u64, 0x1100, 0x1140)
+            );
+            assert!(scan_section_for_fde(&mem, 0, size - 1, debug, 0, &bases, 0x1101).is_err());
+        }
+    }
+
+    // One CIE (absolute eight-byte pointers) and an FDE per range.
+    fn section_with(ranges: &[(u64, u64)]) -> std::vec::Vec<u8> {
+        let mut out = std::vec![13, 0, 0, 0, 0, 0, 0, 0, 1, b'z', b'R', 0, 1, 0x78, 16, 1, 0];
+        for (start, len) in ranges {
+            let pointer = out.len() as u32 + 4;
+            out.extend(21u32.to_le_bytes());
+            out.extend(pointer.to_le_bytes());
+            out.extend(start.to_le_bytes());
+            out.extend(len.to_le_bytes());
+            out.push(0);
+        }
+        out
+    }
+
+    #[test]
+    fn overlapping_fdes_resolve_to_the_nearest_covering_start() {
+        // overlapping-fdes. The shapes come from Chrome and Edge: a function
+        // inside a jump table, a table that runs into the next function, and
+        // an eight-byte table entry that shares a function's start.
+        let ranges = [
+            (0x1000, 0x100),
+            (0x1040, 0x10),
+            (0x1060, 0),
+            (0x1070, 0x20),
+            (0x1080, 8),
+            (0x10f8, 0x40),
+            (0x2000, 0x41),
+            (0x2000, 8),
+            (0x3000, 6),
+            (0x3000, 0x88),
+        ];
+        let bytes = section_with(&ranges);
+        let mem = SliceMemory::new(0, &bytes);
+        let bases = PointerBases::new_64(None);
+        let scan = |ip| scan_section_for_fde(&mem, 0, bytes.len() as u64, false, 0, &bases, ip);
+        // Sorted, without the later record of an equal start, as LLD writes it.
+        let index: std::vec::Vec<_> = (0..ranges.len())
+            .filter(|&i| i == 0 || ranges[i - 1].0 != ranges[i].0)
+            .map(|i| (ranges[i].0, 17 + 25 * i as u64))
+            .collect();
+        let search = |ip| {
+            search_entries(
+                index.len() as u64,
+                ip,
+                true,
+                |i| Ok(index[i as usize]),
+                |addr| {
+                    let fde = parse_fde(&mem, addr, None, &bases)?;
+                    (fde.start_ip..fde.end_ip)
+                        .contains(&ip)
+                        .then_some(fde)
+                        .ok_or(UnwindError::NoInfo)
+                },
+            )
+        };
+        for (ip, expected) in [
+            (0x1000, Some(0)),
+            (0x1040, Some(1)),
+            (0x1050, Some(0)),
+            (0x1060, Some(0)),
+            (0x1084, Some(4)),
+            (0x1088, Some(3)),
+            (0x10f8, Some(5)),
+            (0x1100, Some(5)),
+            (0x1138, None),
+            (0x2000, Some(6)),
+            (0x2007, Some(6)),
+            (0x2008, Some(6)),
+            (0x3005, Some(8)),
+        ] {
+            let expected = expected
+                .map(|i: u64| 17 + 25 * i)
+                .ok_or(UnwindError::NoInfo);
+            assert_eq!(scan(ip).map(|fde| fde.fde_addr), expected, "scan {ip:#x}");
+            assert_eq!(
+                search(ip).map(|fde| fde.fde_addr),
+                expected,
+                "index {ip:#x}"
+            );
+        }
+        // The index search gives up after three earlier entries.
+        assert_eq!(scan(0x10a0).unwrap().start_ip, 0x1000);
+        assert_eq!(search(0x10a0), Err(UnwindError::NoInfo));
+        // Only the section still has the record LLD drops from the index.
+        assert_eq!(scan(0x3006).unwrap().end_ip, 0x3088);
+        assert_eq!(search(0x3006), Err(UnwindError::NoInfo));
+
+        // A malformed record after the match does not discard it.
+        let mut bad = bytes.clone();
+        bad.extend([3, 0, 0, 0, 1, 2, 3]);
+        let mem = SliceMemory::new(0, &bad);
+        let scan = |ip| scan_section_for_fde(&mem, 0, bad.len() as u64, false, 0, &bases, ip);
+        assert_eq!(scan(0x1050).unwrap().start_ip, 0x1000);
+        assert_eq!(scan(0x5000), Err(UnwindError::BadFrame));
+    }
+
+    #[test]
+    fn a_dropped_record_prevents_an_enclosing_index_match() {
+        // LLD keeps [0x3040, 0x3048) and drops [0x3040, 0x30c8).
+        // LLD 21 leaves a spare slot and LLD 23 compacts the index.
+        let ranges = [(0x3040, 8), (0x3040, 0x88), (0x3000, 0x1000)];
+        let frames = section_with(&ranges);
+        let image = |indexed: &[usize], slots: usize| {
+            let size = 12 + 8 * slots;
+            let mut out = std::vec![1, 0x1b, 3, 0x3b];
+            out.extend((size as i32 - 4).to_le_bytes());
+            out.extend((indexed.len() as u32).to_le_bytes());
+            for &i in indexed {
+                out.extend((ranges[i].0 as i32).to_le_bytes());
+                out.extend((size as i32 + 17 + 25 * i as i32).to_le_bytes());
+            }
+            out.resize(size, 0);
+            out.extend(&frames);
+            (out, size as u64)
+        };
+        let bases = PointerBases::new_64(None);
+        let find = |indexed: &[usize], slots, ip| {
+            let (bytes, size) = image(indexed, slots);
+            let mem = SliceMemory::new(0, &bytes);
+            // A real section ends in a terminator. Bound this one exactly.
+            let object = Some((0, bytes.len() as u64));
+            let bounded = find_fde_in_eh_frame_hdr(&mem, 0, size, object, &bases, ip);
+            let indexed = find_fde_in_eh_frame_hdr(&mem, 0, size, None, &bases, ip);
+            (
+                bounded.map(|fde| (fde.start_ip, fde.end_ip)),
+                indexed.map(|fde| (fde.start_ip, fde.end_ip)),
+            )
+        };
+        let missing = Err(UnwindError::NoInfo);
+        assert_eq!(
+            find(&[2, 0], 3, 0x3044),
+            (Ok((0x3040, 0x3048)), Ok((0x3040, 0x3048)))
+        );
+        assert_eq!(find(&[2, 0], 3, 0x3050), (Ok((0x3040, 0x30c8)), missing));
+        assert_eq!(find(&[2, 0], 3, 0x30c8), (Ok((0x3000, 0x4000)), missing));
+        // With only the compact index, there is no evidence of the missing
+        // record and no safe bound for a scan. With bounds, check the records.
+        assert_eq!(
+            find(&[2, 0], 2, 0x3050),
+            (Ok((0x3040, 0x30c8)), Ok((0x3000, 0x4000)))
+        );
+        assert_eq!(
+            find(&[2, 0], 2, 0x30c8),
+            (Ok((0x3000, 0x4000)), Ok((0x3000, 0x4000)))
+        );
+        assert_eq!(
+            find(&[2, 1], 2, 0x30c8),
+            (Ok((0x3000, 0x4000)), Ok((0x3000, 0x4000)))
+        );
+    }
+
+    #[test]
+    fn a_late_stop_keeps_the_match_and_zero_runs_end_at_the_next_record() {
+        struct StopAt<'a>(SliceMemory<'a>, u64);
+        impl StopAt<'_> {
+            fn check(&self, addr: u64) -> Result<(), UnwindError> {
+                (addr < self.1).then_some(()).ok_or(UnwindError::StopUnwind)
+            }
+        }
+        impl MemoryAccess for StopAt<'_> {
+            fn read_u8(&self, addr: u64) -> Result<u8, UnwindError> {
+                self.check(addr).and_then(|()| self.0.read_u8(addr))
+            }
+            fn read_u16(&self, addr: u64) -> Result<u16, UnwindError> {
+                self.check(addr).and_then(|()| self.0.read_u16(addr))
+            }
+            fn read_u32(&self, addr: u64) -> Result<u32, UnwindError> {
+                self.check(addr).and_then(|()| self.0.read_u32(addr))
+            }
+            fn read_u64(&self, addr: u64) -> Result<u64, UnwindError> {
+                self.check(addr).and_then(|()| self.0.read_u64(addr))
+            }
+            fn read_bytes(&self, addr: u64, buf: &mut [u8]) -> Result<(), UnwindError> {
+                self.check(addr).and_then(|()| self.0.read_bytes(addr, buf))
+            }
+        }
+        let bytes = section_with(&[(0x1000, 0x10), (0x2000, 0x10)]);
+        let mem = StopAt(SliceMemory::new(0, &bytes), 17 + 25);
+        let bases = PointerBases::new_64(None);
+        let scan = |ip| scan_section_for_fde(&mem, 0, bytes.len() as u64, false, 0, &bases, ip);
+        assert_eq!(scan(0x1004).unwrap().start_ip, 0x1000);
+        assert_eq!(scan(0x2004), Err(UnwindError::StopUnwind));
+
+        // Padding of any length in .debug_frame, including partial blocks.
+        for words in [0, 1, 15, 16, 17, 40, 1000] {
+            let mut buf = std::vec![0u8; words * 4];
+            let mut records = [0u8; 48];
+            debug_frame_v4_cie_and_fde(&mut records, words as u32 * 4, 0x1100);
+            buf.extend(records);
+            buf.extend(std::vec![0u8; words * 4]);
+            let mem = SliceMemory::new(0, &buf);
+            let fde =
+                scan_section_for_fde(&mem, 0, buf.len() as u64, true, 0, &bases, 0x1120).unwrap();
+            assert_eq!(fde.fde_addr, words as u64 * 4 + 20);
+        }
+    }
+
+    #[test]
+    fn a_walk_reuses_only_the_cie_an_fde_names() {
+        use core::cell::Cell;
+        // Two CIEs that differ in code alignment, referenced alternately.
+        // Count the reads of the first one's version byte.
+        struct Counting<'a>(SliceMemory<'a>, Cell<u32>);
+        impl MemoryAccess for Counting<'_> {
+            fn read_u8(&self, addr: u64) -> Result<u8, UnwindError> {
+                self.1.set(self.1.get() + u32::from(addr == 8));
+                self.0.read_u8(addr)
+            }
+            fn read_u16(&self, addr: u64) -> Result<u16, UnwindError> {
+                self.0.read_u16(addr)
+            }
+            fn read_u32(&self, addr: u64) -> Result<u32, UnwindError> {
+                self.0.read_u32(addr)
+            }
+            fn read_u64(&self, addr: u64) -> Result<u64, UnwindError> {
+                self.0.read_u64(addr)
+            }
+            fn read_bytes(&self, addr: u64, buf: &mut [u8]) -> Result<(), UnwindError> {
+                self.0.read_bytes(addr, buf)
+            }
+        }
+        let cie = section_with(&[]);
+        let mut bytes = [cie.clone(), cie.clone()].concat();
+        bytes[cie.len() + 12] = 4;
+        for (i, second) in [false, false, false, true, false, false]
+            .into_iter()
+            .enumerate()
+        {
+            let pointer = bytes.len() + 4 - if second { cie.len() } else { 0 };
+            bytes.extend(21u32.to_le_bytes());
+            bytes.extend((pointer as u32).to_le_bytes());
+            bytes.extend((0x1000 + 16 * i as u64).to_le_bytes());
+            bytes.extend(16u64.to_le_bytes());
+            bytes.push(0);
+        }
+        let mem = Counting(SliceMemory::new(0, &bytes), Cell::new(0));
+        let mut factors = std::vec::Vec::new();
+        let bases = PointerBases::new_64(None);
+        visit_section_fdes(&mem, 0, bytes.len() as u64, false, 0, &bases, |fde| {
+            assert_eq!(Ok(fde), parse_fde(&mem.0, fde.fde_addr, None, &bases));
+            factors.push(fde.cie.code_align_factor);
+            true
+        })
+        .unwrap();
+        assert_eq!(factors, [1, 1, 1, 4, 1, 1]);
+        assert_eq!(mem.1.get(), 2, "once for each run of FDEs");
+    }
+
+    #[test]
+    fn a_stop_from_a_neighbor_or_the_index_ends_the_lookup() {
+        // The search reads 2, 3 and then the neighbors 0 and 1.
+        for stop in 0..4 {
+            let result = search_entries(
+                4,
+                45,
+                true,
+                |i| {
+                    if i == stop {
+                        Err(UnwindError::StopUnwind)
+                    } else {
+                        Ok((10 * (i + 1), i))
+                    }
+                },
+                |_| Err::<(), _>(UnwindError::NoInfo),
+            );
+            assert_eq!(result, Err(UnwindError::StopUnwind), "entry {stop}");
+        }
+    }
+
+    #[test]
+    fn arm_augmentation_flags_do_not_hide_later_ones() {
+        // AADWARF64 §4.3. Clang writes "zRN" and GNU as puts 'S' last.
+        let bases = PointerBases::new_64(None);
+        for (flags, signal, b_key) in [(b"zRNS", true, false), (b"zRBG", false, true)] {
+            let mut bytes = std::vec![15, 0, 0, 0, 0, 0, 0, 0, 1];
+            bytes.extend(flags);
+            bytes.extend([0, 1, 0x78, 30, 1, 0]);
+            let mem = SliceMemory::new(0, &bytes);
+            let cie = parse_cie(&mem, 0, false, &bases).unwrap();
+            assert_eq!((cie.is_signal_frame, cie.is_b_key_frame), (signal, b_key));
+        }
+        for (flags, signal, b_key) in [(b"N\0", false, false), (b"GS", true, false)] {
+            let mut bytes = std::vec![0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 3];
+            bytes.extend(flags.iter().take_while(|&&byte| byte != 0));
+            bytes.extend([0, 1, 0x78, 30, 0]);
+            bytes[0] = bytes.len() as u8 - 4;
+            let mem = SliceMemory::new(0, &bytes);
+            let cie = parse_cie(&mem, 0, true, &bases).unwrap();
+            assert_eq!((cie.is_signal_frame, cie.is_b_key_frame), (signal, b_key));
+        }
+    }
+
+    #[test]
+    fn unreadable_enclosing_records_keep_the_original_miss() {
+        let index = [(0x1000, 1), (0x1010, 2), (0x1020, 3)];
+        for error in [
+            UnwindError::BadFrame,
+            UnwindError::Invalid,
+            UnwindError::StopUnwind,
+        ] {
+            let result: Result<(), _> = search_entries(
+                3,
+                0x1030,
+                true,
+                |i| Ok(index[i as usize]),
+                |addr| {
+                    Err(if addr == 1 {
+                        error
+                    } else {
+                        UnwindError::NoInfo
+                    })
+                },
+            );
+            let expected = if error == UnwindError::StopUnwind {
+                error
+            } else {
+                UnwindError::NoInfo
+            };
+            assert_eq!(result, Err(expected));
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "walks 25 MB")]
+    fn the_last_of_a_million_records_is_found() {
+        let ranges: std::vec::Vec<_> = (0..1_000_001).map(|i| (0x1000 + i * 16, 16)).collect();
+        let bytes = section_with(&ranges);
+        let fde = scan_section_for_fde(
+            &SliceMemory::new(0, &bytes),
+            0,
+            bytes.len() as u64,
+            false,
+            0,
+            &PointerBases::new_64(None),
+            0x1000 + 1_000_000 * 16 + 5,
+        )
+        .unwrap();
+        assert_eq!(fde.start_ip, 0x1000 + 1_000_000 * 16);
+    }
+
+    #[test]
+    fn large_index_gaps_cost_binary_search_plus_bounded_probes() {
+        use core::cell::Cell;
+        // The remote count may come straight from the recording. A
+        // synthetic reader keeps even a huge count cheap to exercise.
+        for count in [1 << 20, u64::MAX] {
+            let reads = Cell::new(0);
+            let budget = count.ilog2() + 1 + 6;
+            let result = search_entries(
+                count,
+                count / 2,
+                true,
+                |index| {
+                    assert!(index < count);
+                    reads.set(reads.get() + 1);
+                    assert!(reads.get() <= budget);
+                    Ok((index, index))
+                },
+                |_| Err::<(), _>(UnwindError::NoInfo),
+            );
+            assert_eq!(result, Err(UnwindError::NoInfo));
+        }
+    }
+
+    #[test]
+    fn optional_probe_errors_keep_the_best_predecessor_or_the_original_miss() {
+        // eh-frame-hdr-scan-fallback: binary search reads 4, 2 and 3.
+        // Entry 0 is misplaced and entry 1 is unreadable.
+        for first in [0, 35] {
+            let result = search_entries(
+                8,
+                35,
+                true,
+                |i| match i {
+                    0 => Ok((first, first)),
+                    1 => Err(UnwindError::Invalid),
+                    _ => Ok((i * 10, i * 10)),
+                },
+                |addr| (addr == 35).then_some(addr).ok_or(UnwindError::NoInfo),
+            );
+            assert_eq!(
+                result,
+                if first == 35 {
+                    Ok(35)
+                } else {
+                    Err(UnwindError::NoInfo)
+                }
+            );
+        }
+        // A failed required read is still an error.
+        assert_eq!(
+            search_entries(1, 0, true, |_| Err(UnwindError::Invalid), Ok),
+            Err(UnwindError::Invalid)
+        );
+    }
+
+    #[test]
+    fn remote_table_offsets_wrap_at_the_target_width() {
+        let mut table = [0; 8];
+        table[..4].copy_from_slice(&0x200_i32.to_le_bytes());
+        table[4..].copy_from_slice(&0x180_i32.to_le_bytes());
+        let memory = SliceMemory::new(0x2000, &table);
+        assert_eq!(
+            search_unwind_table_sized(
+                &memory,
+                0x2000,
+                1,
+                0xffff_ff00,
+                TableFormat::Sdata4Segbase,
+                0x110,
+                4,
+            ),
+            Ok(0x80)
+        );
+    }
+
+    #[test]
+    fn binary_search_sdata4_and_sdata8() {
+        // segbase = 0x10000; 3 entries at start_ips 0x10100, 0x10200, 0x10400
+        let mut table = [0u8; 24];
+        let entries: [(i32, i32); 3] = [(0x100, 0x800), (0x200, 0x840), (0x400, 0x880)];
+        for (i, (ip_off, fde_off)) in entries.iter().enumerate() {
+            table[i * 8..i * 8 + 4].copy_from_slice(&ip_off.to_le_bytes());
+            table[i * 8 + 4..i * 8 + 8].copy_from_slice(&fde_off.to_le_bytes());
+        }
+
+        let mem = SliceMemory::new(0x10010, &table);
+        assert_eq!(
+            search_unwind_table(
+                &mem,
+                0x10010,
+                3,
+                0x10000,
+                TableFormat::Sdata4Segbase,
+                0x100ff
+            ),
+            Err(UnwindError::NoInfo)
+        );
+        assert_eq!(
+            search_unwind_table(
+                &mem,
+                0x10010,
+                3,
+                0x10000,
+                TableFormat::Sdata4Segbase,
+                0x10100
+            ),
+            Ok(0x10800)
+        );
+        assert_eq!(
+            search_unwind_table(
+                &mem,
+                0x10010,
+                3,
+                0x10000,
+                TableFormat::Sdata4Segbase,
+                0x10250
+            ),
+            Ok(0x10840)
+        );
+        assert_eq!(
+            search_unwind_table(
+                &mem,
+                0x10010,
+                3,
+                0x10000,
+                TableFormat::Sdata4Segbase,
+                0x10999
+            ),
+            Ok(0x10880)
+        );
+
+        // sdata8 table
+        let mut table64 = [0u8; 32];
+        table64[0..8].copy_from_slice(&0x1000i64.to_le_bytes());
+        table64[8..16].copy_from_slice(&0x2000i64.to_le_bytes());
+        table64[16..24].copy_from_slice(&0x5000i64.to_le_bytes());
+        table64[24..32].copy_from_slice(&0x2100i64.to_le_bytes());
+        let mem64 = SliceMemory::new(0x20000, &table64);
+        assert_eq!(
+            search_unwind_table(
+                &mem64,
+                0x20000,
+                2,
+                0x20000,
+                TableFormat::Sdata8Segbase,
+                0x24fff
+            ),
+            Ok(0x22000)
+        );
+        assert_eq!(
+            search_unwind_table(
+                &mem64,
+                0x20000,
+                2,
+                0x20000,
+                TableFormat::Sdata8Segbase,
+                0x25000
+            ),
+            Ok(0x22100)
+        );
+    }
+
+    #[test]
+    fn parse_eh_frame_cie_and_fde_with_zrs() {
+        // Construct a minimal .eh_frame at 0x30000:
+        // CIE at 0x30000 (length = 16 -> ends at 0x30014):
+        //   [0..4]   length = 16
+        //   [4..8]   cie_id = 0
+        //   [8]      version = 1
+        //   [9..13]  augmentation = "zRS\0"
+        //   [13]     code_align = 1
+        //   [14]     data_align = -8 (0x78)
+        //   [15]     ret_addr_reg = 16
+        //   [16]     aug_len = 1
+        //   [17]     fde_encoding = DW_EH_PE_pcrel | DW_EH_PE_sdata4 (0x1b)
+        //   [18..20] initial_insns = [0x0c, 0x07] (dummy 2 bytes)
+        // FDE at 0x30014 (length = 16 -> ends at 0x30028):
+        //   [20..24] length = 16
+        //   [24..28] cie_ptr = 0x30018 - 0x30000 = 24
+        //   [28..32] initial_location (pcrel sdata4 at 0x3001c): -0x1000 -> 0x2f01c
+        //   [32..36] address_range (sdata4): 0x40 -> end_ip = 0x2f05c
+        //   [36]     fde_aug_len = 0
+        //   [37..40] fde_insns = [0x00, 0x00, 0x00]
+        let mut buf = [0u8; 40];
+        buf[0..4].copy_from_slice(&16u32.to_le_bytes());
+        buf[4..8].copy_from_slice(&0u32.to_le_bytes());
+        buf[8] = 1;
+        buf[9..13].copy_from_slice(b"zRS\0");
+        buf[13] = 1;
+        buf[14] = 0x78; // -8 in SLEB128
+        buf[15] = 16;
+        buf[16] = 1;
+        buf[17] = DW_EH_PE_PCREL | DW_EH_PE_SDATA4;
+        buf[18] = 0x0c;
+        buf[19] = 0x07;
+
+        buf[20..24].copy_from_slice(&16u32.to_le_bytes());
+        buf[24..28].copy_from_slice(&24u32.to_le_bytes());
+        buf[28..32].copy_from_slice(&(-0x1000i32).to_le_bytes());
+        buf[32..36].copy_from_slice(&0x40i32.to_le_bytes());
+        buf[36] = 0;
+
+        let mem = SliceMemory::new(0x30000, &buf);
+        let bases = PointerBases::new_64(Some(0x30000));
+        let fde = parse_fde(&mem, 0x30014, None, &bases).unwrap();
+
+        assert_eq!(fde.start_ip, 0x2f01c);
+        assert_eq!(fde.end_ip, 0x2f05c);
+        assert!(fde.cie.is_signal_frame);
+        assert_eq!(fde.cie.code_align_factor, 1);
+        assert_eq!(fde.cie.data_align_factor, -8);
+        assert_eq!(fde.cie.return_addr_reg, 16);
+        assert_eq!(fde.cie.initial_insns_start, 0x30012);
+        assert_eq!(fde.cie.initial_insns_end, 0x30014);
+        assert_eq!(fde.insns_start, 0x30025);
+        assert_eq!(fde.insns_end, 0x30028);
+    }
+
+    /// A `.debug_frame` CIE as GNU as emits it for `.cfi_signal_frame` with
+    /// `.cfi_sections .debug_frame`: augmentation `aug` and no augmentation data.
+    fn debug_frame_cie_with_augmentation(aug: &[u8]) -> ([u8; 32], u64) {
+        // CIE_id, version 1, aug, code_align 1, data_align -8, return address column 16,
+        // then DW_CFA_def_cfa r7 8; DW_CFA_offset r16 1.
+        let mut body = [0u8; 28];
+        let mut n = 0;
+        for &b in [0xff, 0xff, 0xff, 0xff, 1]
+            .iter()
+            .chain(aug)
+            .chain(&[0, 1, 0x78, 0x10, 0x0c, 0x07, 0x08, 0x90, 0x01])
+        {
+            body[n] = b;
+            n += 1;
+        }
+        let mut buf = [0u8; 32];
+        buf[0..4].copy_from_slice(&(n as u32).to_le_bytes());
+        buf[4..4 + n].copy_from_slice(&body[..n]);
+        (buf, 4 + n as u64)
+    }
+
+    /// Asserts deviation `augmentation-without-z`: no ABI/tag pair is read for 'S'.
+    #[test]
+    fn debug_frame_signal_augmentation_without_z() {
+        let (buf, end) = debug_frame_cie_with_augmentation(b"S");
+        let mem = SliceMemory::new(0x50000, &buf);
+        let cie = parse_cie(&mem, 0x50000, true, &PointerBases::new_64(None)).unwrap();
+        assert!(cie.is_signal_frame);
+        assert!(!cie.has_z_augmentation);
+        assert_eq!(cie.return_addr_reg, 16);
+        // Instructions start right after the return address column: no augmentation data.
+        assert_eq!(cie.initial_insns_start, 0x50000 + 4 + 4 + 1 + 2 + 3);
+        assert_eq!(cie.initial_insns_end, 0x50000 + end);
+        assert_eq!(mem.read_u8(cie.initial_insns_start), Ok(0x0c));
+    }
+
+    /// Asserts deviation `sized-cie-augmentation`: the CFI starts after unknown payload bytes.
+    #[test]
+    fn sized_cie_augmentation_bounds_fields_and_skips_unknown_payload() {
+        // LSB Core 5.0 §10.6.1.1: version 1 CIE with 'zRX', a two-byte augmentation
+        // body (R = absptr and an unknown X byte), then DW_CFA_def_cfa r7 8.
+        let mut bytes = [
+            18, 0, 0, 0, 0, 0, 0, 0, 1, b'z', b'R', b'X', 0, 1, 0x78, 16, 2, 0, 0xff, 0x0c, 7, 8,
+        ];
+        let bases = PointerBases::new_64(None);
+        let cie = parse_cie(&SliceMemory::new(0x5000, &bytes), 0x5000, false, &bases).unwrap();
+        assert_eq!(cie.initial_insns_start, 0x5000 + 19);
+        assert_eq!(cie.initial_insns_end, 0x5000 + bytes.len() as u64);
+
+        bytes[16] = 0; // The declared payload no longer has room for the known R field.
+        assert_eq!(
+            parse_cie(&SliceMemory::new(0x5000, &bytes), 0x5000, false, &bases),
+            Err(UnwindError::BadFrame)
+        );
+    }
+
+    /// Asserts deviation `augmentation-without-z`: 'L', 'P' and 'R' need 'z'.
+    #[test]
+    fn unknown_augmentation_without_z_is_rejected() {
+        // Without 'z' there is no augmentation data length to skip what is not understood
+        // (DWARF 5 §6.4.1), and 'R', 'L' and 'P' require 'z' (LSB Core 5.0 §10.6.1.1.1).
+        for aug in [&b"X"[..], b"R", b"SL", b"P"] {
+            let (buf, _) = debug_frame_cie_with_augmentation(aug);
+            let mem = SliceMemory::new(0x50000, &buf);
+            assert_eq!(
+                parse_cie(&mem, 0x50000, true, &PointerBases::new_64(None)),
+                Err(UnwindError::Invalid),
+                "augmentation {aug:?}"
+            );
+        }
+        let (buf, _) = debug_frame_cie_with_augmentation(b"B");
+        let mem = SliceMemory::new(0x50000, &buf);
+        let cie = parse_cie(&mem, 0x50000, true, &PointerBases::new_64(None)).unwrap();
+        assert!(cie.is_b_key_frame && !cie.is_signal_frame);
+    }
+
+    /// A DWARF 4 `.debug_frame` CIE (20 bytes at offset 0) followed by an FDE (28 bytes at
+    /// offset 20) for `[start, start + 0x50)` whose CIE_pointer is `cie_ptr`.
+    fn debug_frame_v4_cie_and_fde(buf: &mut [u8], cie_ptr: u32, start: u64) {
+        buf[0..4].copy_from_slice(&16u32.to_le_bytes());
+        buf[4..8].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+        buf[8] = 4; // version
+        buf[9] = 0; // augmentation ""
+        buf[10] = 8; // address_size
+        buf[11] = 0; // segment_selector_size
+        buf[12] = 1; // code_alignment_factor
+        buf[13] = 0x78; // data_alignment_factor -8
+        buf[14] = 16; // return_address_register
+        buf[15..20].fill(0); // DW_CFA_nop
+        buf[20..24].copy_from_slice(&24u32.to_le_bytes());
+        buf[24..28].copy_from_slice(&cie_ptr.to_le_bytes());
+        buf[28..36].copy_from_slice(&start.to_le_bytes());
+        buf[36..44].copy_from_slice(&0x50u64.to_le_bytes());
+        buf[44..48].fill(0);
+    }
+
+    #[test]
+    fn debug_frame_cie_pointer_must_stay_in_the_section() {
+        // The section is the first 48 bytes; a well-formed CIE follows it at offset 48, where
+        // a CIE_pointer of 48 would find it if it were not bounded to the section.
+        let mut buf = [0u8; 68];
+        debug_frame_v4_cie_and_fde(&mut buf, 0, 0x1100);
+        let cie = buf[0..20].to_vec();
+        buf[48..68].copy_from_slice(&cie);
+        let mem = SliceMemory::new(0x40000, &buf);
+        let bases = PointerBases::new_64(None);
+        let section = Some(DebugFrameSection {
+            start: 0x40000,
+            len: 48,
+        });
+        assert!(parse_fde(&mem, 0x40014, section, &bases).is_ok());
+
+        for cie_ptr in [48u32, 0xffff_fff0] {
+            buf[24..28].copy_from_slice(&cie_ptr.to_le_bytes());
+            let mem = SliceMemory::new(0x40000, &buf);
+            assert_eq!(
+                parse_fde(&mem, 0x40014, section, &bases),
+                Err(UnwindError::BadFrame),
+                "CIE_pointer {cie_ptr:#x}"
+            );
+        }
+
+        // An FDE outside the section, or one whose length runs past its end, is rejected too.
+        let section = Some(DebugFrameSection {
+            start: 0x40000,
+            len: 40,
+        });
+        buf[24..28].copy_from_slice(&0u32.to_le_bytes());
+        let mem = SliceMemory::new(0x40000, &buf);
+        assert_eq!(
+            parse_fde(&mem, 0x40014, section, &bases),
+            Err(UnwindError::BadFrame)
+        );
+        let section = Some(DebugFrameSection {
+            start: 0x40018,
+            len: 48,
+        });
+        assert_eq!(
+            parse_fde(&mem, 0x40014, section, &bases),
+            Err(UnwindError::BadFrame)
+        );
+    }
+
+    #[test]
+    fn scan_debug_frame_skips_fde_with_corrupt_cie_pointer() {
+        // CIE, an FDE for [0x1100, 0x1150) with a corrupt CIE_pointer, then a good FDE for the
+        // same range; the bad FDE is skipped as libunwind skips it.
+        let mut buf = [0u8; 76];
+        debug_frame_v4_cie_and_fde(&mut buf, 0xffff_fff0, 0x1100);
+        let good = {
+            let mut tmp = [0u8; 48];
+            debug_frame_v4_cie_and_fde(&mut tmp, 0, 0x1100);
+            tmp
+        };
+        buf[48..76].copy_from_slice(&good[20..48]);
+        let mem = SliceMemory::new(0x40000, &buf);
+        let bases = PointerBases::new_64(None);
+        let fde = scan_section_for_fde(&mem, 0x40000, 76, true, 0, &bases, 0x1120).unwrap();
+        assert_eq!(fde.fde_addr, 0x40030);
+
+        // With only the corrupt FDE there is no unwind info, rather than an error.
+        assert_eq!(
+            scan_section_for_fde(&mem, 0x40000, 48, true, 0, &bases, 0x1120),
+            Err(UnwindError::NoInfo)
+        );
+        // A record running past the end of the section ends the search.
+        assert_eq!(
+            scan_section_for_fde(&mem, 0x40000, 70, true, 0, &bases, 0x1120),
+            Err(UnwindError::NoInfo)
+        );
+    }
+
+    #[test]
+    fn eh_frame_cie_must_end_before_the_fde() {
+        // .eh_frame: CIE (20 bytes) then FDE whose CIE Pointer is 4, which would make the FDE
+        // its own CIE; and one whose CIE runs into the FDE.
+        let mut buf = [0u8; 48];
+        buf[0..4].copy_from_slice(&16u32.to_le_bytes());
+        buf[8] = 1;
+        buf[9] = 0;
+        buf[10] = 1;
+        buf[11] = 0x78;
+        buf[12] = 16;
+        buf[20..24].copy_from_slice(&24u32.to_le_bytes());
+        buf[24..28].copy_from_slice(&24u32.to_le_bytes());
+        buf[28..36].copy_from_slice(&0x2000u64.to_le_bytes());
+        buf[36..44].copy_from_slice(&0x40u64.to_le_bytes());
+        let mem = SliceMemory::new(0x60000, &buf);
+        let bases = PointerBases::new_64(None);
+        assert!(parse_fde(&mem, 0x60014, None, &bases).is_ok());
+
+        buf[24..28].copy_from_slice(&4u32.to_le_bytes());
+        let mem = SliceMemory::new(0x60000, &buf);
+        assert_eq!(
+            parse_fde(&mem, 0x60014, None, &bases),
+            Err(UnwindError::BadFrame)
+        );
+
+        buf[24..28].copy_from_slice(&24u32.to_le_bytes());
+        buf[0..4].copy_from_slice(&17u32.to_le_bytes());
+        let mem = SliceMemory::new(0x60000, &buf);
+        assert_eq!(
+            parse_fde(&mem, 0x60014, None, &bases),
+            Err(UnwindError::BadFrame)
+        );
+    }
+
+    #[test]
+    fn elf32_debug_frame_moves_both_endpoints_at_target_width() {
+        // DWARF 5 §6.4.1. v1 CIE, absolute [0x1000, 0x1010) FDE.
+        let bytes = [
+            12, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 1, 0, 1, 0x7c, 8, 0, 0, 0, 12, 0, 0, 0, 0, 0, 0,
+            0, 0, 0x10, 0, 0, 16, 0, 0, 0,
+        ];
+        let base = 0x1_0000_0000;
+        let mem = SliceMemory::new(base, &bytes);
+        let bases = PointerBases {
+            addr_size: 4,
+            ..PointerBases::new_64(None)
+        };
+        for (bias, start) in [(0xffff_ff00, 0xf00), (0xf700_0000, 0xf700_1000)] {
+            let find =
+                |ip| scan_section_for_fde(&mem, base, bytes.len() as u64, true, bias, &bases, ip);
+            let fde = find(start + 15).unwrap();
+            assert_eq!(
+                (fde.start_ip, fde.end_ip, fde.initial_location),
+                (start, start + 16, 0x1000)
+            );
+            assert_eq!(fde.fde_addr, base + 16);
+            assert_eq!(find(start + 16), Err(UnwindError::NoInfo));
+        }
+    }
+
+    #[test]
+    fn scan_debug_frame_section_v4_with_load_offset() {
+        // Construct a synthetic DWARF 4 `.debug_frame` section at 0x40000:
+        // CIE (length = 16 -> total 20 bytes, 0..20):
+        //   [0..4]   length = 16
+        //   [4..8]   CIE_id = 0xffff_ffff
+        //   [8]      version = 4
+        //   [9]      augmentation = "" (NUL)
+        //   [10]     address_size = 8
+        //   [11]     segment_size = 0
+        //   [12]     code_align = 1
+        //   [13]     data_align = -8 (0x78)
+        //   [14]     ret_addr_reg = 16
+        //   [15..20] initial_insns (NOPs)
+        // FDE (length = 24 -> total 28 bytes, 20..48):
+        //   [20..24] length = 24
+        //   [24..28] CIE_pointer = 0 (offset from section_start)
+        //   [28..36] initial_location = 0x1100 (link-time vaddr)
+        //   [36..44] address_range = 0x50
+        //   [44..48] FDE insns (NOPs)
+        let mut buf = [0u8; 48];
+        buf[0..4].copy_from_slice(&16u32.to_le_bytes());
+        buf[4..8].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+        buf[8] = 4;
+        buf[9] = 0;
+        buf[10] = 8;
+        buf[11] = 0;
+        buf[12] = 1;
+        buf[13] = 0x78;
+        buf[14] = 16;
+
+        buf[20..24].copy_from_slice(&24u32.to_le_bytes());
+        buf[24..28].copy_from_slice(&0u32.to_le_bytes());
+        buf[28..36].copy_from_slice(&0x1100u64.to_le_bytes());
+        buf[36..44].copy_from_slice(&0x50u64.to_le_bytes());
+
+        let mem = SliceMemory::new(0x40000, &buf);
+        let bases = PointerBases::new_64(None);
+        let load_bias = 0x5555_0000_0000u64;
+
+        let find = |bases: &PointerBases, ip| {
+            scan_section_for_fde(&mem, 0x40000, buf.len() as u64, true, load_bias, bases, ip)
+        };
+        let ip = load_bias + 0x1120;
+        let fde = find(&bases, ip).expect("should find FDE in .debug_frame");
+        assert_eq!(fde.fde_addr, 0x40014);
+        assert_eq!(fde.start_ip, load_bias + 0x1100);
+        assert_eq!(fde.end_ip, load_bias + 0x1150);
+        assert_eq!(fde.cie.version, 4);
+        assert_eq!(fde.cie.return_addr_reg, 16);
+
+        // DWARF 5 §6.4.1. The CIE's explicit address size overrides
+        // the reader's default for relocation as well as decoding.
+        let narrow = PointerBases {
+            addr_size: 4,
+            ..bases
+        };
+        assert_eq!(find(&narrow, ip), Ok(fde));
+        assert_eq!(find(&bases, load_bias + 0x1200), Err(UnwindError::NoInfo));
+    }
+}

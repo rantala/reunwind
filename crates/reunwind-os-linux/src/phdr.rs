@@ -20,6 +20,11 @@ use reunwind_elf::{PT_DYNAMIC, PT_GNU_EH_FRAME, PT_LOAD};
 /// `libc` selects the 32-bit or 64-bit form, and `ElfW(Addr)` is pointer-sized.
 type DlPhdrInfo = libc::dl_phdr_info;
 
+/// Size of the original record, which ends with `dlpi_phnum`. `dl_iterate_phdr(3)`: later
+/// fields exist only when the size passed to the callback covers them.
+const DL_PHDR_INFO_PREFIX: usize =
+    core::mem::offset_of!(DlPhdrInfo, dlpi_phnum) + size_of::<libc::Elf64_Half>();
+
 /// A segment of the loaded object that contains an address in the current process.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct ObjectSegment {
@@ -58,26 +63,30 @@ unsafe extern "C" fn segment_search_cb<T>(
     size: usize,
     data: *mut c_void,
 ) -> c_int {
-    // A custom iterator may supply a shorter `dl_phdr_info` than this prefix; reading
-    // `dlpi_phnum` beyond `size` would be out of bounds.
-    if info.is_null() || data.is_null() || size < size_of::<DlPhdrInfo>() {
+    if info.is_null() || data.is_null() || size < DL_PHDR_INFO_PREFIX {
         return 0;
     }
-    // SAFETY: `info` is provided by `dl_iterate_phdr` and `data` points to `SegmentSearch<T>`.
-    let (info_ref, ctx) = unsafe { (&*info, &mut *data.cast::<SegmentSearch<T>>()) };
-    if info_ref.dlpi_phdr.is_null() || info_ref.dlpi_phnum == 0 {
+    // SAFETY: `data` points to `SegmentSearch<T>`. The record holds the prefix, but a reference
+    // to it could cover fields that a custom iterator did not supply.
+    let (ctx, load_addr, phdr, phnum) = unsafe {
+        (
+            &mut *data.cast::<SegmentSearch<T>>(),
+            (&raw const (*info).dlpi_addr).read(),
+            (&raw const (*info).dlpi_phdr).read(),
+            (&raw const (*info).dlpi_phnum).read(),
+        )
+    };
+    if phdr.is_null() || phnum == 0 {
         return 0;
     }
     // SAFETY: `dlpi_phdr` points to an array of `dlpi_phnum` native program headers.
-    let phdrs = unsafe {
-        core::slice::from_raw_parts(info_ref.dlpi_phdr, usize::from(info_ref.dlpi_phnum))
-    };
+    let phdrs = unsafe { core::slice::from_raw_parts(phdr, usize::from(phnum)) };
 
     #[allow(
         clippy::unnecessary_cast,
         reason = "`dlpi_addr` is `u32` on 32-bit targets"
     )]
-    let base = info_ref.dlpi_addr as u64;
+    let base = load_addr as u64;
     let mut dynamic = None;
     #[cfg(any(target_arch = "arm", target_arch = "x86"))]
     let mut eh_frame_hdr = None;
@@ -103,7 +112,7 @@ unsafe extern "C" fn segment_search_cb<T>(
         // widening ELF32 addresses, just as Elf32File::runtime_load_bounds
         // does. For ELF64 a negative bias is encoded in dlpi_addr.
         #[cfg(target_pointer_width = "32")]
-        let vaddr = u64::from(info_ref.dlpi_addr.wrapping_add(phdr.p_vaddr));
+        let vaddr = u64::from(load_addr.wrapping_add(phdr.p_vaddr));
         #[cfg(target_pointer_width = "64")]
         let Some(vaddr) = phdr.p_vaddr.checked_add_signed(base as i64) else {
             continue;
@@ -361,6 +370,11 @@ mod tests {
 
     use super::*;
 
+    #[cfg(target_pointer_width = "64")]
+    type NativePhdr = libc::Elf64_Phdr;
+    #[cfg(target_pointer_width = "32")]
+    type NativePhdr = libc::Elf32_Phdr;
+
     #[cfg(not(target_arch = "arm"))]
     #[test]
     fn finds_eh_frame_hdr_for_own_function() {
@@ -492,6 +506,51 @@ mod tests {
         assert!(mem.read_u32(0x1002).is_err());
         // Segment end past `u64::MAX` is rejected at construction.
         assert!(LocalHdrMem::new(u64::MAX - 1, 4).is_none());
+    }
+
+    /// Allocate only the record prefix, so Miri rejects any access past `dlpi_phnum`.
+    #[test]
+    fn search_cb_accepts_the_original_record() {
+        // SAFETY: Zero is valid for every field of the C structures.
+        let mut phdrs: [NativePhdr; 2] = unsafe { core::mem::zeroed() };
+        for (phdr, (kind, vaddr)) in phdrs
+            .iter_mut()
+            .zip([(PT_LOAD, 0), (PT_GNU_EH_FRAME, 0x40)])
+        {
+            phdr.p_type = kind;
+            phdr.p_vaddr = vaddr;
+            phdr.p_filesz = 0x80;
+            phdr.p_memsz = 0x80;
+        }
+        for (size, found) in [
+            (DL_PHDR_INFO_PREFIX, true),
+            (DL_PHDR_INFO_PREFIX - 1, false),
+        ] {
+            let layout =
+                std::alloc::Layout::from_size_align(size, align_of::<DlPhdrInfo>()).unwrap();
+            let mut ctx = SegmentSearch {
+                ip: 0x1010,
+                p_type: PT_GNU_EH_FRAME,
+                inspect: Some,
+                result: None,
+            };
+            // SAFETY: The complete record is written only when it fits. The callback checks the
+            // size before it reads a field, and the allocation is released once.
+            let rc = unsafe {
+                let info = std::alloc::alloc_zeroed(layout).cast::<DlPhdrInfo>();
+                assert!(!info.is_null());
+                if found {
+                    (&raw mut (*info).dlpi_addr).write(0x1000);
+                    (&raw mut (*info).dlpi_phdr).write(phdrs.as_ptr());
+                    (&raw mut (*info).dlpi_phnum).write(2);
+                }
+                let rc = segment_search_cb::<ObjectSegment>(info, size, (&raw mut ctx).cast());
+                std::alloc::dealloc(info.cast(), layout);
+                rc
+            };
+            assert_eq!(rc, c_int::from(found));
+            assert_eq!(ctx.result.map(|s| s.vaddr), found.then_some(0x1040));
+        }
     }
 
     #[test]

@@ -431,9 +431,6 @@ Confirm the runtime effects on glibc and musl. The December 2026 x86-64
 probes ran on Linux `7.0.0-48-generic`. Test newer interfaces on supporting
 kernels and retain the existing paths where the interfaces are unavailable.
 
-- [ ] Accept a [`dl_phdr_info` prefix](crates/reunwind-os-linux/src/phdr.rs#L63)
-      through `dlpi_phnum` without borrowing a larger structure. Test an
-      exact prefix and one byte short.
 - [ ] Require callers of [raw iterator APIs](crates/reunwind-os-linux/src/phdr.rs#L199)
       to uphold the synchronous callback and record lifetime contract.
       Use an unsafe API or a validated wrapper. Keep calls without a

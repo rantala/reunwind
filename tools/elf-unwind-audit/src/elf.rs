@@ -634,12 +634,46 @@ pub fn decompress_section(
 }
 
 fn zlib_decompress(payload: &[u8], expected: u64) -> Result<Vec<u8>, String> {
+    use miniz_oxide::inflate::TINFLStatus;
+    use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};
+
     if expected > MAX_READ || expected >= isize::MAX as u64 {
         return Err("zlib: section too large".into());
     }
-    // The zlib decoder validates the stream header and Adler-32 (RFC 1950 §§2.2–2.3).
-    miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(payload, expected as usize)
-        .map_err(|e| format!("zlib: {e}"))
+    let mut out = vec![0; expected as usize];
+    // The decoder validates the stream header and Adler-32 (RFC 1950 §§2.2–2.3).
+    let flags = inflate_flags::TINFL_FLAG_PARSE_ZLIB_HEADER
+        | inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
+    let mut state = Box::<DecompressorOxide>::default();
+    let (status, consumed, written) = decompress(&mut state, payload, &mut out, 0, flags);
+    match status {
+        TINFLStatus::Done => {}
+        TINFLStatus::HasMoreOutput => {
+            return Err("zlib: output exceeds declared section size".into());
+        }
+        other => return Err(format!("zlib: {other:?}")),
+    }
+    // RFC 1950 §2.2: Adler-32 ends the stream, and the section holds nothing else (ELF gABI
+    // 4.3 draft §3.7).
+    if consumed != payload.len() {
+        return Err(format!(
+            "zlib: {} bytes after the stream",
+            payload.len() - consumed
+        ));
+    }
+    out.truncate(written);
+    Ok(out)
+}
+
+/// Whether the frame header at the start of `frame` has a `Frame_Content_Size` field
+/// (RFC 8878 §3.1.1.1.1). The field can hold an explicit 0.
+fn zstd_has_content_size(frame: &[u8]) -> bool {
+    const FCS_FLAG: u8 = 0xc0;
+    const SINGLE_SEGMENT_FLAG: u8 = 0x20;
+    // The descriptor follows the 4-byte magic number.
+    frame
+        .get(4)
+        .is_some_and(|descriptor| descriptor & (FCS_FLAG | SINGLE_SEGMENT_FLAG) != 0)
 }
 
 fn zstd_decompress(mut payload: &[u8], expected: u64) -> Result<Vec<u8>, String> {
@@ -651,11 +685,14 @@ fn zstd_decompress(mut payload: &[u8], expected: u64) -> Result<Vec<u8>, String>
         return Err("zstd: missing frame".into());
     }
 
-    // FrameDecoder::new bounds the history window independently of the output size.
+    // Bound the history window independently of the output size. RFC 8878 §3.1.1.1.2
+    // recommends that decoders support at least 8 MiB.
     let mut frame = FrameDecoder::new();
+    frame.set_max_window_size(128 << 20);
     let mut out = Vec::new();
     // RFC 8878 §3.1 allows multiple ordinary and skippable frames in one stream.
     while !payload.is_empty() {
+        let has_size = zstd_has_content_size(payload);
         let mut decoder = match StreamingDecoder::new_with_decoder(&mut payload, &mut frame) {
             Ok(decoder) => decoder,
             Err(FrameDecoderError::ReadFrameHeaderError(ReadFrameHeaderError::SkipFrame {
@@ -685,8 +722,7 @@ fn zstd_decompress(mut payload: &[u8], expected: u64) -> Result<Vec<u8>, String>
         if decoded > remaining {
             return Err("zstd: output exceeds declared section size".into());
         }
-        // A zero return from content_size can also mean the size is omitted (RFC 8878 §3.1.1.1.4).
-        if frame_size != 0 && decoded != frame_size {
+        if has_size && decoded != frame_size {
             return Err("zstd: decoded size does not match the frame header".into());
         }
         // RFC 8878 §3.1.1: an optional content checksum covers the decoded frame.
@@ -725,6 +761,33 @@ mod tests {
     #[test]
     fn zlib_rejects_output_larger_than_declared() {
         assert!(zlib_decompress(ZLIB_ABC, 2).is_err());
+    }
+
+    #[test]
+    fn zlib_rejects_bytes_after_the_checksum() {
+        for (stream, size) in [(ZLIB_ABC, 3), (b"\x78\x01\x03\x00\x00\x00\x00\x01", 0)] {
+            assert!(zlib_decompress(stream, size).is_ok());
+            let longer = [stream, b"\0"].concat();
+            assert!(zlib_decompress(&longer, size).is_err());
+        }
+    }
+
+    #[test]
+    fn zstd_checks_an_explicit_content_size_of_zero() {
+        // RFC 8878 §3.1.1: magic, descriptor, window or content size, then one last raw
+        // block. A single-segment frame has a content size and no window descriptor.
+        let raw_block = |head: &[u8], data: &[u8]| {
+            let block = ((data.len() as u32) << 3 | 1).to_le_bytes();
+            [b"\x28\xb5\x2f\xfd", head, &block[..3], data].concat()
+        };
+        let omitted = raw_block(&[0x00, 0x58], b"a");
+        assert_eq!(zstd_decompress(&omitted, 1).unwrap(), b"a");
+        // The two-byte field holds the size minus 256, so use the four-byte form.
+        let sized = |size| raw_block(&[0x80, 0x58, size, 0, 0, 0], b"a");
+        assert_eq!(zstd_decompress(&sized(1), 1).unwrap(), b"a");
+        assert!(zstd_decompress(&sized(0), 1).is_err());
+        let empty = raw_block(&[0x80, 0x58, 0, 0, 0, 0], b"");
+        assert_eq!(zstd_decompress(&empty, 0).unwrap(), b"");
     }
 
     #[test]

@@ -437,14 +437,6 @@ Row-retention and buffer-copy items remain under
 [Avoidable copies in the crates](#avoidable-copies-in-the-crates), and
 decoder crate upgrades under [Tooling and environment](#tooling-and-environment).
 
-- [ ] **Harden compressed-section verification in [`elf.rs`](tools/elf-unwind-audit/src/elf.rs).**
-      - [ ] Distinguish omitted vs explicit zero Zstandard `content_size`
-            (RFC 8878 §3.1.1.1.4) so an explicit zero frame with nonzero
-            decoded output fails.
-      - [ ] Use a bounded zlib decoder reporting consumed input and reject
-            trailing bytes after Adler-32 (RFC 1950 §2.2, gABI §3.7).
-      - [ ] Pin `FrameDecoder::set_max_window_size(128 MiB)` explicitly
-            instead of relying on `ruzstd`'s default.
 - [ ] **Report malformed section, symbol, header and note metadata instead
       of returning empty results.** In [`elf.rs`](tools/elf-unwind-audit/src/elf.rs)
       and [`analyze.rs`](tools/elf-unwind-audit/src/analyze.rs), record

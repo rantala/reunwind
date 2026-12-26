@@ -85,7 +85,8 @@ for mode in "${modes[@]}"; do
         fi
     fi
     fixture="$out/walk-$mode"
-    compile=("${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -fasynchronous-unwind-tables
+    # musl-gcc does not ask for the header, which the damaged copies below need.
+    compile=("${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -fasynchronous-unwind-tables -Wl,--eh-frame-hdr
         -I"$out/include" "${flags[@]}" tests/c-abi/test_ptrace.c "tests/c-abi/${fixture_arch}_ptrace_frames.S"
         -L"$out/lib" "-Wl,-rpath-link,$out/lib" -lunwind-ptrace "-lunwind-$arch" -lunwind)
     "${compile[@]}" -DPTRACE_NATIVE_COMPANION -o "$fixture"

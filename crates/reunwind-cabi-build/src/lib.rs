@@ -508,6 +508,8 @@ pub fn link_companion_library(companion: &str) {
         &format!("-soname=libunwind-{companion}.so.0"),
         "--no-undefined",
     ]);
+    // The libc crate names its library for glibc targets only.
+    println!("cargo::rustc-cdylib-link-arg=-lc");
     link_arm_personality_routines();
 }
 

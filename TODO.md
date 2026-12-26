@@ -305,9 +305,9 @@ workloads in distinct PID and mount namespaces.
       and with a different build at the same path. Verify that neither
       case yields callers from the wrong binary.
       [Replay manifest tooling](scripts/bench-perf-replay.py#L92)
-- [ ] Verify an x86-64 musl container end to end. Use a musl-linked
-      workload with a shared library and a signal handler. Exercise the
-      in-container C ABI and replay the same capture on the host.
+- [ ] Replay a perf recording of an x86-64 musl container on the host. Use a
+      workload with a shared library and a signal handler. The C ABI
+      checks of `scripts/verify-musl-shared.sh` pass in Alpine 3.25.
       [Target scope](AGENTS.md#target-scope)
 
 ## Coverage notes for fallbacks

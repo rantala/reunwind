@@ -66,6 +66,7 @@ jobs:
         run: |
           rustup target add x86_64-unknown-linux-musl
           ./scripts/verify-musl-signal.sh
+          ./scripts/verify-musl-shared.sh
           ./scripts/verify-extended-elf.sh
       - name: Check libunwind-setjmp on glibc and musl
         run: |

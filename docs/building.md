@@ -356,8 +356,9 @@ The stable toolchain runs Clippy, workspace tests and doctests, verifies the
 Cargo archives, and builds the documentation with warnings denied. On x86-64
 Linux, CI builds the pinned reference and runs `verify-phase0.sh` and
 `verify-coredump-native.sh`, including ABI checks, stopped-child walks and
-GDB core comparisons. It runs `verify-musl-signal.sh` for signal cleanup
-and `verify-extended-elf.sh` for extended ELF numbering on glibc and musl.
+GDB core comparisons. It runs `verify-musl-signal.sh` for signal cleanup,
+`verify-musl-shared.sh` for the shared libraries on musl, and
+`verify-extended-elf.sh` for extended ELF numbering on glibc and musl.
 It also runs `verify-setjmp.sh` for both C libraries and
 `verify-step-trace.sh`.
 See the [Cargo packages workflow](../.github/workflows/packages.yml).
@@ -370,6 +371,15 @@ VM lock to reproduce an interrupt during process-shared mutex unlock.
 A five-second alarm bounds the lookup. It checks errno and measures the
 alternate stack with a fill pattern. Private unwind images and pools use
 the Linux munmap syscall directly so cleanup cannot wait on that lock.
+
+### Shared libraries on x86-64 musl
+
+Run `./scripts/verify-musl-shared.sh` with musl-gcc and the Rust
+`x86_64-unknown-linux-musl` target. It links shared libunwind,
+libunwind-x86_64 and libunwind-ptrace against dynamic musl, runs the ptrace
+walks, and walks from a signal handler through a shared library.
+`MUSL_RUNNER` names a program that runs a test elsewhere, for example in an
+Alpine container. It gets the library directory and the test program.
 
 ### Extended ELF section numbering on x86-64
 

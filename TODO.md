@@ -125,14 +125,6 @@ access, three recovered frames and a second stop after resume.
 
 ### Register and core coverage
 
-- [ ] **Verify split-debuginfo `.debug_frame` lookup on 32-bit companions
-      and 64-bit misses.** `separate_frame_table` in
-      [coredump](crates/libunwind-coredump-cabi/src/lib.rs) and
-      [ptrace](crates/libunwind-ptrace-cabi/src/linux.rs) is gated on
-      64-bit targets and `edi.di_debug.format < 0`, while proc-name lookup
-      already reads separate debuginfo on both classes. Generalize separate
-      `.debug_frame` discovery to ELF32 and allow fallback after a main
-      `.debug_frame` miss.
 - [ ] **x86 extended registers.** Parse Linux 6.12's core-wide
       [`NT_X86_XSAVE_LAYOUT`](https://github.com/torvalds/linux/commit/ba386777a30b)
       for APX and opmask registers. Check component offsets and sizes

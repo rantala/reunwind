@@ -884,16 +884,13 @@ pub unsafe extern "C" fn _UCD_find_proc_info(
     {
         edi.di_arm.format = -1;
     }
-    #[cfg(target_pointer_width = "64")]
-    let name = c"".as_ptr();
-    #[cfg(target_pointer_width = "32")]
-    let name = module.path.as_ptr();
-    // SAFETY: the mapped ELF, its terminated pathname and the core stay live throughout discovery.
+    // An empty name keeps the architecture library from opening a separate debug file.
+    // SAFETY: the mapped ELF, the static name and the core stay live throughout discovery.
     if unsafe {
         dwarf_find_unwind_table(
             &mut edi,
             space.cast(),
-            name,
+            c"".as_ptr(),
             module.start,
             module.offset,
             ip,
@@ -935,9 +932,8 @@ pub unsafe extern "C" fn _UCD_find_proc_info(
             return rc;
         }
     }
-    #[cfg(target_pointer_width = "64")]
-    if edi.di_debug.format < 0
-        && let Some(debug) = module.debug_file()
+    // A separate file can describe procedures that the .debug_frame of the image leaves out.
+    if let Some(debug) = module.debug_file()
         && let Some(mut table) = reunwind_cabi_common::dwarf::separate_frame_table(
             &module.elf,
             debug,

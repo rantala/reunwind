@@ -27,10 +27,17 @@ else
         test -f "$REF_COREDUMP_LIBDIR/$so" || { echo "Missing pinned library $so" >&2; exit 1; }
     done
 fi
-for mode in crash signal debuglink sparse; do
+for mode in crash signal debuglink sparse debugframe; do
     args=()
     [[ $mode == signal ]] && args=(signal)
     if [[ $mode == debuglink ]]; then
+        objcopy --only-keep-debug "$out/frames" "$out/frames.debug"
+        objcopy --strip-all --add-gnu-debuglink="$out/frames.debug" "$out/frames"
+    fi
+    if [[ $mode == debugframe ]]; then
+        # The walk needs the .debug_frame of the separate file.
+        cc -std=c11 -O1 -g -Wall -Wextra -Werror -fno-optimize-sibling-calls -pthread \
+            -fno-asynchronous-unwind-tables tests/c-abi/coredump_frames.c -o "$out/frames"
         objcopy --only-keep-debug "$out/frames" "$out/frames.debug"
         objcopy --strip-all --add-gnu-debuglink="$out/frames.debug" "$out/frames"
     fi
@@ -62,7 +69,8 @@ for mode in crash signal debuglink sparse; do
         "$out/static-walk" "$out/core-default" "${walk_args[@]}" > "$out/static"
         diff -u "$out/rust" "$out/static"
     fi
-    if [[ -n ${REF_COREDUMP_LIBDIR:-} ]]; then
+    # The pinned reader does not find the .debug_frame of a separate file.
+    if [[ -n ${REF_COREDUMP_LIBDIR:-} && $mode != debugframe ]]; then
         ref_args=()
         if [[ $mode == sparse ]]; then
             ref_args=("${walk_args[@]}")

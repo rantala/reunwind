@@ -3,8 +3,12 @@
 
 /* Three nested frames for test_ptrace.c and coredump_registers.c. The leaf
    stops at two INT3s. ESI holds 0x1111, 0x2222 and 0x3333 from outer to leaf.
+   PTRACE_DEBUG_FRAME emits .debug_frame for file-only DWARF walks.
 
    i386 psABI §2.2: ESI is callee-saved. Align ESP before each call. */
+#ifdef PTRACE_DEBUG_FRAME
+.cfi_sections .debug_frame
+#endif
 .text
 .macro begin_frame name, marker
     .globl \name

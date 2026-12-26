@@ -99,6 +99,27 @@ for mode in "${modes[@]}"; do
         echo "PASS: $arch $mode ptrace walk matches pinned libunwind"
     fi
 done
+if [[ $arch == x86 || $arch == x86_64 ]]; then
+    # The walk needs the .debug_frame of a separate file: first without one in
+    # the image, then with one that describes only another procedure.
+    split="$out/walk-split"
+    "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -fasynchronous-unwind-tables -I"$out/include" \
+        -DPTRACE_DEBUG_FRAME -DPTRACE_NATIVE_COMPANION tests/c-abi/test_ptrace.c \
+        "tests/c-abi/${arch}_ptrace_frames.S" -L"$out/lib" "-Wl,-rpath-link,$out/lib" \
+        -lunwind-ptrace "-lunwind-$arch" -lunwind -o "$split.full"
+    objcopy --only-keep-debug "$split.full" "$split.debug"
+    objcopy --strip-all --add-gnu-debuglink="$split.debug" "$split.full" "$split"
+    printf '.cfi_sections .debug_frame\n.cfi_startproc\n.globl _start\n_start: nop\n.cfi_endproc\n' |
+        "${CC:-cc}" -nostdlib -static -x assembler - -o "$out/other-frame"
+    objcopy -O binary --only-section=.debug_frame --set-section-flags .debug_frame=alloc \
+        "$out/other-frame" "$out/other-frame.bin"
+    objcopy --add-section .debug_frame="$out/other-frame.bin" "$split" "$split-miss"
+    if [[ ${1:-} != --build-only ]]; then
+        run_walk "$out/lib" "$split"
+        run_walk "$out/lib" "$split-miss"
+        echo "PASS: $arch ptrace walk with .debug_frame in a separate file"
+    fi
+fi
 if [[ $arch == x86 ]]; then
     fixture="$out/short-regset"
     "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -I"$out/include" \

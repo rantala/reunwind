@@ -603,35 +603,51 @@ fn frame_bytes<'a>(elf: &Elf64File<'a>) -> Option<&'a [u8]> {
     elf.bytes().get(off..off.checked_add(size)?)
 }
 
+/// The ELF class of the native companion libraries.
+#[cfg(target_pointer_width = "64")]
+type NativeElf<'a> = Elf64File<'a>;
+#[cfg(target_pointer_width = "32")]
+type NativeElf<'a> = reunwind_elf::Elf32File<'a>;
+#[cfg(target_pointer_width = "64")]
+type NativeWord = u64;
+#[cfg(target_pointer_width = "32")]
+type NativeWord = u32;
+
 /// Build a borrowed table for companion lookups. The module must keep
 /// `debug` mapped through consumption of any returned FDE. Use the original
 /// program headers for bias and bounds, since objcopy can empty PT_LOADs.
 pub fn separate_frame_table(
-    main: &Elf64File<'_>,
+    main: &NativeElf<'_>,
     debug: &MappedElf,
-    base: u64,
-    offset: u64,
-    ip: u64,
-) -> Option<UnwDynInfo> {
+    base: NativeWord,
+    offset: NativeWord,
+    ip: NativeWord,
+) -> Option<reunwind_core::UnwDynInfo<NativeWord>> {
     let bias = main.load_offset(base, offset, ip)?;
     let (start, end) = main.runtime_load_bounds(bias)?;
-    Some(frame_table(frame_bytes(&debug.elf()?)?, start, end, bias))
+    let section = crate::debug_frame::section(debug)?;
+    Some(frame_table(section, start, end, bias))
 }
 
-fn frame_table(section: &[u8], start_ip: u64, end_ip: u64, bias: u64) -> UnwDynInfo {
-    UnwDynInfo {
+fn frame_table<W: CAbiWord>(
+    section: &[u8],
+    start_ip: W,
+    end_ip: W,
+    bias: W,
+) -> reunwind_core::UnwDynInfo<W> {
+    reunwind_core::UnwDynInfo {
         next: core::ptr::null_mut(),
         prev: core::ptr::null_mut(),
         start_ip,
         end_ip,
-        gp: 0,
+        gp: W::from_u64(0),
         format: UnwDynInfoFormat::Table as i32,
         pad: 0,
         u: UnwDynInfoUnion {
             ti: UnwDynTableInfo {
-                name_ptr: 0,
+                name_ptr: W::from_u64(0),
                 segbase: bias,
-                table_len: section.len() as u64,
+                table_len: W::from_u64(section.len() as u64),
                 table_data: section.as_ptr().cast_mut().cast(),
             },
         },

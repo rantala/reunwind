@@ -782,10 +782,9 @@ unsafe fn find_in_image(
     {
         edi.di_arm.format = -1;
     }
-    #[cfg(target_pointer_width = "64")]
+    // An empty name keeps the architecture library from opening a separate debug file. Only
+    // this library knows the root of the stopped process.
     let name = c"".as_ptr();
-    #[cfg(target_pointer_width = "32")]
-    let name = path.as_ptr().cast();
     // SAFETY: file backs edi throughout both public architecture calls.
     if unsafe { dwarf_find_unwind_table(&mut edi, space.cast(), name, base, offset, ip) } < 0 {
         return (NO_INFO, None);
@@ -822,21 +821,22 @@ unsafe fn find_in_image(
     }
     // Resolve separate files only after the normal table misses. The
     // existing loan moves the entire module, including its debug mapping.
+    //
+    // SAFETY: with_image validated the handle for this callback.
+    let pid = unsafe { (*arg.cast::<Handle>()).pid };
+    module.load_debug(pid, &path[..m.path_len]);
     #[cfg(target_pointer_width = "64")]
-    if edi.di_debug.format < 0 {
-        // SAFETY: with_image validated the handle for this callback.
-        let pid = unsafe { (*arg.cast::<Handle>()).pid };
-        module.load_debug(pid, &path[..m.path_len]);
-        if let Some(debug) = module.debug.as_ref()
-            && let Some(main) = module.file.elf()
-            && let Some(mut table) =
-                reunwind_cabi_common::dwarf::separate_frame_table(&main, debug, base, offset, ip)
-        {
-            // SAFETY: The loan keeps the frame bytes valid through put.
-            let rc =
-                unsafe { dwarf_search_unwind_table(space.cast(), ip, &mut table, pi, need, arg) };
-            return (rc, (rc == 0 && need != 0).then_some(pi.cast_const()));
-        }
+    let main = module.file.elf();
+    #[cfg(target_pointer_width = "32")]
+    let main = module.file.elf32();
+    if let Some(debug) = module.debug.as_ref()
+        && let Some(main) = main
+        && let Some(mut table) =
+            reunwind_cabi_common::dwarf::separate_frame_table(&main, debug, base, offset, ip)
+    {
+        // SAFETY: The loan keeps the frame bytes valid through put.
+        let rc = unsafe { dwarf_search_unwind_table(space.cast(), ip, &mut table, pi, need, arg) };
+        return (rc, (rc == 0 && need != 0).then_some(pi.cast_const()));
     }
     (NO_INFO, None)
 }

@@ -283,7 +283,7 @@ fn retain(
     }
 }
 
-fn section(image: &MappedElf) -> Option<&[u8]> {
+pub(crate) fn section(image: &MappedElf) -> Option<&[u8]> {
     #[cfg(target_pointer_width = "32")]
     let range = image.elf32()?.debug_frame_range()?;
     #[cfg(target_pointer_width = "64")]

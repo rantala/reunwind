@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+
+[package]
+name = "reunwind-arch-x86_64"
+description = "x86_64 register model and C ABI definitions for reunwind"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+reunwind-cabi-common.workspace = true
+reunwind-core.workspace = true
+reunwind-dwarf.workspace = true
+reunwind-elf.workspace = true
+reunwind-os-linux.workspace = true
+
+[lints]
+workspace = true

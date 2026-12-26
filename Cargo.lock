@@ -127,6 +127,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
+name = "reunwind-arch-x86_64"
+version = "0.1.0"
+dependencies = [
+ "reunwind-cabi-common",
+ "reunwind-core",
+ "reunwind-dwarf",
+ "reunwind-elf",
+ "reunwind-os-linux",
+]
+
+[[package]]
 name = "reunwind-cabi-build"
 version = "0.1.0"
 

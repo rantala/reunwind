@@ -7,13 +7,16 @@ members = [
     "crates/reunwind-core",
     "crates/reunwind-dwarf",
     "crates/reunwind-elf",
+    "crates/reunwind-os-linux",
 ]
 
 [workspace.dependencies]
+libc = { version = "0.2", default-features = false }
 proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
 reunwind-core = { version = "=0.1.0", path = "crates/reunwind-core" }
 reunwind-dwarf = { version = "=0.1.0", path = "crates/reunwind-dwarf" }
 reunwind-elf = { version = "=0.1.0", path = "crates/reunwind-elf" }
+reunwind-os-linux = { version = "=0.1.0", path = "crates/reunwind-os-linux" }
 
 [workspace.package]
 version = "0.1.0"

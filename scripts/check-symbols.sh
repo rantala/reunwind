@@ -7,6 +7,7 @@ if [ "$#" -ne 2 ]; then
     echo "Usage: $0 <path/to/libunwind.so> <path/to/libunwind-x86_64.so>" >&2
     echo "       $0 --ptrace[-<arch>] <path/to/libunwind-ptrace.so.0>" >&2
     echo "       $0 --coredump[-<arch>] <path/to/libunwind-coredump.so.0>" >&2
+    echo "       $0 --setjmp-<arch> <path/to/libunwind-setjmp.so.0>  (or --setjmp-musl on x86-64)" >&2
     echo "       $0 --{aarch64,arm,loongarch64,riscv,s390x,x86}-remote <path/to/foreign-libunwind.so>" >&2
     echo "       $0 --{aarch64,arm,loongarch64,riscv,s390x,x86}-native <path/to/libunwind.so>" >&2
     echo "       $0 --{aarch64,arm,loongarch64,riscv,s390x,x86}-native-generic <path/to/libunwind-arch.so>" >&2
@@ -82,6 +83,21 @@ if [[ $LIBUNWIND =~ ^--ptrace(-(aarch64|arm|loongarch64|riscv|s390x|x86|x86_64))
         "T _UPT_get_dyn_info_list_addr" "T _UPT_get_elf_filename" \
         "T _UPT_get_proc_name" "T _UPT_ptrauth_insn_mask" \
         "T _UPT_put_unwind_info" "T _UPT_resume"
+    exit
+fi
+
+if [[ $LIBUNWIND =~ ^--setjmp-(aarch64|arm|loongarch64|musl|riscv|s390x|x86|x86_64)$ ]]; then
+    arch=${BASH_REMATCH[1]}
+    exports=()
+    case "$arch" in
+        aarch64 | x86 | x86_64) exports=("T _UI_longjmp_cont" "T _UI_siglongjmp_cont") ;;
+        musl)
+            arch=x86_64
+            exports=("T _UI_longjmp_cont" "T _UI_siglongjmp_cont" "T _longjmp" "T longjmp" "T siglongjmp")
+            ;;
+    esac
+    check_soname "$LIBUNWIND_GENERIC" libunwind-setjmp.so.0
+    check_exports "$LIBUNWIND_GENERIC" "B _UI${arch}_debug_level" "${exports[@]}"
     exit
 fi
 

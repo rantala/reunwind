@@ -223,6 +223,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "libunwind-setjmp-cabi"
+version = "0.1.0"
+dependencies = [
+ "reunwind-cabi-build",
+ "reunwind-native-debug",
+ "reunwind-panic",
+]
+
+[[package]]
 name = "miniz_oxide"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

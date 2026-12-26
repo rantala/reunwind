@@ -248,6 +248,22 @@ targets do define it, and their checks against libunwind filter it too.
 
 Code: [`DEBUG_LEVEL`](../crates/reunwind-native-debug/src/lib.rs)
 
+## `libunwind-setjmp` leaves the jump functions to glibc
+
+On glibc, `libunwind-setjmp.so.0` does not define `setjmp` or `longjmp`, although
+libunwind-setjmp(3) describes them. The pinned library has none either. glibc
+2.4 and later encrypt the addresses in `jmp_buf`, so another `longjmp` cannot
+read a buffer from glibc's `setjmp`. Replacing both would break
+`pthread_cleanup_push`: its C macro calls `__sigsetjmp`, and glibc jumps to that
+buffer itself. On x86-64 musl the library defines `longjmp`, `_longjmp` and
+`siglongjmp`.
+
+`_UI_longjmp_cont` and `_UI_siglongjmp_cont` are internal landing points of
+libunwind. The ABI baselines of x86-64, i386 and AArch64 list them, so we export
+them there. Nothing calls them, and they trap.
+
+Code: [`libunwind-setjmp-cabi`](../crates/libunwind-setjmp-cabi/src/lib.rs)
+
 ## Remote `unw_resume` at an IP of zero
 
 On x86-64, i386, RV64 and s390x the `resume` callback receives a cursor at

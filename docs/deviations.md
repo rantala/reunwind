@@ -200,6 +200,14 @@ Update V registers, FPSR and FPCR in the active SVE or streaming SVE state. The 
 
 Code: `crates/libunwind-ptrace-cabi/src/linux.rs`, `crates/reunwind-ptrace/src/native/aarch64.rs`, `crates/reunwind-ptrace/src/sve.rs`
 
+## `setjmp-extended-frame` (libunwind-setjmp man page)
+
+libunwind accepts only a frame whose stack pointer still equals the saved one, and aborts otherwise. Accept a frame that has grown since setjmp, so a jump past alloca works as with musl's longjmp.
+
+**Why:** the C standard allows the jump while the function is active ([commit 95ce9146](https://github.com/libunwind/libunwind/commit/95ce9146)).
+
+Code: `crates/libunwind-setjmp-cabi/src/musl.rs`
+
 ## `aarch64-elr-mode` (AADWARF64 §4.1)
 
 Reject ELR_mode as a DWARF source. It has no slot in Linux user_pt_regs.

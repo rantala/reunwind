@@ -253,6 +253,15 @@ See the [i386](../tests/c-abi/test_x86_remote.c) and
 [s390x](../tests/c-abi/test_s390x_remote.c) remote fixtures for the
 assertions selected by `--pinned`.
 
+## Setjmp
+
+Run `./scripts/verify-setjmp.sh` on the same targets. It checks the exports,
+the dependencies and the ABI baseline of `libunwind-setjmp.so.0`, then runs
+shared and static programs. For a cross-build, set `SETJMP_TARGET`, the Cargo
+target linker, `CC` and `SETJMP_RUNNER`, for example
+`SETJMP_RUNNER="qemu-aarch64 -L /usr/aarch64-linux-gnu"`. On musl it supports
+x86-64 only. [What the library does](../crates/libunwind-setjmp-cabi/README.md)
+
 ## Ptrace and coredump
 
 ### Ptrace

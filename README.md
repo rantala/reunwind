@@ -16,8 +16,8 @@ for known differences from the pinned upstream library.
 
 ## Supported platforms
 
-All seven Linux targets have local and generic C libraries, ptrace and
-coredump companions. On x86-64 the generic backends can also unwind
+All seven Linux targets have local and generic C libraries, ptrace, coredump
+and setjmp companions. On x86-64 the generic backends can also unwind
 [recordings from the other six targets](docs/perf-replay.md).
 
 | Linux target | Rust cursor | Generic C library |
@@ -70,6 +70,8 @@ cc -I"$stage/include" walk.c "$stage/lib/libunwind.a" -o walk
 
 For a stopped thread or a core file, use the [ptrace](crates/libunwind-ptrace-cabi/README.md)
 or [coredump](crates/libunwind-coredump-cabi/README.md) companion.
+[libunwind-setjmp](crates/libunwind-setjmp-cabi/README.md) covers non-local
+gotos.
 
 ## Workspace layout
 

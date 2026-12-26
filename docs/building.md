@@ -105,7 +105,8 @@ CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
     cargo clippy --target aarch64-unknown-linux-gnu --all-targets \
     -p reunwind-arch-aarch64 -p reunwind-common-aarch64 \
     -p libunwind-cabi -p libunwind-cabi-aarch64 \
-    -p libunwind-ptrace-cabi -p libunwind-coredump-cabi -- -D warnings
+    -p libunwind-ptrace-cabi -p libunwind-coredump-cabi \
+    -p libunwind-setjmp-cabi -- -D warnings
 ```
 
 For a broader, opt-in audit, run
@@ -298,6 +299,7 @@ Linux, CI builds the pinned reference and runs `verify-phase0.sh` and
 `verify-coredump-native.sh`, including ABI checks, stopped-child walks and
 GDB core comparisons. It runs `verify-musl-signal.sh` for signal cleanup
 and `verify-extended-elf.sh` for extended ELF numbering on glibc and musl.
+It also runs `verify-setjmp.sh` for both C libraries.
 See the [Cargo packages workflow](../.github/workflows/packages.yml).
 
 ### x86-64 musl signal cleanup

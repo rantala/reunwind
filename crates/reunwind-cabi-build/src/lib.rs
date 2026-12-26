@@ -466,6 +466,12 @@ pub fn link_companion_library(companion: &str) {
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
     let compiler = target_compiler();
+    // `L:` marks the names of the local-only namespace.
+    let local: &[&str] = if companion == "setjmp" {
+        &["getcontext", "L:init_local", "L:step", "L:get_reg"]
+    } else {
+        &["get_accessors"]
+    };
     // The pinned companion ABI lists the generic and local SONAMEs in DT_NEEDED.
     linker_args(&["--push-state", "--no-as-needed"]);
     for (soname, symbols) in [
@@ -480,12 +486,16 @@ pub fn link_companion_library(companion: &str) {
                 },
             ][..],
         ),
-        ("libunwind.so.11".into(), &["get_accessors"][..]),
+        ("libunwind.so.11".into(), local),
     ] {
         let interface = out.join(&soname);
         let source: String = symbols
             .iter()
-            .map(|name| format!("void _U{arch}_{name}(void);\nvoid _U{arch}_{name}(void) {{}}\n"))
+            .map(|name| match name.strip_prefix("L:") {
+                Some(name) => format!("_UL{arch}_{name}"),
+                None => format!("_U{arch}_{name}"),
+            })
+            .map(|name| format!("void {name}(void);\nvoid {name}(void) {{}}\n"))
             .collect();
         build_interface(&compiler, &soname, &source, &interface);
         if soname == "libunwind.so.11" {

@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+
+#![no_std]
+#![doc = include_str!("../README.md")]
+
+#[cfg(not(all(
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "s390x",
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "loongarch64"
+    )
+)))]
+compile_error!("libunwind-setjmp-cabi requires a supported native Linux target");
+
+#[cfg(not(test))]
+extern crate reunwind_panic;
+
+pub use reunwind_native_debug::DEBUG_LEVEL;
+
+#[cfg(all(target_os = "linux", target_env = "musl", target_arch = "x86_64"))]
+mod musl;
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+macro_rules! trap {
+    () => {
+        core::arch::naked_asm!("ud2")
+    };
+}
+#[cfg(target_arch = "aarch64")]
+macro_rules! trap {
+    () => {
+        core::arch::naked_asm!("brk #0")
+    };
+}
+
+/// Exported only because the ABI baseline (`libunwind-setjmp.abi`) lists it.
+///
+/// libunwind resumes here from inside its own `longjmp`. This library does not need such a
+/// landing point, and no program can call it, so it traps.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64"))]
+#[unsafe(no_mangle)]
+#[unsafe(naked)]
+pub extern "C" fn _UI_longjmp_cont() -> ! {
+    trap!()
+}
+
+/// Exported only because the ABI baseline (`libunwind-setjmp.abi`) lists it.
+///
+/// See [`_UI_longjmp_cont`].
+#[cfg(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64"))]
+#[unsafe(no_mangle)]
+#[unsafe(naked)]
+pub extern "C" fn _UI_siglongjmp_cont() -> ! {
+    trap!()
+}

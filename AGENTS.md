@@ -13,7 +13,7 @@ runtime behavior, public headers and pkg-config metadata. See the
 
 - Prioritize Linux perf and full local and remote unwinding on x86-64 with
   glibc and musl. Also support AArch64, armhf, i386, RV64, LoongArch64 and
-  s390x, including ptrace and coredump. Setjmp and non-Linux ports come later.
+  s390x, including ptrace, coredump and setjmp. Non-Linux ports come later.
 - Exclude IA-64, MIPS and RV32. Use RV64 headers, baselines and fixtures for
   RISC-V. Leave both PPC64 byte orders unimplemented.
 - Permanently exclude HPPA, SuperH, Alpha, SPARC64, OpenRISC and PPC32.
@@ -188,6 +188,8 @@ Add the checks that match the change.
   outside the workspace and CI does not build it.
 - Local lookup, live ELF headers, private mappings or signal safety:
   `./scripts/verify-musl-signal.sh` and `./scripts/verify-extended-elf.sh`.
+- Setjmp library: `./scripts/verify-setjmp.sh` for the host and with
+  `SETJMP_TARGET=x86_64-unknown-linux-musl`.
 - Stack use on the unwind path: the release smoke test with Rust 1.88, as in
   [CI](.github/workflows/packages.yml).
 - Cargo manifests, package contents or public headers:

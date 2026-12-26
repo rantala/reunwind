@@ -132,10 +132,6 @@ access, three recovered frames and a second stop after resume.
       Test cores with different CPU layouts, truncated records and no
       layout note. Keep legacy x87 and XMM access working without it.
 
-## Setjmp
-
-- [ ] Implement `libunwind-setjmp.so.0`.
-
 ## Shared C ABI
 
 - [ ] Route a local-first Rust `unw_flush_cache` to libunwind when its

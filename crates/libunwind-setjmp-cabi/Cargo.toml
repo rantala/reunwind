@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+
+[package]
+name = "libunwind-setjmp-cabi"
+description = "Drop-in C ABI shared/static library for libunwind-setjmp.so.0 on Linux"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "unwind_setjmp"
+crate-type = ["cdylib", "staticlib"]
+test = false
+doctest = false
+
+[build-dependencies]
+reunwind-cabi-build.workspace = true
+
+[dependencies]
+reunwind-panic.workspace = true
+reunwind-native-debug.workspace = true
+
+[lints]
+workspace = true

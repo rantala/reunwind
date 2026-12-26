@@ -239,6 +239,23 @@ else
     echo "SKIP: x86-64 ptrace ABI XML comparison (abidw unavailable)"
 fi
 
+cp "$TARGET_DIR/$PROFILE/libunwind_setjmp.so" "$STAGE/lib/libunwind-setjmp.so.0.0.0"
+ln -s libunwind-setjmp.so.0.0.0 "$STAGE/lib/libunwind-setjmp.so.0"
+ln -s libunwind-setjmp.so.0 "$STAGE/lib/libunwind-setjmp.so"
+cp "$TARGET_DIR/$PROFILE/libunwind_setjmp.a" "$STAGE/lib/libunwind-setjmp.a"
+sed "s|@PREFIX@|$STAGE|g" pkgconfig/libunwind-setjmp.pc.in >"$STAGE/lib/pkgconfig/libunwind-setjmp.pc"
+"$ROOT/scripts/check-symbols.sh" --setjmp-x86_64 "$STAGE/lib/libunwind-setjmp.so.0"
+if command -v abidw >/dev/null; then
+    "$ROOT/scripts/check-native-abi.sh" "$ABI_BASELINE/libunwind-setjmp.abi" \
+        "$STAGE/lib/libunwind-setjmp.so.0" "$STAGE/libunwind-setjmp.abi"
+else
+    echo "SKIP: x86-64 setjmp ABI XML comparison (abidw unavailable)"
+fi
+read -ra setjmp_flags <<<"$(PKG_CONFIG_LIBDIR="$STAGE/lib/pkgconfig" pkg-config --cflags --libs libunwind-setjmp)"
+cc -std=c11 -O2 -Wall -Wextra -Werror tests/c-abi/test_setjmp.c -Wl,--no-as-needed \
+    "${setjmp_flags[@]}" -pthread -o "$STAGE/bin/test-setjmp"
+"$STAGE/bin/test-setjmp"
+
 cc -std=c11 -g -Wall -Wextra -Werror -fno-optimize-sibling-calls -fno-omit-frame-pointer \
     -DUNW_LOCAL_ONLY -I"$STAGE/include" \
     "$ROOT/tests/c-abi/test_phase3_apis.c" \

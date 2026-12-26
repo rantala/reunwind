@@ -192,13 +192,6 @@ access, three recovered frames and a second stop after resume.
       GDB SSE-without-XSAVE cores while XMM reads succeed. Add a bounded
       FXSAVE fallback with full tag-word reconstruction using
       [x86.rs](crates/reunwind-ptrace/src/native/x86.rs).
-- [ ] **Fix Arm Thumb procedure offsets in both companions.**
-      [ptrace](crates/libunwind-ptrace-cabi/src/linux.rs) and
-      [coredump](crates/libunwind-coredump-cabi/src/lib.rs) call
-      `Elf32File::lookup_symbol`, which computes offsets from the untagged
-      address instead of the Thumb symbol value (AAELF32 §5.5.3; e.g. symbol
-      `0x1001`, IP `0x1004` returns 4 instead of 3). Switch both main and
-      separate debuginfo lookups to [`lookup_proc_name`](crates/reunwind-elf/src/elf32.rs).
 - [ ] **Verify split-debuginfo `.debug_frame` lookup on 32-bit companions
       and 64-bit misses.** `separate_frame_table` in
       [coredump](crates/libunwind-coredump-cabi/src/lib.rs) and

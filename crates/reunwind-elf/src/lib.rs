@@ -1230,6 +1230,14 @@ impl<'a> Elf64File<'a> {
         })
     }
 
+    /// Resolve a procedure name for `unw_get_proc_name`.
+    ///
+    /// The supported ELF64 processor supplements define no tag bits in function symbol
+    /// values, unlike [`Elf32File::lookup_proc_name`] for Thumb.
+    pub fn lookup_proc_name(&self, ip: u64, load_offset: u64) -> Option<SymbolMatch<'a>> {
+        self.lookup_symbol(ip, load_offset)
+    }
+
     /// Resolve runtime instruction pointer `ip` (using `load_offset`) to the best matching
     /// symbol in `.symtab` or `.dynsym`.
     ///

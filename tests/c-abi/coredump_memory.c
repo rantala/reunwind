@@ -7,6 +7,8 @@
    and orders. Reads fail and leave the word intact until the NT_FILE backing
    file appears (`coredump-partial-word`), and a truncated ELF header is
    rejected. Also reject FIFO and character device paths as backing files.
+   A function of the test program itself, in Thumb state on Arm, checks name
+   lookup through an explicit backing file.
    --reference runs only the missing-memory and truncation checks.
 
    Register notes for 67 threads exercise per-thread selection across several
@@ -307,6 +309,54 @@ static void check_threads(struct UCD_info *core)
     }
 }
 
+/* AAELF32 §5.5.3: a Thumb symbol's value has bit 0 set, and proc-name offsets
+   count from that value. Other targets have no such bit. */
+#ifdef __arm__
+__attribute__((target("thumb")))
+#endif
+__attribute__((noinline, noclone, used))
+void core_named_function(void)
+{
+    __asm__ volatile ("nop\n\tnop\n\tnop");
+}
+
+/* Back a dumpless load with this program and name one of its functions. */
+static void check_names(ElfW(Ehdr) eh)
+{
+    const uintptr_t entry = (uintptr_t)core_named_function, at = (entry & ~(uintptr_t)1) + 4;
+    /* proc_pid_maps(5). The path is right even when ld.so ran the program. */
+    unsigned long start, end, offset;
+    char exe[4096], line[4096 + 128], path[] = "./ucd-name-XXXXXX";
+    FILE *f = fopen("/proc/self/maps", "r");
+    assert(f);
+    do
+        assert(fgets(line, sizeof(line), f));
+    while (sscanf(line, "%lx-%lx %*s %lx %*s %*s %4095[^\n]", &start, &end, &offset, exe) != 4 ||
+           at - start >= end - start);
+    fclose(f);
+    ElfW(Phdr) ph[2] = {{.p_type = PT_NOTE, .p_align = 4},
+                         {.p_type = PT_LOAD, .p_flags = PF_R | PF_X, .p_vaddr = start,
+                          .p_memsz = end - start, .p_align = 1}};
+    int fd = mkstemp(path);
+    assert(fd >= 0 && (f = fdopen(fd, "wb")));
+    assert(fseek(f, sizeof(eh) + sizeof(ph), SEEK_SET) == 0);
+    thread(f, 17);
+    ph[0].p_offset = sizeof(eh) + sizeof(ph);
+    ph[0].p_filesz = ftell(f) - ph[0].p_offset;
+    rewind(f);
+    emit(f, &eh, sizeof(eh));
+    emit(f, ph, sizeof(ph));
+    fclose(f);
+    struct UCD_info *core = _UCD_create(path);
+    assert(core && _UCD_add_backing_file_at_vaddr(core, start, offset, exe) == 0);
+    char name[64];
+    unw_word_t off = 0;
+    assert(_UCD_get_proc_name(NULL, at, name, sizeof(name), &off, core) == 0);
+    assert(!strcmp(name, "core_named_function") && off == at - entry);
+    _UCD_destroy(core);
+    assert(unlink(path) == 0);
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 1 || (argc == 2 && !strcmp(argv[1], "--reference")));
@@ -376,6 +426,7 @@ int main(int argc, char **argv)
         assert(!memcmp(&word, backing + width, width));
         assert(_UCD_access_mem(NULL, base + width + 1, &word, 0, core) < 0);
         assert(unlink(back) == 0);
+        check_names(eh);
     }
     _UCD_destroy(core);
     assert(truncate(path, sizeof(eh) - 1) == 0 && !_UCD_create(path));

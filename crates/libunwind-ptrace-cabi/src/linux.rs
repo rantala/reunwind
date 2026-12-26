@@ -943,8 +943,8 @@ unsafe fn name_in_image(
         .debug
         .as_ref()
         .and_then(parse)
-        .and_then(|d| d.lookup_symbol(ip, bias))
-        .or_else(|| elf.lookup_symbol(ip, bias))
+        .and_then(|d| d.lookup_proc_name(ip, bias))
+        .or_else(|| elf.lookup_proc_name(ip, bias))
     else {
         return NO_INFO;
     };

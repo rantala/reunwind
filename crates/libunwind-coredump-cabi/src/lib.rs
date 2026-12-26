@@ -1000,8 +1000,8 @@ pub unsafe extern "C" fn _UCD_get_proc_name(
     let debug = module.debug_file();
     let Some(sym) = debug
         .and_then(|image| NativeElf::parse(image.as_slice()))
-        .and_then(|e| e.lookup_symbol(ip, bias))
-        .or_else(|| elf.lookup_symbol(ip, bias))
+        .and_then(|e| e.lookup_proc_name(ip, bias))
+        .or_else(|| elf.lookup_proc_name(ip, bias))
     else {
         return NO_INFO;
     };

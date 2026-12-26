@@ -689,12 +689,20 @@ pub unsafe extern "C" fn _UCD_access_fpreg(
 pub extern "C" fn _UCD_resume(_: UnwAddrSpacePtr, _: *mut UnwCursor, _: *mut c_void) -> c_int {
     INVALID
 }
+
+/// # Safety
+/// SAFETY: out is a writable word when non-null.
 #[unsafe(no_mangle)]
-pub extern "C" fn _UCD_get_dyn_info_list_addr(
+pub unsafe extern "C" fn _UCD_get_dyn_info_list_addr(
     _: UnwAddrSpacePtr,
-    _: *mut Word,
+    out: *mut Word,
     _: *mut c_void,
 ) -> c_int {
+    if out.is_null() {
+        return INVALID;
+    }
+    // SAFETY: unw_create_addr_space(3) specifies zero when no list address is available.
+    unsafe { out.write(0) };
     NO_INFO
 }
 

@@ -193,6 +193,10 @@ static void check_threads(struct UCD_info *core)
     unw_word_t unmapped_word;
     assert(_UCD_access_fpreg(NULL, -1, &unmapped, 0, core) == -UNW_EBADREG);
     assert(_UCD_access_reg(NULL, -1, &unmapped_word, 0, core) == -UNW_EBADREG);
+    /* unw_create_addr_space(3): zero means that no list address is available. */
+    unw_word_t list = 1;
+    assert(_UCD_get_dyn_info_list_addr(NULL, &list, core) == -UNW_ENOINFO && list == 0);
+    assert(_UCD_get_dyn_info_list_addr(NULL, NULL, core) == -UNW_EINVAL);
     for (int i = thread_count - 1; i >= 0; --i) {
         unsigned char marker = 17 + i;
         _UCD_select_thread(core, i);

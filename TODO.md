@@ -202,9 +202,6 @@ access, three recovered frames and a second stop after resume.
       `.debug_frame` miss.
 - [ ] **Align coredump accessor error codes, output clearing and backing-file
       order.**
-  - [ ] Validate NULL `dilap` with `-UNW_EINVAL` and clear `*dilap` to 0 in
-        [`_UCD_get_dyn_info_list_addr`](crates/libunwind-coredump-cabi/src/lib.rs)
-        (`unw_create_addr_space(3)`, matching `_UPT_get_dyn_info_list_addr`).
   - [ ] Validate NULL `path` and `offset + mem_size` overflow before the
         already-mapped shortcut in
         [`_UCD_add_backing_file_at_vaddr`](crates/libunwind-coredump-cabi/src/lib.rs),

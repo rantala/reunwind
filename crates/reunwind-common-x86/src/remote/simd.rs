@@ -3,7 +3,7 @@
 
 //! Intel386 psABI v1.2 §2.4.2 Table 2.14, libunwind-x86.h x86_regnum_t.
 
-use super::{RegisterLocation, RemoteCursor, UnwFpreg, UnwindError, c_int};
+use super::{RegisterLocation, RemoteCursor, UnwFpreg, UnwindError, c_int, check};
 use crate::{XMM0, XMM0_LO, XMM7, XMM7_HI};
 
 pub(super) const MXCSR: c_int = 43;
@@ -14,24 +14,20 @@ impl RemoteCursor {
         let (column, half) = match reg {
             XMM0..=XMM7 => (21 + reg - XMM0, None),
             XMM0_LO..=XMM7_HI => (21 + (reg - XMM0_LO) / 2, Some((reg - XMM0_LO) % 2)),
-            MXCSR => (39, None),
             _ => return None,
         };
         Some(match self.frame.simd_location(column as u64) {
-            RegisterLocation::Reg(39) => RegisterLocation::Reg(MXCSR),
             RegisterLocation::Reg(source) => RegisterLocation::Reg(match half {
                 Some(i) => XMM0_LO + (source - 21) * 2 + i,
                 None => XMM0 + source - 21,
             }),
             RegisterLocation::Mem(addr) => {
-                let width = if reg == MXCSR { 4 } else { 16 };
-                if addr > (1u64 << 32) - width {
+                if addr > (1u64 << 32) - 16 {
                     return Some(RegisterLocation::Null);
                 }
                 RegisterLocation::Mem(addr + 8 * half.unwrap_or(0) as u64)
             }
-            RegisterLocation::Val(_) if reg != MXCSR => RegisterLocation::Null,
-            loc => loc,
+            RegisterLocation::Val(_) | RegisterLocation::Null => RegisterLocation::Null,
         })
     }
 
@@ -52,7 +48,17 @@ impl RemoteCursor {
             }
             Some(RegisterLocation::Reg(source)) => source,
             Some(_) => return UnwindError::BadReg.to_c_return(),
-            None => reg,
+            None => match self.explicit_save(reg) {
+                Some((RegisterLocation::Mem(addr), width)) => {
+                    return self
+                        .target
+                        .transfer((addr, width), &mut value.0, write)
+                        .map_or_else(UnwindError::to_c_return, |()| 0);
+                }
+                Some((RegisterLocation::Reg(source), _)) => source,
+                Some(_) => return UnwindError::BadReg.to_c_return(),
+                None => reg,
+            },
         };
         #[cfg(target_arch = "x86")]
         if let Some(local) = self.local {
@@ -103,22 +109,11 @@ impl RemoteCursor {
             check(unsafe { self.transfer_fp(reg, dst, false) })?;
             state.mask |= 1 << i;
         }
-        if matches!(
-            self.frame.simd_location(39),
-            RegisterLocation::Mem(_) | RegisterLocation::Val(_)
-        ) {
+        if self.saved_elsewhere(MXCSR) {
             state.mxcsr = self.get_reg(MXCSR)?;
             state.mask |= 1 << 8;
         }
         Ok(state)
-    }
-}
-
-fn check(rc: c_int) -> Result<(), UnwindError> {
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(UnwindError::from_c_code(rc).unwrap_or(UnwindError::BadReg))
     }
 }
 

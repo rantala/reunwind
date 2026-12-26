@@ -3,7 +3,7 @@
 
 //! Linux i386 sigcontext and FP save locations outside the DWARF bank.
 
-use super::{MemoryAccess, SignalFrame, Target, UnwFpreg, UnwindError, c_int, greg_offset};
+use super::{MemoryAccess, SignalFrame, Target, UnwFpreg, UnwindError, c_int, check, greg_offset};
 use crate::{ST0, ST7, XMM0, XMM7};
 
 type Slot = (u64, usize);
@@ -54,14 +54,6 @@ pub(super) fn slot(
         _ => (272 + (reg - XMM0) * 16, 16),
     };
     Ok(Some((fp + offset as u64, width)))
-}
-
-fn check(rc: c_int) -> Result<(), UnwindError> {
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(UnwindError::from_c_code(rc).unwrap_or(UnwindError::BadReg))
-    }
 }
 
 impl Target {
@@ -131,6 +123,7 @@ impl Target {
         self,
         signal: SignalFrame,
         simd: super::simd::Snapshot,
+        others: &super::saves::Snapshot,
     ) -> Result<(), UnwindError> {
         // DEVIATION(x86-signal-eflags, unw_resume man page): Read, edit and
         // install the interrupted i386 EFLAGS on remote resume. The pin
@@ -149,7 +142,7 @@ impl Target {
         let mut fp = [None; 24];
         let mut fp_len = 0;
         for (reg, entry) in WORD_REGS.into_iter().zip(&mut words) {
-            if reg == super::simd::MXCSR && simd.mask & (1 << 8) != 0 {
+            if others.overrides(reg) || reg == super::simd::MXCSR && simd.mask & (1 << 8) != 0 {
                 continue;
             }
             let rc = self.register(reg, &mut 0, 0);
@@ -178,7 +171,7 @@ impl Target {
                 }
                 Ok(true)
             };
-            for reg in ST0..=ST7 {
+            for reg in (ST0..=ST7).filter(|&reg| !others.overrides(reg)) {
                 probe_fp(reg)?;
             }
             for index in 0..=(XMM7 - XMM0) {
@@ -196,6 +189,7 @@ impl Target {
         // All reads have completed. Explicit caller saves replace the
         // corresponding interrupted slots and must be installed only once.
         simd.install(self)?;
+        others.install(self)?;
         for (reg, value) in WORD_REGS.into_iter().zip(words) {
             if let Some(mut value) = value {
                 check(self.register(reg, &mut value, 1))?;

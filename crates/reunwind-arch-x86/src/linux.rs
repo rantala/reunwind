@@ -166,6 +166,7 @@ impl Cursor {
         let locations = SIGCONTEXT_OFFSETS.map(|offset| RegisterLocation::Mem(sc + offset));
         let stepped = self.finish_step(locations, pc, sp, true)?;
         self.simd = super::captured_simd();
+        self.others = super::captured_others();
         Ok(stepped)
     }
 

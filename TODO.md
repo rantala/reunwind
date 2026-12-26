@@ -120,9 +120,6 @@ compatibility decisions.
       and after an FP spill on a remote step. Initial FP locations are
       absent and remote steps track only integer rules. The public header
       assigns no FP register numbers.
-- [ ] Honor explicit i386 spill and undefined rules for EFLAGS, GS and
-      ST1. Check values and save locations. A `pushfl` test returned live
-      `0x202` where libunwind recovered saved `0x203` from the stack.
 - [ ] Track i386 MXCSR saved in EDX by `DW_CFA_register` or
       `DW_CFA_expression`. Check the value and `UNW_SLT_REG` location
       alongside `x86-simd-cfi`.

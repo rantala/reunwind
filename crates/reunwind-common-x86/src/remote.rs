@@ -13,6 +13,7 @@ use core::ptr;
 
 #[cfg(target_arch = "x86")]
 pub mod context;
+mod saves;
 mod signal;
 mod simd;
 
@@ -183,6 +184,14 @@ impl RegisterReader for Local {
 
 const _: () = assert!(size_of::<RemoteCursor>() <= size_of::<UnwCursor>());
 
+fn check(rc: c_int) -> Result<(), UnwindError> {
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(UnwindError::from_c_code(rc).unwrap_or(UnwindError::BadReg))
+    }
+}
+
 // libunwind-x86.h x86_regnum_t: EFLAGS through XMM7, except the
 // synthetic CFA. Public entry points distinguish FP and word transfers.
 fn extra_register(reg: c_int) -> bool {
@@ -333,31 +342,13 @@ impl RemoteCursor {
         }
     }
 
-    fn get_reg(&self, reg: c_int) -> Result<UnwWord, UnwindError> {
-        if let Some(&Some(value)) = self.exception_args.get(reg as usize) {
-            return Ok(value);
-        }
-        if reg == CFA {
-            return Ok(self.frame.sp() as UnwWord);
-        }
-        if reg == simd::MXCSR {
-            match self.frame.simd_location(39) {
-                RegisterLocation::Mem(address) => {
-                    let mut buf = [0; 4];
-                    self.target.transfer((address, 4), &mut buf, false)?;
-                    return Ok(u32::from_le_bytes(buf));
-                }
-                RegisterLocation::Val(v) => {
-                    return UnwWord::try_from(v).map_err(|_| UnwindError::BadReg);
-                }
-                RegisterLocation::Null => return Err(UnwindError::BadReg),
-                RegisterLocation::Reg(_) => {}
-            }
-        }
+    /// Read a word register of the capture or signal frame that the cursor's locations refer to.
+    fn captured_word(&self, reg: c_int) -> Result<UnwWord, UnwindError> {
         #[cfg(target_arch = "x86")]
-        if unw_to_dwarf(reg).is_none()
-            && let Some(local) = self.local
-        {
+        if let Some(local) = self.local {
+            if unw_to_dwarf(reg).is_some() {
+                return context::read_reg(local.context, reg);
+            }
             let (addr, width) = local
                 .extra_slot(self.signal, reg)
                 .ok_or(UnwindError::BadReg)?;
@@ -367,17 +358,82 @@ impl RemoteCursor {
                 .then(|| u32::from_ne_bytes(value))
                 .ok_or(UnwindError::BadReg);
         }
-        let Some(column) = unw_to_dwarf(reg) else {
-            if let Some(signal) = self.signal {
+        if unw_to_dwarf(reg).is_some() {
+            return self.target.read_register(reg);
+        }
+        if let Some(signal) = self.signal {
+            let mut value = [0; 4];
+            self.target.saved_value(signal, reg, &mut value, false)?;
+            return Ok(u32::from_le_bytes(value));
+        }
+        if extra_register(reg) {
+            self.target.read_register(reg)
+        } else {
+            Err(UnwindError::BadReg)
+        }
+    }
+
+    // SAFETY: The caller must permit writes to the selected register's slot.
+    unsafe fn write_captured_word(&self, reg: c_int, mut value: UnwWord) -> c_int {
+        #[cfg(target_arch = "x86")]
+        if let Some(local) = self.local {
+            if unw_to_dwarf(reg).is_some() {
+                // SAFETY: The caller permits writes to this register's save slot.
+                return unsafe { context::write_reg(local.context, reg, value) }
+                    .map_or_else(UnwindError::to_c_return, |()| 0);
+            }
+            let Some((address, width)) = local.extra_slot(self.signal, reg) else {
+                return UnwindError::BadReg.to_c_return();
+            };
+            let bytes = value.to_ne_bytes();
+            let Some(field) = bytes.get(..width) else {
+                return UnwindError::BadReg.to_c_return();
+            };
+            // SAFETY: The caller permits writes to this context or signal slot.
+            return if unsafe { mem_validate::write(address, field) } {
+                0
+            } else {
+                UnwindError::BadReg.to_c_return()
+            };
+        }
+        if unw_to_dwarf(reg).is_some() {
+            return self.target.register(reg, &mut value, 1);
+        }
+        if let Some(signal) = self.signal {
+            return self
+                .target
+                .saved_value(signal, reg, &mut value.to_le_bytes(), true)
+                .map_or_else(UnwindError::to_c_return, |()| 0);
+        }
+        if extra_register(reg) {
+            self.target.register(reg, &mut value, 1)
+        } else {
+            UnwindError::BadReg.to_c_return()
+        }
+    }
+
+    fn get_reg(&self, reg: c_int) -> Result<UnwWord, UnwindError> {
+        if let Some(&Some(value)) = self.exception_args.get(reg as usize) {
+            return Ok(value);
+        }
+        if reg == CFA {
+            return Ok(self.frame.sp() as UnwWord);
+        }
+        match self.explicit_word(reg) {
+            Some((RegisterLocation::Mem(address), width)) => {
                 let mut value = [0; 4];
-                self.target.saved_value(signal, reg, &mut value, false)?;
+                self.target.transfer((address, width), &mut value, false)?;
                 return Ok(u32::from_le_bytes(value));
             }
-            return if extra_register(reg) {
-                self.target.read_register(reg)
-            } else {
-                Err(UnwindError::BadReg)
-            };
+            Some((RegisterLocation::Val(value), _)) => {
+                return UnwWord::try_from(value).map_err(|_| UnwindError::BadReg);
+            }
+            Some((RegisterLocation::Reg(source), _)) => return self.captured_word(source),
+            Some((RegisterLocation::Null, _)) => return Err(UnwindError::BadReg),
+            None => {}
+        }
+        let Some(column) = unw_to_dwarf(reg) else {
+            return self.captured_word(reg);
         };
         match self.frame.location(column) {
             // A corrupt CFI value above the 32-bit target width must not alias a
@@ -398,19 +454,21 @@ impl RemoteCursor {
     }
 
     // SAFETY: The caller must permit writes to the selected register's save slot.
-    unsafe fn set_reg(&mut self, reg: c_int, mut value: UnwWord) -> c_int {
-        if reg == simd::MXCSR {
-            match self.frame.simd_location(39) {
-                RegisterLocation::Mem(address) => {
-                    return self
-                        .target
-                        .transfer((address, 4), &mut value.to_le_bytes(), true)
-                        .map_or_else(UnwindError::to_c_return, |()| 0);
-                }
-                RegisterLocation::Val(_) => return UnwindError::ReadOnlyReg.to_c_return(),
-                RegisterLocation::Null => return UnwindError::BadReg.to_c_return(),
-                RegisterLocation::Reg(_) => {}
+    unsafe fn set_reg(&mut self, reg: c_int, value: UnwWord) -> c_int {
+        match self.explicit_word(reg) {
+            Some((RegisterLocation::Mem(address), width)) => {
+                return self
+                    .target
+                    .transfer((address, width), &mut value.to_le_bytes(), true)
+                    .map_or_else(UnwindError::to_c_return, |()| 0);
             }
+            Some((RegisterLocation::Val(_), _)) => return UnwindError::ReadOnlyReg.to_c_return(),
+            Some((RegisterLocation::Null, _)) => return UnwindError::BadReg.to_c_return(),
+            Some((RegisterLocation::Reg(source), _)) => {
+                // SAFETY: The caller permits writes to this register's save slot.
+                return unsafe { self.write_captured_word(source, value) };
+            }
+            None => {}
         }
         if let Some(slot) = self.exception_args.get_mut(reg as usize) {
             *slot = Some(value);
@@ -423,47 +481,15 @@ impl RemoteCursor {
         if reg == CFA || unw_to_dwarf(reg) == Some(ESP) {
             return UnwindError::ReadOnlyReg.to_c_return();
         }
-        #[cfg(target_arch = "x86")]
-        if unw_to_dwarf(reg).is_none()
-            && let Some(local) = self.local
-        {
-            let Some((address, width)) = local.extra_slot(self.signal, reg) else {
-                return UnwindError::BadReg.to_c_return();
-            };
-            let bytes = value.to_ne_bytes();
-            let Some(field) = bytes.get(..width) else {
-                return UnwindError::BadReg.to_c_return();
-            };
-            // SAFETY: The caller permits writes to this context or signal slot.
-            return if unsafe { mem_validate::write(address, field) } {
-                0
-            } else {
-                UnwindError::BadReg.to_c_return()
-            };
-        }
         let Some(reg) = unw_to_dwarf(reg) else {
-            let Some(signal) = self.signal else {
-                return if extra_register(reg) {
-                    self.target.register(reg, &mut value, 1)
-                } else {
-                    UnwindError::BadReg.to_c_return()
-                };
-            };
-            return self
-                .target
-                .saved_value(signal, reg, &mut value.to_le_bytes(), true)
-                .map_or_else(UnwindError::to_c_return, |()| 0);
+            // SAFETY: The caller permits writes to this register's save slot.
+            return unsafe { self.write_captured_word(reg, value) };
         };
         let result = match self.location(reg) {
             RegisterLocation::Reg(reg) => {
                 dwarf_to_unw(reg as u64).map_or(UnwindError::BadReg.to_c_return(), |reg| {
-                    #[cfg(target_arch = "x86")]
-                    if let Some(local) = self.local {
-                        // SAFETY: The caller permits writes to this register's save slot.
-                        return unsafe { context::write_reg(local.context, reg, value) }
-                            .map_or_else(UnwindError::to_c_return, |()| 0);
-                    }
-                    self.target.register(reg, &mut value, 1)
+                    // SAFETY: The caller permits writes to this register's save slot.
+                    unsafe { self.write_captured_word(reg, value) }
                 })
             }
             RegisterLocation::Mem(address) => match UnwWord::try_from(address) {
@@ -689,47 +715,50 @@ pub unsafe fn set_fpreg(cursor: *mut UnwCursor, reg: c_int, mut value: UnwFpreg)
 
 impl RemoteCursor {
     fn backing_location(&self, reg: c_int) -> Result<RegisterLocation, UnwindError> {
-        let location = match unw_to_dwarf(reg).map(|dwarf| self.location(dwarf)) {
-            Some(RegisterLocation::Reg(dwarf)) => {
-                dwarf_to_unw(dwarf as u64).map_or(RegisterLocation::Null, RegisterLocation::Reg)
-            }
-            Some(location) => location,
-            #[cfg(target_arch = "x86")]
-            None if self.local.is_some() => RegisterLocation::Null,
-            None => match self.signal {
-                Some(signal) => match self.target.signal_slot(signal, reg) {
-                    Ok(Some((addr, _))) => RegisterLocation::Mem(addr),
-                    Ok(None) => RegisterLocation::Null,
-                    Err(e) => return Err(e),
-                },
-                None if extra_register(reg) => RegisterLocation::Reg(reg),
-                None => RegisterLocation::Null,
-            },
-        };
-        #[cfg(target_arch = "x86")]
-        let location = match (self.local, location) {
-            (Some(local), RegisterLocation::Reg(reg)) if !local.generic => greg_offset(reg)
-                .map_or(RegisterLocation::Null, |offset| {
-                    RegisterLocation::Mem(local.context as u64 + 20 + offset)
+        match unw_to_dwarf(reg).map(|dwarf| self.location(dwarf)) {
+            Some(RegisterLocation::Reg(dwarf)) => dwarf_to_unw(dwarf as u64)
+                .map_or(Ok(RegisterLocation::Null), |reg| {
+                    self.captured_location(reg)
                 }),
-            (Some(local), _) if unw_to_dwarf(reg).is_none() => {
-                if local.generic
-                    && (self.signal.is_none() || matches!(reg, 22 | 50 | 51))
-                    && (0..=60).contains(&reg)
-                    && reg != CFA
-                {
-                    RegisterLocation::Reg(reg)
-                } else {
-                    local
-                        .extra_slot(self.signal, reg)
-                        .map_or(RegisterLocation::Null, |(addr, _)| {
-                            RegisterLocation::Mem(addr)
-                        })
-                }
-            }
-            (_, location) => location,
-        };
-        Ok(location)
+            Some(location) => Ok(location),
+            None => self.captured_location(reg),
+        }
+    }
+
+    /// Location of a register in the capture or signal frame.
+    fn captured_location(&self, reg: c_int) -> Result<RegisterLocation, UnwindError> {
+        #[cfg(target_arch = "x86")]
+        if let Some(local) = self.local {
+            let integer = unw_to_dwarf(reg).is_some();
+            let slot = if local.generic
+                && (integer
+                    || (self.signal.is_none() || matches!(reg, 22 | 50 | 51))
+                        && (0..=60).contains(&reg)
+                        && reg != CFA)
+            {
+                return Ok(RegisterLocation::Reg(reg));
+            } else if integer {
+                signal::greg_slot(local.context as u64 + 20, reg)
+            } else {
+                local.extra_slot(self.signal, reg)
+            };
+            return Ok(slot.map_or(RegisterLocation::Null, |(addr, _)| {
+                RegisterLocation::Mem(addr)
+            }));
+        }
+        if unw_to_dwarf(reg).is_some() {
+            return Ok(RegisterLocation::Reg(reg));
+        }
+        Ok(match self.signal {
+            Some(signal) => self
+                .target
+                .signal_slot(signal, reg)?
+                .map_or(RegisterLocation::Null, |(addr, _)| {
+                    RegisterLocation::Mem(addr)
+                }),
+            None if extra_register(reg) => RegisterLocation::Reg(reg),
+            None => RegisterLocation::Null,
+        })
     }
 }
 
@@ -747,8 +776,11 @@ pub unsafe fn get_save_loc(cursor: *mut UnwCursor, reg: c_int, loc: *mut UnwSave
         Ok(cursor) => cursor,
         Err(e) => return e.to_c_return(),
     };
-    let location = match cursor.simd_save(reg) {
-        Some(RegisterLocation::Reg(source)) => cursor.backing_location(source),
+    let explicit = cursor
+        .simd_save(reg)
+        .or_else(|| cursor.explicit_save(reg).map(|(location, _)| location));
+    let location = match explicit {
+        Some(RegisterLocation::Reg(source)) => cursor.captured_location(source),
         Some(explicit) => Ok(explicit),
         None => cursor.backing_location(reg),
     };
@@ -1011,14 +1043,16 @@ pub unsafe fn resume(cursor: *mut UnwCursor) -> c_int {
             }
         }
     }
-    let simd = match c.simd_snapshot() {
-        Ok(state) => state,
-        Err(e) => return e.to_c_return(),
-    };
-    let installed = match c.signal {
-        Some(signal) => target.restore_signal(signal, simd),
-        None => simd.install(target),
-    };
+    let saves = c
+        .simd_snapshot()
+        .and_then(|simd| Ok((simd, c.other_snapshot(|reg| target.provides(reg))?)));
+    let installed = saves.and_then(|(simd, others)| match c.signal {
+        Some(signal) => target.restore_signal(signal, simd, &others),
+        None => {
+            simd.install(target)?;
+            others.install(target)
+        }
+    });
     if let Err(e) = installed {
         return e.to_c_return();
     }

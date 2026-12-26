@@ -44,6 +44,10 @@
      uninstalled, a provider exposing only the two halves restores the full
      register, and a DW_CFA_expression at 0xfffffff8 holds one half but not
      the complete XMM save.
+   - CFI rules: EFLAGS, GS and ST1 spilled by a frame are read, written
+     and resumed at their own widths, undefined ones are unavailable, and
+     EFLAGS in EDX is reported and written there. `--pinned` skips them for
+     `x86-selector-width` and `x86-signal-fpreg-width`.
    - Writes to EIP, ESP and EBX are rejected independently and the resume
      callback only runs after successful installation
      (`x86-resume-write-error`).
@@ -72,8 +76,8 @@
      version byte still uses the raw lookup. A host `.debug_frame` section
      below and above 4 GiB recovers the same caller.
 
-   `--pinned` skips the `x86-simd-cfi`, `x86-ebp-resume`,
-   `x86-resume-write-error` and `empty-name-buffer` cases. */
+   `--pinned` skips the `x86-simd-cfi`,
+   `x86-ebp-resume`, `x86-resume-write-error` and `empty-name-buffer` cases. */
 
 #define _GNU_SOURCE
 #include <assert.h>
@@ -852,6 +856,68 @@ static void check_simd_cfi(unw_addr_space_t as)
     unw_flush_cache(as, 0, 0);
 }
 
+/* DWARF 5 §6.4.2.3 and i386 psABI §2.4.2, Table 2.14.
+   CFA=ESP+24 with ST1 at CFA-24, GS at CFA-12, EFLAGS at CFA-8 and the
+   return address at CFA-4. */
+static void check_other_cfi(unw_addr_space_t as)
+{
+    unsigned char frame[PADDED_SIZE] = {0};
+    extend_frame(frame, (unsigned char[]){0x0e,24, 0x8c,6, 0xad,3, 0x89,2}, 8);
+    struct fixture f = {
+        .regs = {[UNW_REG_IP] = CODE + 8, [UNW_REG_SP] = STACK, [UNW_X86_EFLAGS] = 0x202,
+                 [UNW_X86_GS] = 0x63, [UNW_X86_FS] = 0x7b},
+        .stack = {1, 2, 0xaaaa4003, 0xbbbb0033, 0x203, END}, .padded_frame = frame,
+    };
+    unw_cursor_t c;
+    unw_fpreg_t fp;
+    unw_flush_cache(as, 0, 0);
+    assert(!unw_init_remote(&c, as, &f) && value(&c, UNW_X86_EFLAGS) == 0x202);
+    assert(unw_step(&c) == 1);
+    saved_at(&c, UNW_X86_ST1, STACK);
+    saved_at(&c, UNW_X86_GS, STACK + 12);
+    saved_at(&c, UNW_X86_EFLAGS, STACK + 16);
+    saved_in(&c, UNW_X86_FS, UNW_X86_FS);
+    assert(value(&c, UNW_X86_EFLAGS) == 0x203 && value(&c, UNW_X86_GS) == 0x33);
+    assert(value(&c, UNW_X86_FS) == 0x7b);
+    /* Intel SDM Vol. 2, FSTP m80fp: ten bytes, so the padding above them stays. */
+    assert(!unw_get_fpreg(&c, UNW_X86_ST1, &fp) && !memcmp(&fp, f.stack, 10));
+    memset(&fp, 0x55, sizeof(fp));
+    assert(!unw_set_fpreg(&c, UNW_X86_ST1, fp));
+    assert(f.stack[0] == 0x55555555 && f.stack[2] == 0xaaaa5555);
+    assert(!unw_set_reg(&c, UNW_X86_GS, 0x2b) && f.stack[3] == 0xbbbb002b);
+    assert(!unw_set_reg(&c, UNW_X86_EFLAGS, 0x246) && f.stack[4] == 0x246);
+    assert(f.regs[UNW_X86_EFLAGS] == 0x202 && f.regs[UNW_X86_GS] == 0x63);
+    f.reject_reg = UNW_X86_EFLAGS + 1;
+    assert(unw_resume(&c) == -UNW_EREADONLYREG && !f.resumed);
+    f.reject_reg = 0;
+    assert(unw_resume(&c) == -UNW_ESTOPUNWIND && f.resumed);
+    assert(f.regs[UNW_X86_EFLAGS] == 0x246 && f.regs[UNW_X86_GS] == 0x2b);
+    assert(!memcmp(&f.st1, f.stack, 10) && f.regs[UNW_X86_FS] == 0x7b);
+
+    /* DW_CFA_undefined for ST1 and GS, and DW_CFA_register for EFLAGS in EDX. */
+    extend_frame(frame, (unsigned char[]){7,12, 7,45, 9,9,2}, 7);
+    f = (struct fixture){
+        .regs = {[UNW_REG_IP] = CODE + 8, [UNW_REG_SP] = STACK, [UNW_X86_EDX] = 0x203,
+                 [UNW_X86_EFLAGS] = 0x202, [UNW_X86_GS] = 0x63},
+        .stack = {END}, .padded_frame = frame,
+    };
+    unw_flush_cache(as, 0, 0);
+    assert(!unw_init_remote(&c, as, &f) && unw_step(&c) == 1);
+    unw_save_loc_t loc;
+    unw_word_t word;
+    assert(!unw_get_save_loc(&c, UNW_X86_GS, &loc) && loc.type == UNW_SLT_NONE);
+    assert(!unw_get_save_loc(&c, UNW_X86_ST1, &loc) && loc.type == UNW_SLT_NONE);
+    assert(unw_get_reg(&c, UNW_X86_GS, &word) == -UNW_EBADREG);
+    assert(unw_set_reg(&c, UNW_X86_GS, 0) == -UNW_EBADREG);
+    assert(unw_get_fpreg(&c, UNW_X86_ST1, &fp) == -UNW_EBADREG);
+    saved_in(&c, UNW_X86_EFLAGS, UNW_X86_EDX);
+    assert(value(&c, UNW_X86_EFLAGS) == 0x203);
+    assert(!unw_set_reg(&c, UNW_X86_EFLAGS, 0x247) && f.regs[UNW_X86_EDX] == 0x247);
+    assert(unw_resume(&c) == -UNW_ESTOPUNWIND && f.resumed);
+    assert(f.regs[UNW_X86_EFLAGS] == 0x247 && f.regs[UNW_X86_GS] == 0x63);
+    unw_flush_cache(as, 0, 0);
+}
+
 static void check_exception_args(unw_addr_space_t as, int pinned)
 {
     /* DWARF 5 §6.4.2.3, i386 psABI §2.4.2: after the saved EIP
@@ -898,7 +964,10 @@ int main(int argc, char **argv)
     assert(unw_set_caching_policy(as, UNW_CACHE_GLOBAL) == 0);
 
     check_locations(as);
-    if (!pinned) check_simd_cfi(as);
+    if (!pinned) {
+        check_simd_cfi(as);
+        check_other_cfi(as);
+    }
     check_remote_dynamic(pinned, 0, 1, 0); /* remote-dyn-cursor-proc-info */
     if (!pinned) {
         check_remote_access(UNW_X86_EBX);

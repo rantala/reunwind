@@ -97,15 +97,56 @@ pub const fn unw_to_dwarf(unw_reg: UnwRegnum) -> Option<u64> {
 // Intel386 psABI §2.4.2 Table 2.14: XMM0..7, MXCSR.
 const SIMD_COLUMNS: [u64; 9] = [21, 22, 23, 24, 25, 26, 27, 28, 39];
 
-fn captured_simd() -> [RegisterLocation; 9] {
-    SIMD_COLUMNS.map(|r| RegisterLocation::Reg(r as i32))
+fn captured_simd() -> [PackedLocation; 9] {
+    SIMD_COLUMNS.map(|column| PackedLocation::Reg(column as u8))
+}
+
+// Intel386 psABI v1.2 §2.4.2 Table 2.14: EFLAGS, ST0 to ST7, FCW, FSW and ES to GS.
+const OTHER_COLUMNS: [u64; 17] = [
+    9, 11, 12, 13, 14, 15, 16, 17, 18, 37, 38, 40, 41, 42, 43, 44, 45,
+];
+
+/// [`RegisterLocation`] in eight bytes. The C cursor has little room to spare.
+#[derive(Clone, Copy, Debug)]
+enum PackedLocation {
+    Null,
+    Reg(u8),
+    Mem(u32),
+    Val(u32),
+}
+
+impl PackedLocation {
+    /// Columns are below 64, and CFI at a 32-bit address size yields 32-bit addresses and
+    /// values. The last address stands for one out of range, since no register fits there.
+    fn new(location: RegisterLocation) -> Self {
+        match location {
+            RegisterLocation::Null => Self::Null,
+            RegisterLocation::Reg(column) => u8::try_from(column).map_or(Self::Null, Self::Reg),
+            RegisterLocation::Mem(address) => Self::Mem(address.try_into().unwrap_or(u32::MAX)),
+            RegisterLocation::Val(value) => u32::try_from(value).map_or(Self::Null, Self::Val),
+        }
+    }
+
+    fn get(self) -> RegisterLocation {
+        match self {
+            Self::Null => RegisterLocation::Null,
+            Self::Reg(column) => RegisterLocation::Reg(column.into()),
+            Self::Mem(address) => RegisterLocation::Mem(address.into()),
+            Self::Val(value) => RegisterLocation::Val(value.into()),
+        }
+    }
+}
+
+fn captured_others() -> [PackedLocation; OTHER_COLUMNS.len()] {
+    OTHER_COLUMNS.map(|column| PackedLocation::Reg(column as u8))
 }
 
 /// An i386 frame cursor. Locations are relative to the original register capture and memory.
 #[derive(Clone, Debug)]
 pub struct Cursor {
     locations: [RegisterLocation; NUM_REGS],
-    simd: [RegisterLocation; 9],
+    simd: [PackedLocation; 9],
+    others: [PackedLocation; OTHER_COLUMNS.len()],
     pc: u64,
     pc_location: RegisterLocation,
     sp: u64,
@@ -137,6 +178,7 @@ impl Cursor {
         locations[ESP as usize] = RegisterLocation::Val(sp);
         Ok(Self {
             simd: captured_simd(),
+            others: captured_others(),
             locations,
             pc,
             pc_location: RegisterLocation::Reg(EIP as UnwRegnum),
@@ -151,8 +193,30 @@ impl Cursor {
     /// location refers to the current capture (including signal saves).
     pub fn simd_location(&self, column: u64) -> RegisterLocation {
         match column {
-            21..=28 => self.simd[(column - 21) as usize],
-            39 => self.simd[8],
+            21..=28 => self.simd[(column - 21) as usize].get(),
+            39 => self.simd[8].get(),
+            _ => RegisterLocation::Null,
+        }
+    }
+
+    /// Location of EFLAGS, an x87 register, FCW, FSW or a segment selector by DWARF column. Without a
+    /// rule it is the register in the current capture (including signal saves), as for
+    /// [`Self::simd_location`]. A register location can also name an integer column.
+    pub fn other_location(&self, column: u64) -> RegisterLocation {
+        OTHER_COLUMNS
+            .iter()
+            .position(|&c| c == column)
+            .and_then(|i| self.others.get(i))
+            .map_or(RegisterLocation::Null, |saved| saved.get())
+    }
+
+    /// Location of a column that holds one word.
+    fn word_location(&self, column: u64) -> RegisterLocation {
+        match column {
+            EIP => self.pc_location,
+            ESP => self.sp_location,
+            0..EIP => self.location(column),
+            9 | 37 | 38 | 40..=45 => self.other_location(column),
             _ => RegisterLocation::Null,
         }
     }
@@ -301,9 +365,8 @@ impl Cursor {
                 reg,
                 default,
                 |source| match source {
-                    EIP => self.pc_location,
-                    ESP => self.sp_location,
-                    _ => self.location(source),
+                    0..=EIP => self.word_location(source),
+                    _ => RegisterLocation::Null,
                 },
                 core::convert::identity,
             )?;
@@ -320,14 +383,14 @@ impl Cursor {
         // explicit XMM and MXCSR rules. Only the MXCSR control bits
         // are preserved by default. Status bits are unspecified.
         // Why: The pin (commit 9bec6eea) does not track these DWARF save locations.
-        let mut simd = [RegisterLocation::Null; 9];
+        let mut simd = [PackedLocation::Null; 9];
         for (i, column) in SIMD_COLUMNS.into_iter().enumerate() {
             let default = if column == 39 {
-                self.simd[i]
+                self.simd[i].get()
             } else {
                 RegisterLocation::Null
             };
-            simd[i] = rules.register_with(
+            let location = rules.register_with(
                 column,
                 default,
                 |source| {
@@ -339,9 +402,27 @@ impl Cursor {
                 },
                 core::convert::identity,
             )?;
+            simd[i] = PackedLocation::new(location);
+        }
+        // DWARF 5 §6.4.1: rules for the remaining registers. Compilers emit none for the
+        // selectors, so without one the location stays.
+        let mut others = self.others;
+        for (saved, column) in others.iter_mut().zip(OTHER_COLUMNS) {
+            let location = rules.register_with(
+                column,
+                saved.get(),
+                |source| match (column, source) {
+                    (11..=18, 11..=18) => self.other_location(source),
+                    (11..=18, _) => RegisterLocation::Null,
+                    _ => self.word_location(source),
+                },
+                core::convert::identity,
+            )?;
+            *saved = PackedLocation::new(location);
         }
         let stepped = self.finish_step(locations, pc, sp, row.is_signal_frame)?;
         self.simd = simd;
+        self.others = others;
         Ok(stepped)
     }
 
@@ -420,7 +501,7 @@ impl Cursor {
         locations[EBP as usize] = RegisterLocation::Mem(ebp);
         locations[EIP as usize] = RegisterLocation::Mem(ra_addr);
         let stepped = self.finish_step(locations, u64::from(ra), caller_sp, false)?;
-        self.simd[..8].fill(RegisterLocation::Null);
+        self.simd[..8].fill(PackedLocation::Null);
         Ok(stepped)
     }
 
@@ -444,6 +525,7 @@ impl Cursor {
         locations[ESP as usize] = RegisterLocation::Val(sp);
         *self = Self {
             simd: self.simd,
+            others: self.others,
             locations,
             pc,
             pc_location,

@@ -544,6 +544,38 @@ fn greg_offsets_pin_sigcontext_layout() {
     assert_eq!(greg_offset(999), None);
 }
 
+// Intel386 psABI §2.4.2 Table 2.14 and DWARF 5 §6.4.2.3: EFLAGS is column 9, ST1 12, FCW 37
+// and GS 45.
+#[test]
+fn flags_x87_and_selectors_follow_their_rules() {
+    let regs = captured(0x1000, 0x8000, 0x800c);
+    let mut cursor = Cursor::new(&regs).unwrap();
+    let stack = words(&[0x203, 0x2000, 0x3000, 0, 0x4000]);
+    let memory = SliceMemory::new(0x8000, &stack);
+    let mut first = row(ESP, 8);
+    first.set_reg_rule(9, RegRule::Offset(-8)).unwrap();
+    first.set_reg_rule(12, RegRule::Register(13)).unwrap();
+    first.set_reg_rule(37, RegRule::Register(9)).unwrap();
+    first.set_reg_rule(45, RegRule::Undefined).unwrap();
+    assert!(cursor.step_dwarf(&first, &memory, &memory, &regs).unwrap());
+    let mut second = row(ESP, 4);
+    second.set_reg_rule(13, RegRule::Register(9)).unwrap();
+    assert!(cursor.step_dwarf(&second, &memory, &memory, &regs).unwrap());
+    // No register save of an x87 value fits in EFLAGS, and columns without rules stay put.
+    for (column, expected) in [
+        (9, RegisterLocation::Mem(0x8000)),
+        (11, RegisterLocation::Reg(11)),
+        (12, RegisterLocation::Reg(13)),
+        (13, RegisterLocation::Null),
+        (37, RegisterLocation::Reg(9)),
+        (44, RegisterLocation::Reg(44)),
+        (45, RegisterLocation::Null),
+        (46, RegisterLocation::Null),
+    ] {
+        assert_eq!(cursor.other_location(column), expected, "column {column}");
+    }
+}
+
 // Intel386 psABI §2.4.2 Table 2.14 and DWARF 5 §6.4.2.3.
 // Register rules use the old locations even when two columns swap.
 #[test]

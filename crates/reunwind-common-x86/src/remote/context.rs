@@ -177,6 +177,15 @@ pub unsafe fn resume_local(
         Ok(state) => state,
         Err(e) => return e.to_c_return(),
     };
+    // Without a signal frame, setcontext restores no flags, x87 state or selectors.
+    let others = if c.signal.is_some() {
+        match c.other_snapshot(|_| Ok(true)) {
+            Ok(state) => state,
+            Err(e) => return e.to_c_return(),
+        }
+    } else {
+        super::saves::Snapshot::default()
+    };
     if simd.mask & (1 << 8) != 0 && !valid_mxcsr(simd.mxcsr) {
         return UnwindError::BadReg.to_c_return();
     }
@@ -197,7 +206,7 @@ pub unsafe fn resume_local(
         };
         // SAFETY: This thread owns the live frame. Keep the saved mask,
         // selectors, extension pointer and alternate-stack descriptor.
-        if let Err(e) = install_signal(signal, registers, &simd, |addr, bytes| unsafe {
+        if let Err(e) = install_signal(signal, registers, &simd, &others, |addr, bytes| unsafe {
             mem_validate::write(addr, bytes)
         }) {
             return e.to_c_return();
@@ -232,6 +241,7 @@ fn install_signal(
     signal: super::SignalFrame,
     registers: [Option<u32>; DWARF_TO_UNW.len()],
     simd: &super::simd::Snapshot,
+    others: &super::saves::Snapshot,
     mut write: impl FnMut(u64, &[u8]) -> bool,
 ) -> Result<(), UnwindError> {
     #[derive(Clone, Copy, Default)]
@@ -241,8 +251,9 @@ fn install_signal(
         before: [u8; 16],
         after: [u8; 16],
     }
-    // Intel386 psABI §2.4.2, Table 2.14. GPRs, MXCSR and eight XMMs.
-    let mut edits = [Edit::default(); DWARF_TO_UNW.len() + 1 + 8];
+    // Intel386 psABI §2.4.2, Table 2.14. GPRs, MXCSR, eight XMMs, EFLAGS, eight STs, FCW, FSW
+    // and six selectors.
+    let mut edits = [Edit::default(); DWARF_TO_UNW.len() + 1 + 8 + 17];
     let mut count = 0;
     let mut stage = |reg, bytes: &[u8]| {
         let (addr, width) = super::signal::slot(signal, reg, |addr| {
@@ -267,6 +278,13 @@ fn install_signal(
             stage(crate::XMM0 + i as i32, &value.0)?;
         }
     }
+    others.each(|reg, value| match value {
+        // Linux asm/sigcontext.h: a selector has a two-byte slot, EFLAGS, cw and sw four.
+        super::saves::Saved::Word(word) => {
+            stage(reg, &word.to_ne_bytes()[..if reg >= 44 { 2 } else { 4 }])
+        }
+        super::saves::Saved::X87(value) => stage(reg, &value.0[..10]),
+    })?;
     for (reg, value) in DWARF_TO_UNW.into_iter().zip(registers) {
         if let Some(value) = value {
             stage(reg, &value.to_ne_bytes())?;
@@ -427,6 +445,7 @@ mod tests {
             signal,
             [Some(1); DWARF_TO_UNW.len()],
             &simd,
+            &Default::default(),
             |addr, bytes| {
                 writes += 1;
                 // Fail halfway through the first general register.

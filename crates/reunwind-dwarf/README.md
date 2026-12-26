@@ -1,0 +1,71 @@
+<!--
+SPDX-License-Identifier: MIT OR Apache-2.0
+Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+-->
+
+# reunwind-dwarf
+
+Decode DWARF 4/5 call frame information and evaluate register recovery rules
+over a caller-supplied address space. The parser is `no_std` and uses bounded
+storage for register rules, expression evaluation, and saved CFI states.
+
+Pass the target's virtual addresses, pointer size (4 or 8 bytes), and byte
+order when decoding unwind data. For example, a PC-relative pointer in an
+`.eh_frame` record is relative to the address of the encoded field.
+This example decodes a signed displacement of −16 (LSB Core 5.0 §10.5).
+
+```rust
+use reunwind_dwarf::{PointerBases, SliceMemory, read_encoded_pointer};
+use reunwind_dwarf::pe::{DW_EH_PE_PCREL, DW_EH_PE_SDATA4};
+
+let bytes = (-16_i32).to_le_bytes();
+let memory = SliceMemory::new(0x2000, &bytes);
+let mut field = memory.base();
+let pointer = read_encoded_pointer(
+    &memory, &mut field, Some(0x2004),
+    DW_EH_PE_PCREL | DW_EH_PE_SDATA4, &PointerBases::new_64(None),
+).unwrap();
+assert_eq!(pointer, Some(0x1ff0));
+assert_eq!(field, 0x2004);
+```
+
+For a stack walk, use `search_unwind_table_sized` to locate the frame
+description entry (FDE) in a header's index. `parse_fde` reads the FDE
+and its common information entry together. Without an index,
+`scan_section_for_fde` finds and parses a matching record by scanning the
+section. Pass the parsed FDE to `evaluate_cfi` to obtain the row for the
+requested instruction. `FrameRules` applies that row to the current register locations.
+It accepts distinct readers for the unwind metadata and target stack, useful
+when the metadata comes from a separate debug file.
+
+For a relocated `.debug_frame`, the section scanner records the load bias
+in the FDE. Keep `expression_bias` with the row when copying expressions.
+`FrameRules` adds it to `DW_OP_addr` before any arithmetic or dereference.
+Already relocated `.eh_frame` data and standalone `eval_expression` use
+a zero bias.
+
+Each row accepts 56 explicit register rules, including a 50-rule AMD64
+AVX-512 frame. The interpreter reserves four remembered rows on entry and
+four more at the fourth nested `DW_CFA_remember_state`. The x86-64
+remote test measures one wide step. The local release test checks that
+seven uncached steps fit in 28 KiB including the kernel signal frame.
+More deeply nested programs and larger handlers can require more space.
+
+Both CFI evaluators check location changes against the FDE before
+delivering a row. An advance to the exclusive end closes the last row.
+A non-increasing `DW_CFA_set_loc` or an advance past the end returns
+`BadFrame`.
+A register location or `DW_OP_stack_value` must end the expression.
+Composite locations are unsupported.
+
+Extended-length `.eh_frame` records have four-byte CIE identifiers and
+pointers. DWARF64 `.debug_frame` uses eight bytes for both fields.
+Header counts and FDE lengths retain their encoded width on ELF32.
+A caller-supplied index must contain every declared pair. With record
+bounds, `EhFrameHdr::find_fde` verifies an enclosing match by scanning
+for a nearer covering FDE omitted from the index. Ordinary gaps in a
+full index still require only a binary search and a few nearby entries.
+The CIE's address size governs relocation of both `.debug_frame`
+endpoints and `DW_CFA_set_loc` addresses. Older CIEs without an
+explicit size use the target pointer size. Four-byte addresses wrap
+modulo 2³². Host section pointers retain their full width.

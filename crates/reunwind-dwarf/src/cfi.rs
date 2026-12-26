@@ -1476,6 +1476,31 @@ mod tests {
         assert_eq!(row.reg_rule(100), RegRule::Default);
     }
 
+    /// Asserts deviation `dw-cfa-val-offset` for both factored offset encodings.
+    #[test]
+    fn value_offset_rules_keep_the_value_relative_to_the_cfa() {
+        let mut buf = [0u8; 64];
+        let fde = fde_in(
+            &mut buf,
+            &[DW_CFA_DEF_CFA, 7, 8],
+            &[DW_CFA_VAL_OFFSET, 3, 2, DW_CFA_VAL_OFFSET_SF, 6, 0x7d],
+            -8,
+            16,
+        );
+        let mem = SliceMemory::new(0x7000, &buf);
+        let row = evaluate_cfi(&mem, &fde, 0x1000, &PointerBases::new_64(None)).unwrap();
+        let registers = [0, 0, 0, 0, 0, 0, 0, 0x8000];
+        let rules = crate::FrameRules::new(&row, &mem, &mem, &registers, &[]).unwrap();
+        assert_eq!(
+            rules.register(3, crate::RegisterLocation::Null),
+            Ok(crate::RegisterLocation::Val(0x7ff8))
+        );
+        assert_eq!(
+            rules.register(6, crate::RegisterLocation::Null),
+            Ok(crate::RegisterLocation::Val(0x8020))
+        );
+    }
+
     #[test]
     fn def_cfa_register_without_a_cfa_rule_starts_from_offset_zero() {
         // GCC 9 for RISC-V (Ubuntu 20.04 riscv64) opens every CIE with only

@@ -2,10 +2,12 @@
 // Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
 
 #![no_std]
+#![doc = include_str!("../README.md")]
 
 pub mod cfi;
 pub mod eh_frame;
 pub mod expr;
+pub mod frame;
 pub mod leb128;
 pub mod pe;
 
@@ -19,5 +21,6 @@ pub use eh_frame::{
     search_unwind_table_sized_with,
 };
 pub use expr::{ExprResult, RegisterReader, address_mask, eval_expression};
+pub use frame::{FrameRules, RegisterLocation};
 pub use leb128::{read_sleb128, read_uleb128};
 pub use pe::{PointerBases, read_encoded_pointer};

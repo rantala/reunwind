@@ -178,6 +178,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "reunwind-arch-arm"
+version = "0.1.0"
+dependencies = [
+ "reunwind-core",
+ "reunwind-dwarf",
+ "reunwind-elf",
+ "reunwind-os-linux",
+]
+
+[[package]]
 name = "reunwind-arch-x86_64"
 version = "0.1.0"
 dependencies = [

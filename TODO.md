@@ -603,10 +603,6 @@ Measure the CPU time and peak RSS impact of cache changes with the
       `Image`, then borrow its bytes for the audit.
       [Section loading](tools/elf-unwind-audit/src/analyze.rs#L370),
       [decompression](tools/elf-unwind-audit/src/elf.rs#L588)
-- [ ] Count all CFI rows but retain only the first 64 for the single-IP
-      cross-check. The audit currently saves every row, each about 1 KiB
-      on x86-64. Keep the cross-check conditional on successful evaluation.
-      [CFI row cross-check](tools/elf-unwind-audit/src/analyze.rs#L1227)
 - [ ] Compare borrowed rows in the LLVM oracle path. Normalize owned rows
       for `readelf`, which filters register rules and truncates CFA offsets.
       [Oracle row comparison](tools/elf-unwind-audit/src/oracle.rs#L709)

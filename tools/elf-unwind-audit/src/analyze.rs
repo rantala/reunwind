@@ -1280,24 +1280,27 @@ fn audit_fde(
     report_ops(ctx, kind, fde_addr, &st, prog, false);
 
     // Row table through reunwind, cross-checked against single-IP evaluation.
-    let mut rows: Vec<(u64, u64, CfiRegState)> = Vec::new();
-    let res = evaluate_cfi_ranges(img, f, bases, |s, e, st| {
-        rows.push((s, e, *st));
+    // A row is about 1 KiB, so keep only the first ones for the cross-check.
+    const CHECKED_ROWS: usize = 64;
+    let mut n_rows = 0u64;
+    let mut rows: Vec<(u64, CfiRegState)> = Vec::new();
+    let res = evaluate_cfi_ranges(img, f, bases, |s, _, st| {
+        n_rows += 1;
+        if rows.len() < CHECKED_ROWS && s >= f.start_ip && s < f.end_ip {
+            rows.push((s, *st));
+        }
         0
     });
     match res {
         Ok(_) => {
-            ctx.count("n:rows", rows.len() as u64);
-            for &(s, _, ref st) in rows.iter() {
-                if s < f.start_ip || s >= f.end_ip {
-                    continue;
-                }
-                match evaluate_cfi(img, f, s, bases) {
+            ctx.count("n:rows", n_rows);
+            for (s, st) in &rows {
+                match evaluate_cfi(img, f, *s, bases) {
                     Ok(one) if one == *st => {}
                     Ok(one) => {
                         ctx.anom(
                             "rust-evaluate_cfi-vs-ranges-mismatch",
-                            s,
+                            *s,
                             format!(
                                 "{kn} FDE@{off:#x}: ranges {} vs evaluate_cfi {}",
                                 NRow::from_state(st).describe(),
@@ -1310,7 +1313,7 @@ fn audit_fde(
                     Err(e) => {
                         ctx.anom(
                             &format!("rust-evaluate_cfi-error-after-ranges-ok:{e:?}"),
-                            s,
+                            *s,
                             format!("{kn} FDE@{off:#x}"),
                             prog,
                         );

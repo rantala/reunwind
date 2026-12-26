@@ -4,7 +4,8 @@
 /* Native armhf ELF32 metadata for the local and generic namespaces: Thumb name offsets at
  * both ends of a function that adjoins another (`arm-thumb-name-bounds`, skipped with
  * --pinned), a Thumb boundary caller (`arm-exidx-return-ip`, skipped with --pinned),
- * EXIDX and DWARF procedure ranges and GOT for one function, and a missing IP. --range
+ * EXIDX and DWARF procedure ranges and GOT for one function, the personality routine and
+ * LSDA of an EXIDX entry (`arm-exidx-lsda`), and a missing IP. --range
  * and --by-ip honor the method word before any cursor (`arm-method-before-init`). */
 
 #define _GNU_SOURCE
@@ -19,6 +20,8 @@
 extern int UNW_OBJ(unwind_method);
 extern void thumb_metadata(void);
 extern void thumb_boundary_caller(void);
+extern void generic_personality(void), generic_entry(void), compact_entry(void);
+extern const char generic_data[];
 static int g_boundary_pinned;
 
 /* AAELF32 §5.5.3 tags Thumb function symbols. EHABI32 §6 sorts index
@@ -43,6 +46,24 @@ __asm__(".pushsection .text\n"
         ".thumb_func\nthumb_boundary_next:\n.fnstart\n"
         "pop {r7, pc}\n"
         ".fnend\n.size thumb_boundary_next, .-thumb_boundary_next\n"
+        ".popsection\n");
+
+/* EHABI32 §§7.2 and 7.3. The generic entry has a word of unwinding instructions after
+ * the first three, and the compact entry has handler data but no routine address. */
+__asm__(".pushsection .text\n"
+        ".arm\n.balign 4\n"
+        ".global generic_personality\n.type generic_personality, %function\n"
+        "generic_personality:\nbx lr\n"
+        ".global generic_entry\n.type generic_entry, %function\n"
+        "generic_entry:\n.fnstart\n"
+        ".save {r4, r5, r6, r7, r8, r9, r10, lr}\n.pad #1024\n.pad #1024\nnop\nnop\n"
+        ".personality generic_personality\n.handlerdata\n"
+        ".global generic_data\ngeneric_data:\n.word 0x1234\n"
+        ".text\n.fnend\n.size generic_entry, .-generic_entry\n"
+        ".global compact_entry\n.type compact_entry, %function\n"
+        "compact_entry:\n.fnstart\nnop\nnop\n"
+        ".personalityindex 1\n.handlerdata\n.word 0\n"
+        ".text\n.fnend\n.size compact_entry, .-compact_entry\n"
         ".popsection\n");
 
 __attribute__((used, noinline)) static void thumb_boundary_callee(void)
@@ -149,6 +170,15 @@ int main(int argc, char **argv)
         assert(pi.gp == (dwarf ? got : 0));
         assert(pi.format == 0 && pi.unwind_info_size == 0 && pi.unwind_info == NULL);
     }
+    UNW_OBJ(unwind_method) = 4;
+    unw_proc_info_t pi = {0};
+    assert(unw_get_proc_info_by_ip(as, (unw_word_t)generic_entry, &pi, NULL) == 0);
+    assert(pi.handler == (unw_word_t)generic_personality);
+    assert(pinned || pi.lsda == (unw_word_t)generic_data);
+    memset(&pi, 0, sizeof(pi));
+    assert(unw_get_proc_info_by_ip(as, (unw_word_t)compact_entry, &pi, NULL) == 0);
+    assert(pi.handler == 0 && pi.lsda == 0);
+    UNW_OBJ(unwind_method) = 1 | 4;
     unw_proc_info_t missing = {0};
     assert(unw_get_proc_info_by_ip(as, 1, &missing, NULL) == -UNW_ENOINFO);
     g_boundary_pinned = pinned;

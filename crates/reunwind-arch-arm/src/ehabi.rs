@@ -197,6 +197,29 @@ impl IndexEntry {
     }
 }
 
+impl IndexEntry {
+    /// The personality routine of a generic model entry and the address of its handler data,
+    /// under the GNU layout of [`Self::decode`]. `None` for the compact model, whose routines
+    /// have no address in the table, and for `EXIDX_CANTUNWIND`.
+    pub fn generic_personality(
+        &self,
+        unwind_data: &dyn MemoryAccess,
+    ) -> Result<Option<(u64, u64)>, UnwindError> {
+        let EntryContent::Table(addr) = self.content else {
+            return Ok(None);
+        };
+        let word = unwind_data.read_u32(addr)?;
+        if word & COMPACT != 0 {
+            return Ok(None);
+        }
+        let entry = decode_generic(unwind_data, word, addr)?;
+        Ok(match (entry.personality, entry.handler_data) {
+            (Personality::Generic(routine), Some(data)) => Some((routine, data)),
+            _ => None,
+        })
+    }
+}
+
 /// A compact model entry (EHABI32 §7.3, §10.2): Su16 keeps three instructions in the first
 /// word; Lu16 and Lu32 keep two and give the count of additional words in bits 16-23.
 fn decode_compact(

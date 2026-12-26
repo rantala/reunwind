@@ -90,10 +90,6 @@ compatibility decisions.
 - [ ] Make the generic `unw_get_save_loc` for R4 after signal-context
       initialization resolve to the value from `unw_get_reg`. The accessor
       reads the `ucontext_t` header while the local library uses `arm_r4`.
-- [ ] Expose the personality address and known GNU handler-data address
-      in [EXIDX procedure info](crates/reunwind-common-arm/src/tables.rs).
-      Compare `handler` and `lsda` with libunwind for an out-of-line
-      `.ARM.extab` entry using `.personality` and `.handlerdata`.
 
 ### Register recovery and incomplete unwind data
 

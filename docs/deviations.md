@@ -688,6 +688,14 @@ Require a non-null table containing complete index pairs inside the target addre
 
 Code: `crates/reunwind-common-arm/src/tables.rs`
 
+## `arm-exidx-lsda` (unw_get_proc_info man page)
+
+Report the handler data after the unwinding instructions, where GNU personality routines look for their LSDA.
+
+**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) returns the address of the `.ARM.extab` entry itself, which holds the offset to the personality routine and the instructions (EHABI32 §7.2).
+
+Code: `crates/reunwind-common-arm/src/tables.rs`
+
 ## `arm-dwarf-got` (LSB 5.0 §10.5.1)
 
 Use the descriptor's gp for data-relative FDE fields and retain it for row evaluation. The index remains relative to the header (LSB Core §10.6.2).

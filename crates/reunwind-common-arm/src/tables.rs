@@ -131,12 +131,22 @@ pub fn exidx_info(
         .checked_sub(1)
         .filter(|&end| end >= u64::from(ip))
         .ok_or(UnwindError::BadFrame)?;
+    // DEVIATION(arm-exidx-lsda, unw_get_proc_info man page): Report the handler data after the
+    // unwinding instructions, where GNU personality routines look for their LSDA.
+    // Why: The pin (commit 9bec6eea) returns the address of the `.ARM.extab` entry itself,
+    // which holds the offset to the personality routine and the instructions (EHABI32 §7.2).
+    let (handler, lsda) = match entry.generic_personality(memory) {
+        Ok(found) => found.unwrap_or_default(),
+        Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+        // The range is known. A step reports the damaged entry.
+        Err(_) => (0, 0),
+    };
     Ok(UnwProcInfo {
         start_ip: entry.start_ip as UnwWord,
         // The ARM libunwind EXIDX ABI reports the inclusive upper bound.
         end_ip: end as UnwWord,
-        lsda: 0,
-        handler: 0,
+        lsda: lsda as UnwWord,
+        handler: handler as UnwWord,
         gp: 0,
         flags: 0,
         format: EXIDX_FORMAT,

@@ -124,7 +124,7 @@ check_loaded() {
     local bin="$1" soname="$2" dir="$3"
     local loaded
     loaded=$(LD_LIBRARY_PATH="$dir" ldd "$bin")
-    if ! grep -qF "$soname => $dir/" <<< "$loaded"; then
+    if ! grep -qF "$soname => $dir/" <<<"$loaded"; then
         echo "ERROR: $bin does not load $soname from $dir" >&2
         echo "$loaded" >&2
         exit 1

@@ -15,7 +15,7 @@ cd "$ROOT"
 UPSTREAM="$ROOT/vendor/libunwind"
 rust_target=armv7-unknown-linux-musleabihf
 
-read -r -a cc <<< "${ARM_CC:-clang --target=arm-linux-gnueabihf -fuse-ld=lld}"
+read -r -a cc <<<"${ARM_CC:-clang --target=arm-linux-gnueabihf -fuse-ld=lld}"
 qemu="${ARM_QEMU:-qemu-arm}"
 sysroot="${ARM_SYSROOT:-/usr/arm-linux-gnueabihf}"
 build_dir="${CARGO_TARGET_DIR:-"$ROOT/target"}/arm-checks"
@@ -26,11 +26,11 @@ skip() {
 }
 
 have_qemu=1
-if ! command -v "$qemu" > /dev/null; then
+if ! command -v "$qemu" >/dev/null; then
     have_qemu=0
 fi
 
-if ! command -v "${cc[0]}" > /dev/null || [ ! -d "$sysroot" ] || [ "$have_qemu" -eq 0 ]; then
+if ! command -v "${cc[0]}" >/dev/null || [ ! -d "$sysroot" ] || [ "$have_qemu" -eq 0 ]; then
     skip "Arm GNU/Linux C checks need ${cc[0]}, the $sysroot sysroot, and $qemu." \
         "Install clang, lld, qemu-user, and libc6-dev-armhf-cross plus libgcc-<n>-dev-armhf-cross (Debian/Ubuntu), or set ARM_CC, ARM_SYSROOT, and ARM_QEMU."
 else
@@ -55,8 +55,8 @@ else
         "$UPSTREAM/tests/Larm-test-debug-frame-bt.c"
 fi
 
-target_libdir="$(rustc --print target-libdir --target "$rust_target" 2> /dev/null || true)"
-if [ "$have_qemu" -eq 0 ] || ! command -v clang > /dev/null || [ ! -d "$target_libdir" ]; then
+target_libdir="$(rustc --print target-libdir --target "$rust_target" 2>/dev/null || true)"
+if [ "$have_qemu" -eq 0 ] || ! command -v clang >/dev/null || [ ! -d "$target_libdir" ]; then
     skip "Arm crate tests need the Rust $rust_target target, clang, lld, and $qemu." \
         "Install them with rustup target add $rust_target and your distribution's clang, lld, and qemu-user packages."
 else

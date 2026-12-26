@@ -3,7 +3,9 @@
 # Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
 set -euo pipefail
 
-[[ $(uname -sm) == "Linux x86_64" ]] || { echo "Package verification requires x86-64 Linux" >&2; exit 2; }
+[[ $(uname -sm) == "Linux x86_64" ]] || {
+    echo "Package verification requires x86-64 Linux" >&2; exit 2
+}
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 scratch=$(mktemp -d)
@@ -14,10 +16,10 @@ manifests=(crates/*/Cargo.toml tools/*/Cargo.toml)
 # Use each archive's own registry dependencies and lockfile, including other
 # workspace packages that have not yet been published.
 cargo package --workspace --locked --no-verify --target-dir "$scratch" "$@"
-cargo vendor --locked --versioned-dirs "$scratch/registry" > /dev/null
+cargo vendor --locked --versioned-dirs "$scratch/registry" >/dev/null
 cd "$scratch"
 mkdir .cargo
-cat > .cargo/config.toml <<'CONFIG'
+cat >.cargo/config.toml <<'CONFIG'
 [source.crates-io]
 replace-with = "extracted"
 [source.extracted]
@@ -25,7 +27,7 @@ directory = "registry"
 CONFIG
 
 archives=(package/*.crate)
-if (( ${#archives[@]} != ${#manifests[@]} )); then
+if ((${#archives[@]} != ${#manifests[@]})); then
     echo "Expected ${#manifests[@]} project crates, found ${#archives[@]} archives" >&2
     exit 1
 fi
@@ -37,7 +39,7 @@ for archive in "${archives[@]}"; do
     cmp "$root/LICENSE-MIT" "$dir/LICENSE-MIT"
     cmp "$root/LICENSE-APACHE" "$dir/LICENSE-APACHE"
     hash=$(sha256sum "$archive")
-    printf '{"package":"%s","files":{}}\n' "${hash%% *}" > "$dir/.cargo-checksum.json"
+    printf '{"package":"%s","files":{}}\n' "${hash%% *}" >"$dir/.cargo-checksum.json"
 done
 
 export CARGO_TARGET_DIR="$scratch/target"
@@ -52,7 +54,7 @@ read_example() {
     awk '/^```c$/ { body = 1; next } body && /^```$/ { exit } body { print }' "$1"
 }
 base=(registry/libunwind-cabi-[0-9]*)
-read_example "${base[0]}/README.md" > walk.c
+read_example "${base[0]}/README.md" >walk.c
 cc -I"${base[0]}/include" walk.c target/release/libunwind.a -o walk
 ./walk
 elf=(registry/reunwind-elf-[0-9]*)
@@ -66,7 +68,7 @@ ln -s libunwind.so.11 lib/libunwind.so
 for dir in registry/libunwind-cabi-[a-z]*; do
     name=${dir#registry/libunwind-cabi-}
     arch=${name%%-*}
-    read_example "$dir/README.md" > generic.c
+    read_example "$dir/README.md" >generic.c
     ln -s "$CARGO_TARGET_DIR/release/libunwind_${arch}.so" "lib/libunwind-$arch.so.11"
     ln -s "libunwind-$arch.so.11" "lib/libunwind-$arch.so"
     cc -I"$dir/include" generic.c -Llib "-lunwind-$arch" -lunwind -o generic

@@ -13,7 +13,9 @@ case "$target" in
     riscv64gc-*) arch=riscv ;;
     s390x-*) arch=s390x ;;
     loongarch64-*) arch=loongarch64 ;;
-    *) echo "Unsupported native target: $target" >&2; exit 1 ;;
+    *)
+        echo "Unsupported native target: $target" >&2; exit 1
+        ;;
 esac
 cargo build --target "$target" --locked -p libunwind-coredump-cabi -p libunwind-cabi -p "libunwind-cabi-$arch"
 build=$(realpath "${CARGO_TARGET_DIR:-target}")/"$target"/debug
@@ -33,7 +35,7 @@ expected=(libunwind.so.11 "libunwind-$arch.so.11")
 # The pinned armhf companions resolve the EHABI personality routines from libgcc_s.
 [[ $arch == arm ]] && expected+=(libgcc_s.so.1)
 for lib in "${expected[@]}"; do
-    grep -Fq "Shared library: [$lib]" <<< "$needed"
+    grep -Fq "Shared library: [$lib]" <<<"$needed"
 done
 abi_dir="vendor/libunwind/src/abi/$arch/linux-gnu"
 [[ $arch == riscv ]] && abi_dir="$abi_dir/64"

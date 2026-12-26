@@ -55,7 +55,7 @@ if [ -f "$manifest" ]; then
         case "$name" in
             *.h) rm -f "$out/$name" ;;
         esac
-    done < "$manifest"
+    done <"$manifest"
 fi
 
 headers="libunwind.h libunwind-common.h libunwind-aarch64.h libunwind-arm.h libunwind-loongarch64.h libunwind-riscv.h libunwind-s390x.h
@@ -63,7 +63,7 @@ libunwind-x86.h libunwind-x86_64.h libunwind-dynamic.h libunwind-ptrace.h libunw
 cp "$root/include/libunwind.h" "$api/libunwind-aarch64.h" "$api/libunwind-arm.h" \
     "$api/libunwind-loongarch64.h" "$api/libunwind-s390x.h" "$api/libunwind-x86.h" "$api/libunwind-x86_64.h" "$api/libunwind-dynamic.h" \
     "$api/libunwind-ptrace.h" "$api/libunwind-coredump.h" "$out/"
-patch --silent "$out/libunwind-aarch64.h" < "$root/include/aarch64-fpsimd.patch"
+patch --silent "$out/libunwind-aarch64.h" <"$root/include/aarch64-fpsimd.patch"
 # Restrict the upstream RISC-V header to RV64. On foreign hosts, use the
 # LP64D ABI so consumers such as perf can include the header directly.
 sed -e '/^#if __riscv_xlen == 32$/,/^#elif __riscv_xlen == 64$/c\
@@ -71,13 +71,13 @@ sed -e '/^#if __riscv_xlen == 32$/,/^#elif __riscv_xlen == 64$/c\
 # error "Only 64-bit RISC-V is supported"\
 #else' \
     -e 's/^#if __riscv_flen == 64$/#if (!defined __riscv \&\& !defined __riscv__ \&\& !defined __riscv_flen) || (defined __riscv_flen \&\& __riscv_flen == 64)/' \
-    "$api/libunwind-riscv.h" > "$out/libunwind-riscv.h"
+    "$api/libunwind-riscv.h" >"$out/libunwind-riscv.h"
 sed -e "s/@PKG_MAJOR@/$major/g" -e "s/@PKG_MINOR@/$minor/g" \
-    -e "s/@PKG_EXTRA@/$extra/g" "$api/libunwind-common.h.in" > "$out/libunwind-common.h"
+    -e "s/@PKG_EXTRA@/$extra/g" "$api/libunwind-common.h.in" >"$out/libunwind-common.h"
 # A placeholder added upstream would otherwise surface as a stray '@' in C compiles.
 if grep -n '@[A-Za-z_][A-Za-z0-9_]*@' "$out/libunwind-common.h" >&2; then
     printf '%s\n' 'libunwind-common.h.in has placeholders that stage-headers.sh does not fill in.' >&2
     rm -f "$out/libunwind-common.h"
     exit 1
 fi
-printf '%s\n' $headers > "$manifest"
+printf '%s\n' $headers >"$manifest"

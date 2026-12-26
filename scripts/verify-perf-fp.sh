@@ -33,14 +33,14 @@ for mode in dwarf fp fp,defer; do
     if [ "$mode" = fp,defer ]; then
         # Older kernels can cause perf to fall back to ordinary FP sampling.
         # Linux UAPI linux/perf_event.h defines PERF_RECORD_CALLCHAIN_DEFERRED.
-        "$perf" script -D -i "$tmp/$mode.data" > "$tmp/raw"
+        "$perf" script -D -i "$tmp/$mode.data" >"$tmp/raw"
         if ! grep -q PERF_RECORD_CALLCHAIN_DEFERRED "$tmp/raw"; then
             echo "No deferred callchains recorded" >&2
             exit 1
         fi
     fi
     "$perf" script --unwind-style=libunwind --no-inline -F ip,sym \
-        -i "$tmp/$mode.data" > "$tmp/$mode.script"
+        -i "$tmp/$mode.data" >"$tmp/$mode.script"
     # perf-record(1) --call-graph: FP and DWARF may report different
     # return PCs. Compare functions in samples that start in the leaf.
     awk -v mode="$mode" '

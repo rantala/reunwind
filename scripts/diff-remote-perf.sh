@@ -10,7 +10,7 @@ usage() {
 
 [[ $# -ge 6 ]] || usage
 arch=$1
-case "$arch" in arm|aarch64|loongarch64|riscv|s390x|x86) ;; *) usage ;; esac
+case "$arch" in arm | aarch64 | loongarch64 | riscv | s390x | x86) ;; *) usage ;; esac
 perf=$(realpath "$2")
 rust_lib=$(realpath "$3")
 shift 3

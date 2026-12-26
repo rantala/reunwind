@@ -74,6 +74,15 @@ cargo test --workspace
 See [Test coverage](test-coverage.md) for collecting and comparing
 coverage from the Rust tests and the [external C fixtures](test-fixtures.md).
 
+### Format shell scripts
+
+Format the scripts with [shfmt](https://github.com/mvdan/sh). Four spaces
+are one level, and `case` patterns are indented:
+
+```sh
+shfmt -i 4 -ci -w scripts/*.sh
+```
+
 ### Clippy by target
 
 The workspace denies `clippy::undocumented_unsafe_blocks`. Put a

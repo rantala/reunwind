@@ -19,7 +19,7 @@ source "$root/scripts/build-name-fixtures.sh"
 build_name_fixtures "$stage/bin" "$root/tests/c-abi/test_name_lookup.c"
 
 flags=(-std=gnu11 -g -Wall -Wextra -Werror -fno-optimize-sibling-calls
-       -fno-omit-frame-pointer -I"$stage/include" -L"$stage/lib" "-Wl,-rpath-link,$stage/lib")
+    -fno-omit-frame-pointer -I"$stage/include" -L"$stage/lib" "-Wl,-rpath-link,$stage/lib")
 runner=()
 toolchain=()
 libpath="$stage/lib"

@@ -31,11 +31,17 @@ make_args=()
 manifest_args=()
 while (($#)); do
     case "$1" in
-        -h|--help) usage; exit 0 ;;
-        --) shift; break ;;
-        --output|--linux|--workloads|--jobs|--perf|--pinned-lib|--rust-lib|--make-arg|\
-        --perf-revision|--pinned-revision|--rust-revision|--symfs|--asset)
-            if (($# < 2)) || [[ -z "$2" ]]; then usage >&2; exit 2; fi
+        -h | --help)
+            usage; exit 0
+            ;;
+        --)
+            shift; break
+            ;;
+        --output | --linux | --workloads | --jobs | --perf | --pinned-lib | --rust-lib | --make-arg | \
+            --perf-revision | --pinned-revision | --rust-revision | --symfs | --asset)
+            if (($# < 2)) || [[ -z "$2" ]]; then
+                usage >&2; exit 2
+            fi
             case "$1" in
                 --output) out=$2 ;;
                 --linux) linux=$2 ;;
@@ -47,8 +53,11 @@ while (($#)); do
                 --make-arg) make_args+=("$2") ;;
                 *) manifest_args+=("$1=$2") ;;
             esac
-            shift 2 ;;
-        -*) usage >&2; exit 2 ;;
+            shift 2
+            ;;
+        -*)
+            usage >&2; exit 2
+            ;;
         *) break ;;
     esac
 done
@@ -100,7 +109,7 @@ build_step usage "${usage_cc[@]}" -std=c11 -O2 -Wall -Wextra -Werror \
 mkdir -p "$out/pinned/lib" "$out/rust/lib"
 if [[ -z "$pinned" ]]; then
     if [[ $(git -C "$upstream" rev-parse HEAD) != "$(git -C "$root" rev-parse HEAD:vendor/libunwind)" ||
-          -n $(git -C "$upstream" status --porcelain --untracked-files=no) ]]; then
+        -n $(git -C "$upstream" status --porcelain --untracked-files=no) ]]; then
         echo "Check out the pinned vendor/libunwind revision before building the reference." >&2
         exit 1
     fi

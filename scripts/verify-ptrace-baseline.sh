@@ -11,9 +11,13 @@ arch=$(uname -m)
 libarch=$arch
 case "$arch" in
     x86_64) ;;
-    i?86) arch=x86; libarch=x86; out="$out/$arch" ;;
-    aarch64|s390x|loongarch64) out="$out/$arch" ;;
-    armv7l|armv8l)
+    i?86)
+        arch=x86
+        libarch=x86
+        out="$out/$arch"
+        ;;
+    aarch64 | s390x | loongarch64) out="$out/$arch" ;;
+    armv7l | armv8l)
         arch=arm
         libarch=arm
         out="$out/$arch"
@@ -22,14 +26,24 @@ case "$arch" in
         out="$out/$arch"
         libarch=riscv
         ;;
-    *) echo "Unsupported ptrace baseline architecture: $arch" >&2; exit 1 ;;
+    *)
+        echo "Unsupported ptrace baseline architecture: $arch" >&2; exit 1
+        ;;
 esac
 case "$#:${1:-}" in
     0:) ;;
-    1:--assisted) [[ $arch == loongarch64 ]] || { echo "--assisted requires LoongArch64" >&2; exit 1; } ;;
-    1:--batch|1:--procmaps) [[ $arch == x86_64 ]] || { echo "$1 requires x86-64" >&2; exit 1; } ;;
-    1:--regsets) [[ $arch == aarch64 ]] || { echo "--regsets requires AArch64" >&2; exit 1; } ;;
-    *) echo "Usage: $0 [--batch|--regsets|--procmaps|--assisted]" >&2; exit 1 ;;
+    1:--assisted) [[ $arch == loongarch64 ]] || {
+        echo "--assisted requires LoongArch64" >&2; exit 1
+    } ;;
+    1:--batch | 1:--procmaps) [[ $arch == x86_64 ]] || {
+        echo "$1 requires x86-64" >&2; exit 1
+    } ;;
+    1:--regsets) [[ $arch == aarch64 ]] || {
+        echo "--regsets requires AArch64" >&2; exit 1
+    } ;;
+    *)
+        echo "Usage: $0 [--batch|--regsets|--procmaps|--assisted]" >&2; exit 1
+        ;;
 esac
 mkdir -p "$out"
 out=$(realpath "$out")
@@ -97,7 +111,7 @@ if [[ ${1:-} == --regsets ]]; then
             -e trace=ptrace,write "$fixture"
         awk '/^write\(2, "BEGIN / { mode=$3 } /^write\(2, "END / { mode="" }
              mode && /PTRACE_GETREGSET/ { split($0, args, /, /); print mode, args[3], $NF }' \
-             "$trace" | sort | uniq -c
+            "$trace" | sort | uniq -c
         timeout "${PTRACE_TIMEOUT:-120}" env -u PTRACE_REGSET_TRACE LD_LIBRARY_PATH="$ref/src" "$fixture"
     done
     exit

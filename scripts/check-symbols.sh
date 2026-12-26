@@ -49,14 +49,14 @@ check_exports() (
     expected_file="$tmp/expected"
     actual_file="$tmp/actual"
 
-    printf '%s\n' "$@" | LC_ALL=C sort > "$expected_file"
-    nm -D --defined-only "$lib" | awk '{print $2 " " $3}' | LC_ALL=C sort > "$actual_file"
+    printf '%s\n' "$@" | LC_ALL=C sort >"$expected_file"
+    nm -D --defined-only "$lib" | awk '{print $2 " " $3}' | LC_ALL=C sort >"$actual_file"
 
     if ! diff -u "$expected_file" "$actual_file"; then
         echo "ERROR: Exported dynamic symbol mismatch for $lib" >&2
         exit 1
     fi
-    echo "OK: $lib exported dynamic symbols match the expected set ($(wc -l < "$actual_file") symbols)"
+    echo "OK: $lib exported dynamic symbols match the expected set ($(wc -l <"$actual_file") symbols)"
 )
 
 if [[ $LIBUNWIND =~ ^--coredump(-(aarch64|arm|loongarch64|riscv|s390x|x86|x86_64))?$ ]]; then
@@ -155,7 +155,7 @@ if [[ "$LIBUNWIND" =~ ^--${architectures}-(native-generic|remote)$ ]]; then
     check_soname "$LIBUNWIND_GENERIC" "libunwind-$arch.so.11"
     if [[ "$LIBUNWIND" == *-native-generic ]]; then
         exports=("D _U${arch}_local_addr_space" "B _UI${arch}_debug_level"
-                 "T _U${arch}_get_exe_image_path" "T _U${arch}_init_local2")
+            "T _U${arch}_get_exe_image_path" "T _U${arch}_init_local2")
         if [[ "$arch" == aarch64 || "$arch" == arm ]]; then
             exports+=("T _U${arch}_dwarf_find_debug_frame")
         fi
@@ -169,8 +169,8 @@ if [[ "$LIBUNWIND" =~ ^--${architectures}-(native-generic|remote)$ ]]; then
         get_proc_name_by_ip get_reg get_save_loc init_local init_remote \
         is_fpreg is_plt_entry is_signal_frame reg_states_iterate regname \
         resume set_cache_size set_caching_policy set_fpreg set_iterate_phdr_function \
-        set_reg step strerror \
-        ; do
+        set_reg step strerror
+    do
         exports+=("T _U${arch}_$name")
     done
     if [[ "$arch" == arm ]]; then

@@ -48,9 +48,9 @@ diff -ru --exclude=.reunwind-headers "$ROOT/crates/libunwind-cabi/include" "$STA
 UPSTREAM_TEST_INCLUDE="$STAGE/upstream-test-include"
 mkdir -p "$UPSTREAM_TEST_INCLUDE"
 cp "$UPSTREAM/include/compiler.h" "$UPSTREAM_TEST_INCLUDE/"
-sed -e "s|@PREFIX@|$STAGE|g" "$ROOT/pkgconfig/libunwind.pc.in" > "$STAGE/lib/pkgconfig/libunwind.pc"
+sed -e "s|@PREFIX@|$STAGE|g" "$ROOT/pkgconfig/libunwind.pc.in" >"$STAGE/lib/pkgconfig/libunwind.pc"
 sed -e "s|@PREFIX@|$STAGE|g" -e "s|@ARCH@|x86_64|g" \
-    "$ROOT/pkgconfig/libunwind-generic.pc.in" > "$STAGE/lib/pkgconfig/libunwind-generic.pc"
+    "$ROOT/pkgconfig/libunwind-generic.pc.in" >"$STAGE/lib/pkgconfig/libunwind-generic.pc"
 
 cp "$TARGET_DIR/$PROFILE/libunwind.so" "$STAGE/lib/libunwind.so.11.0.0"
 ln -s libunwind.so.11.0.0 "$STAGE/lib/libunwind.so.11"
@@ -172,7 +172,7 @@ fi
 cp "$TARGET_DIR/$PROFILE/libunwind_coredump.so" "$STAGE/lib/libunwind-coredump.so.0"
 ln -s libunwind-coredump.so.0 "$STAGE/lib/libunwind-coredump.so"
 cp "$TARGET_DIR/$PROFILE/libunwind_coredump.a" "$STAGE/lib/libunwind-coredump.a"
-sed "s|@PREFIX@|$STAGE|g" pkgconfig/libunwind-coredump.pc.in > "$STAGE/lib/pkgconfig/libunwind-coredump.pc"
+sed "s|@PREFIX@|$STAGE|g" pkgconfig/libunwind-coredump.pc.in >"$STAGE/lib/pkgconfig/libunwind-coredump.pc"
 "$ROOT/scripts/check-symbols.sh" --coredump "$STAGE/lib/libunwind-coredump.so.0"
 if command -v abidw >/dev/null; then
     "$ROOT/scripts/check-native-abi.sh" "$ABI_BASELINE/libunwind-coredump.abi" \
@@ -189,12 +189,12 @@ cp "$TARGET_DIR/$PROFILE/libunwind_ptrace.so" "$STAGE/lib/libunwind-ptrace.so.0.
 ln -s libunwind-ptrace.so.0.0.0 "$STAGE/lib/libunwind-ptrace.so.0"
 ln -s libunwind-ptrace.so.0 "$STAGE/lib/libunwind-ptrace.so"
 cp "$TARGET_DIR/$PROFILE/libunwind_ptrace.a" "$STAGE/lib/libunwind-ptrace.a"
-sed "s|@PREFIX@|$STAGE|g" pkgconfig/libunwind-ptrace.pc.in > "$STAGE/lib/pkgconfig/libunwind-ptrace.pc"
+sed "s|@PREFIX@|$STAGE|g" pkgconfig/libunwind-ptrace.pc.in >"$STAGE/lib/pkgconfig/libunwind-ptrace.pc"
 "$ROOT/scripts/check-symbols.sh" --ptrace "$STAGE/lib/libunwind-ptrace.so.0"
 for needed in libunwind.so.11 libunwind-x86_64.so.11; do
     readelf -d "$STAGE/lib/libunwind-ptrace.so.0" | grep -F "Shared library: [$needed]"
 done
-read -ra ptrace_flags <<< "$(PKG_CONFIG_LIBDIR="$STAGE/lib/pkgconfig" pkg-config --cflags --libs libunwind-ptrace)"
+read -ra ptrace_flags <<<"$(PKG_CONFIG_LIBDIR="$STAGE/lib/pkgconfig" pkg-config --cflags --libs libunwind-ptrace)"
 ptrace_sources=(tests/c-abi/test_ptrace.c tests/c-abi/x86_64_ptrace_accessors.c tests/c-abi/x86_64_ptrace_frames.S)
 for mode in shared debug-frame debuglink static; do
     flags=("${ptrace_flags[@]}")
@@ -215,17 +215,19 @@ for mode in shared debug-frame debuglink static; do
 done
 if [[ -n ${REF_PTRACE_LIBDIR:-} ]]; then
     for so in libunwind-ptrace.so.0 libunwind-x86_64.so.11 libunwind.so.11; do
-        test -f "$REF_PTRACE_LIBDIR/$so" || { echo "Missing pinned library $so" >&2; exit 1; }
+        test -f "$REF_PTRACE_LIBDIR/$so" || {
+            echo "Missing pinned library $so" >&2; exit 1
+        }
     done
     cc -std=c11 -O2 tests/c-abi/test_ptrace.c tests/c-abi/x86_64_ptrace_frames.S \
         "${ptrace_flags[@]}" -o "$STAGE/bin/ptrace-diff"
-    timeout "${PTRACE_TIMEOUT:-120}" "$STAGE/bin/ptrace-diff" > "$STAGE/ptrace-rust.txt"
-    LD_LIBRARY_PATH="$REF_PTRACE_LIBDIR" timeout "${PTRACE_TIMEOUT:-120}" "$STAGE/bin/ptrace-diff" > "$STAGE/ptrace-reference.txt"
+    timeout "${PTRACE_TIMEOUT:-120}" "$STAGE/bin/ptrace-diff" >"$STAGE/ptrace-rust.txt"
+    LD_LIBRARY_PATH="$REF_PTRACE_LIBDIR" timeout "${PTRACE_TIMEOUT:-120}" "$STAGE/bin/ptrace-diff" >"$STAGE/ptrace-reference.txt"
     diff -u "$STAGE/ptrace-reference.txt" "$STAGE/ptrace-rust.txt"
     mkdir -p "$STAGE/ptrace-mixed"
     ln -s "$STAGE/lib/libunwind-ptrace.so.0" "$STAGE/ptrace-mixed/"
     LD_LIBRARY_PATH="$STAGE/ptrace-mixed:$REF_PTRACE_LIBDIR" timeout "${PTRACE_TIMEOUT:-120}" "$STAGE/bin/ptrace-diff" \
-        > "$STAGE/ptrace-mixed.txt"
+        >"$STAGE/ptrace-mixed.txt"
     diff -u "$STAGE/ptrace-reference.txt" "$STAGE/ptrace-mixed.txt"
 else
     echo "SKIP: pinned ptrace comparison (REF_PTRACE_LIBDIR unset)"
@@ -387,8 +389,14 @@ if [ -d /usr/lib/debug ] && unshare -rm true 2>/dev/null; then
     for id in sha1 0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef bad-bias combined; do
         want=ru_longpath_local
         layout=separate-code
-        if [[ $id == bad-bias ]]; then id=sha1; want=--missing; fi
-        if [[ $id == combined ]]; then id=sha1; layout=noseparate-code; fi
+        if [[ $id == bad-bias ]]; then
+            id=sha1
+            want=--missing
+        fi
+        if [[ $id == combined ]]; then
+            id=sha1
+            layout=noseparate-code
+        fi
         cc -std=c11 -shared -fPIC -Wl,--build-id="$id",-z,"$layout" -DRU_LONGPATH_PROBE_LIB \
             tests/c-abi/test_name_lookup.c -o "$DD/deleted.so"
         key="$(build_id_file "$DD/deleted.so")"
@@ -685,7 +693,7 @@ if command -v abidw >/dev/null 2>&1; then
                 print symbol
             }
             { print }
-        ' > "$STAGE/$lib.expected-symbols"
+        ' >"$STAGE/$lib.expected-symbols"
         diff -u "$STAGE/$lib.expected-symbols" <(abi_symbols "$STAGE/$lib.abi")
     done
     echo "OK: x86-64 ABI XML matches the debug-frame-enabled SONAMEs and defined symbols"

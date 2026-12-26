@@ -3,7 +3,7 @@
 # Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
 set -euo pipefail
 
-if (( $# < 5 )) || { [[ $3 == --reference-perf ]] && (( $# < 6 )); }; then
+if (($# < 5)) || { [[ $3 == --reference-perf ]] && (($# < 6)); }; then
     echo "Usage: $0 <host-perf> <rust-lib-dir> {<pinned-lib-dir>|--reference-perf <runner>} <symfs> <fixture-perf.data>..." >&2
     exit 2
 fi

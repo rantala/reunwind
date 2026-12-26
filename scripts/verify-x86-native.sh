@@ -41,7 +41,7 @@ if command -v abidw >/dev/null; then
 fi
 
 cflags=(-std=gnu11 -O2 -g -Wall -Wextra -Werror -fasynchronous-unwind-tables
-        -fno-optimize-sibling-calls -I"$stage/include")
+    -fno-optimize-sibling-calls -I"$stage/include")
 build_fixture() {
     local output="$1" variant="$2"
     shift 2
@@ -76,7 +76,7 @@ for variant in local generic; do
         run_guest "$libdir" "$fixture"
         if [[ -n "$ref" ]]; then
             ref_args=()
-            case "$name" in x86_native|x86_metadata|native32_bias|native_cache|native_dynamic) ref_args=(--pinned);; esac
+            case "$name" in x86_native | x86_metadata | native32_bias | native_cache | native_dynamic) ref_args=(--pinned) ;; esac
             run_guest "$ref" "$fixture" "${ref_args[@]}"
         fi
         echo "PASS: $variant $name"
@@ -104,7 +104,7 @@ for name in layout context generic remote; do
     if [[ -n "$ref" ]]; then
         ref_args=()
         if [[ "$name" == remote ]]; then run_guest "$mixed" "$fixture"; fi
-        case "$name" in generic|remote) ref_args=(--pinned);; esac
+        case "$name" in generic | remote) ref_args=(--pinned) ;; esac
         run_guest "$ref" "$fixture" "${ref_args[@]}"
     fi
 done
@@ -124,14 +124,18 @@ upstream=vendor/libunwind
 signal_flags=(-mstackrealign)
 if ! "$cc" --version | rg -qi clang; then signal_flags+=(-mincoming-stack-boundary=2); fi
 for name in Ltest-sig-first-insn Ltest-bt Gtest-bt Ltest-trace Gtest-trace \
-            Ltest-resume-sig Gtest-resume-sig Ltest-resume-sig-rt Gtest-resume-sig-rt \
-            Ltest-init-local-signal test-reg-state; do
-    extra=(); variant=base
+    Ltest-resume-sig Gtest-resume-sig Ltest-resume-sig-rt Gtest-resume-sig-rt \
+    Ltest-init-local-signal test-reg-state; do
+    extra=()
+    variant=base
     if [[ "$name" == G* ]]; then variant=generic; fi
     case "$name" in
-        *-bt|*-trace) extra=(-DHAVE_SIGALTSTACK "$upstream/tests/ident.c");;
-        Ltest-init-local-signal) variant=local; extra=("$upstream/tests/$name-lib.c");;
-        test-reg-state) variant=local;;
+        *-bt | *-trace) extra=(-DHAVE_SIGALTSTACK "$upstream/tests/ident.c") ;;
+        Ltest-init-local-signal)
+            variant=local
+            extra=("$upstream/tests/$name-lib.c")
+            ;;
+        test-reg-state) variant=local ;;
     esac
     fixture="$stage/bin/$name"
     build_fixture "$fixture" "$variant" "${signal_flags[@]}" -Wno-error -D_GNU_SOURCE -I"$upstream/include" \

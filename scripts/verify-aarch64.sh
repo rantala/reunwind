@@ -29,5 +29,5 @@ echo "==> Compile upstream AArch64 tests against the public headers"
 
 echo "==> AArch64 musl frame stepping under QEMU"
 CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER:-$cc}" \
-CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER="${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER:-$qemu}" \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER="${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER:-$qemu}" \
     cargo test --target aarch64-unknown-linux-musl -p reunwind-arch-aarch64

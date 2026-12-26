@@ -51,7 +51,7 @@ if command -v abidw >/dev/null; then
 fi
 
 cflags=(-std=gnu11 -O2 -g -Wall -Wextra -Werror -fasynchronous-unwind-tables
-        -fno-optimize-sibling-calls -I"$stage/include")
+    -fno-optimize-sibling-calls -I"$stage/include")
 build_fixture() {
     local output="$1" variant="$2"
     shift 2
@@ -73,7 +73,7 @@ for variant in local generic; do
         run_guest "$libdir" "$fixture"
         if [[ -n "$ref" ]]; then
             ref_args=()
-            case "$name" in loongarch64_signal|native_cache|native_dynamic) ref_args=(--pinned);; esac
+            case "$name" in loongarch64_signal | native_cache | native_dynamic) ref_args=(--pinned) ;; esac
             run_guest "$ref" "$fixture" "${ref_args[@]}"
         fi
         echo "PASS: $variant $name"
@@ -125,14 +125,18 @@ echo "PASS: co-linked native LoongArch64 archives"
 
 upstream=vendor/libunwind
 for name in Ltest-sig-first-insn Ltest-bt Gtest-bt Ltest-trace Gtest-trace \
-            Ltest-resume-sig Gtest-resume-sig Ltest-resume-sig-rt Gtest-resume-sig-rt \
-            Ltest-init-local-signal test-reg-state; do
-    extra=(); variant=base
+    Ltest-resume-sig Gtest-resume-sig Ltest-resume-sig-rt Gtest-resume-sig-rt \
+    Ltest-init-local-signal test-reg-state; do
+    extra=()
+    variant=base
     if [[ "$name" == G* ]]; then variant=generic; fi
     case "$name" in
-        *-bt|*-trace) extra=(-DHAVE_SIGALTSTACK "$upstream/tests/ident.c");;
-        Ltest-init-local-signal) variant=local; extra=("$upstream/tests/$name-lib.c");;
-        test-reg-state) variant=local;;
+        *-bt | *-trace) extra=(-DHAVE_SIGALTSTACK "$upstream/tests/ident.c") ;;
+        Ltest-init-local-signal)
+            variant=local
+            extra=("$upstream/tests/$name-lib.c")
+            ;;
+        test-reg-state) variant=local ;;
     esac
     fixture="$stage/bin/$name"
     build_fixture "$fixture" "$variant" -Wno-error -D_GNU_SOURCE -I"$upstream/include" \

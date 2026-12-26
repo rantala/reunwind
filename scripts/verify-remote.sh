@@ -3,7 +3,7 @@
 # Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
 set -euo pipefail
 
-if [[ "$#" -ne 1 || ( "$1" != arm && "$1" != aarch64 && "$1" != loongarch64 && "$1" != riscv && "$1" != s390x && "$1" != x86 ) ]]; then
+if [[ "$#" -ne 1 || ("$1" != arm && "$1" != aarch64 && "$1" != loongarch64 && "$1" != riscv && "$1" != s390x && "$1" != x86) ]]; then
     echo "Usage: $0 {arm|aarch64|loongarch64|riscv|s390x|x86}" >&2
     exit 2
 fi

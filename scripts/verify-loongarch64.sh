@@ -25,7 +25,7 @@ done
     -o "$stage/capture-signal"
 capture=$(mktemp)
 trap 'rm -f "$capture"' EXIT
-"$qemu" -L "$sysroot" "$stage/capture-signal" > "$capture"
+"$qemu" -L "$sysroot" "$stage/capture-signal" >"$capture"
 export LOONGARCH64_SIGNAL_CAPTURE="$capture"
 
 # Explicit GCC-driver flavor lets rustc use its bundled LLD. Older GNU ld

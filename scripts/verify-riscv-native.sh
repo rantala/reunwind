@@ -41,15 +41,15 @@ if [[ -n "${REF_RISCV_NATIVE_LIBDIR:-}" ]]; then
 fi
 
 cflags=(-std=gnu11 -O2 -Wall -Wextra -Werror -fasynchronous-unwind-tables
-        -fno-optimize-sibling-calls -I"$stage/include")
+    -fno-optimize-sibling-calls -I"$stage/include")
 for mode in no-save-restore save-restore; do
     fixture="$stage/bin/test-riscv-$mode"
     "$cc" "${cflags[@]}" -m"$mode" -DUNW_LOCAL_ONLY tests/c-abi/test_riscv_native.c \
         -L"$stage/lib" -lunwind -o "$fixture"
-    "$qemu" -L "$sysroot" -E LD_LIBRARY_PATH="$stage/lib" "$fixture" > "$fixture.out"
+    "$qemu" -L "$sysroot" -E LD_LIBRARY_PATH="$stage/lib" "$fixture" >"$fixture.out"
     if [[ -n "${REF_RISCV_NATIVE_LIBDIR:-}" ]]; then
         "$qemu" -L "$sysroot" -E LD_LIBRARY_PATH="$REF_RISCV_NATIVE_LIBDIR" \
-            "$fixture" > "$fixture.ref"
+            "$fixture" >"$fixture.ref"
         diff -u "$fixture.ref" "$fixture.out"
     fi
     echo "PASS: local RV64 call chain (-m$mode)"
@@ -90,8 +90,11 @@ run_fixture() {
     shift 3
     local output="$stage/bin/$name"
     local flags=(-DUNW_LOCAL_ONLY=) libs=(-lunwind) pinned_args=()
-    case "$source" in */test_riscv_signal.c|*/test_native_cache.c|*/test_native_dynamic.c) pinned_args=(--pinned);; esac
-    if [[ "$variant" == generic ]]; then flags=(); libs=(-lunwind-riscv -lunwind); fi
+    case "$source" in */test_riscv_signal.c | */test_native_cache.c | */test_native_dynamic.c) pinned_args=(--pinned) ;; esac
+    if [[ "$variant" == generic ]]; then
+        flags=()
+        libs=(-lunwind-riscv -lunwind)
+    fi
     "$cc" "${cflags[@]}" "${flags[@]}" "$source" "$@" -L"$libdir" -Wl,-rpath-link,"$libdir" \
         "${libs[@]}" -pthread -o "$output"
     "$qemu" -L "$sysroot" -E LD_LIBRARY_PATH="$libdir" "$output"
@@ -126,13 +129,13 @@ echo "PASS: co-linked native RV64 archives"
 
 upstream=vendor/libunwind
 for name in Ltest-sig-first-insn Ltest-resume-sig Gtest-resume-sig test-reg-state \
-            Ltest-bt Gtest-bt Ltest-trace Gtest-trace Ltest-init-local-signal; do
+    Ltest-bt Gtest-bt Ltest-trace Gtest-trace Ltest-init-local-signal; do
     extra=()
     variant=local
     if [[ "$name" == G* ]]; then variant=generic; fi
     case "$name" in
-        *-bt|*-trace) extra=(-DHAVE_SIGALTSTACK "$upstream/tests/ident.c");;
-        Ltest-init-local-signal) extra=("$upstream/tests/$name-lib.c");;
+        *-bt | *-trace) extra=(-DHAVE_SIGALTSTACK "$upstream/tests/ident.c") ;;
+        Ltest-init-local-signal) extra=("$upstream/tests/$name-lib.c") ;;
     esac
     run_fixture "$upstream/tests/$name.c" "$name" "$variant" \
         -D_GNU_SOURCE -I"$upstream/include" "${extra[@]}"

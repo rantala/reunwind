@@ -14,7 +14,9 @@ case "$target" in
     riscv64gc-*) arch=riscv ;;
     s390x-*) arch=s390x ;;
     loongarch64-*) arch=loongarch64 ;;
-    *) echo "Unsupported native Linux target $target" >&2; exit 1 ;;
+    *)
+        echo "Unsupported native Linux target $target" >&2; exit 1
+        ;;
 esac
 cargo build --locked --target "$target" -p libunwind-ptrace-cabi -p libunwind-cabi -p "libunwind-cabi-$arch"
 out=$(realpath "${CARGO_TARGET_DIR:-target}")/ptrace-native/"$arch"
@@ -34,7 +36,7 @@ expected=(libunwind.so.11 "libunwind-$arch.so.11")
 # The pinned armhf companions resolve the EHABI personality routines from libgcc_s.
 [[ $arch == arm ]] && expected+=(libgcc_s.so.1)
 for lib in "${expected[@]}"; do
-    grep -Fq "Shared library: [$lib]" <<< "$deps"
+    grep -Fq "Shared library: [$lib]" <<<"$deps"
 done
 abi_dir="vendor/libunwind/src/abi/$arch/linux-gnu"
 [[ $arch == riscv ]] && abi_dir="$abi_dir/64"
@@ -53,7 +55,9 @@ if [[ ${1:-} != --build-only ]]; then
     if [[ -n $ref ]]; then
         ref=$(realpath "$ref")
         for so in libunwind-ptrace.so.0 "libunwind-$arch.so.11" libunwind.so.11; do
-            test -f "$ref/$so" || { echo "Missing pinned library $ref/$so" >&2; exit 1; }
+            test -f "$ref/$so" || {
+                echo "Missing pinned library $ref/$so" >&2; exit 1
+            }
         done
         scripts/check-ptrace-reg-offset.sh "$out/lib/libunwind-ptrace.so.0" \
             "$ref/libunwind-ptrace.so.0"
@@ -93,8 +97,8 @@ for mode in "${modes[@]}"; do
     if [[ -n $ref ]]; then
         # Both libraries unwind the same binary. Native-only register write
         # checks run separately above. Keep strict failures visible on the pin.
-        run_walk "$out/lib" "$out/compare-$mode" > "$out/$mode.rust"
-        run_walk "$ref" "$out/compare-$mode" > "$out/$mode.reference"
+        run_walk "$out/lib" "$out/compare-$mode" >"$out/$mode.rust"
+        run_walk "$ref" "$out/compare-$mode" >"$out/$mode.reference"
         diff -u "$out/$mode.reference" "$out/$mode.rust"
         echo "PASS: $arch $mode ptrace walk matches pinned libunwind"
     fi

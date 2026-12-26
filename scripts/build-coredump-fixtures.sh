@@ -23,4 +23,4 @@ fi
 "${cc[@]}" -I"$out/include" tests/c-abi/coredump_memory.c -L"$out/lib" -Wl,-rpath-link,"$out/lib" \
     -lunwind-coredump "-lunwind-$arch" -lunwind -o "$out/check-memory"
 cp scripts/run-coredump-native.sh "$out/run-fixtures"
-echo "$arch" > "$out/arch"
+echo "$arch" >"$out/arch"

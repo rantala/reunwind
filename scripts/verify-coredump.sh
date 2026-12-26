@@ -24,7 +24,9 @@ if [[ -z ${REF_COREDUMP_LIBDIR:-} ]]; then
     echo "SKIP: pinned core walks (REF_COREDUMP_LIBDIR unset)"
 else
     for so in libunwind-coredump.so.0 libunwind-x86_64.so.11 libunwind.so.11; do
-        test -f "$REF_COREDUMP_LIBDIR/$so" || { echo "Missing pinned library $so" >&2; exit 1; }
+        test -f "$REF_COREDUMP_LIBDIR/$so" || {
+            echo "Missing pinned library $so" >&2; exit 1
+        }
     done
 fi
 for mode in crash signal debuglink sparse debugframe; do
@@ -55,18 +57,20 @@ for mode in crash signal debuglink sparse debugframe; do
         walk_args=("$out/frames.debug" "$out/hidden.debug")
     fi
     (
-        echo "$filter" > /proc/self/coredump_filter
+        echo "$filter" >/proc/self/coredump_filter
         exec gdb -nx -batch -ex 'set debuginfod enabled off' \
             -ex 'handle SIGUSR1 nostop noprint pass' -ex run \
             -ex "generate-core-file $out/core" "${extra_core[@]}" --args "$out/frames" "${args[@]}"
-    ) > "$out/gdb.log" 2>&1 || { cat "$out/gdb.log" >&2; exit 1; }
-    LD_LIBRARY_PATH="$stage/lib" "$out/walk" "$out/core" "${walk_args[@]}" > "$out/rust"
-    "$out/static-walk" "$out/core" "${walk_args[@]}" > "$out/static"
+    ) >"$out/gdb.log" 2>&1 || {
+        cat "$out/gdb.log" >&2; exit 1
+    }
+    LD_LIBRARY_PATH="$stage/lib" "$out/walk" "$out/core" "${walk_args[@]}" >"$out/rust"
+    "$out/static-walk" "$out/core" "${walk_args[@]}" >"$out/static"
     diff -u "$out/rust" "$out/static"
     if [[ $mode == sparse ]]; then
-        LD_LIBRARY_PATH="$stage/lib" "$out/walk" "$out/core-default" "${walk_args[@]}" > "$out/default"
+        LD_LIBRARY_PATH="$stage/lib" "$out/walk" "$out/core-default" "${walk_args[@]}" >"$out/default"
         diff -u "$out/rust" "$out/default"
-        "$out/static-walk" "$out/core-default" "${walk_args[@]}" > "$out/static"
+        "$out/static-walk" "$out/core-default" "${walk_args[@]}" >"$out/static"
         diff -u "$out/rust" "$out/static"
     fi
     # The pinned reader does not find the .debug_frame of a separate file.
@@ -74,16 +78,16 @@ for mode in crash signal debuglink sparse debugframe; do
         ref_args=()
         if [[ $mode == sparse ]]; then
             ref_args=("${walk_args[@]}")
-            LD_LIBRARY_PATH="$stage/lib" "$out/walk" "$out/core-default" --initial "$out/probe" > "$out/rust-prefix"
-            LD_LIBRARY_PATH="$REF_COREDUMP_LIBDIR" "$out/walk" "$out/core-default" --initial "$out/probe" > "$out/reference-prefix"
+            LD_LIBRARY_PATH="$stage/lib" "$out/walk" "$out/core-default" --initial "$out/probe" >"$out/rust-prefix"
+            LD_LIBRARY_PATH="$REF_COREDUMP_LIBDIR" "$out/walk" "$out/core-default" --initial "$out/probe" >"$out/reference-prefix"
             diff -u "$out/reference-prefix" "$out/rust-prefix"
             echo "PASS: sparse GDB (0x33) initial thread states match pinned libunwind"
         fi
-        LD_LIBRARY_PATH="$REF_COREDUMP_LIBDIR" "$out/walk" "$out/core" "${ref_args[@]}" > "$out/reference"
+        LD_LIBRARY_PATH="$REF_COREDUMP_LIBDIR" "$out/walk" "$out/core" "${ref_args[@]}" >"$out/reference"
         diff -u "$out/reference" "$out/rust"
         echo "PASS: $mode GDB core ($filter) matches pinned libunwind"
     fi
-    echo "PASS: shared and static readers agree on $mode GDB core, $(wc -l < "$out/rust") thread and frame records"
+    echo "PASS: shared and static readers agree on $mode GDB core, $(wc -l <"$out/rust") thread and frame records"
 done
 
 LD_LIBRARY_PATH="$stage/lib" python3 tests/c-abi/coredump_boundaries.py "$out"

@@ -531,8 +531,6 @@ and, under QEMU, on all six foreign targets with the workarounds in
       signal frames.
 - [ ] Extend the [CFI audit](scripts/elf-unwind-audit.sh) to the 20.04–24.04
       foreign-architecture root filesystems, `/snap` and EHABI execution.
-- [ ] Format `scripts/*.sh` consistently. The scripts mix `shfmt` styles;
-      those that use `case` follow `shfmt -i 4 -ci`.
 - [ ] Upgrade `ruzstd` and `miniz_oxide` in
       [elf.rs](tools/elf-unwind-audit/src/elf.rs) once releases after
       `0.9.1` are published. zstd-rs `master` adds three unreleased

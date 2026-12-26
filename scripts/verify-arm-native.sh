@@ -55,7 +55,7 @@ for lib in "$stage/lib/libunwind.so.11" "$generic"; do
 done
 
 cflags=(-std=gnu11 -O2 -g -march=armv7-a -funwind-tables -fno-optimize-sibling-calls
-        "-Wl,--eh-frame-hdr" -Wall -Wextra -Werror -I"$stage/include")
+    "-Wl,--eh-frame-hdr" -Wall -Wextra -Werror -I"$stage/include")
 if "$cc" --version | rg -qi clang; then
     # The public Arm-state capture macro includes PC in STMIA.
     cflags+=(-Wno-inline-asm)
@@ -117,7 +117,10 @@ done
 for variant in local generic; do
     flags=(-DUNW_LOCAL_ONLY=)
     libs=(-lunwind)
-    if [[ "$variant" == generic ]]; then flags=(); libs=(-lunwind-arm -lunwind); fi
+    if [[ "$variant" == generic ]]; then
+        flags=()
+        libs=(-lunwind-arm -lunwind)
+    fi
     for isa in arm thumb; do
         fixture="$stage/bin/$variant-mixed-$isa"
         "$cc" "${cflags[@]}" "${flags[@]}" -m"$isa" tests/c-abi/test_arm_native.c \
@@ -198,7 +201,7 @@ for linkage in shared static; do
         /Personality routine: .*<rust_eh_personality>/ { sample = start }')
     pc=
     while read -r start end; do
-        if [[ -n "$end" ]] && (( end - start > 4 )); then
+        if [[ -n "$end" ]] && ((end - start > 4)); then
             printf -v pc '0x%x' "$((start + 4))"
         fi
     done <<<"$ranges"
@@ -212,15 +215,15 @@ done
 
 upstream=vendor/libunwind
 for test in Ltest-sig-first-insn Ltest-bt Gtest-bt Ltest-trace Gtest-trace Ltest-resume-sig Gtest-resume-sig \
-            Ltest-resume-sig-rt Gtest-resume-sig-rt Ltest-init-local-signal \
-            Larm-test-debug-frame-bt Garm-test-debug-frame-bt test-reg-state; do
+    Ltest-resume-sig-rt Gtest-resume-sig-rt Ltest-init-local-signal \
+    Larm-test-debug-frame-bt Garm-test-debug-frame-bt test-reg-state; do
     extras=()
     libs=(-lunwind)
     if [[ "$test" == G* ]]; then libs=(-lunwind-arm -lunwind); fi
     case "$test" in
-        *-bt|*-trace) extras=(-DHAVE_SIGALTSTACK "$upstream/tests/ident.c");;
-        Ltest-init-local-signal) extras=(-DUNW_LOCAL_ONLY= "$upstream/tests/$test-lib.c");;
-        test-reg-state) extras=(-DUNW_LOCAL_ONLY=);;
+        *-bt | *-trace) extras=(-DHAVE_SIGALTSTACK "$upstream/tests/ident.c") ;;
+        Ltest-init-local-signal) extras=(-DUNW_LOCAL_ONLY= "$upstream/tests/$test-lib.c") ;;
+        test-reg-state) extras=(-DUNW_LOCAL_ONLY=) ;;
     esac
     fixture="$stage/bin/$test"
     source_file="$upstream/tests/$test.c"

@@ -63,7 +63,8 @@
  *  14. FP register requests are rejected before either accessor is invoked.
  *  15. Rejected and repeated IP writes to the live RIP register and a stack return word,
  *      checking both the cursor and the backing storage after each attempt, including the
- *      stack slot after a failed indirect call (`x86-rejected-ip-write`).
+ *      stack slot after a failed indirect call (`x86-rejected-ip-write`). SP and CFA writes
+ *      fail before and after a step (`x86-64-readonly-rsp`).
  *  16. Rejected writes to the IP, SP and a preserved register, and an unreadable saved
  *      register, each abort unw_resume; the resume callback runs only after successful
  *      installation (`x86-resume-write-error`).
@@ -1732,7 +1733,19 @@ static void test_ip_writes(void) {
         check_ip(&cursor, entry + i, NULL);
         assert((uintptr_t)ctx.uc.uc_mcontext.gregs[REG_RIP] == entry + i);
     }
-    assert(unw_step(&cursor) == 1);
+    /* x86-64-readonly-rsp: neither the bank nor the cursor may change. */
+    const int stack_regs[] = {UNW_REG_SP, UNW_X86_64_CFA};
+    for (int step = 0; step < 2; ++step) {
+        const unw_word_t expected = (uintptr_t)(step ? &stack[4] : stack);
+        for (size_t i = 0; i < sizeof(stack_regs) / sizeof(*stack_regs); ++i) {
+            unw_word_t value;
+            assert(unw_set_reg(&cursor, stack_regs[i], 0x1230) == -UNW_EREADONLYREG);
+            assert(unw_get_reg(&cursor, stack_regs[i], &value) == 0 && value == expected);
+            assert((uintptr_t)ctx.uc.uc_mcontext.gregs[REG_RSP] == (uintptr_t)stack);
+        }
+        if (!step)
+            assert(unw_step(&cursor) == 1);
+    }
     assert(unw_set_reg(&cursor, UNW_REG_IP, caller + 1) == -UNW_EINVAL);
     check_ip(&cursor, caller, &stack[3]);
     ctx.writable_slot = &stack[3];

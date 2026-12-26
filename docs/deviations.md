@@ -488,6 +488,14 @@ For a nonempty buffer, return the file offset even when the local filename is tr
 
 Code: `crates/reunwind-arch-x86_64/src/local.rs`, `crates/reunwind-arch-x86_64/src/remote.rs`
 
+## `x86-64-readonly-rsp` (unw_set_reg man page)
+
+Reject writes to the frame's stack pointer on a fresh cursor too, as for the CFA.
+
+**Why:** At [commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea), writing RSP before the first step changes the target register but not the cursor's CFA, so the frame no longer matches its stack pointer. The same write fails once a step has recovered RSP.
+
+Code: `crates/reunwind-arch-x86_64/src/remote.rs`
+
 ## `x86-rejected-ip-write` (unw_set_reg man page)
 
 Keep the cached IP and its backing location intact on a failed write.

@@ -440,7 +440,12 @@ pub unsafe fn set_reg(cursor: *mut UnwCursor, reg: c_int, val: UnwWord) -> c_int
         Err(e) => return e.to_c_return(),
     };
 
-    if reg == X86_64Regnum::Cfa as c_int {
+    // DEVIATION(x86-64-readonly-rsp, unw_set_reg man page): Reject writes to
+    // the frame's stack pointer on a fresh cursor too, as for the CFA.
+    // Why: At commit 9bec6eea, writing RSP before the first step changes the
+    // target register but not the cursor's CFA, so the frame no longer matches
+    // its stack pointer. The same write fails once a step has recovered RSP.
+    if reg == X86_64Regnum::Cfa as c_int || reg == X86_64Regnum::Rsp as c_int {
         return UnwindError::ReadOnlyReg.to_c_return();
     }
     if reg == X86_64Regnum::Rip as c_int {

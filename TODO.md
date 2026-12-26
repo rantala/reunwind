@@ -40,7 +40,7 @@ differences](AGENTS.md#standards-precedence-and-deviation-tracking).
 
 | Area | Start with |
 | --- | --- |
-| [Cursor and architecture reviews](#cursor-and-architecture-reviews) | x86-64 SP writes, LoongArch64 signal IP/`$ra`, remaining accessor stops and remote resume |
+| [Cursor and architecture reviews](#cursor-and-architecture-reviews) | LoongArch64 signal IP/`$ra`, remaining accessor stops and remote resume |
 | [Linux ptrace and coredump](#register-and-core-coverage) | i386 FP-bank validation, FXSAVE-only cores, Thumb offsets and x86 extended registers |
 | [C ABI](#shared-c-abi), [linking](#reunwind-cabi-build) and [core types](#reunwind-core) | Mixed libraries, remote metadata and symbol resolution |
 | [DWARF](#reunwind-dwarf) and [ELF](#reunwind-elf) | High register columns, symbol ranking and load bounds |
@@ -57,13 +57,6 @@ compatibility decisions.
 
 ### Remote resume, register writes and accessor stops
 
-- [ ] **Reject writes to read-only `UNW_REG_SP` on x86-64.**
-      [`set_reg`](crates/reunwind-arch-x86_64/src/remote.rs) rejects CFA writes
-      but allows `UNW_X86_64_RSP` on a fresh cursor, mutating the target
-      register bank or local [`ucontext_t`](crates/reunwind-arch-x86_64/src/local.rs)
-      while leaving the cached CFA unchanged, then returns
-      `-UNW_EREADONLYREG` after a step. Reject RSP unconditionally alongside
-      CFA as the sibling backends do (`libunwind-common.h`, `unw_set_reg(3)`).
 - [ ] **Separate LoongArch64 signal-frame IP from interrupted `$ra`.** After
       stepping through a recognized [signal trampoline](crates/reunwind-arch-loongarch64/src/linux.rs),
       `unw_get_reg(UNW_REG_IP)` returns the interrupted PC, but

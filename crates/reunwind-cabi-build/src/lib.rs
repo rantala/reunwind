@@ -53,6 +53,19 @@ fn is_native(architecture: Architecture, target_arch: &str) -> bool {
     native_arch == target_arch && architecture != Architecture::X86_64
 }
 
+/// Whether the generic crate has code for a build target. The crate roots are gated the same
+/// way: a remote backend runs on x86-64, and a native one on its own architecture and byte
+/// order. Anything else would leave an empty `no_std` library without a panic handler.
+fn is_supported(architecture: Architecture, os: &str, arch: &str, endian: &str) -> bool {
+    let (native_arch, _) = architecture.names();
+    let native_endian = if architecture == Architecture::S390x {
+        "big"
+    } else {
+        "little"
+    };
+    os == "linux" && (arch == "x86_64" || (arch == native_arch && endian == native_endian))
+}
+
 /// Whether a `RUSTC_LINKER` value names a C compiler driver rather than a
 /// bare linker (`ld.lld`, `rust-lld`, ...), which cannot compile C.
 fn looks_like_compiler(cmd: &str) -> bool {
@@ -168,8 +181,8 @@ pub fn link_arm_personality_routines() {
 /// On Linux, create a link-time interface in Cargo's `OUT_DIR` so the ELF
 /// linker can validate the dependency on the local library. The resulting
 /// shared object records the SONAME from libunwind's Linux ABI baselines
-/// (`vendor/libunwind/src/abi/<arch>/linux-gnu/`). This function emits no
-/// linker arguments on other operating systems.
+/// (`vendor/libunwind/src/abi/<arch>/linux-gnu/`). A target that the backend does
+/// not support fails the build with a message.
 ///
 /// # Panics
 ///
@@ -177,26 +190,25 @@ pub fn link_arm_personality_routines() {
 /// cannot be written, or the target C compiler fails.
 #[expect(
     clippy::expect_used,
-    clippy::panic,
     reason = "A missing or invalid link interface must stop the build"
 )]
 pub fn link_generic_library(architecture: Architecture) {
     println!("cargo::rerun-if-changed=build.rs");
-    match env::var("CARGO_CFG_TARGET_OS") {
-        Ok(os) if os == "linux" => {}
-        Ok(_) => return,
-        Err(env::VarError::NotPresent) => return,
-        Err(env::VarError::NotUnicode(_)) => {
-            panic!("CARGO_CFG_TARGET_OS is not valid UTF-8")
-        }
+    let cfg = |name: &str| env::var(format!("CARGO_CFG_TARGET_{name}")).unwrap_or_default();
+    let (os, target_arch, endian) = (cfg("OS"), cfg("ARCH"), cfg("ENDIAN"));
+    let (native_arch, abi_arch) = architecture.names();
+    if !is_supported(architecture, &os, &target_arch, &endian) {
+        println!(
+            "cargo::error=libunwind-{abi_arch} supports Linux on {native_arch} and x86_64, \
+             not {endian}-endian {target_arch} on {os}"
+        );
+        return;
     }
 
     let (program, prefix_args) = target_compiler();
-    let (_, abi_arch) = architecture.names();
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
     let source = out.join("local-link-interface.c");
     let interface = out.join("libunwind.so");
-    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").expect("Cargo target architecture");
     // Foreign backends and x86-64 have no strong references to the local DSO.
     let native = is_native(architecture, &target_arch);
     let contents = if native {
@@ -322,6 +334,20 @@ mod tests {
         assert!(!is_native(Architecture::X86_64, "x86_64"));
         assert!(!is_native(Architecture::Aarch64, "x86_64"));
         assert!(!is_native(Architecture::Riscv64, "x86_64"));
+    }
+
+    #[test]
+    fn supported_targets_match_the_crate_gates() {
+        use Architecture::{Aarch64, Arm, S390x, X86_64};
+        assert!(is_supported(Arm, "linux", "arm", "little"));
+        assert!(is_supported(Arm, "linux", "x86_64", "little"));
+        assert!(!is_supported(Arm, "linux", "arm", "big"));
+        assert!(!is_supported(Arm, "linux", "s390x", "big"));
+        assert!(is_supported(S390x, "linux", "s390x", "big"));
+        assert!(!is_supported(S390x, "linux", "arm", "little"));
+        assert!(!is_supported(Aarch64, "linux", "aarch64", "big"));
+        assert!(!is_supported(X86_64, "linux", "aarch64", "little"));
+        assert!(!is_supported(X86_64, "macos", "x86_64", "little"));
     }
 
     #[test]

@@ -9,9 +9,14 @@
 // exports until link or run time.
 #[cfg(not(all(
     target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm")
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "x86"
+    )
 )))]
-compile_error!("libunwind-cabi supports Linux x86_64, aarch64, and arm only");
+compile_error!("libunwind-cabi supports Linux x86_64, aarch64, arm, and x86 only");
 
 #[cfg(not(test))]
 extern crate reunwind_panic;
@@ -29,6 +34,11 @@ pub use x86_64::*;
 mod arm;
 #[cfg(all(target_os = "linux", target_arch = "arm"))]
 pub use arm::*;
+
+#[cfg(all(target_os = "linux", target_arch = "x86"))]
+mod x86;
+#[cfg(all(target_os = "linux", target_arch = "x86"))]
+pub use x86::*;
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 #[path = "native64/signal_edits.rs"]

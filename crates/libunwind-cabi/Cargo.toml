@@ -24,6 +24,13 @@ reunwind-core.workspace = true
 reunwind-os-linux.workspace = true
 reunwind-panic.workspace = true
 
+[target.'cfg(target_arch = "x86")'.dependencies]
+reunwind-arch-x86.workspace = true
+reunwind-common-x86.workspace = true
+reunwind-cabi-common.workspace = true
+reunwind-dwarf.workspace = true
+reunwind-elf.workspace = true
+
 [target.'cfg(target_arch = "arm")'.dependencies]
 reunwind-arch-arm.workspace = true
 reunwind-common-arm.workspace = true

@@ -1,0 +1,547 @@
+/* SPDX-License-Identifier: MIT OR Apache-2.0
+ * Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+ */
+
+/* Local x86-64 API fixture for libunwind.so.11 (built with -DUNW_LOCAL_ONLY). It checks:
+ * - procedure names, ELF filenames and _Ux86_64_get_elf_image paths, including truncation
+ *   and the bytes on both sides of the output (`empty-name-buffer`, `elf-image-short-path`,
+ *   `x86-64-truncated-filename-offset`);
+ * - _ULx86_64_dwarf_find_unwind_table and search, including .debug_frame;
+ * - _U_dyn_register/_U_dyn_cancel, and the frame-pointer fallback for DYNAMIC entries
+ *   without operations;
+ * - unw_reg_states_iterate and unw_apply_reg_state, _Ux86_64_setcontext and unw_resume;
+ * - unw_set_iterate_phdr_function, unw_init_local2 flags and UNW_CACHE_PER_THREAD;
+ * - unw_set_cache_size with size 0, combined error precedence, and -UNW_ENOMEM for 129 and
+ *   SIZE_MAX (`fixed-rs-cache-capacity`).
+ */
+
+#define _GNU_SOURCE
+#include <assert.h>
+#include <dlfcn.h>
+#include <libunwind.h>
+#include <link.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include "asan.h"
+
+/* Internal ELF unwind-table structures matching upstream libunwind ABI. */
+struct elf_image {
+    void *image;
+    size_t size;
+};
+
+struct elf_dyn_info {
+    struct elf_image ei;
+    unw_dyn_info_t di_cache;
+    unw_dyn_info_t di_debug;
+};
+
+extern int _Ux86_64_setcontext(const unw_context_t *uc);
+extern int _Ux86_64_get_elf_image(
+    unw_addr_space_t as,
+    struct elf_image *ei,
+    pid_t pid,
+    unw_word_t ip,
+    unsigned long *segbase,
+    unsigned long *mapoff,
+    char *path,
+    size_t pathlen,
+    void *arg);
+extern int _ULx86_64_dwarf_find_unwind_table(
+    struct elf_dyn_info *edi,
+    unw_addr_space_t as,
+    const char *path,
+    unw_word_t segbase,
+    unw_word_t mapoff,
+    unw_word_t ip);
+extern int _ULx86_64_dwarf_search_unwind_table(
+    unw_addr_space_t as,
+    unw_word_t ip,
+    unw_dyn_info_t *di,
+    unw_proc_info_t *pi,
+    int need_unwind_info,
+    void *arg);
+extern unw_word_t _U_dyn_info_list_addr(void);
+
+static volatile int phdr_hook_calls = 0;
+
+static int custom_iterate_phdr(unw_iterate_phdr_callback_t cb, void *data) {
+    phdr_hook_calls++;
+    return dl_iterate_phdr(cb, data);
+}
+
+/* The caller need only supply writable storage. Leave the output bytes
+   uninitialized and check both ends independently of the return code.
+   empty-name-buffer and elf-image-short-path: at length zero
+   libunwind can write before the output even when returning -UNW_ENOMEM. */
+enum output_kind { JIT_NAME, ELF_FILENAME, ELF_IMAGE_PATH };
+
+static void check_output_bounds(enum output_kind kind, unw_word_t ip, const char *expected) {
+    size_t full = strlen(expected) + 1;
+    const size_t sizes[] = {0, 1, full - 1, full};
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        size_t len = sizes[i];
+        char *storage = malloc(len + 2);
+        assert(storage);
+        storage[0] = '<';
+        storage[len + 1] = '>';
+        char *out = storage + 1;
+        poison_region(out + len, 1);
+        int rc;
+        if (kind == JIT_NAME) {
+            rc = unw_get_proc_name_by_ip(unw_local_addr_space, ip, out, len, NULL, NULL);
+        } else if (kind == ELF_FILENAME) {
+            rc = unw_get_elf_filename_by_ip(unw_local_addr_space, ip, out, len, NULL, NULL);
+        } else {
+            rc = _Ux86_64_get_elf_image(unw_local_addr_space, NULL, getpid(), ip,
+                                        NULL, NULL, out, len, NULL);
+        }
+        unpoison_region(out + len, 1);
+        assert(rc == (len == full ? 0 : -UNW_ENOMEM));
+        assert(storage[0] == '<' && storage[len + 1] == '>');
+        if (len) {
+            assert(memcmp(out, expected, len - 1) == 0);
+            assert(out[len - 1] == '\0');
+        }
+        free(storage);
+    }
+}
+
+/* 1. Test unw_get_proc_name, unw_get_elf_filename, truncation (-UNW_ENOMEM), and PLT check. */
+__attribute__((noinline))
+static void test_names_and_files(void) {
+    unw_context_t uc;
+    unw_cursor_t c;
+    assert(unw_getcontext(&uc) == 0);
+    assert(unw_init_local(&c, &uc) == 0);
+
+    const size_t name_len = sizeof("test_names_and_files");
+    char *name = malloc(name_len);
+    assert(name);
+    unw_word_t off = 0xdeadbeef;
+    int rc = unw_get_proc_name(&c, name, name_len, &off);
+    assert(rc == 0);
+    assert(strcmp(name, "test_names_and_files") == 0);
+    assert(off > 0 && off < 0x1000);
+
+    /* Truncation check: buffer too small returns -UNW_ENOMEM and NUL-terminates prefix. */
+    const size_t tiny_len = 5;
+    char *tiny = malloc(tiny_len);
+    assert(tiny);
+    rc = unw_get_proc_name(&c, tiny, tiny_len, NULL);
+    assert(rc == -UNW_ENOMEM);
+    assert(strcmp(tiny, "test") == 0);
+    free(tiny);
+
+    const size_t path_len = 512;
+    char *path = malloc(path_len);
+    assert(path);
+    unw_word_t file_off = 0;
+    rc = unw_get_elf_filename(&c, path, path_len, &file_off);
+    assert(rc == 0);
+    assert(strstr(path, "test-phase3-apis") != NULL);
+    assert(file_off > 0);
+    /* x86-64-truncated-filename-offset: the pin leaves offp untouched. */
+    unw_word_t cursor_ip, short_off = 0;
+    assert(unw_get_reg(&c, UNW_REG_IP, &cursor_ip) == 0);
+    char prefix[1];
+    assert(unw_get_elf_filename_by_ip(unw_local_addr_space, cursor_ip, prefix,
+                                      sizeof(prefix), &short_off, NULL) == -UNW_ENOMEM);
+    assert(short_off == file_off && prefix[0] == '\0');
+    unw_word_t ip = (unw_word_t)(uintptr_t)&test_names_and_files;
+    check_output_bounds(ELF_FILENAME, ip, path);
+    check_output_bounds(ELF_IMAGE_PATH, ip, path);
+    free(path);
+
+    /* Direct _by_ip lookups */
+    unw_word_t fn_ip = (unw_word_t)(uintptr_t)&test_names_and_files;
+    memset(name, 0, name_len);
+    off = 0xdeadbeef;
+    rc = unw_get_proc_name_by_ip(unw_local_addr_space, fn_ip, name, name_len, &off, NULL);
+    assert(rc == 0);
+    assert(strcmp(name, "test_names_and_files") == 0);
+    assert(off == 0);
+    free(name);
+
+    /* Not in PLT */
+    assert(unw_is_plt_entry(&c) == 0);
+}
+
+/* 2. Test _Ux86_64_get_elf_image + _ULx86_64_dwarf_find_unwind_table + search (incl. .debug_frame). */
+__attribute__((noinline))
+static void test_elf_image_and_find_table(void) {
+    struct elf_dyn_info edi;
+    memset(&edi, 0, sizeof(edi));
+
+    unw_word_t ip = (unw_word_t)(uintptr_t)&test_elf_image_and_find_table + 4;
+    unsigned long segbase = 0, mapoff = 0;
+    const size_t path_len = 512;
+    char *path = malloc(path_len);
+    assert(path);
+    memset(path, 0, path_len);
+
+    /* elf-image-short-path: the pin reports -UNW_EUNSPEC when mapping. */
+    assert(_Ux86_64_get_elf_image(unw_local_addr_space, &edi.ei, getpid(), ip,
+                                  &segbase, &mapoff, path, 1, NULL) == -UNW_ENOMEM);
+    assert(edi.ei.image == NULL && edi.ei.size == 0);
+
+    int rc = _Ux86_64_get_elf_image(
+        unw_local_addr_space, &edi.ei, getpid(), ip, &segbase, &mapoff, path, path_len, NULL);
+    assert(rc == 0);
+    assert(edi.ei.image != NULL);
+    assert(edi.ei.size > 64);
+    assert(strstr(path, "test-phase3-apis") != NULL);
+
+    rc = _ULx86_64_dwarf_find_unwind_table(&edi, unw_local_addr_space, path, segbase, mapoff, ip);
+    free(path);
+    assert(rc == 1);
+    assert(edi.di_cache.format == UNW_INFO_FORMAT_REMOTE_TABLE ||
+           edi.di_cache.format == UNW_INFO_FORMAT_REMOTE_TABLE_64);
+
+    unw_proc_info_t pi;
+    memset(&pi, 0, sizeof(pi));
+    rc = _ULx86_64_dwarf_search_unwind_table(
+        unw_local_addr_space, ip, &edi.di_cache, &pi, 1, NULL);
+    assert(rc == 0);
+    assert(pi.start_ip <= ip && ip < pi.end_ip);
+    assert(pi.unwind_info != NULL);
+
+    /* If compiled with -g, .debug_frame is also discovered and searchable! */
+    if (edi.di_debug.format == UNW_INFO_FORMAT_TABLE && edi.di_debug.u.ti.table_data != NULL) {
+        unw_proc_info_t dbg_pi;
+        memset(&dbg_pi, 0, sizeof(dbg_pi));
+        rc = _ULx86_64_dwarf_search_unwind_table(
+            unw_local_addr_space, ip, &edi.di_debug, &dbg_pi, 1, NULL);
+        assert(rc == 0);
+        assert(dbg_pi.start_ip <= ip && ip < dbg_pi.end_ip);
+        assert((dbg_pi.flags & UNW_PI_FLAG_DEBUG_FRAME) != 0);
+    }
+
+    munmap(edi.ei.image, edi.ei.size);
+}
+
+/* 3. Test _U_dyn_register / _U_dyn_cancel / _U_dyn_info_list_addr. */
+static void test_dyn_registry(void) {
+    assert(_U_dyn_info_list_addr() != 0);
+
+    static const char jit_name[] = "my_jit_func";
+    unw_dyn_info_t di;
+    memset(&di, 0, sizeof(di));
+    di.start_ip = 0x0000123400001000ULL;
+    di.end_ip   = 0x0000123400001100ULL;
+    di.gp       = 0xabcdef;
+    di.format   = UNW_INFO_FORMAT_DYNAMIC;
+    di.u.pi.name_ptr = (unw_word_t)(uintptr_t)jit_name;
+    di.u.pi.handler  = 0x0000123400009999ULL;
+
+    _U_dyn_register(&di);
+
+    unw_proc_info_t pi;
+    memset(&pi, 0, sizeof(pi));
+    int rc = unw_get_proc_info_by_ip(
+        unw_local_addr_space, 0x0000123400001020ULL, &pi, NULL);
+    assert(rc == 0);
+    assert(pi.start_ip == di.start_ip);
+    assert(pi.end_ip == di.end_ip);
+    assert(pi.handler == di.u.pi.handler);
+    check_output_bounds(JIT_NAME, di.start_ip, jit_name);
+
+    const size_t name_len = sizeof(jit_name);
+    char *name = malloc(name_len);
+    assert(name);
+    unw_word_t off = 0;
+    rc = unw_get_proc_name_by_ip(
+        unw_local_addr_space, 0x0000123400001020ULL, name, name_len, &off, NULL);
+    assert(rc == 0);
+    assert(strcmp(name, "my_jit_func") == 0);
+    assert(off == 0x20);
+    free(name);
+
+    _U_dyn_cancel(&di);
+
+    rc = unw_get_proc_info_by_ip(
+        unw_local_addr_space, 0x0000123400001020ULL, &pi, NULL);
+    assert(rc == -UNW_ENOINFO);
+}
+
+/* 3b. Frames covered by UNW_INFO_FORMAT_DYNAMIC entries without operations have no DWARF
+ * CFI, so unw_step() must fall back to the frame-pointer chain as libunwind does, rather
+ * than parse the unw_dyn_info_t as an FDE. With two entries registered, one has a non-NULL
+ * `next` pointer: its low 32 bits were taken as the FDE length and its high 32 bits as the
+ * CIE pointer, which leads back up to 64 KiB from the entry for a PIE, mmap or stack
+ * address. Fill that space with 0xff so the bogus CIE cannot read as a zero terminator. */
+static struct {
+    unsigned char filler[0x10000];
+    unw_dyn_info_t di[2];
+} dyn_fp;
+
+__attribute__((noinline))
+static void dyn_fp_inner(void) {
+    unw_context_t uc;
+    unw_cursor_t c;
+    unw_proc_info_t pi;
+    unw_word_t want_ip[2], want_sp[2], ip, sp;
+    assert(unw_getcontext(&uc) == 0);
+    memset(dyn_fp.filler, 0xff, sizeof(dyn_fp.filler));
+
+    /* Walk this frame and its caller with DWARF CFI, recording their ranges and callers. */
+    assert(unw_init_local(&c, &uc) == 0);
+    for (int i = 0; i < 2; i++) {
+        assert(unw_get_proc_info(&c, &pi) == 0);
+        memset(&dyn_fp.di[i], 0, sizeof(dyn_fp.di[i]));
+        dyn_fp.di[i].start_ip = pi.start_ip;
+        dyn_fp.di[i].end_ip = pi.end_ip;
+        dyn_fp.di[i].format = UNW_INFO_FORMAT_DYNAMIC;
+        assert(unw_step(&c) > 0);
+        assert(unw_get_reg(&c, UNW_REG_IP, &want_ip[i]) == 0);
+        assert(unw_get_reg(&c, UNW_REG_SP, &want_sp[i]) == 0);
+    }
+
+    _U_dyn_register(&dyn_fp.di[0]);
+    _U_dyn_register(&dyn_fp.di[1]);
+    /* Drop the register states cached by the DWARF walk above. */
+    unw_flush_cache(unw_local_addr_space, 0, 0);
+
+    assert(unw_init_local(&c, &uc) == 0);
+    for (int i = 0; i < 2; i++) {
+        assert(unw_step(&c) > 0);
+        assert(unw_get_reg(&c, UNW_REG_IP, &ip) == 0);
+        assert(unw_get_reg(&c, UNW_REG_SP, &sp) == 0);
+        assert(ip == want_ip[i]);
+        assert(sp == want_sp[i]);
+    }
+
+    _U_dyn_cancel(&dyn_fp.di[1]);
+    _U_dyn_cancel(&dyn_fp.di[0]);
+    unw_flush_cache(unw_local_addr_space, 0, 0);
+}
+
+__attribute__((noinline))
+static void dyn_fp_middle(void) {
+    dyn_fp_inner();
+    __asm__ __volatile__("" ::: "memory");
+}
+
+__attribute__((noinline))
+static void test_dyn_frame_pointer_fallback(void) {
+    dyn_fp_middle();
+    __asm__ __volatile__("" ::: "memory");
+}
+
+/* 4. Test unw_reg_states_iterate + unw_apply_reg_state. */
+struct saved_rs_ctx {
+    unw_word_t target_ip;
+    void *buf;
+    int count;
+};
+
+static int rs_iter_cb(
+    void *token,
+    void *reg_states_data,
+    size_t reg_states_data_size,
+    unw_word_t start_ip,
+    unw_word_t end_ip) {
+    struct saved_rs_ctx *ctx = (struct saved_rs_ctx *)token;
+    ctx->count++;
+    assert(reg_states_data != NULL);
+    assert(reg_states_data_size > 0);
+    if (ctx->target_ip >= start_ip && ctx->target_ip < end_ip) {
+        ctx->buf = malloc(reg_states_data_size);
+        assert(ctx->buf);
+        memcpy(ctx->buf, reg_states_data, reg_states_data_size);
+        return 7; /* test early-stop propagation */
+    }
+    return 0;
+}
+
+__attribute__((noinline))
+static void reg_states_callee(void) {
+    unw_context_t uc;
+    unw_cursor_t c1, c2;
+    assert(unw_getcontext(&uc) == 0);
+    assert(unw_init_local(&c1, &uc) == 0);
+    assert(unw_init_local(&c2, &uc) == 0);
+
+    unw_word_t cur_ip = 0;
+    assert(unw_get_reg(&c1, UNW_REG_IP, &cur_ip) == 0);
+
+    struct saved_rs_ctx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.target_ip = cur_ip;
+
+    int rc = unw_reg_states_iterate(&c1, rs_iter_cb, &ctx);
+    assert(rc == 7);
+    assert(ctx.count >= 1);
+    assert(ctx.buf);
+
+    /* Step c1 normally via unw_step, and c2 via cached unw_apply_reg_state; IPs must match! */
+    assert(unw_step(&c1) > 0);
+    assert(unw_apply_reg_state(&c2, ctx.buf) > 0);
+    free(ctx.buf);
+
+    unw_word_t ip1 = 0, ip2 = 0, sp1 = 0, sp2 = 0;
+    assert(unw_get_reg(&c1, UNW_REG_IP, &ip1) == 0);
+    assert(unw_get_reg(&c2, UNW_REG_IP, &ip2) == 0);
+    assert(unw_get_reg(&c1, UNW_REG_SP, &sp1) == 0);
+    assert(unw_get_reg(&c2, UNW_REG_SP, &sp2) == 0);
+    assert(ip1 == ip2);
+    assert(sp1 == sp2);
+}
+
+__attribute__((noinline))
+static void test_reg_states_iterate_and_apply(void) {
+    reg_states_callee();
+    __asm__ __volatile__("" ::: "memory");
+}
+
+/* 5. Test _Ux86_64_setcontext and unw_resume across stack frames. */
+static volatile int setcontext_landed = 0;
+
+__attribute__((noinline))
+static void test_setcontext_direct(void) {
+    unw_context_t uc;
+    setcontext_landed = 0;
+    assert(unw_getcontext(&uc) == 0);
+    if (setcontext_landed == 0) {
+        setcontext_landed = 1;
+        _Ux86_64_setcontext(&uc);
+        assert(!"_Ux86_64_setcontext must not return");
+    }
+    assert(setcontext_landed == 1);
+    assert(_Ux86_64_setcontext(NULL) == -UNW_EINVAL);
+}
+
+static volatile int resume_count = 0;
+
+__attribute__((noinline))
+static int resume_deep_throw(int depth) {
+    if (depth > 0) {
+        return resume_deep_throw(depth - 1) + 1;
+    }
+    unw_context_t uc;
+    unw_cursor_t c;
+    assert(unw_getcontext(&uc) == 0);
+    assert(unw_init_local(&c, &uc) == 0);
+
+    /* Walk up to `test_unw_resume` and resume straight into its saved context! */
+    const size_t name_len = 128;
+    char *name = malloc(name_len);
+    assert(name);
+    while (unw_step(&c) > 0) {
+        if (unw_get_proc_name(&c, name, name_len, NULL) == 0 &&
+            strcmp(name, "test_unw_resume") == 0) {
+            free(name);
+            resume_count++;
+            assert(unw_set_reg(&c, UNW_REG_EH, 42) == 0);
+            unw_resume(&c);
+            return -1;
+        }
+    }
+    free(name);
+    return -2;
+}
+
+__attribute__((noinline))
+static void test_unw_resume(void) {
+    volatile int local_sentinel = 0x13572468;
+    resume_count = 0;
+    int rc = resume_deep_throw(3);
+    assert(rc == 42);
+    assert(resume_count == 1);
+    assert(local_sentinel == 0x13572468);
+}
+
+/* 6. Test unw_set_iterate_phdr_function, unw_set_cache_size, and unw_init_local2 flags. */
+__attribute__((noinline))
+static void test_phdr_hook_cache_and_flags(void) {
+    assert(unw_set_cache_size(unw_local_addr_space, 0, 0) == 0);
+    assert(unw_set_cache_size(unw_local_addr_space, 1, 0) == 0);
+    /* fixed-rs-cache-capacity: requests above the 128-slot pool return -UNW_ENOMEM
+       without clobbering the previous size; NULL and flag checks take precedence. */
+    assert(unw_set_cache_size(NULL, 129, 0) == -UNW_EINVAL);
+    assert(unw_set_cache_size(unw_local_addr_space, 129, 1) == -UNW_EUNSPEC);
+    assert(unw_set_cache_size(unw_local_addr_space, SIZE_MAX, 1) == -UNW_EUNSPEC);
+    assert(unw_set_cache_size(unw_local_addr_space, 129, 0) == -UNW_ENOMEM);
+    assert(unw_set_cache_size(unw_local_addr_space, SIZE_MAX, 0) == -UNW_ENOMEM);
+    assert(unw_set_cache_size(unw_local_addr_space, 64, 0) == 0);
+    assert(unw_set_cache_size(unw_local_addr_space, 128, 0) == 0);
+    assert(unw_set_cache_size(NULL, 64, 0) == -UNW_EINVAL);
+    assert(unw_set_cache_size(unw_local_addr_space, 64, 1) == -UNW_EUNSPEC);
+
+    unw_flush_cache(unw_local_addr_space, 0, 0);
+    phdr_hook_calls = 0;
+    unw_set_iterate_phdr_function(unw_local_addr_space, custom_iterate_phdr);
+
+    unw_context_t uc;
+    unw_cursor_t c;
+    assert(unw_getcontext(&uc) == 0);
+    assert(unw_init_local2(&c, &uc, 99) == -UNW_EINVAL);
+    assert(unw_init_local2(&c, &uc, UNW_INIT_SIGNAL_FRAME) == 0);
+    /* As in libunwind, the flag only makes the first IP be looked up as-is; the frame
+       is not the trampoline and was not reached through one, so it is no signal frame. */
+    assert(unw_is_signal_frame(&c) == 0);
+    assert(unw_step(&c) > 0);
+    assert(phdr_hook_calls > 0);
+
+    unw_set_iterate_phdr_function(unw_local_addr_space, NULL);
+}
+
+/* 7. Test multi-threaded UNW_CACHE_PER_THREAD concurrent unwinding. */
+__attribute__((noinline))
+static void *per_thread_worker(void *arg) {
+    int iters = *(int *)arg;
+    for (int i = 0; i < iters; i++) {
+        unw_context_t uc;
+        unw_cursor_t c;
+        assert(unw_getcontext(&uc) == 0);
+        assert(unw_init_local(&c, &uc) == 0);
+
+        const size_t name_len = sizeof("per_thread_worker");
+        char *name = malloc(name_len);
+        assert(name);
+        assert(unw_get_proc_name(&c, name, name_len, NULL) == 0);
+        assert(strcmp(name, "per_thread_worker") == 0);
+        free(name);
+
+        int steps = 0;
+        while (unw_step(&c) > 0 && steps < 32) {
+            steps++;
+        }
+        assert(steps >= 2);
+    }
+    return NULL;
+}
+
+static void test_per_thread_cache(void) {
+    assert(unw_set_caching_policy(unw_local_addr_space, UNW_CACHE_PER_THREAD) == 0);
+    pthread_t threads[4];
+    int iters = 32;
+    for (int i = 0; i < 4; i++) {
+        assert(pthread_create(&threads[i], NULL, per_thread_worker, &iters) == 0);
+    }
+    for (int i = 0; i < 4; i++) {
+        assert(pthread_join(threads[i], NULL) == 0);
+    }
+    assert(unw_set_caching_policy(unw_local_addr_space, UNW_CACHE_GLOBAL) == 0);
+}
+
+int main(void) {
+    test_names_and_files();
+    test_elf_image_and_find_table();
+    test_dyn_registry();
+    test_dyn_frame_pointer_fallback();
+    test_reg_states_iterate_and_apply();
+    test_setcontext_direct();
+    test_unw_resume();
+    test_phdr_hook_cache_and_flags();
+    test_per_thread_cache();
+    printf("PASS: Phase 3 C ABI APIs (proc_name, elf_filename, get_elf_image, find_unwind_table, dyn, dyn_fp_fallback, reg_states, setcontext, resume, phdr_hook, cache_size, per_thread_cache)\n");
+    return 0;
+}

@@ -178,6 +178,75 @@ fn has_static_crt(cfg: &[u8]) -> bool {
         .any(|line| line == br#"target_feature="crt-static""#)
 }
 
+/// The start of an ELF header that identifies the target: class, byte order and machine.
+#[derive(Debug, Eq, PartialEq)]
+struct ElfTarget {
+    class: u8,
+    data: u8,
+    machine: u16,
+}
+
+impl ElfTarget {
+    /// The header of an object for a Cargo target.
+    ///
+    /// The values are from the System V gABI, chapter 4 "ELF Header", and the registry of
+    /// `e_machine` values that it refers to.
+    fn for_cargo_target(arch: &str, pointer_width: &str, endian: &str) -> Option<Self> {
+        let machine = match arch {
+            "x86" => 3,
+            "s390x" => 22,
+            "arm" => 40,
+            "x86_64" => 62,
+            "aarch64" => 183,
+            "riscv64" => 243,
+            "loongarch64" => 258,
+            _ => return None,
+        };
+        Some(Self {
+            class: if pointer_width == "32" { 1 } else { 2 },
+            data: if endian == "big" { 2 } else { 1 },
+            machine,
+        })
+    }
+
+    fn read(file: &[u8]) -> Option<Self> {
+        let [0x7f, b'E', b'L', b'F', class, data, ..] = *file else {
+            return None;
+        };
+        let machine = file.get(18..20)?.try_into().ok()?;
+        Some(Self {
+            class,
+            data,
+            machine: if data == 2 {
+                u16::from_be_bytes(machine)
+            } else {
+                u16::from_le_bytes(machine)
+            },
+        })
+    }
+}
+
+/// Fail the build if the compiler made an interface for another target.
+///
+/// This happens when only `rustc` is told the target of a multi-target compiler, for
+/// example with `-Clink-arg=--target=...`. The linker would report just an incompatible file.
+fn check_interface_target(compiler: &(OsString, Vec<OsString>), interface: &Path) -> bool {
+    let cfg = |name: &str| env::var(format!("CARGO_CFG_TARGET_{name}")).unwrap_or_default();
+    let arch = cfg("ARCH");
+    let expected = ElfTarget::for_cargo_target(&arch, &cfg("POINTER_WIDTH"), &cfg("ENDIAN"));
+    let built = fs::read(interface).ok().and_then(|f| ElfTarget::read(&f));
+    let matches = expected.is_none() || built == expected;
+    if !matches {
+        let target = env::var("TARGET").unwrap_or_default().replace('-', "_");
+        println!(
+            "cargo::error=the C compiler {:?} does not build for {arch}. Set CC_{target} to a \
+             compiler for the target, such as `clang --target=<triple>`",
+            compiler.0
+        );
+    }
+    matches
+}
+
 /// Build `interface`, a shared library named `soname` with the functions of `source`.
 ///
 /// Only its dynamic symbols matter. Without startup files and libgcc, a compiler that
@@ -287,6 +356,9 @@ pub fn link_generic_library(architecture: Architecture) {
     };
     // SONAME `libunwind.so.11` per `vendor/libunwind/src/abi/<arch>/linux-gnu/`.
     build_interface(&compiler, "libunwind.so.11", &contents, &interface);
+    if !check_interface_target(&compiler, &interface) {
+        return;
+    }
 
     // SONAME `libunwind-<arch>.so.11` per the same ABI baseline directory.
     println!("cargo::rustc-cdylib-link-arg=-Wl,-soname,libunwind-{abi_arch}.so.11");
@@ -346,6 +418,9 @@ pub fn link_companion_library(companion: &str) {
             .map(|name| format!("void _U{arch}_{name}(void);\nvoid _U{arch}_{name}(void) {{}}\n"))
             .collect();
         build_interface(&compiler, &soname, &source, &interface);
+        if !check_interface_target(&compiler, &interface) {
+            return;
+        }
         println!("cargo::rustc-cdylib-link-arg={}", interface.display());
     }
     println!("cargo::rustc-cdylib-link-arg=-Wl,--pop-state");
@@ -397,6 +472,25 @@ mod tests {
         assert!(!is_supported(Aarch64, "linux", "aarch64", "big"));
         assert!(!is_supported(X86_64, "linux", "aarch64", "little"));
         assert!(!is_supported(X86_64, "macos", "x86_64", "little"));
+    }
+
+    #[test]
+    fn elf_headers_identify_the_target() {
+        let header = |class, data, machine: [u8; 2]| {
+            let mut file = [0; 64];
+            file[..6].copy_from_slice(&[0x7f, b'E', b'L', b'F', class, data]);
+            file[18..20].copy_from_slice(&machine);
+            ElfTarget::read(&file)
+        };
+        let target = ElfTarget::for_cargo_target;
+        assert_eq!(header(2, 1, [62, 0]), target("x86_64", "64", "little"));
+        assert_eq!(header(2, 2, [0, 22]), target("s390x", "64", "big"));
+        assert_eq!(header(1, 1, [40, 0]), target("arm", "32", "little"));
+        assert_eq!(header(2, 1, [2, 1]), target("loongarch64", "64", "little"));
+        assert_ne!(header(2, 1, [62, 0]), target("aarch64", "64", "little"));
+        assert_ne!(header(1, 1, [243, 0]), target("riscv64", "64", "little"));
+        assert_eq!(ElfTarget::read(b"!<arch>\n"), None);
+        assert_eq!(ElfTarget::read(b"\x7fELF\x02\x01"), None);
     }
 
     #[test]

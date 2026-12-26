@@ -4,6 +4,7 @@
 #![no_std]
 
 pub mod abi;
+pub mod fallback;
 pub mod regs;
 
 pub use abi::{

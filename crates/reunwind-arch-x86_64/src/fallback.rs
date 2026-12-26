@@ -1,0 +1,447 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+
+//! Instruction decoders for x86-64 frames that have no DWARF unwind info.
+//!
+//! When `find_proc_info` has nothing for an IP, the caller can still often be found from the
+//! machine code around it: a lazy-binding PLT entry, or the epilogue or prologue of the
+//! function a signal interrupted. libunwind's x86-64 unwinder recognises these sequences, and
+//! perf's DWARF callchains depend on which frames they produce, so reunwind recognises the
+//! same ones. [`crate::remote`] decides when each decoder applies.
+//!
+//! Encodings are from the Intel 64 and IA-32 Architectures Software Developer's Manual,
+//! Volume 2 (instruction set reference): `PUSH r64` `50+rd` and `POP r64` `58+rd`, with a
+//! `REX.B` prefix (`41`) selecting r8-r15 (Vol. 2 §2.2.1.2, Table 3-1); `RET` `C3` (also with
+//! an ignored `F3` prefix); `LEAVE` `C9`; `ADD r/m64, imm8` `REX.W 83 /0 ib` and
+//! `ADD r/m64, imm32` `REX.W 81 /0 id`, `SUB` the same with `/5`; `MOV r/m64, r64`
+//! `REX.W 89 /r`; `CALL rel32` `E8 cd` and `CALL r/m64` `FF /2`; `ENDBR64` `F3 0F 1E FA`; and
+//! the ModR/M byte of Vol. 2 §2.1.5, Table 2-2.
+
+/// Byte access to the code and stack of the process being unwound.
+pub trait CodeMemory {
+    /// The byte at `addr`, or `None` if it cannot be read.
+    fn byte(&self, addr: u64) -> Option<u8>;
+}
+
+/// DWARF register number (AMD64 psABI v1.0 §3.6.2, Figure 3.36) of each general-purpose
+/// register by its encoding in an opcode's `rd` field or ModR/M `reg` field plus `REX.B` or
+/// `REX.R` (Intel SDM Vol. 2, Table 3-1): rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8-r15.
+const ENCODING_TO_DWARF: [usize; 16] = [0, 2, 1, 3, 7, 6, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15];
+
+/// Instructions followed forward from the IP before giving up on an epilogue.
+const EPILOGUE_SCAN_LIMIT: usize = 64;
+
+/// Stack layout of a frame found by decoding its instructions, relative to its current `%rsp`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecodedFrame {
+    /// Bytes from `%rsp` to the return address.
+    pub ra_offset: u64,
+    /// `%rsp`-relative offset of the slot each register is saved in, by DWARF register number.
+    pub saved: [Option<u64>; 16],
+}
+
+/// Result of decoding forward from the IP as a function epilogue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "returned by value once per fallback step; boxing needs an allocator"
+)]
+pub enum Epilogue {
+    /// The IP is in an epilogue that releases the frame and returns.
+    Inside(DecodedFrame),
+    /// The IP is not at an epilogue instruction.
+    Outside,
+    /// The IP is in an epilogue that cannot be followed (it needs `%rbp`, switches stacks, or
+    /// continues with something other than pops and a return): use no instruction heuristic.
+    Unfollowable,
+}
+
+/// Read a little-endian 32-bit immediate at `addr`.
+fn imm32(mem: &impl CodeMemory, addr: u64) -> Option<u32> {
+    let mut bytes = [0u8; 4];
+    for (i, b) in bytes.iter_mut().enumerate() {
+        *b = mem.byte(addr.wrapping_add(i as u64))?;
+    }
+    Some(u32::from_le_bytes(bytes))
+}
+
+/// Whether `modrm` encodes `/2` (the `CALL` form of opcode `FF`) with addressing mode `mode`.
+fn is_call_modrm(modrm: u8, mode: u8) -> bool {
+    modrm >> 6 == mode && (modrm >> 3) & 7 == 2
+}
+
+/// ModR/M `r/m` value that selects a SIB byte for modes `00`, `01` and `10`.
+const RM_SIB: u8 = 0b100;
+/// ModR/M `r/m` value that selects RIP-relative `disp32` addressing for mode `00`.
+const RM_RIP_RELATIVE: u8 = 0b101;
+
+/// Whether the instruction ending just before `ra` is a `CALL`, so that `ra` is plausibly a
+/// return address. Recognises `CALL rel32` and the `CALL r/m64` forms without a SIB byte:
+/// through a register, `[reg]`, `[reg + disp8]`, `[reg + disp32]` and `[rip + disp32]`.
+pub fn follows_call(mem: &impl CodeMemory, ra: u64) -> bool {
+    // `b[i]` is the byte at `ra - 7 + i`; the longest form recognised is 6 bytes.
+    let mut b = [0u8; 7];
+    for (i, slot) in b.iter_mut().enumerate() {
+        match mem.byte(ra.wrapping_sub(7).wrapping_add(i as u64)) {
+            Some(v) => *slot = v,
+            None => return false,
+        }
+    }
+    let rm = |modrm: u8| modrm & 7;
+    // E8 cd
+    b[2] == 0xe8
+        // FF /2, mode 11: call *%reg
+        || (b[5] == 0xff && is_call_modrm(b[6], 0b11))
+        // FF /2, mode 00: call *(%reg)
+        || (b[5] == 0xff
+            && is_call_modrm(b[6], 0b00)
+            && rm(b[6]) != RM_SIB
+            && rm(b[6]) != RM_RIP_RELATIVE)
+        // FF /2, mode 01: call *disp8(%reg)
+        || (b[4] == 0xff && is_call_modrm(b[5], 0b01) && rm(b[5]) != RM_SIB)
+        // FF 15 disp32: call *disp32(%rip)
+        || (b[1] == 0xff && b[2] == 0x15)
+        // FF /2, mode 10: call *disp32(%reg)
+        || (b[1] == 0xff && is_call_modrm(b[2], 0b10) && rm(b[2]) != RM_SIB)
+}
+
+/// Whether `ip` is at a lazy-binding PLT entry: `jmp *GOT(%rip)` (`FF 25 disp32`), then
+/// `push $index` (`68 id`), then `jmp PLT0` (`E9 cd`) (AMD64 psABI v1.0 §5.3.1, Figure 5.2).
+pub fn is_lazy_plt_entry(mem: &impl CodeMemory, ip: u64) -> bool {
+    let at = |off: u64| mem.byte(ip.wrapping_add(off));
+    at(0) == Some(0xff) && at(1) == Some(0x25) && at(6) == Some(0x68) && at(11) == Some(0xe9)
+}
+
+impl DecodedFrame {
+    /// Record a `POP` of register `enc` at the current stack offset.
+    fn pop(&mut self, enc: u8) {
+        let reg = ENCODING_TO_DWARF[usize::from(enc & 15)];
+        // DEVIATION(x86-64-last-pop, unw_step man page): The last
+        // executed pop determines the caller's save slot (Intel SDM Vol. 2, POP).
+        // Why: Commit 9bec6eea retains the first slot on repeated pops.
+        self.saved[reg] = Some(self.ra_offset);
+        self.ra_offset += 8;
+    }
+}
+
+/// Follow the instructions from `ip` as a function epilogue: an optional `add $imm, %rsp` as
+/// the first instruction, then pops, then `ret`.
+pub fn scan_epilogue(mem: &impl CodeMemory, ip: u64) -> Epilogue {
+    let mut frame = DecodedFrame::default();
+    let mut pc = ip;
+    for n in 0..EPILOGUE_SCAN_LIMIT {
+        let first = n == 0;
+        // Anything unexpected at the IP itself means it is not in an epilogue; after pops it
+        // means the epilogue goes somewhere this scan cannot follow.
+        let other = if first {
+            Epilogue::Outside
+        } else {
+            Epilogue::Unfollowable
+        };
+        let Some(op) = mem.byte(pc) else {
+            return other;
+        };
+        match op {
+            0xc3 => return Epilogue::Inside(frame),
+            // POP %rsp loads a new stack pointer instead of releasing a slot.
+            0x5c => return other,
+            0x58..=0x5f => {
+                frame.pop(op - 0x58);
+                pc = pc.wrapping_add(1);
+                continue;
+            }
+            // LEAVE restores %rsp from %rbp, which the frame-pointer walk handles.
+            0xc9 => return Epilogue::Unfollowable,
+            _ => {}
+        }
+        let Some(op2) = mem.byte(pc.wrapping_add(1)) else {
+            return other;
+        };
+        match (op, op2) {
+            (0xf3, 0xc3) => return Epilogue::Inside(frame),
+            (0x41, 0x58..=0x5f) => {
+                frame.pop(8 + (op2 - 0x58));
+                pc = pc.wrapping_add(2);
+                continue;
+            }
+            // REX.W ADD with ModR/M C4 (mode 11, /0, r/m %rsp): `add $imm, %rsp`.
+            (0x48, 0x83 | 0x81) if first && mem.byte(pc.wrapping_add(2)) == Some(0xc4) => {
+                let Some(imm_lo) = mem.byte(pc.wrapping_add(3)) else {
+                    return other;
+                };
+                if op2 == 0x83 {
+                    // A negative imm8 would grow the frame: not an epilogue.
+                    if imm_lo & 0x80 != 0 {
+                        return other;
+                    }
+                    frame.ra_offset = u64::from(imm_lo);
+                    pc = pc.wrapping_add(4);
+                } else {
+                    match imm32(mem, pc.wrapping_add(3)) {
+                        Some(imm) if imm & 0x8000_0000 == 0 => frame.ra_offset = u64::from(imm),
+                        _ => return Epilogue::Unfollowable,
+                    }
+                    pc = pc.wrapping_add(7);
+                }
+            }
+            _ => return other,
+        }
+    }
+    Epilogue::Unfollowable
+}
+
+/// Decode the prologue of the function starting at `start` up to `ip`: `endbr64`, pushes, and
+/// `sub $imm, %rsp`, until the first other instruction.
+///
+/// Returns `None` if the prologue cannot be followed: unreadable code, `mov %rsp, %rbp` (the
+/// frame-pointer walk handles such frames), or a negative stack adjustment.
+pub fn decode_prologue(mem: &impl CodeMemory, start: u64, ip: u64) -> Option<DecodedFrame> {
+    // Depth of each push below the entry `%rsp`, converted to `%rsp`-relative offsets at the end.
+    let mut depth = 0u64;
+    let mut pushed_at = [None::<u64>; 16];
+    let mut push = |enc: u8, depth: &mut u64| {
+        *depth += 8;
+        pushed_at[ENCODING_TO_DWARF[usize::from(enc & 15)]].get_or_insert(*depth);
+    };
+    let mut pc = start;
+    while pc < ip {
+        let op = mem.byte(pc)?;
+        if let 0x50..=0x57 = op {
+            push(op - 0x50, &mut depth);
+            pc = pc.checked_add(1)?;
+            continue;
+        }
+        let b1 = mem.byte(pc.wrapping_add(1))?;
+        let b2 = mem.byte(pc.wrapping_add(2))?;
+        let b3 = mem.byte(pc.wrapping_add(3))?;
+        match (op, b1, b2, b3) {
+            (0x41, 0x50..=0x57, _, _) => {
+                push(8 + (b1 - 0x50), &mut depth);
+                pc = pc.checked_add(2)?;
+            }
+            (0xf3, 0x0f, 0x1e, 0xfa) => pc = pc.checked_add(4)?,
+            // REX.W MOV with ModR/M E5 (mode 11, reg %rsp, r/m %rbp): `mov %rsp, %rbp`.
+            (0x48, 0x89, 0xe5, _) => return None,
+            // REX.W SUB with ModR/M EC (mode 11, /5, r/m %rsp): `sub $imm, %rsp`.
+            (0x48, 0x83, 0xec, imm8) => {
+                if imm8 & 0x80 != 0 {
+                    return None;
+                }
+                depth = depth.checked_add(u64::from(imm8))?;
+                pc = pc.checked_add(4)?;
+            }
+            (0x48, 0x81, 0xec, _) => {
+                let imm = imm32(mem, pc.wrapping_add(3))?;
+                if imm & 0x8000_0000 != 0 {
+                    return None;
+                }
+                depth = depth.checked_add(u64::from(imm))?;
+                pc = pc.checked_add(7)?;
+            }
+            _ => break,
+        }
+    }
+    let mut saved = [None; 16];
+    for (slot, at) in saved.iter_mut().zip(pushed_at) {
+        *slot = at.map(|at| depth - at);
+    }
+    Some(DecodedFrame {
+        ra_offset: depth,
+        saved,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Code bytes placed at `base`; everything else is unreadable.
+    struct Code<'a> {
+        base: u64,
+        bytes: &'a [u8],
+    }
+
+    impl CodeMemory for Code<'_> {
+        fn byte(&self, addr: u64) -> Option<u8> {
+            let off = usize::try_from(addr.checked_sub(self.base)?).ok()?;
+            self.bytes.get(off).copied()
+        }
+    }
+
+    const RBX: usize = 3;
+    const RBP: usize = 6;
+    const R12: usize = 12;
+    const R15: usize = 15;
+
+    #[test]
+    fn epilogue_with_stack_release_pops_and_ret() {
+        // add $0x18,%rsp; pop %rbx; pop %rbp; pop %r12; ret
+        let code = Code {
+            base: 0x1000,
+            bytes: &[0x48, 0x83, 0xc4, 0x18, 0x5b, 0x5d, 0x41, 0x5c, 0xc3],
+        };
+        let Epilogue::Inside(f) = scan_epilogue(&code, 0x1000) else {
+            panic!("not an epilogue");
+        };
+        assert_eq!(f.ra_offset, 0x30);
+        assert_eq!(f.saved[RBX], Some(0x18));
+        assert_eq!(f.saved[RBP], Some(0x20));
+        assert_eq!(f.saved[R12], Some(0x28));
+        let repeated = Code {
+            base: 0,
+            bytes: &[0x5b, 0x5b, 0xc3],
+        };
+        let Epilogue::Inside(pops) = scan_epilogue(&repeated, 0) else {
+            panic!("repeated pop");
+        };
+        assert_eq!((pops.saved[RBX], pops.ra_offset), (Some(8), 16));
+        // From the middle of it, at `pop %rbp`.
+        let Epilogue::Inside(f) = scan_epilogue(&code, 0x1005) else {
+            panic!("not an epilogue");
+        };
+        assert_eq!(
+            (f.ra_offset, f.saved[RBX], f.saved[RBP]),
+            (0x10, None, Some(0))
+        );
+        // rep ret, and add with an imm32.
+        let code = Code {
+            base: 0,
+            bytes: &[
+                0x48, 0x81, 0xc4, 0x00, 0x01, 0x00, 0x00, 0x41, 0x5f, 0xf3, 0xc3,
+            ],
+        };
+        let Epilogue::Inside(f) = scan_epilogue(&code, 0) else {
+            panic!("not an epilogue");
+        };
+        assert_eq!((f.ra_offset, f.saved[R15]), (0x108, Some(0x100)));
+    }
+
+    #[test]
+    fn epilogue_outside_and_unfollowable() {
+        let scan = |bytes: &[u8]| scan_epilogue(&Code { base: 0, bytes }, 0);
+        // mov %rdi,%rax: not an epilogue.
+        assert_eq!(scan(&[0x48, 0x89, 0xf8]), Epilogue::Outside);
+        // Unreadable IP, and pop %rsp at the IP.
+        assert_eq!(scan(&[]), Epilogue::Outside);
+        assert_eq!(scan(&[0x5c, 0xc3]), Epilogue::Outside);
+        // A negative add $imm8,%rsp is not an epilogue; a negative imm32 cannot be followed.
+        assert_eq!(scan(&[0x48, 0x83, 0xc4, 0xf8, 0xc3]), Epilogue::Outside);
+        assert_eq!(
+            scan(&[0x48, 0x81, 0xc4, 0, 0, 0, 0x80, 0xc3]),
+            Epilogue::Unfollowable
+        );
+        // leave anywhere; pops followed by something else, by pop %rsp, or by unreadable code;
+        // add after the first instruction.
+        assert_eq!(scan(&[0xc9, 0xc3]), Epilogue::Unfollowable);
+        assert_eq!(scan(&[0x5b, 0x48, 0x89, 0xf8]), Epilogue::Unfollowable);
+        assert_eq!(scan(&[0x5b, 0x5c, 0xc3]), Epilogue::Unfollowable);
+        assert_eq!(scan(&[0x5b]), Epilogue::Unfollowable);
+        assert_eq!(
+            scan(&[0x5b, 0x48, 0x83, 0xc4, 0x08, 0xc3]),
+            Epilogue::Unfollowable
+        );
+        // More pops than the scan limit.
+        assert_eq!(
+            scan(&[0x5b; EPILOGUE_SCAN_LIMIT + 1]),
+            Epilogue::Unfollowable
+        );
+    }
+
+    #[test]
+    fn prologue_pushes_and_stack_allocation() {
+        // endbr64; push %rbp; push %r15; push %rbx; sub $0x28,%rsp; mov %rdi,%rbx; nop
+        let bytes = [
+            0xf3, 0x0f, 0x1e, 0xfa, 0x55, 0x41, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28, 0x48, 0x89,
+            0xfb, 0x90,
+        ];
+        let code = Code {
+            base: 0x2000,
+            bytes: &bytes,
+        };
+        // Interrupted at the nop: decoding stops at the first non-prologue instruction.
+        let f = decode_prologue(&code, 0x2000, 0x200f).unwrap();
+        assert_eq!(f.ra_offset, 0x40);
+        assert_eq!(f.saved[RBX], Some(0x28));
+        assert_eq!(f.saved[R15], Some(0x30));
+        assert_eq!(f.saved[RBP], Some(0x38));
+        // Interrupted right after `push %rbp`: only that push is executed.
+        let f = decode_prologue(&code, 0x2000, 0x2005).unwrap();
+        assert_eq!(
+            (f.ra_offset, f.saved[RBP], f.saved[RBX]),
+            (8, Some(0), None)
+        );
+        // At the function entry nothing is executed yet.
+        let f = decode_prologue(&code, 0x2000, 0x2000).unwrap();
+        assert_eq!(f, DecodedFrame::default());
+    }
+
+    #[test]
+    fn prologue_rejections() {
+        let decode =
+            |bytes: &[u8]| decode_prologue(&Code { base: 0, bytes }, 0, bytes.len() as u64 + 1);
+        // push %rbp; mov %rsp,%rbp: leave it to the frame-pointer walk.
+        assert_eq!(decode(&[0x55, 0x48, 0x89, 0xe5]), None);
+        // Negative stack adjustments.
+        assert_eq!(decode(&[0x48, 0x83, 0xec, 0x80]), None);
+        assert_eq!(decode(&[0x48, 0x81, 0xec, 0, 0, 0, 0xff]), None);
+        // Unreadable code before the IP.
+        assert_eq!(decode(&[0x55]), None);
+        // sub with imm32, then any other instruction ends the prologue.
+        let f = decode(&[
+            0x48, 0x81, 0xec, 0x00, 0x10, 0x00, 0x00, 0x90, 0x90, 0x90, 0x90,
+        ]);
+        assert_eq!(f.map(|f| f.ra_offset), Some(0x1000));
+    }
+
+    #[test]
+    fn return_addresses_after_calls() {
+        let follows = |bytes: &[u8]| {
+            let code = Code { base: 0x100, bytes };
+            follows_call(&code, 0x100 + bytes.len() as u64)
+        };
+        // call rel32
+        assert!(follows(&[0x90, 0x90, 0xe8, 1, 2, 3, 4]));
+        // call *%rax, call *%r11 (REX.B), call *(%rax)
+        assert!(follows(&[0x90, 0x90, 0x90, 0x90, 0x90, 0xff, 0xd0]));
+        assert!(follows(&[0x90, 0x90, 0x90, 0x90, 0x41, 0xff, 0xd3]));
+        assert!(follows(&[0x90, 0x90, 0x90, 0x90, 0x90, 0xff, 0x10]));
+        // call *0x8(%rax), call *0x1000(%rbx), call *disp32(%rip)
+        assert!(follows(&[0x90, 0x90, 0x90, 0x90, 0xff, 0x50, 0x08]));
+        assert!(follows(&[0x90, 0xff, 0x93, 0x00, 0x10, 0x00, 0x00]));
+        assert!(follows(&[0x90, 0xff, 0x15, 0x00, 0x10, 0x00, 0x00]));
+        // jmp *%rax (FF /4), call *(%rax,%rbx) (SIB), and too few readable bytes.
+        assert!(!follows(&[0x90, 0x90, 0x90, 0x90, 0x90, 0xff, 0xe0]));
+        assert!(!follows(&[0x90, 0x90, 0x90, 0x90, 0xff, 0x14, 0x18]));
+        assert!(!follows(&[0xe8, 1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn lazy_plt_entry() {
+        // jmp *0x2fe2(%rip); push $0x0; jmp PLT0
+        let entry = [
+            0xff, 0x25, 0xe2, 0x2f, 0x00, 0x00, 0x68, 0x00, 0x00, 0x00, 0x00, 0xe9, 0xe0, 0xff,
+            0xff, 0xff,
+        ];
+        assert!(is_lazy_plt_entry(
+            &Code {
+                base: 0x400,
+                bytes: &entry
+            },
+            0x400
+        ));
+        assert!(!is_lazy_plt_entry(
+            &Code {
+                base: 0x400,
+                bytes: &entry
+            },
+            0x406
+        ));
+        assert!(!is_lazy_plt_entry(
+            &Code {
+                base: 0x400,
+                bytes: &entry[..11]
+            },
+            0x400
+        ));
+    }
+}

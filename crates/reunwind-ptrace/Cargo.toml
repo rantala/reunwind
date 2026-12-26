@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+
+[package]
+name = "reunwind-ptrace"
+description = "Linux stopped-thread register and image access for reunwind"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "reunwind_ptrace_backend"
+
+[dependencies]
+reunwind-core.workspace = true
+
+[lints]
+workspace = true

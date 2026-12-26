@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+
+// Expected offsets from the Linux UAPI asm/ptrace.h, asm/elf.h and
+// linux/elf.h layouts, indexed by the staged libunwind-<arch>.h enums.
+use super::{NT_PRSTATUS, Register, native};
+
+fn check(reg: i32, fp: bool, note: usize, offset: usize, size: usize) {
+    let Some(Register::Slot(slot)) = native::register(reg, fp) else {
+        panic!("missing register {reg}");
+    };
+    assert_eq!(
+        (slot.note, slot.offset, slot.size),
+        (note, offset, size),
+        "register {reg}"
+    );
+    assert!(native::register(reg, !fp).is_none());
+}
+
+fn general(reg: i32, offset: usize) {
+    check(reg, false, NT_PRSTATUS, offset, size_of::<usize>());
+}
+
+#[test]
+fn native_register_layout() {
+    for reg in [i32::MIN, -1, i32::MAX] {
+        assert!(native::register(reg, false).is_none() && native::register(reg, true).is_none());
+    }
+    #[cfg(target_arch = "x86_64")]
+    for (reg, index) in [10, 12, 11, 5, 13, 14, 4, 19, 9, 8, 7, 6, 3, 2, 1, 0, 16]
+        .into_iter()
+        .enumerate()
+    {
+        general(reg as i32, index * 8);
+    }
+
+    #[cfg(target_arch = "x86")]
+    {
+        // Linux sys/user.h: user_regs_struct, user_fpregs_struct,
+        // user_fpxregs_struct. libunwind-x86.h lists low halves first.
+        for (reg, index) in [6, 2, 1, 0, 3, 4, 5, 15, 12, 14].into_iter().enumerate() {
+            general(reg as i32, index * 4);
+        }
+        for (i, index) in [10, 9, 8, 7, 16, 13].into_iter().enumerate() {
+            general(44 + i as i32, index * 4);
+        }
+        const EXT: usize = 0x46e6_2b7f;
+        for i in 0..8 {
+            check(11 + i, true, 2, 28 + 10 * i as usize, 10);
+            check(53 + i, true, EXT, 160 + 16 * i as usize, 16);
+            check(27 + 2 * i, true, EXT, 160 + 16 * i as usize, 8);
+            check(28 + 2 * i, true, EXT, 168 + 16 * i as usize, 8);
+        }
+        for (i, (note, offset, size)) in [
+            (2, 0, 2),
+            (2, 4, 2),
+            (2, 8, 2),
+            (EXT, 6, 2),
+            (2, 16, 2),
+            (2, 12, 4),
+            (2, 20, 4),
+            (2, 24, 2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            check(19 + i as i32, false, note, offset, size);
+        }
+        check(43, false, EXT, 24, 4);
+        assert_eq!(native::abridged_tag(0xffff), 0);
+        assert_eq!(native::abridged_tag(0x0000), 0xff);
+        assert_eq!(native::abridged_tag(0xfffc), 1);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        for i in 0..34 {
+            general(i, i as usize * 8);
+        }
+        for i in 0..32 {
+            check(64 + i, true, 2, i as usize * 16, 16);
+        }
+        check(96, false, 2, 512, 4);
+        check(97, false, 2, 516, 4);
+    }
+
+    #[cfg(target_arch = "arm")]
+    {
+        for i in 0..16 {
+            general(i, i as usize * 4);
+            check(64 + i, true, 0x400, i as usize * 8, 8);
+        }
+        for i in 0..32 {
+            check(256 + i, true, 0x400, i as usize * 8, 8);
+        }
+    }
+
+    #[cfg(any(target_arch = "loongarch64", target_arch = "riscv64"))]
+    {
+        assert!(matches!(native::register(0, false), Some(Register::Zero)));
+        for i in 1..32 {
+            general(i, i as usize * 8);
+        }
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        general(64, 0);
+        for i in 0..32 {
+            check(32 + i, true, 2, i as usize * 8, 8);
+        }
+    }
+    #[cfg(target_arch = "loongarch64")]
+    {
+        assert!(native::register(32, false).is_none());
+        general(33, 264);
+    }
+    #[cfg(target_arch = "s390x")]
+    {
+        general(32, 8);
+        for i in 0..16 {
+            general(i, 16 + i as usize * 8);
+            check(16 + i, true, 2, 8 + i as usize * 8, 8);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86")]
+#[test]
+fn xstate_tags_use_physical_register_numbers() {
+    // Intel SDM Vol. 2, FXSAVE: TOP=7, ST0 valid, ST1 zero, ST2 special.
+    let mut image = [0; 576];
+    image[512] = 1;
+    image[3] = 7 << 3;
+    image[4] = 0x83;
+    image[39] = 0x80;
+    image[40..42].copy_from_slice(&0x3fffu16.to_le_bytes());
+    image[72..74].copy_from_slice(&0x7fffu16.to_le_bytes());
+    assert_eq!(
+        &native::read_xstate(&image, 21).unwrap()[..2],
+        &0x3ff9u16.to_le_bytes()
+    );
+}

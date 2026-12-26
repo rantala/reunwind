@@ -10,7 +10,8 @@
      and EDI in the caller (`x86-ebp-resume`; `--pinned` only reports the
      preserved mask). An unreadable ECX spill must return the read error
      before control transfers (skipped with `--pinned`). A plain resume
-     installs an EAX override.
+     installs an EAX override. A signal after any instruction of the
+     resume must not corrupt it.
    - direct and walk: a SIGUSR1 handler on an alternate stack resumes from
      unw_init_local2(UNW_INIT_SIGNAL_FRAME) or by walking through the
      trampoline. Both check that all six segment selectors exclude the high
@@ -121,6 +122,39 @@ static void ordinary(void)
     assert(0);
 }
 
+/* Intel386 psABI §2.2.2: a signal handler may use everything below ESP.
+   Set EFLAGS.TF (Intel SDM Vol. 1 §3.4.3.3) to run one after every instruction
+   of the resume, and overwrite the abandoned stack each time. */
+static volatile sig_atomic_t steps;
+__attribute__((force_align_arg_pointer)) static void overwrite_stack(int sig)
+{
+    volatile char fill[6144];
+    (void)sig;
+    for (size_t i = 0; i < sizeof(fill); ++i) fill[i] = 0x5a;
+    steps++;
+}
+
+__attribute__((noinline)) static void resume_stepping(void)
+{
+    unw_context_t uc;
+    unw_cursor_t c;
+    assert(unw_getcontext(&uc) == 0 && unw_init_local(&c, &uc) == 0 && unw_step(&c) == 1);
+    __asm__ volatile("pushfl\n orl $0x100,(%%esp)\n popfl" ::: "cc", "memory");
+    /* A conditional exit keeps the compiler from dropping the caller's continuation. */
+    if (unw_resume(&c) <= 0)
+        _exit(77);
+}
+
+__attribute__((noinline)) static void check_signals_during_resume(void)
+{
+    struct sigaction action = {.sa_handler = overwrite_stack}, old;
+    sigemptyset(&action.sa_mask);
+    assert(sigaction(SIGTRAP, &action, &old) == 0);
+    resume_stepping();
+    __asm__ volatile("pushfl\n andl $~0x100,(%%esp)\n popfl" ::: "cc", "memory");
+    assert(steps > 0 && sigaction(SIGTRAP, &old, NULL) == 0);
+}
+
 /* The public FP union is passed by value on i386. Compare both the selected
    register and its neighbor before restoring the live kernel frame. */
 static void check_fp(unw_cursor_t *c, int reg, size_t width)
@@ -228,6 +262,7 @@ int main(int argc, char **argv)
             assert(restored == 7);
         if (!pinned)
             check_unreadable_spill();
+        check_signals_during_resume();
         ordinary();
         return 0;
     }

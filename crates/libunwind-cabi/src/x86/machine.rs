@@ -88,11 +88,23 @@ pub unsafe extern "C" fn _Ux86_setcontext(_: *const c_void) -> c_int {
         "mov esi, [eax + 40]",
         "mov ebp, [eax + 44]",
         "mov ebx, [eax + 52]",
-        "mov edx, [eax + 56]",
+        // The context can lie on the stack we're about to abandon, and i386
+        // has no red zone (Intel386 psABI §2.2.2): once ESP moves, a signal
+        // handler can overwrite it. Copy the last values to the target stack
+        // while ESP still protects them. EDX holds the target ESP.
+        "mov edx, [eax + 48]",
+        "mov ecx, [eax + 76]",
+        "mov [edx - 4], ecx",
+        "mov ecx, [eax + 64]",
+        "mov [edx - 8], ecx",
         "mov ecx, [eax + 60]",
-        "mov esp, [eax + 48]",
-        "push dword ptr [eax + 76]",
-        "mov eax, [eax + 64]",
+        "mov [edx - 12], ecx",
+        "mov ecx, [eax + 56]",
+        "mov [edx - 16], ecx",
+        "lea esp, [edx - 16]",
+        "pop edx",
+        "pop ecx",
+        "pop eax",
         "ret"
     )
 }

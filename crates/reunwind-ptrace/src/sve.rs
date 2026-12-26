@@ -8,6 +8,9 @@ use reunwind_core::ByteOrder;
 use super::{Slot, UnwindError};
 
 const HEADER: usize = 16;
+// Linux arm64 ptrace.c, sve_init_header_from_task: the size of an inactive bank
+// was that of a pointer from b93e685ecff7 to c3f83d021162, with a complete header.
+const OLD_INACTIVE: usize = 8;
 const QUAD: usize = 16;
 const Z_REGS: usize = 32;
 const P_REGS: usize = 16;
@@ -60,7 +63,7 @@ fn sve_header(order: ByteOrder, bytes: &[u8], core: bool) -> Option<SveHeader> {
         // controls directly after FFR. Only accept that layout in cores.
         size == fpsr_offset(vl) + QUAD || (core && size == after_ffr(vl) + 8)
     } else {
-        size == HEADER || size == HEADER + 528
+        matches!(size, OLD_INACTIVE | HEADER) || size == HEADER + 528
     };
     valid.then_some(SveHeader { size, vl, scalable })
 }
@@ -158,7 +161,9 @@ fn update_from_fpsimd(
     }
     let offset = field_offset(slot, vl, fpsr_offset(vl)).ok_or(bad)?;
     if !scalable {
-        return if streaming == (size == HEADER) {
+        // Before Linux b93e685ecff7 an inactive bank was reported as FPSIMD state.
+        // An active one is always scalable (sme.rst).
+        return if streaming || size > HEADER {
             Ok(None)
         } else {
             Err(bad)
@@ -246,13 +251,19 @@ mod tests {
 
     #[test]
     fn only_inactive_ssve_and_fpsimd_allow_fallback() {
-        let mut inactive = regset(HEADER as u32, 16, VL_INHERIT);
         let mut fixed = regset(HEADER as u32 + 528, 16, 0);
         let change = |b: &mut [u8], streaming| update(b, streaming, &V0, &[1; QUAD]);
-        assert_eq!(change(&mut inactive, true), Ok(None));
-        assert_eq!(change(&mut inactive, false), Err(UnwindError::BadReg));
+        for size in [OLD_INACTIVE, HEADER] {
+            let mut inactive = regset(size as u32, 16, VL_INHERIT);
+            assert_eq!(change(&mut inactive, true), Ok(None));
+            assert_eq!(change(&mut inactive, false), Err(UnwindError::BadReg));
+        }
         assert_eq!(change(&mut fixed, false), Ok(None));
-        assert_eq!(change(&mut fixed, true), Err(UnwindError::BadReg));
+        assert_eq!(change(&mut fixed, true), Ok(None));
+        for size in [0, OLD_INACTIVE - 1, HEADER - 1, HEADER + 527] {
+            let mut unknown = regset(size as u32, 16, 0);
+            assert_eq!(change(&mut unknown, true), Err(UnwindError::BadReg));
+        }
     }
 
     #[test]

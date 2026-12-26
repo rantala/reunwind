@@ -192,13 +192,6 @@ access, three recovered frames and a second stop after resume.
       GDB SSE-without-XSAVE cores while XMM reads succeed. Add a bounded
       FXSAVE fallback with full tag-word reconstruction using
       [x86.rs](crates/reunwind-ptrace/src/native/x86.rs).
-- [ ] **Accept older Linux AArch64 SME inactive-bank headers on ptrace
-      writes.** [`write_sve`](crates/libunwind-ptrace-cabi/src/linux.rs)
-      probes `NT_ARM_SSVE` first; [`sve_header` and `sve::update`](crates/reunwind-ptrace/src/sve.rs)
-      reject inactive streaming headers of size 8 or older FPSIMD
-      representations (Linux `b93e685ecff7`, `c3f83d021162`), returning
-      `-UNW_EBADREG` before inspecting the active bank. Recognize known
-      inactive-bank headers while continuing to reject incomplete active state.
 - [ ] **Fix Arm Thumb procedure offsets in both companions.**
       [ptrace](crates/libunwind-ptrace-cabi/src/linux.rs) and
       [coredump](crates/libunwind-coredump-cabi/src/lib.rs) call

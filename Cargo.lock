@@ -68,10 +68,14 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 name = "libunwind-cabi"
 version = "0.1.0"
 dependencies = [
+ "reunwind-arch-aarch64",
  "reunwind-arch-x86_64",
  "reunwind-cabi-build",
+ "reunwind-cabi-common",
+ "reunwind-common-aarch64",
  "reunwind-common-x86_64",
  "reunwind-core",
+ "reunwind-dwarf",
  "reunwind-os-linux",
  "reunwind-panic",
 ]

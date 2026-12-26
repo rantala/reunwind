@@ -28,5 +28,11 @@ reunwind-panic.workspace = true
 reunwind-arch-x86_64.workspace = true
 reunwind-common-x86_64.workspace = true
 
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+reunwind-arch-aarch64.workspace = true
+reunwind-common-aarch64.workspace = true
+reunwind-cabi-common.workspace = true
+reunwind-dwarf.workspace = true
+
 [lints]
 workspace = true

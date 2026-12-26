@@ -7,13 +7,24 @@
 // Unsupported targets have no modules below and would silently build an empty
 // cdylib; fail loudly instead so a mis-targeted build cannot mask missing
 // exports until link or run time.
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-compile_error!("libunwind-cabi supports Linux x86_64 only");
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+compile_error!("libunwind-cabi supports Linux x86_64 and aarch64 only");
 
 #[cfg(not(test))]
 extern crate reunwind_panic;
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod aarch64;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod x86_64;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub use aarch64::*;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use x86_64::*;
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[path = "native64/signal_edits.rs"]
+mod signal_edits;

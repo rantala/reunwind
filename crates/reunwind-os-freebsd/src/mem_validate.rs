@@ -59,6 +59,23 @@ const MIN_USER_ADDR: u64 = 4096;
 /// copy loop accepts less when the kernel has shrunk the pipe (pipe(2)).
 const PIPE_CHUNK: usize = 4096;
 
+// `read`, `write` and `close` are cancellation points (pthread_testcancel(3)). A pending
+// `pthread_cancel` would leak the pipe and end the thread inside an unwinder call, so make these
+// calls with syscall(2), which is not one. `pipe2` is none either.
+#[cfg(target_os = "freebsd")]
+mod number {
+    use core::ffi::c_int;
+
+    // FreeBSD sys/syscall.h.
+    pub const READ: c_int = 3;
+    pub const WRITE: c_int = 4;
+    pub const CLOSE: c_int = 6;
+}
+#[cfg(not(target_os = "freebsd"))]
+use libc::{SYS_close as CLOSE, SYS_read as READ, SYS_write as WRITE};
+#[cfg(target_os = "freebsd")]
+use number::{CLOSE, READ, WRITE};
+
 /// Both ends of a pipe, closed on drop.
 struct Pipe([c_int; 2]);
 
@@ -75,7 +92,7 @@ impl Drop for Pipe {
     fn drop(&mut self) {
         for fd in self.0 {
             // SAFETY: This value owns both descriptors.
-            unsafe { libc::close(fd) };
+            unsafe { libc::syscall(CLOSE, fd) };
         }
     }
 }
@@ -101,13 +118,16 @@ fn copy(src: usize, dst: &mut [u8]) -> Option<()> {
         let want = (dst.len() - done).min(PIPE_CHUNK);
         // SAFETY: The kernel validates the source range and fails with
         // `EFAULT` if it is unreadable. `read` checked the address range.
-        let written = transfer(|| unsafe { libc::write(wr, (src + done) as *const c_void, want) })?;
+        // A chunk fits in the `int` that syscall(2) returns.
+        let written = transfer(|| unsafe {
+            libc::syscall(WRITE, wr, (src + done) as *const c_void, want) as isize
+        })?;
         // Drain the pipe completely, so the next write starts with an empty one.
         let mut chunk = dst.get_mut(done..done + written)?;
         while !chunk.is_empty() {
             // SAFETY: `chunk` is writable for its whole length.
             let got = transfer(|| unsafe {
-                libc::read(rd, chunk.as_mut_ptr().cast::<c_void>(), chunk.len())
+                libc::syscall(READ, rd, chunk.as_mut_ptr().cast::<c_void>(), chunk.len()) as isize
             })?;
             chunk = chunk.get_mut(got..)?;
         }
@@ -208,6 +228,33 @@ mod tests {
         let mut dst = [0; 2 * PIPE_CHUNK + 3];
         assert!(read(src.as_ptr() as u64, &mut dst));
         assert_eq!(src, dst);
+    }
+
+    /// A thread with a pending cancellation finishes its read and its cleanup.
+    #[test]
+    fn is_not_a_cancellation_point() {
+        extern "C" fn thread(done: *mut c_void) -> *mut c_void {
+            // SAFETY: The thread cancels itself, which stays pending until a cancellation point.
+            let pending = unsafe { libc::pthread_cancel(libc::pthread_self()) } == 0;
+            let word = 0x0123_4567_u32;
+            let got = LocalMemory.read_u32(&raw const word as u64);
+            // SAFETY: The creator keeps this flag alive until it has joined the thread.
+            unsafe { done.cast::<bool>().write(pending && got == Ok(word)) };
+            core::ptr::null_mut()
+        }
+
+        let mut done = false;
+        // SAFETY: The thread gets a flag that outlives it.
+        unsafe {
+            let mut id = core::mem::zeroed();
+            let flag = (&raw mut done).cast::<c_void>();
+            assert_eq!(
+                libc::pthread_create(&mut id, core::ptr::null(), thread, flag),
+                0
+            );
+            assert_eq!(libc::pthread_join(id, core::ptr::null_mut()), 0);
+        }
+        assert!(done);
     }
 
     #[test]

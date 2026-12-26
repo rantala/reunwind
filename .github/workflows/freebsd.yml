@@ -46,7 +46,6 @@ jobs:
           operating_system: freebsd
           version: ${{ matrix.version }}
           architecture: ${{ matrix.architecture }}
-          cpu_count: 4
       - name: Install Rust
         shell: cpa.sh {0} --sync-files none
         run: |

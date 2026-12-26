@@ -84,6 +84,12 @@ pub(super) unsafe fn add_debug_table(
             };
         }
     }
+    if let Some(section) = debug_frame::zlib_contents(elf.zlib_debug_frame()) {
+        // SAFETY: di_debug is writable. The section is copied before return.
+        return unsafe {
+            debug_frame::fill_from_section(found, &mut edi.di_debug, bias, start, end, section)
+        };
+    }
     // SAFETY: If non-null, path is the caller's original C string.
     unsafe { debug_frame::find_debug_frame(found, &mut edi.di_debug, ip, bias, path, start, end) }
 }

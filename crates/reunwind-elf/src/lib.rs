@@ -286,6 +286,36 @@ pub struct GnuDebugLink<'a> {
     pub crc32: u32,
 }
 
+/// A section compressed with zlib (System V gABI Ch. 4, Compression Header).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ZlibSection<'a> {
+    /// The zlib stream (RFC 1950).
+    pub data: &'a [u8],
+    /// Size of the uncompressed contents that the file states.
+    pub size: u64,
+}
+
+/// Split the bytes of an `SHF_COMPRESSED` section of a file with `word`-byte addresses.
+fn parse_compressed(order: ByteOrder, word: usize, section: &[u8]) -> Option<ZlibSection<'_>> {
+    // System V gABI Ch. 4: Elf64_Chdr has a reserved word after ch_type, and both classes end
+    // with ch_size and ch_addralign.
+    if order.u32(section, 0)? != ELFCOMPRESS_ZLIB {
+        return None;
+    }
+    let size = order.unsigned(section.get(word..2 * word)?)?;
+    let data = section.get(3 * word..)?;
+    Some(ZlibSection { data, size })
+}
+
+/// Split the bytes of a GNU `.zdebug_*` section, which begin with "ZLIB" and the big-endian
+/// uncompressed size (GNU binutils, objcopy `--compress-debug-sections=zlib-gnu`).
+fn parse_zdebug(section: &[u8]) -> Option<ZlibSection<'_>> {
+    let rest = section.strip_prefix(b"ZLIB")?;
+    let size = ByteOrder::Big.u64(rest, 0)?;
+    let data = rest.get(size_of::<u64>()..)?;
+    Some(ZlibSection { data, size })
+}
+
 /// Parse a debuglink payload according to GDB Manual §18.3.
 fn parse_gnu_debuglink(order: ByteOrder, section: &[u8]) -> Option<GnuDebugLink<'_>> {
     let filename = read_cstr(section, 0)?;
@@ -1176,9 +1206,20 @@ impl<'a> Elf64File<'a> {
     /// Locate an uncompressed `.debug_frame` section.
     ///
     /// `SHF_COMPRESSED` sections start with `Chdr` (System V gABI Ch. 4), not a
-    /// DWARF CIE. Runtime lookup skips them. `elf-unwind-audit` decompresses.
+    /// DWARF CIE. See [`Self::zlib_debug_frame`].
     pub fn debug_frame_range(&self) -> Option<ElfRange> {
         self.section_range(b".debug_frame", SHF_COMPRESSED)
+    }
+
+    /// Locate a `.debug_frame` or GNU `.zdebug_frame` section compressed with zlib.
+    pub fn zlib_debug_frame(&self) -> Option<ZlibSection<'a>> {
+        self.sections_named(b".debug_frame")
+            .filter(|sh| sh.sh_flags & SHF_COMPRESSED != 0)
+            .find_map(|sh| parse_compressed(self.byte_order, 8, self.section_bytes(&sh)?))
+            .or_else(|| {
+                self.sections_named(b".zdebug_frame")
+                    .find_map(|sh| parse_zdebug(self.section_bytes(&sh)?))
+            })
     }
 
     /// Return the GNU build ID: the descriptor of the first `"GNU"` note of type

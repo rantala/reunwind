@@ -11,6 +11,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+miniz_oxide.workspace = true
 reunwind-core.workspace = true
 reunwind-dwarf.workspace = true
 reunwind-elf.workspace = true

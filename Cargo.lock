@@ -369,6 +369,7 @@ version = "0.1.0"
 name = "reunwind-cabi-common"
 version = "0.1.0"
 dependencies = [
+ "miniz_oxide",
  "reunwind-core",
  "reunwind-dwarf",
  "reunwind-elf",

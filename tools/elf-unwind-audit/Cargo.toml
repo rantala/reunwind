@@ -15,7 +15,7 @@ name = "elf-unwind-audit"
 path = "src/main.rs"
 
 [dependencies]
-miniz_oxide = "0.9.1"
+miniz_oxide.workspace = true
 ruzstd = "0.9.1"
 reunwind-core.workspace = true
 reunwind-dwarf.workspace = true

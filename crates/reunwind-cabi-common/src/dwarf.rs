@@ -599,7 +599,9 @@ pub unsafe fn dwarf_find_unwind_table<const N: usize, F: Copy>(
 }
 
 fn frame_bytes<'a>(elf: &Elf64File<'a>) -> Option<&'a [u8]> {
-    let range = elf.debug_frame_range()?;
+    let Some(range) = elf.debug_frame_range() else {
+        return crate::debug_frame::zlib_contents(elf.zlib_debug_frame());
+    };
     let off = usize::try_from(range.file_offset).ok()?;
     let size = usize::try_from(range.size).ok()?;
     elf.bytes().get(off..off.checked_add(size)?)
@@ -627,7 +629,7 @@ pub fn separate_frame_table(
 ) -> Option<reunwind_core::UnwDynInfo<NativeWord>> {
     let bias = main.load_offset(base, offset, ip)?;
     let (start, end) = main.runtime_load_bounds(bias)?;
-    let section = crate::debug_frame::section(debug)?;
+    let section = crate::debug_frame::any_section(debug)?;
     Some(frame_table(section, start, end, bias))
 }
 

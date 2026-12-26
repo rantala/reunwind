@@ -9,6 +9,7 @@ pub mod addr_space;
 pub mod cache;
 pub mod cursor_claim;
 pub mod debug_frame;
+mod decoded;
 pub mod dwarf;
 pub mod dwarf32;
 pub mod elf;

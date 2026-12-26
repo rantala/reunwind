@@ -29,18 +29,22 @@ else
         }
     done
 fi
-for mode in crash signal debuglink sparse debugframe; do
+for mode in crash signal debuglink sparse debugframe zlib; do
     args=()
     [[ $mode == signal ]] && args=(signal)
     if [[ $mode == debuglink ]]; then
         objcopy --only-keep-debug "$out/frames" "$out/frames.debug"
         objcopy --strip-all --add-gnu-debuglink="$out/frames.debug" "$out/frames"
     fi
-    if [[ $mode == debugframe ]]; then
-        # The walk needs the .debug_frame of the separate file.
+    if [[ $mode == debugframe || $mode == zlib ]]; then
+        # The walk needs the .debug_frame of the separate file, in one case compressed.
         cc -std=c11 -O1 -g -Wall -Wextra -Werror -fno-optimize-sibling-calls -pthread \
             -fno-asynchronous-unwind-tables tests/c-abi/coredump_frames.c -o "$out/frames"
         objcopy --only-keep-debug "$out/frames" "$out/frames.debug"
+        if [[ $mode == zlib ]]; then
+            objcopy --compress-debug-sections=zlib "$out/frames.debug"
+            readelf -SW "$out/frames.debug" 2>/dev/null | grep -Eq '\.debug_frame .* C '
+        fi
         objcopy --strip-all --add-gnu-debuglink="$out/frames.debug" "$out/frames"
     fi
     filter=0x3f
@@ -74,7 +78,7 @@ for mode in crash signal debuglink sparse debugframe; do
         diff -u "$out/rust" "$out/static"
     fi
     # The pinned reader does not find the .debug_frame of a separate file.
-    if [[ -n ${REF_COREDUMP_LIBDIR:-} && $mode != debugframe ]]; then
+    if [[ -n ${REF_COREDUMP_LIBDIR:-} && $mode != debugframe && $mode != zlib ]]; then
         ref_args=()
         if [[ $mode == sparse ]]; then
             ref_args=("${walk_args[@]}")

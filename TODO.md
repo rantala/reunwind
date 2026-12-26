@@ -223,30 +223,19 @@ access, three recovered frames and a second stop after resume.
       BCJ executable filters chained ahead of LZMA2 across supported
       targets, including `ARM64` (`0x0A`) and `RISC-V` (`0x0B`) as well as
       `x86` (`0x04`), `ARM` (`0x07`) and `ARM-Thumb` (`0x08`).
-- [ ] **Runtime decompression of compressed `.debug_frame` sections.**
-      Go binaries and `c-gcc-O2-debugframe-gz` store valid DWARF CFI in
-      zlib-compressed (`SHF_COMPRESSED`) `.debug_frame` sections (and older
-      toolchains emit GNU `.zdebug_frame`). Evaluate inflating compressed
-      `.debug_frame` on the remote/perf unwind path (while keeping local
-      signal-safe unwinding allocation-free and compressed-section-skipping),
-      with size/checksum verification and a documented deviation if adopted.
-  - [ ] Account for Go linker conventions
-        (`src/cmd/link/internal/ld/dwarf.go`, `writeframes`): Go
-        emits CIE v3 (`augmentation = ""`, `code_alignment_factor = 1`,
-        `data_alignment_factor = -4`) in `ELFCOMPRESS_ZLIB`
-        `SHF_COMPRESSED` `.debug_frame`, emitting `DW_CFA_undefined` on
-        `TopFrame()` (`runtime.goexit`, `runtime.mstart`) only on LR
-        targets (`arm64`, `riscv64`, `loong64`, `s390x`, `arm`) and
-        omitting it on `amd64` and `386` (unfinished Go linker `TODO`),
-        where `RIP`/`EIP` stays `[CFA - PtrSize]`. Stepping
-        `runtime.goexit.abi0` on x86-64/i386 must treat both a zeroed
-        top-of-goroutine-stack slot and a short `perf` stack read as
-        end-of-walk.
-  - [ ] On `s390x`, Go emits `DW_CFA_def_cfa(r15, 0)` plus
-        `DW_CFA_val_offset(r15, 0)` instead of the C ABI's `r15 + 160`
-        (already compatible with
-        [reunwind-arch-s390x](crates/reunwind-arch-s390x/src/lib.rs); add a
-        Go `s390x` regression check if adopted).
+- [ ] **Remaining compressed `.debug_frame` cases.** Remote and explicit
+      table discovery inflates zlib sections
+      ([compressed-debug-frame](docs/deviations.md#compressed-debug-frame-sysv-gabi-ch-4)).
+      zstd (`ELFCOMPRESS_ZSTD`) is skipped: `ruzstd` needs an allocator,
+      which the C libraries do not have. Use a decoder without one if
+      toolchains start to ship such sections.
+  - [ ] Add Go regression checks. Go's linker
+        (`src/cmd/link/internal/ld/dwarf.go`, `writeframes`) emits
+        `DW_CFA_undefined` for `runtime.goexit` and `runtime.mstart` only
+        on LR targets. On x86-64 and i386 a zeroed top stack slot ends the
+        walk, which a ptrace walk of a Go 1.27 program confirmed. A short
+        `perf` stack read must end it too. On s390x, Go emits
+        `DW_CFA_def_cfa(r15, 0)` plus `DW_CFA_val_offset(r15, 0)`.
 - [ ] **Bounded recovery from incomplete frame indexes.** The shared
       lookup checks up to six additional entries around a binary-search
       miss. This recovers adjacent swaps in `eh-hdr-unsorted`. An
@@ -285,23 +274,10 @@ kernels and retain the existing paths where the interfaces are unavailable.
 
 ## Perf compatibility
 
-- [ ] Resolve the Go and compressed `.debug_frame` callchain gap vs `libdw`.
-      Investigation against `elfutils` and `perf-backtrace-test-progs`
-      showed:
-  - `c-gcc-O2-fp-nocfi` (workload code compiled without CFI, though the
-    executable still carries startup/linker `.eh_frame` entries) already
-    matches `libdw` identically across `reunwind`, pinned `libunwind`
-    and `libdw` (54/54 samples, 674/674 frames).
-  - Go (`bin/go`, `bin/go-noopt`, `bin/gocgo`) and `c-gcc-O2-debugframe-gz`
-    are shorter in both libunwinds because both ship zlib-compressed
-    (`SHF_COMPRESSED`) `.debug_frame` sections (Go includes FDEs for
-    `runtime.main` with `CFA = rsp+296` in its body, `runtime.goexit.abi0`
-    with `CFA = rsp+8`, and `main.stackGrow` with `CFA = rsp+1088` in its
-    body). `libdw` inflates compressed `.debug_frame`; both libunwinds skip
-    it and fall back to `%rbp`, which stops at `runtime.main` because
-    `runtime.goexit.abi0` has no frame pointer.
-  - [ ] Decide whether inflating compressed `.debug_frame` on the remote
-        unwind path warrants a deviation from pinned `libunwind`.
+- [ ] Replay the Go recordings (`bin/go`, `bin/go-noopt`, `bin/gocgo`) and
+      `c-gcc-O2-debugframe-gz` of `perf-backtrace-test-progs` against
+      `libdw`. Their zlib `.debug_frame` used to be skipped, so the chains
+      stopped at `runtime.main`.
 - [ ] **Unwind-source attribution in differential harnesses.** Record which
       mechanism produced each stepped frame (`eh_frame`, `debug_frame`,
       `ehabi`, `signal`, `frame_pointer`, `prologue_scan`, analogous to

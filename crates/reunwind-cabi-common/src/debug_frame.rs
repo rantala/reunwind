@@ -18,6 +18,7 @@ type UnwDynInfo = reunwind_core::UnwDynInfo<UnwWord>;
 use reunwind_core::{SliceMemory, UnwDynInfoFormat, UnwDynInfoUnion, UnwDynTableInfo, UnwindError};
 use reunwind_dwarf::eh_frame::{search_entries, visit_section_fdes};
 use reunwind_dwarf::{DebugFrameSection, FdeInfo, PointerBases, parse_fde};
+use reunwind_elf::ZlibSection;
 use reunwind_os_linux::{maps::MappedElf, mmap_pool};
 
 // Arm and AArch64 libunwind.abi: unw_debug_frame_list and its eight-byte table_entry.
@@ -293,6 +294,27 @@ pub(crate) fn section(image: &MappedElf) -> Option<&[u8]> {
         .get(range.file_offset as usize..range.file_offset.checked_add(range.size)? as usize)
 }
 
+/// Like [`section`], and decompress the section if needed. Not for a local step.
+pub(crate) fn any_section(image: &MappedElf) -> Option<&[u8]> {
+    section(image).or_else(|| {
+        #[cfg(target_pointer_width = "32")]
+        let elf = image.elf32()?;
+        #[cfg(target_pointer_width = "64")]
+        let elf = image.elf()?;
+        zlib_contents(elf.zlib_debug_frame())
+    })
+}
+
+/// The contents of a compressed `.debug_frame`, kept for the process lifetime.
+pub fn zlib_contents(section: Option<ZlibSection<'_>>) -> Option<&'static [u8]> {
+    // DEVIATION(compressed-debug-frame, SysV gABI Ch. 4): Decompress a zlib .debug_frame
+    // in remote and explicit table discovery. Local steps skip it, as they must not take the
+    // time and memory in a signal handler.
+    // Why: The pinned lookup (commit 9bec6eea) does not use a compressed section. Go
+    // compresses .debug_frame and has no other CFI, so callers of a Go main were missing.
+    crate::decoded::contents(&section?)
+}
+
 /// Discover a native debug-frame table in an ELF file or its separate debug file.
 /// Returns the incoming `found` value when discovery fails.
 ///
@@ -317,10 +339,11 @@ pub unsafe fn find_debug_frame(
     // SAFETY: The path remains valid for this call.
     let path = unsafe { CStr::from_ptr(name) }.to_bytes();
     // SAFETY: The caller provides writable descriptor storage.
-    unsafe { fill_from_image(found, di, segbase, start, end, path, &image) }
+    unsafe { fill_with(found, di, segbase, start, end, path, &image, any_section) }
 }
 
-/// Populate a table from a mapped ELF image or its separate debug file.
+/// Populate a table from a mapped ELF image or its separate debug file, for a local step.
+/// This skips a compressed section.
 ///
 /// # Safety
 /// SAFETY: `di` points to writable table storage throughout the lookup.
@@ -333,14 +356,35 @@ pub unsafe fn fill_from_image(
     path: &[u8],
     image: &MappedElf,
 ) -> c_int {
-    with_section(path, image, |bytes| {
+    // SAFETY: The caller provides writable descriptor storage.
+    unsafe { fill_with(found, di, segbase, start, end, path, image, section) }
+}
+
+// SAFETY: `di` points to writable table storage throughout the lookup.
+#[allow(clippy::too_many_arguments)]
+unsafe fn fill_with(
+    found: c_int,
+    di: *mut UnwDynInfo,
+    segbase: UnwWord,
+    start: UnwWord,
+    end: UnwWord,
+    path: &[u8],
+    image: &MappedElf,
+    section: fn(&MappedElf) -> Option<&[u8]>,
+) -> c_int {
+    with_section(path, image, section, |bytes| {
         // SAFETY: The caller provides writable descriptor storage.
         unsafe { fill_from_section(found, di, segbase, start, end, bytes) }
     })
     .unwrap_or(found)
 }
 
-fn with_section<R>(path: &[u8], image: &MappedElf, visit: impl FnOnce(&[u8]) -> R) -> Option<R> {
+fn with_section<R>(
+    path: &[u8],
+    image: &MappedElf,
+    section: fn(&MappedElf) -> Option<&[u8]>,
+    visit: impl FnOnce(&[u8]) -> R,
+) -> Option<R> {
     let separate;
     let bytes = if let Some(bytes) = section(image) {
         bytes
@@ -429,7 +473,7 @@ pub unsafe fn local_fde(
             .pltgot()
             .and_then(|got| got.checked_add_signed(bias as i64))
             .unwrap_or(0);
-        with_section(path, image, |bytes| {
+        with_section(path, image, section, |bytes| {
             let node =
                 retain(bytes, start, end, bias, Index::Optional).ok_or(UnwindError::NoInfo)?;
             // SAFETY: retain publishes immutable, process-lifetime descriptors.

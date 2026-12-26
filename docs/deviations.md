@@ -600,6 +600,14 @@ Reject cache size requests above the fixed 128-slot pool with `-UNW_ENOMEM` with
 
 Code: `crates/reunwind-cabi-common/src/cache.rs`
 
+## `compressed-debug-frame` (SysV gABI Ch. 4)
+
+Decompress a zlib .debug_frame in remote and explicit table discovery. Local steps skip it, as they must not take the time and memory in a signal handler.
+
+**Why:** The pinned lookup ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) does not use a compressed section. Go compresses .debug_frame and has no other CFI, so callers of a Go main were missing.
+
+Code: `crates/reunwind-cabi-common/src/debug_frame.rs`
+
 ## `remote-dyn-list-layout` (unw_create_addr_space man page)
 
 Read the first link after both 32-bit fields of unw_dyn_info_list_t. The pinned i386 walker follows the generation as a pointer and misses JIT frames.

@@ -468,6 +468,36 @@ objcopy --strip-all "$fixture" "$fixture.stripped"
 "$fixture.stripped" --missing
 objcopy --add-gnu-debuglink="$fixture.debug" "$fixture.stripped" "$fixture.split"
 "$fixture.split"
+# Compress .debug_frame in the executable and in its separate file, as an ELF (System V gABI
+# Ch. 4) and a GNU (.zdebug_frame) compressed section. A damaged stream has no table.
+compress_frames() {
+    objcopy --compress-debug-sections="$1" "$2" "$3"
+    readelf -SW "$3" 2>/dev/null | grep -Eq '\.zdebug_frame|\.debug_frame .* C ' || {
+        echo "objcopy left .debug_frame of $2 uncompressed" >&2; exit 1
+    }
+}
+for format in zlib zlib-gnu; do
+    compress_frames "$format" "$fixture" "$fixture.$format"
+    "$fixture.$format"
+    compress_frames "$format" "$fixture.debug" "$fixture.$format.debug"
+    objcopy --add-gnu-debuglink="$fixture.$format.debug" "$fixture.stripped" "$fixture.$format.split"
+    "$fixture.$format.split"
+done
+python3 - "$fixture.zlib-gnu" "$fixture.damaged" <<'EOF'
+import sys
+data = bytearray(open(sys.argv[1], "rb").read())
+# RFC 1950 §2.2: the stream ends with its Adler-32. .zdebug_frame is not aligned, so find it
+# through its section header (System V gABI Ch. 4).
+shoff = int.from_bytes(data[40:48], "little")
+count, names = (int.from_bytes(data[at : at + 2], "little") for at in (60, 62))
+field = lambda i, at, n: int.from_bytes(data[shoff + 64 * i + at :][:n], "little")
+name = lambda i: bytes(data[field(names, 24, 8) + field(i, 0, 4) :].split(b"\0", 1)[0])
+section = next(i for i in range(count) if name(i) == b".zdebug_frame")
+data[field(section, 24, 8) + field(section, 32, 8) - 1] ^= 1
+open(sys.argv[2], "wb").write(data)
+EOF
+chmod +x "$fixture.damaged"
+"$fixture.damaged" --missing
 
 # A fixed link address lets the separate core reader query the same IP.
 fixture="$STAGE/bin/test-debug-companions"
@@ -478,9 +508,12 @@ cc -std=c11 -g -Wall -Wextra -Werror -fno-optimize-sibling-calls -fno-omit-frame
 objcopy --only-keep-debug "$fixture" "$fixture.debug"
 objcopy --strip-all --add-gnu-debuglink="$fixture.debug" "$fixture" "$fixture.split"
 "$fixture.split"
+compress_frames zlib "$fixture" "$fixture.zlib"
+"$fixture.zlib"
 if command -v gdb >/dev/null; then
     gdb -nx -batch -ex starti -ex "generate-core-file $fixture.core" "$fixture.split"
     "$fixture.split" --core "$fixture.core"
+    "$fixture.zlib" --core "$fixture.core"
     rm -f "$fixture.core"
 fi
 
@@ -502,6 +535,8 @@ for namespace in local generic; do
     "$fixture.stripped" --missing
     objcopy --add-gnu-debuglink="$fixture.debug" "$fixture.stripped" "$fixture.split"
     "$fixture.split"
+    compress_frames zlib "$fixture" "$fixture.zlib"
+    "$fixture.zlib"
 done
 
 echo "==> 6. Upstream libunwind test compile, link, and runtime checks"

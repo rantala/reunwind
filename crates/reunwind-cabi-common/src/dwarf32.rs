@@ -55,6 +55,9 @@ pub fn header_table(
     };
     let parsed = parse_eh_frame_hdr(memory, addr, limit, &bases)?;
     let table = parsed.table.ok_or(UnwindError::NoInfo)?;
+    if table.lost_all_pairs() {
+        return Err(UnwindError::BadFrame);
+    }
     let format = match table.encoding {
         x if x == DW_EH_PE_DATAREL | DW_EH_PE_SDATA4 => TableFormat::Sdata4Segbase,
         x if x == DW_EH_PE_DATAREL | DW_EH_PE_SDATA8 => TableFormat::Sdata8Segbase,

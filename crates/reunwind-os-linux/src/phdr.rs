@@ -337,7 +337,7 @@ fn parse_table(start_ip: u64, end_ip: u64, eh_hdr_addr: u64, size: u64) -> Optio
     // The shared parser clamps an over-long count to the segment, so the
     // entries it reports are always in bounds for LocalHdrMem reads.
     let parsed = parse_eh_frame_hdr(&mem, eh_hdr_addr, mem.end, &bases).ok()?;
-    let table = parsed.table?;
+    let table = parsed.table.filter(|table| !table.lost_all_pairs())?;
     // EhFrameHdrMatch feeds the RemoteTable dyn-info ABI, which expresses
     // only data-relative tables.
     let is_64bit_table = match table.encoding {

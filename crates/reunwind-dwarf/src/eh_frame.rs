@@ -553,8 +553,7 @@ pub struct EhFrameSearchTable {
     /// Entry count, already clamped to the entries that fit the header.
     pub count: u64,
     /// Entry count declared by the header before clamping. It exceeds
-    /// `count` when the header claims entries past its supplied extent;
-    /// callers that treat that extent as an API bound can reject it.
+    /// `count` when the header claims entries past its supplied extent.
     pub declared_count: u64,
     /// Complete entries that fit the supplied header extent, excluding
     /// any trailing padding shorter than one pair.
@@ -569,6 +568,12 @@ impl EhFrameSearchTable {
     /// Even a full index can therefore lack records.
     pub const fn is_complete(&self) -> bool {
         self.declared_count >= self.capacity
+    }
+
+    /// Whether the header declares pairs but its extent holds none of them.
+    /// Such a truncated table cannot serve as an object's index.
+    pub const fn lost_all_pairs(&self) -> bool {
+        self.count == 0 && self.declared_count != 0
     }
 }
 
@@ -614,9 +619,8 @@ fn table_entry_size(encoding: u8, addr_size: u8) -> Option<u64> {
 /// A `version` other than 1 is not interpreted and returns
 /// `Err(UnwindError::BadVersion)`; callers that know where `.eh_frame`
 /// lies by other means may then scan it. An `fde_count` claiming entries
-/// past `hdr_end` is clamped to the complete entries that fit; if it is
-/// nonzero and no complete entry fits, the header is truncated and
-/// returns `Err(UnwindError::BadFrame)`.
+/// past `hdr_end` is clamped to the complete entries that fit, which can
+/// be none.
 // DEVIATION(eh-frame-hdr-encodings, LSB 5.0 §10.6.2): Decode both the
 // pointer and table with their stated encodings (§10.5.1). Direct x86-64
 // range lookup recovers `eh-hdr-pcrel` where pinned libunwind fails.
@@ -662,9 +666,6 @@ pub fn parse_eh_frame_hdr_if_supported<M: MemoryAccess + ?Sized>(
         Some(count) => match table_entry_size(table_enc, bases.addr_size) {
             Some(entry_size) => {
                 let fits = hdr_end.saturating_sub(cur) / entry_size;
-                if count != 0 && fits == 0 {
-                    return Err(UnwindError::BadFrame);
-                }
                 Some(EhFrameSearchTable {
                     addr: cur,
                     count: count.min(fits),
@@ -739,9 +740,10 @@ pub fn find_fde_in_eh_frame_hdr<M: MemoryAccess + ?Sized>(
 
 impl EhFrameHdr {
     /// Search an already validated header without rereading its fields.
-    /// With ELF bounds, use complete pairs and permit bounded record recovery.
-    /// A caller-supplied index (`None`) must contain all declared pairs. Its
-    /// extent says nothing about the end of the separate `.eh_frame` records.
+    /// Only complete pairs are used, like libunwind since commit d7a541f2, and
+    /// the FDE they name must cover `ip`. ELF bounds also permit bounded record
+    /// recovery. The extent of a caller-supplied index (`None`) says nothing
+    /// about the end of the separate `.eh_frame` records.
     pub fn find_fde<M: MemoryAccess + ?Sized>(
         &self,
         mem: &M,
@@ -756,9 +758,6 @@ impl EhFrameHdr {
         }
         let records = self.eh_frame_ptr..end;
         let table_error = if let Some(table) = &self.table {
-            if scan_range.is_none() && table.declared_count > table.count {
-                return Err(UnwindError::BadFrame);
-            }
             // LSB Core 5.0 §10.6.2. Only the index uses the header as
             // its data base. For example, i386 FDEs use the object's GOT.
             let header_bases = PointerBases {
@@ -1397,8 +1396,8 @@ mod tests {
             ),
             (DW_EH_PE_ULEB128, &[0x81, 0x80, 0x80, 0x80, 0x10], &[1]),
         ] {
-            // LSB Core 5.0 §10.6.2. One complete pair cannot satisfy
-            // the declared count. A caller-supplied index must fail.
+            // LSB Core 5.0 §10.6.2. The one complete pair is searched. It
+            // is all zero, so the record it names is the header itself.
             let mut hdr = [0; 24];
             hdr[..8].copy_from_slice(&[1, 0, enc, 0, 0, 1, 0, 0]);
             hdr[8..8 + bytes.len()].copy_from_slice(bytes);

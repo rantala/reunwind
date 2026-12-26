@@ -183,17 +183,22 @@ int main(int argc, char **argv)
                                                   &edi.di_cache, &indexed, 1, NULL) == 0);
         assert(indexed.start_ip == base + CODE && indexed.gp == base + GOT);
         /* LSB Core 5.0 §10.6.2. The single pair fits PT_GNU_EH_FRAME.
-           ELF discovery may use it despite an excessive count, while
-           the explicit range API must reject the truncated index. */
+           ELF discovery and the explicit range API use it despite an
+           excessive count. */
         image.header[2] = 2;
         assert(pwrite(fd, image.header, sizeof(image.header), OFF(header)) == sizeof(image.header));
         unw_flush_cache(unw_local_addr_space, 0, 0);
         check_info();
+        /* The range API has no GOT, so give the FDE its pcrel encoding back. */
+        image.frame[4] = 0x1b;
+        image.frame[7] = CODE - OFF(frame) - 28;
+        assert(pwrite(fd, image.frame, sizeof(image.frame), OFF(frame)) == sizeof(image.frame));
         unw_word_t ip = (uintptr_t)mapped + CODE;
         unw_proc_info_t pi;
         assert(unw_get_proc_info_in_range(ip, ip + 16, (uintptr_t)mapped->header,
                                           sizeof(image.header), 0, 0, unw_local_addr_space,
-                                          ip, &pi, 0, NULL) == -UNW_EBADFRAME);
+                                          ip, &pi, 0, NULL) == 0);
+        assert(pi.start_ip == ip);
     }
     unw_set_iterate_phdr_function(unw_local_addr_space, iterate);
     if (argc == 1)

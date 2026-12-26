@@ -410,13 +410,17 @@ mod eh_hdr_tests {
     }
 
     #[test]
-    fn fde_count_past_the_header_is_rejected() {
+    fn fde_count_past_the_header_is_clamped() {
         let buf = image((1, DATAREL_SDATA4, DATAREL_SDATA4), 999, SORTED);
         let mem = SliceMemory::new(HDR, &buf);
-        assert_eq!(
-            proc_fde_in_eh_frame_header(&mem, HDR, HDR_SIZE, 0x41120),
-            Err(UnwindError::BadFrame)
-        );
+        let find = |size, ip| {
+            proc_fde_in_eh_frame_header(&mem, HDR, size, ip).map(|fde| (fde.start_ip, fde.end_ip))
+        };
+        assert_eq!(find(HDR_SIZE, 0x41020), Ok((0x41000, 0x41040)));
+        assert_eq!(find(HDR_SIZE, 0x41120), Ok((0x41100, 0x41140)));
+        // A partial second pair is never read.
+        assert_eq!(find(HDR_SIZE - 1, 0x41020), Ok((0x41000, 0x41040)));
+        assert_eq!(find(HDR_SIZE - 1, 0x41120), Err(UnwindError::NoInfo));
     }
 
     #[test]
@@ -536,12 +540,12 @@ mod eh_hdr_tests {
     }
 
     #[test]
-    fn nonzero_count_with_no_complete_entry_is_a_bad_frame() {
+    fn nonzero_count_with_no_complete_entry_finds_nothing() {
         let buf = image((1, DATAREL_SDATA4, DATAREL_SDATA4), 2, SORTED);
         let mem = SliceMemory::new(HDR, &buf);
         assert_eq!(
             proc_fde_in_eh_frame_header(&mem, HDR, 12, 0x41020),
-            Err(UnwindError::BadFrame)
+            Err(UnwindError::NoInfo)
         );
     }
 

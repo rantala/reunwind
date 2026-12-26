@@ -1175,12 +1175,15 @@ int main(int argc, char **argv)
             assert(indexed.start_ip == raw.start_ip && indexed.end_ip == raw.end_ip);
             assert(indexed.unwind_info == (need ? raw.unwind_info : NULL));
         }
+        /* A partial pair is ignored, and only the last one names the FDE. */
         assert(unw_get_proc_info_in_range(CODE, END, addr, len - 1, 0, 0,
-                                          as, CODE + 8, &indexed, 0, &f) == -UNW_EBADFRAME);
+                                          as, CODE + 8, &indexed, 0, &f) == -UNW_ENOINFO);
     }
 
+    /* The complete pair is used even though the count declares 2^32 more. */
     assert(unw_get_proc_info_in_range(CODE, END, LARGE_COUNT_HEADER, sizeof(large_count_header),
-                                      0, 0, as, CODE + 8, &indexed, 1, &f) == -UNW_EBADFRAME);
+                                      0, 0, as, CODE + 8, &indexed, 1, &f) == 0);
+    assert(indexed.start_ip == raw.start_ip && indexed.unwind_info == raw.unwind_info);
 
     /* The last byte may be UINT32_MAX. A readable prefix cannot make
        a longer range valid, for either an index or a raw section. */

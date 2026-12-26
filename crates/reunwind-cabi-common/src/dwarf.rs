@@ -545,6 +545,7 @@ pub unsafe fn dwarf_find_unwind_table<const N: usize, F: Copy>(
         let bases = PointerBases::new_64(Some(hdr_vaddr));
         if let Ok(parsed) = parse_eh_frame_hdr(&mem, hdr_vaddr, hdr_end, &bases)
             && let Some(table) = parsed.table
+            && !table.lost_all_pairs()
             && let Some(is_64) = match table.encoding {
                 encoding if encoding == DW_EH_PE_DATAREL | DW_EH_PE_SDATA4 => Some(false),
                 encoding if encoding == DW_EH_PE_DATAREL | DW_EH_PE_SDATA8 => Some(true),
@@ -894,8 +895,7 @@ pub unsafe fn get_proc_info_in_range<const N: usize, W: CAbiWord, F: Copy>(
         // can look like a header (for example, a 0x101-byte CIE starts
         // 01 01 00 00), so if the header interpretation yields no
         // covering FDE, let a successful raw-section scan decide; if it
-        // also fails, preserve the header interpretation's error (in
-        // particular BadFrame for a truncated caller-supplied table).
+        // also fails, preserve the header interpretation's error.
         // A 32-bit range may end exactly at 2^32. Reject overflow before
         // either interpretation can accept a readable prefix.
         let hdr_end = eh_frame_table

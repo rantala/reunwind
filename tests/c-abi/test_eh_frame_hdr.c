@@ -5,11 +5,12 @@
    unw_get_proc_info_in_range directly, bypassing perf, which discards the table
    encoding, with independently encoded pointers and table pairs
    (`eh-frame-hdr-encodings`), swapped entries (`eh-frame-hdr-scan-fallback`), a
-   function around a nested one (`overlapping-fdes`), raw extended-length records, one-byte truncation, and readable FDEs or CIEs before the advertised start of
-   .eh_frame. scripts/diff-test.sh runs it against reunwind and, with --pinned,
+   function around a nested one (`overlapping-fdes`), an index with fewer pairs
+   than it declares, raw extended-length records, and readable FDEs or CIEs
+   before the advertised start of .eh_frame. scripts/diff-test.sh runs it against reunwind and, with --pinned,
    against the pinned reference: the pin returns -UNW_EINVAL for a pcrel table and
-   -UNW_ENOINFO for swapped entries and after a nested FDE, and the truncation and out-of-range FDE and CIE
-   cases are skipped. */
+   -UNW_ENOINFO for swapped entries and after a nested FDE, and the raw record
+   and out-of-range FDE and CIE cases are skipped. */
 
 #include <assert.h>
 #include <libunwind.h>
@@ -31,18 +32,23 @@ static void relative(int at, int target, int encoding)
     memcpy(image + at, &offset, sizeof(offset));
 }
 
-static int lookup_image(int size)
+static int lookup_at(int start, int size)
 {
     unw_word_t base = (unw_word_t)image;
     unw_proc_info_t pi = {0};
     int rc = unw_get_proc_info_in_range(base + CODE, base + NEXT + LENGTH,
                                        base, size, 0, 0, unw_local_addr_space,
-                                       base + NEXT + 1, &pi, 0, NULL);
+                                       base + start + 1, &pi, 0, NULL);
     if (!rc) {
-        assert(pi.start_ip == base + NEXT);
-        assert(pi.end_ip == base + NEXT + LENGTH);
+        assert(pi.start_ip == base + start);
+        assert(pi.end_ip == base + start + LENGTH);
     }
     return rc;
+}
+
+static int lookup_image(int size)
+{
+    return lookup_at(NEXT, size);
 }
 
 static int lookup(int ptr, int table, int swapped, int size)
@@ -127,6 +133,23 @@ static void nested_records(int pinned)
     }
 }
 
+/* LSB Core 5.0 §10.6.2: fde_count declares pairs that the supplied length
+   may not hold. Only complete pairs are searched, so a function in one of
+   them is found and any other is missing (libunwind commit d7a541f2). */
+static void truncated_index(void)
+{
+    assert(lookup(PCREL, DATAREL, 0, HEADER) == 0);
+    for (int size = HEADER - 1; size >= 12; --size) {
+        assert(lookup_at(CODE, size) == (size >= HEADER - 8 ? 0 : -UNW_ENOINFO));
+        assert(lookup_at(NEXT, size) == -UNW_ENOINFO);
+    }
+    const uint32_t counts[] = {3, UINT32_MAX};
+    for (unsigned i = 0; i < sizeof(counts) / sizeof(*counts); ++i) {
+        memcpy(image + 8, &counts[i], sizeof(counts[i]));
+        assert(lookup_at(CODE, HEADER) == 0 && lookup_at(NEXT, HEADER) == 0);
+    }
+}
+
 int main(int argc, char **argv)
 {
     int pinned = argc == 2 && !strcmp(argv[1], "--pinned");
@@ -138,8 +161,9 @@ int main(int argc, char **argv)
     /* eh-frame-hdr-scan-fallback: the binary predecessor misses NEXT. */
     assert(lookup(PCREL, DATAREL, 1, HEADER) == (pinned ? -UNW_ENOINFO : 0));
     nested_records(pinned);
+    truncated_index();
     if (!pinned) {
-        assert(lookup(PCREL, DATAREL, 0, HEADER - 1) == -UNW_EBADFRAME);
+        assert(lookup(PCREL, DATAREL, 0, HEADER) == 0);
         /* LSB Core 5.0 §10.6.1–2. Both the selected FDE and its CIE
            must follow eh_frame_ptr even when earlier bytes are readable. */
         relative(4, SECOND + 4, PCREL);

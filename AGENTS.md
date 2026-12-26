@@ -31,7 +31,8 @@ contracts, edge-case checks, differential testing and upstream assets
 (headers, ABI baselines, suppressions, tests and man pages).
 
 License every Cargo package as `MIT OR Apache-2.0`. Workspace members inherit
-it with `license.workspace = true`. Keep `LICENSE-MIT` and `LICENSE-APACHE` at
+it with `license.workspace = true`. Packages that ship the libunwind headers
+in `include/` declare `(MIT OR Apache-2.0) AND MIT` instead. Keep `LICENSE-MIT` and `LICENSE-APACHE` at
 the root and symlink both into each member. Include both lines below as
 comments in all original source files, including scripts, C fixtures,
 pkg-config templates, Cargo manifests and Markdown documents, where they

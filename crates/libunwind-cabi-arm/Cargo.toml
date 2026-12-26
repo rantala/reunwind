@@ -7,7 +7,8 @@ description = "Arm generic libunwind C ABI for native Linux and x86-64 hosts"
 version.workspace = true
 edition.workspace = true
 repository.workspace = true
-license.workspace = true
+# include/ holds MIT-only libunwind headers.
+license = "(MIT OR Apache-2.0) AND MIT"
 rust-version.workspace = true
 
 [lib]

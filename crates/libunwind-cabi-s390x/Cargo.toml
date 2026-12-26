@@ -7,7 +7,8 @@ description = "s390x libunwind generic C ABI for native and x86-64 Linux hosts"
 version.workspace = true
 edition.workspace = true
 repository.workspace = true
-license.workspace = true
+# include/ holds MIT-only libunwind headers.
+license = "(MIT OR Apache-2.0) AND MIT"
 rust-version.workspace = true
 
 [lib]

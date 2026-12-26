@@ -109,3 +109,5 @@ gotos.
 ## License
 
 Choose either [Apache License 2.0](LICENSE-APACHE) or the [MIT License](LICENSE-MIT).
+The public C headers derive from libunwind and are available only under the MIT
+license, with the notices they contain. See their [provenance](include/PROVENANCE.md).

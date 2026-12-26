@@ -7,7 +7,8 @@ description = "Drop-in C ABI shared/static library for libunwind-ptrace.so.0 on 
 version.workspace = true
 edition.workspace = true
 repository.workspace = true
-license.workspace = true
+# include/ holds MIT-only libunwind headers.
+license = "(MIT OR Apache-2.0) AND MIT"
 rust-version.workspace = true
 
 [lib]

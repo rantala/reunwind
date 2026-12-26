@@ -13,11 +13,14 @@
         target_arch = "x86_64",
         target_arch = "aarch64",
         target_arch = "arm",
+        target_arch = "loongarch64",
         target_arch = "riscv64",
         target_arch = "x86"
     )
 )))]
-compile_error!("libunwind-cabi supports Linux x86_64, aarch64, arm, riscv64, and x86 only");
+compile_error!(
+    "libunwind-cabi supports Linux x86_64, aarch64, arm, loongarch64, riscv64, and x86 only"
+);
 
 #[cfg(not(test))]
 extern crate reunwind_panic;
@@ -45,6 +48,14 @@ mod x86;
 #[cfg(all(target_os = "linux", target_arch = "x86"))]
 pub use x86::*;
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(all(target_os = "linux", target_arch = "loongarch64"))]
+mod loongarch64;
+#[cfg(all(target_os = "linux", target_arch = "loongarch64"))]
+pub use loongarch64::*;
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "loongarch64")
+))]
 #[path = "native64/signal_edits.rs"]
 mod signal_edits;

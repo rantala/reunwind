@@ -70,6 +70,7 @@ version = "0.1.0"
 dependencies = [
  "reunwind-arch-aarch64",
  "reunwind-arch-arm",
+ "reunwind-arch-loongarch64",
  "reunwind-arch-riscv",
  "reunwind-arch-x86",
  "reunwind-arch-x86_64",
@@ -77,6 +78,7 @@ dependencies = [
  "reunwind-cabi-common",
  "reunwind-common-aarch64",
  "reunwind-common-arm",
+ "reunwind-common-loongarch64",
  "reunwind-common-riscv",
  "reunwind-common-x86",
  "reunwind-common-x86_64",

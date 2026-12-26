@@ -54,5 +54,11 @@ reunwind-common-riscv.workspace = true
 reunwind-cabi-common.workspace = true
 reunwind-dwarf.workspace = true
 
+[target.'cfg(target_arch = "loongarch64")'.dependencies]
+reunwind-arch-loongarch64.workspace = true
+reunwind-common-loongarch64.workspace = true
+reunwind-cabi-common.workspace = true
+reunwind-dwarf.workspace = true
+
 [lints]
 workspace = true

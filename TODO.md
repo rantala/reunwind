@@ -446,9 +446,6 @@ access, three recovered frames and a second stop after resume.
 
 ## reunwind-core
 
-- [ ] Forward signed 16-, 32- and 64-bit reads through [StopWatch](crates/reunwind-core/src/memory.rs#L168).
-      Test a signed override returning `StopUnwind` while unsigned reads
-      succeed. A subsequent success must leave the stop recorded.
 - [ ] Document that [ElfDynInfo](crates/reunwind-core/src/types.rs#L286)
       needs the [Arm wrapper](crates/reunwind-common-arm/src/lib.rs#L71)
       for the native ABI. Assert `di_arm` at offset 104 and total size 152.

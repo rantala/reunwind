@@ -186,6 +186,19 @@ impl MemoryAccess for StopWatch<'_> {
         self.watch(self.inner.read_u64(addr))
     }
 
+    // An implementation can override the signed reads separately.
+    fn read_i16(&self, addr: u64) -> Result<i16, UnwindError> {
+        self.watch(self.inner.read_i16(addr))
+    }
+
+    fn read_i32(&self, addr: u64) -> Result<i32, UnwindError> {
+        self.watch(self.inner.read_i32(addr))
+    }
+
+    fn read_i64(&self, addr: u64) -> Result<i64, UnwindError> {
+        self.watch(self.inner.read_i64(addr))
+    }
+
     fn read_bytes(&self, addr: u64, buf: &mut [u8]) -> Result<(), UnwindError> {
         self.watch(self.inner.read_bytes(addr, buf))
     }
@@ -370,6 +383,56 @@ mod tests {
         let min = [0u8, 0, 0, 0, 0, 0, 0, 0x80];
         let mem = SliceMemory::new(0, &min);
         assert_eq!(mem.read_i64(0), Ok(i64::MIN));
+    }
+
+    #[test]
+    fn stop_watch_forwards_signed_overrides() {
+        /// Unsigned reads succeed. Signed reads stop below address 8.
+        struct Signed;
+        fn signed<T: From<i8>>(addr: u64) -> Result<T, UnwindError> {
+            if addr < 8 {
+                Err(UnwindError::StopUnwind)
+            } else {
+                Ok((-2).into())
+            }
+        }
+        impl MemoryAccess for Signed {
+            fn read_u8(&self, _: u64) -> Result<u8, UnwindError> {
+                Ok(1)
+            }
+            fn read_u16(&self, _: u64) -> Result<u16, UnwindError> {
+                Ok(1)
+            }
+            fn read_u32(&self, _: u64) -> Result<u32, UnwindError> {
+                Ok(1)
+            }
+            fn read_u64(&self, _: u64) -> Result<u64, UnwindError> {
+                Ok(1)
+            }
+            fn read_i16(&self, addr: u64) -> Result<i16, UnwindError> {
+                signed(addr)
+            }
+            fn read_i32(&self, addr: u64) -> Result<i32, UnwindError> {
+                signed(addr)
+            }
+            fn read_i64(&self, addr: u64) -> Result<i64, UnwindError> {
+                signed(addr)
+            }
+        }
+        let reads: [fn(&StopWatch<'_>, u64) -> Result<i64, UnwindError>; 3] = [
+            |mem, addr| mem.read_i16(addr).map(i64::from),
+            |mem, addr| mem.read_i32(addr).map(i64::from),
+            |mem, addr| mem.read_i64(addr),
+        ];
+        for read in reads {
+            let mem = StopWatch::new(&Signed);
+            assert_eq!(mem.read_u64(0), Ok(1));
+            assert_eq!(read(&mem, 8), Ok(-2));
+            assert_eq!(mem.result(), Ok(()));
+            assert_eq!(read(&mem, 0), Err(UnwindError::StopUnwind));
+            assert_eq!(read(&mem, 8), Ok(-2));
+            assert_eq!(mem.result(), Err(UnwindError::StopUnwind));
+        }
     }
 
     #[test]

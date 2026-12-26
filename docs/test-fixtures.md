@@ -211,7 +211,7 @@ stopped children and crashing processes for each target.
 | [procmap_query.h](../tests/c-abi/procmap_query.h) | Linux mapping and build-ID query layout for fixtures using older sysroots. | — |
 | [ptrace_procmap.c](../tests/c-abi/ptrace_procmap.c) | x86-64 --procmaps experiment: /proc maps+libdw versus PROCMAP_QUERY mapping/build-ID lookup during walks; exits 77 without the ioctl. | — |
 | [test_coredump.c](../tests/c-abi/test_coredump.c) | _UCD walk of a two-thread coredump_frames.c core; --sparse/--initial modes; handle-owned split-debug image. | — |
-| [test_x86_short_regset.c](../tests/c-abi/test_x86_short_regset.c) | i386 interposed ptrace: a short NT_PRXFPREG read rejects XMM0/ST0 writes with no SETREGSET; a complete read writes. | — |
+| [test_x86_short_regset.c](../tests/c-abi/test_x86_short_regset.c) | i386 interposed ptrace: a short NT_PRXFPREG read rejects XMM0/ST0 writes with no SETREGSET; a complete read writes. NT_PRFPREG serves only as the fallback for a missing NT_PRXFPREG, at its i386 size. | — |
 | [aarch64_ptrace_cache.c](../tests/c-abi/aarch64_ptrace_cache.c) | AArch64 --regsets experiment: times libunwind versus lazily cached NT_PRSTATUS/NT_ARM_PAC_MASK register access during walks. | — |
 | [test_aarch64_ptrace_sve.c](../tests/c-abi/test_aarch64_ptrace_sve.c) | Live SVE/SSVE child: full regset compared after each V0–V31/FPSR/FPCR write; distinct bytes; active VG. | [`aarch64-ptrace-sve-writes`](deviations.md#aarch64-ptrace-sve-writes-unw_create_addr_space-man-page) |
 | [test_aarch64_ptrace_headers.c](../tests/c-abi/test_aarch64_ptrace_headers.c) | Interposed ptrace checks VG with absent, malformed and inactive (8 or 16 byte) SVE/SSVE headers and distinct active VLs. | — |

@@ -18,6 +18,8 @@ pub const OFFSETS: [i32; 61] = {
 
 /// Linux UAPI linux/elf.h, NN_PRXFPREG ("LINUX") and NT_PRXFPREG.
 pub const NT_PRXFPREG: u32 = 0x46e6_2b7f;
+/// Linux asm/user_32.h, struct user_i387_ia32_struct in NT_PRFPREG.
+pub const FPREG_SIZE: usize = 108;
 /// Linux arch/x86/include/asm/fpu/types.h, struct fxregs_state (FXSAVE).
 pub const FXSAVE_SIZE: usize = 512;
 

@@ -185,20 +185,6 @@ access, three recovered frames and a second stop after resume.
 
 ### Register and core coverage
 
-- [ ] **Verify i386 ptrace `NT_PRFPREG` bank size on every transfer.**
-      [linux.rs](crates/libunwind-ptrace-cabi/src/linux.rs) checks exact
-      `GREG_SIZE` for `NT_PRSTATUS` and `FXSAVE_SIZE` for `NT_PRXFPREG`
-      writes, but accepts `NT_PRFPREG` whenever the field fits. After an
-      ABI-changing `exec` (such as to x86-64's 512-byte FP bank), an i386
-      handle can misread or overwrite unrelated FP fields. Require the exact
-      108-byte i386 `NT_PRFPREG` length on every transfer, including fallback
-      writes, and return `-UNW_EBADREG` on mismatch.
-- [ ] **Preserve `errno` on i386 `NT_PRXFPREG` fetch failures before legacy
-      fallback.** [linux.rs](crates/libunwind-ptrace-cabi/src/linux.rs)
-      falls back from `NT_PRXFPREG` to `NT_PRFPREG` on any `PTRACE_GETREGSET`
-      failure, including transient errors; on a 64-bit kernel the compat
-      legacy write reconstructs FOP from FCS and can clear FOP. Fall back to
-      `NT_PRFPREG` only when the extended regset is genuinely unavailable.
 - [ ] **Recover x87 registers from i386 FXSAVE-only (`NT_PRXFPREG`) cores.**
       [lib.rs](crates/libunwind-coredump-cabi/src/lib.rs) records
       `thread.xfp`, but ST0–ST7 and x87 control/address registers consult

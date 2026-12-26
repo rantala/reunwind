@@ -402,6 +402,18 @@ unsafe fn transfer(
     let extended: Option<reunwind_ptrace_backend::Slot> = None;
     let slot = match extended {
         Some(extended) if fetch(extended.note) => extended,
+        // Linux ptrace_regset and xfpregs_get report an unknown note with EINVAL and
+        // a CPU without FXSR with ENODEV. The legacy write would clear FOP after any
+        // other failure.
+        Some(_)
+            if !matches!(
+                // SAFETY: inspect errno immediately after the failed syscall.
+                unsafe { *libc::__errno_location() },
+                libc::EINVAL | libc::ENODEV
+            ) =>
+        {
+            return bad;
+        }
         _ if fetch(slot.note) => slot,
         _ => return bad,
     };
@@ -413,6 +425,11 @@ unsafe fn transfer(
     // A fixed FPSIMD write must retain all the other registers, too.
     #[cfg(target_arch = "aarch64")]
     if write != 0 && slot.note == reunwind_ptrace_backend::NT_PRFPREG && io.iov_len != bytes.len() {
+        return bad;
+    }
+    // An x86-64 tracee returns its FXSAVE image for NT_PRFPREG.
+    #[cfg(target_arch = "x86")]
+    if slot.note == reunwind_ptrace_backend::NT_PRFPREG && io.iov_len != native::FPREG_SIZE {
         return bad;
     }
     // DEVIATION(x86-companion-xmm, unw_create_addr_space man page): Preserve

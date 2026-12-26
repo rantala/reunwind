@@ -4,7 +4,9 @@
 #![no_std]
 
 mod errno;
+pub mod maps;
 pub mod mem_validate;
+pub mod mmap_pool;
 pub mod sigframe;
 
 pub use reunwind_core::{ByteOrder, MemoryAccess, UnwindError};

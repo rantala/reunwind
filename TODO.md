@@ -44,7 +44,7 @@ differences](AGENTS.md#standards-precedence-and-deviation-tracking).
 | [Linux ptrace and coredump](#register-and-core-coverage) | x86 extended registers and the remaining accessor contracts |
 | [C ABI](#shared-c-abi) | Mixed libraries, remote metadata and symbol resolution |
 | [DWARF](#reunwind-dwarf) | High register columns |
-| [Linux](#reunwind-os-linux) | Remote pathnames |
+| [Linux](#reunwind-os-linux) | vDSO lookup with 64 KiB pages |
 
 ## Cursor and architecture reviews
 

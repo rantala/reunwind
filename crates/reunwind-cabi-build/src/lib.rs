@@ -151,6 +151,69 @@ fn target_compiler() -> (OsString, Vec<OsString>) {
     split_compiler(cc)
 }
 
+/// Whether Cargo drops the `cdylib` for this target. A musl target with a static C library
+/// cannot build shared libraries, so the link interfaces would not be used.
+///
+/// Ask `rustc`, because `CARGO_CFG_TARGET_FEATURE` has `crt-static` only when the flags
+/// name it, not when it is the default of the target.
+fn target_is_static_only() -> bool {
+    println!("cargo::rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS");
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("musl") {
+        return false;
+    }
+    let (Some(rustc), Some(target)) = (env::var_os("RUSTC"), env::var_os("TARGET")) else {
+        return false;
+    };
+    let flags = env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
+    Command::new(rustc)
+        .args(["--print=cfg", "--target"])
+        .arg(target)
+        .args(flags.split('\x1f').filter(|flag| !flag.is_empty()))
+        .output()
+        .is_ok_and(|output| has_static_crt(&output.stdout))
+}
+
+fn has_static_crt(cfg: &[u8]) -> bool {
+    cfg.split(|&byte| byte == b'\n')
+        .any(|line| line == br#"target_feature="crt-static""#)
+}
+
+/// Build `interface`, a shared library named `soname` with the functions of `source`.
+///
+/// Only its dynamic symbols matter. Without startup files and libgcc, a compiler that
+/// has no runtime files for the target, such as `cc -m32` without multilib, can link it.
+#[expect(
+    clippy::expect_used,
+    reason = "A missing or invalid link interface must stop the build"
+)]
+fn build_interface(
+    (program, args): &(OsString, Vec<OsString>),
+    soname: &str,
+    source: &str,
+    interface: &Path,
+) {
+    let source_path = interface.with_extension("interface.c");
+    // The pragma overrides `-fvisibility=hidden` in the compiler command. ISO C does not
+    // allow an empty translation unit.
+    let source = format!(
+        "#pragma GCC visibility push(default)\nextern int unwind_link_interface;\n{source}"
+    );
+    fs::write(&source_path, source).expect("write link interface");
+    let status = Command::new(program)
+        .args(args)
+        .args(["-shared", "-nostdlib", "-fPIC"])
+        .arg(format!("-Wl,-soname,{soname}"))
+        .arg("-o")
+        .arg(interface)
+        .arg(source_path)
+        .status()
+        .expect("invoke target C compiler");
+    assert!(
+        status.success(),
+        "target compiler {program:?} failed building {soname}: {status}"
+    );
+}
+
 /// Resolve the personality routine references in 32-bit Arm Linux unwind tables.
 ///
 /// Every `.ARM.exidx` entry in Rust's precompiled `core` carries an
@@ -205,28 +268,25 @@ pub fn link_generic_library(architecture: Architecture) {
         return;
     }
 
-    let (program, prefix_args) = target_compiler();
+    if target_is_static_only() {
+        return;
+    }
+
+    let compiler = target_compiler();
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
-    let source = out.join("local-link-interface.c");
     let interface = out.join("libunwind.so");
     // Foreign backends and x86-64 have no strong references to the local DSO.
     let native = is_native(architecture, &target_arch);
     let contents = if native {
-        include_str!("local-link-interface.c")
+        format!(
+            "#define LOCAL_PREFIX _UL{abi_arch}_\n{}",
+            include_str!("local-link-interface.c")
+        )
     } else {
-        ""
+        String::new()
     };
-    fs::write(&source, contents).expect("write libunwind link interface");
     // SONAME `libunwind.so.11` per `vendor/libunwind/src/abi/<arch>/linux-gnu/`.
-    let status = Command::new(program)
-        .args(&prefix_args)
-        .arg(format!("-DLOCAL_PREFIX=_UL{abi_arch}_"))
-        .args(["-shared", "-Wl,-soname,libunwind.so.11", "-o"])
-        .arg(&interface)
-        .arg(source)
-        .status()
-        .expect("invoke target C compiler for libunwind link interface");
-    assert!(status.success(), "build libunwind link interface: {status}");
+    build_interface(&compiler, "libunwind.so.11", &contents, &interface);
 
     // SONAME `libunwind-<arch>.so.11` per the same ABI baseline directory.
     println!("cargo::rustc-cdylib-link-arg=-Wl,-soname,libunwind-{abi_arch}.so.11");
@@ -259,8 +319,11 @@ pub fn link_companion_library(companion: &str) {
     }
     let arch = if arch == "riscv64" { "riscv" } else { &arch };
     println!("cargo::rustc-env=UNW_ARCH={arch}");
+    if target_is_static_only() {
+        return;
+    }
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
-    let (program, args) = target_compiler();
+    let compiler = target_compiler();
     // The pinned companion ABI lists the generic and local SONAMEs in DT_NEEDED.
     println!("cargo::rustc-cdylib-link-arg=-Wl,--push-state,--no-as-needed");
     for (soname, symbols) in [
@@ -277,26 +340,12 @@ pub fn link_companion_library(companion: &str) {
         ),
         ("libunwind.so.11".into(), &["get_accessors"][..]),
     ] {
-        let source = out.join(format!("{soname}.c"));
         let interface = out.join(&soname);
-        let source_text: String = symbols
+        let source: String = symbols
             .iter()
-            .map(|name| format!("void _U{arch}_{name}(void) {{}}\n"))
+            .map(|name| format!("void _U{arch}_{name}(void);\nvoid _U{arch}_{name}(void) {{}}\n"))
             .collect();
-        fs::write(&source, source_text).expect("write link interface");
-        let status = Command::new(&program)
-            .args(&args)
-            .args(["-shared", "-nostdlib", "-fPIC"])
-            .arg(format!("-Wl,-soname,{soname}"))
-            .arg("-o")
-            .arg(&interface)
-            .arg(source)
-            .status()
-            .expect("invoke target compiler");
-        assert!(
-            status.success(),
-            "target compiler {program:?} failed building {soname}: {status}"
-        );
+        build_interface(&compiler, &soname, &source, &interface);
         println!("cargo::rustc-cdylib-link-arg={}", interface.display());
     }
     println!("cargo::rustc-cdylib-link-arg=-Wl,--pop-state");
@@ -348,6 +397,48 @@ mod tests {
         assert!(!is_supported(Aarch64, "linux", "aarch64", "big"));
         assert!(!is_supported(X86_64, "linux", "aarch64", "little"));
         assert!(!is_supported(X86_64, "macos", "x86_64", "little"));
+    }
+
+    #[test]
+    fn static_crt_is_read_from_the_compiler_configuration() {
+        assert!(has_static_crt(
+            b"target_env=\"musl\"\ntarget_feature=\"crt-static\"\ntarget_feature=\"sse\"\n"
+        ));
+        assert!(!has_static_crt(
+            b"target_env=\"musl\"\ntarget_feature=\"sse\"\n"
+        ));
+    }
+
+    #[test]
+    fn interfaces_export_symbols_with_strict_and_hidden_flags() {
+        let dir = env::temp_dir().join(format!("reunwind-cabi-build-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        // `-s` removes the static symbol table, which also names hidden symbols.
+        let strict = "cc -s -std=c11 -pedantic-errors -Wall -Wextra -Wmissing-prototypes -Werror \
+                      -fvisibility=hidden";
+        let compiler = split_compiler(strict.into());
+        let local = format!(
+            "#define LOCAL_PREFIX _ULtest_\n{}",
+            include_str!("local-link-interface.c")
+        );
+        for (source, symbols) in [
+            ("", &[][..]),
+            (
+                &local,
+                &["_ULtest_local_addr_space", "_ULtest_set_cache_size"][..],
+            ),
+        ] {
+            let interface = dir.join("libtest.so");
+            build_interface(&compiler, "libtest.so.11", source, &interface);
+            let built = fs::read(&interface).unwrap();
+            for name in symbols.iter().chain(&["libtest.so.11"]) {
+                assert!(
+                    built.windows(name.len()).any(|w| w == name.as_bytes()),
+                    "{name}"
+                );
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

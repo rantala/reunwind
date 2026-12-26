@@ -10,14 +10,16 @@
 #define JOIN_INNER(a, b) a##b
 #define JOIN(a, b) JOIN_INNER(a, b)
 #define LOCAL(name) JOIN(LOCAL_PREFIX, name)
-#define FUNCTION(name) void LOCAL(name)(void) {}
+#define FUNCTION(name) void LOCAL(name)(void); void LOCAL(name)(void) {}
 
+extern void *LOCAL(local_addr_space);
 void *LOCAL(local_addr_space);
 FUNCTION(set_cache_size)
 FUNCTION(get_proc_info_in_range)
 FUNCTION(dwarf_search_unwind_table)
 
 #if defined(__i386__) || defined(__arm__)
+void _U_dyn_info_list_addr(void);
 void _U_dyn_info_list_addr(void) {}
 FUNCTION(dwarf_find_unwind_table)
 #else

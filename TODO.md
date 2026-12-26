@@ -209,9 +209,6 @@ access, three recovered frames and a second stop after resume.
 - [ ] Avoid host interfaces when Cargo uses `clang` with a Rust-only
       `--target` link argument. Check the ELF machine for AArch64 with
       generic and target-specific `CC`. Diagnose mismatches before linking.
-- [ ] Build generic stubs without startup files or libgcc, as for the
-      companions. Test `cc -m32` without host multilib, skip unused stubs
-      on static-only musl, and cover strict C11 and hidden visibility.
 - [ ] **Low priority — compiler selection.** Recognize `ld.bfd` and
       target-prefixed bare linkers in the [compiler check](crates/reunwind-cabi-build/src/lib.rs#L58).
       With `RUSTC_LINKER=ld.bfd`, `CC=cc` and no target-specific compiler,

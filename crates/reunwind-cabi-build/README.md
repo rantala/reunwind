@@ -27,4 +27,6 @@ such as the local library, calls `link_arm_personality_routines` directly.
 
 On Linux the build script needs a C compiler driver for Cargo's compilation
 target. It looks up `CC_<target>` (with hyphens replaced by underscores), then
-Cargo's `RUSTC_LINKER`, then `CC`, and finally `cc`.
+Cargo's `RUSTC_LINKER`, then `CC`, and finally `cc`. The compiler needs no C
+library or libgcc for the target. A musl target that links the C library
+statically has no shared libraries, so it needs no C compiler at all.

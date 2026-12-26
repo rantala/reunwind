@@ -274,6 +274,10 @@ impl RemoteCursor {
     /// Read every changed register before writing one, because a write could change
     /// another register's source, then install them all.
     fn restore(&self) -> Result<(), UnwindError> {
+        // DEVIATION(misaligned-ip, unw_step man page): Unprivileged ISA §1.5.
+        if !self.frame.pc().is_multiple_of(2) {
+            return Err(UnwindError::InvalidIp);
+        }
         let mut values = [None; UNW_RISCV_F31 as usize + 1];
         // RISC-V psABI v1.0 §1.1: x0 is immutable.
         for (index, value) in values.iter_mut().enumerate().skip(1) {

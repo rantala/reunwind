@@ -56,6 +56,14 @@ Use the selected frame's D spill or full Linux FPSIMD slot instead of the live b
 
 Code: `crates/libunwind-cabi-aarch64/src/remote/vector.rs`, `crates/reunwind-arch-aarch64/src/lib.rs`, `crates/reunwind-arch-aarch64/src/local.rs`
 
+## `misaligned-ip` (unw_step man page)
+
+Report an ordinary caller at a misaligned address as -UNW_EINVALIDIP, and refuse to resume at one.
+
+**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) steps to and resumes at odd return addresses on RISC-V and LoongArch64, and resumes at them on s390x. Vol. 1 §1.2: instructions are word aligned.
+
+Code: `crates/libunwind-cabi-loongarch64/src/remote.rs`, `crates/libunwind-cabi-riscv/src/remote.rs`, `crates/libunwind-cabi-s390x/src/remote.rs`, `crates/reunwind-arch-loongarch64/src/lib.rs`, `crates/reunwind-arch-riscv/src/lib.rs`
+
 ## `remote-resume-errors` (unw_resume man page)
 
 Return a register's read or write error without invoking the resume callback, which can run a thread that has a caller's PC and another frame's registers. Earlier writes may already have reached the stopped thread.

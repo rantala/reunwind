@@ -196,6 +196,11 @@ impl RemoteCursor {
     /// Read every changed register before writing one, because a write could change
     /// another register's source, then install them all.
     fn restore(&self) -> Result<(), UnwindError> {
+        // DEVIATION(misaligned-ip, unw_step man page): z/Architecture
+        // Principles of Operation §5.
+        if !self.frame.pc().is_multiple_of(2) {
+            return Err(UnwindError::InvalidIp);
+        }
         // DEVIATION(s390x-resume-ip, unw_resume man page): Include the logical
         // PC in the snapshot and require the target to accept it before resume.
         // Why: The pin (commit 9bec6eea) reinstalls the original PSW address

@@ -6,10 +6,12 @@
  * - unw_create_addr_space(3) defines zero as the only success. A register read,
  *   register write or procedure lookup that returns 1 has no result.
  * - A rejected IP write leaves the target stopped (`remote-resume-errors`,
- *   `x86-resume-write-error` and `s390x-resume-ip`).
+ *   `x86-resume-write-error` and `s390x-resume-ip`), as does an odd IP except
+ *   on i386 (`misaligned-ip`).
  *
- * libunwind takes positive statuses for success and resumes after rejected
- * writes, so the callers skip these checks with `--pinned`. Include libunwind-<arch>.h first. */
+ * libunwind takes positive statuses for success, resumes after rejected writes
+ * and resumes at odd addresses, so the callers skip these checks with
+ * `--pinned`. Include libunwind-<arch>.h first. */
 
 #ifndef RU_TEST_REMOTE_ACCESS_H
 #define RU_TEST_REMOTE_ACCESS_H
@@ -110,6 +112,12 @@ static void check_remote_resume(int pc)
         assert(unw_init_remote(&c, as, &t) == 0);
         assert(unw_resume(&c) == (rejects[i] < 0 ? 0 : -UNW_EREADONLYREG));
         assert(t.resumes == (rejects[i] < 0));
+        if (sizeof(unw_word_t) == 4)
+            continue; /* i386 instructions are not aligned */
+        t.reject = -1;
+        t.resumes = 0;
+        assert(unw_set_reg(&c, UNW_REG_IP, ACC_CODE + 1) == 0);
+        assert(unw_resume(&c) == -UNW_EINVALIDIP && t.resumes == 0);
     }
     unw_destroy_addr_space(as);
 }

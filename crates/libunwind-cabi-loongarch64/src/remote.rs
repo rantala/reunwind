@@ -212,6 +212,14 @@ impl RemoteCursor {
     /// Read every changed register before writing one, because a write could change
     /// another register's source, then install them all.
     fn restore(&self) -> Result<(), UnwindError> {
+        // DEVIATION(misaligned-ip, unw_step man page): Report an ordinary caller at a
+        // misaligned address as -UNW_EINVALIDIP, and refuse to resume at one.
+        // Why: The pin (commit 9bec6eea) steps to and resumes at odd return addresses on
+        // RISC-V and LoongArch64, and resumes at them on s390x.
+        // Vol. 1 §1.2: instructions are word aligned.
+        if !self.frame.pc().is_multiple_of(4) {
+            return Err(UnwindError::InvalidIp);
+        }
         let mut values = [None; 32];
         // LoongArch Procedure Call Standard, "General-purpose registers": r0 is zero.
         for (index, value) in values.iter_mut().enumerate().skip(1) {

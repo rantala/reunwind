@@ -348,7 +348,7 @@ fn step_without_info_with_uses_saved_pc_reader_without_procedure_start() {
 // Saves through t0-linked millicode (riscv-prologue-save-routine, RISC-V
 // Unprivileged ISA §§2.5.1 and 29.13.2). The caller's return address and
 // saved registers lie in the frame the routine allocates.
-const RETURN: u64 = 0x7777;
+const RETURN: u64 = 0x7776;
 
 fn walk(code: &[u16], start: u64, pc: u64) -> Result<Cursor, UnwindError> {
     let mut regs = [0; PC as usize + 1];

@@ -277,6 +277,11 @@ impl Cursor {
             self.activation = false;
             return Ok(false);
         }
+        // DEVIATION(misaligned-ip, unw_step man page): Vol. 1 §1.2 aligns
+        // instructions to words. Keep the exact PC of a fault.
+        if !activation && !pc.is_multiple_of(prologue::INSN_BYTES) {
+            return Err(UnwindError::InvalidIp);
+        }
         let sp = if public_abi {
             rules.cfa()
         } else {
@@ -297,11 +302,11 @@ impl Cursor {
 }
 
 /// The LoongArch64 unw_step(3) ABI ends a walk when DWARF cannot recover
-/// an older frame. An explicit accessor stop is returned to the caller.
+/// an older frame. An explicit accessor stop and a misaligned caller are errors.
 /// unw_apply_reg_state(3) reports the underlying row error directly.
 pub fn dwarf_step_result(result: Result<bool, UnwindError>) -> Result<bool, UnwindError> {
     match result {
-        Err(UnwindError::StopUnwind) | Ok(_) => result,
+        Err(UnwindError::StopUnwind | UnwindError::InvalidIp) | Ok(_) => result,
         Err(_) => Ok(false),
     }
 }

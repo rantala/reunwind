@@ -220,6 +220,7 @@ impl Cursor {
             }
             Err(error) => return Err(error),
         };
+        check_return_address(pc)?;
         self.pc = pc;
         self.initial = false;
         self.activation = false;
@@ -374,6 +375,10 @@ impl Cursor {
         sp: u64,
         activation: bool,
     ) -> Result<bool, UnwindError> {
+        // Keep the exact PC of a fault.
+        if !activation {
+            check_return_address(pc)?;
+        }
         if (pc != 0 || activation) && pc == self.pc && sp == self.sp {
             return Err(UnwindError::BadFrame);
         }
@@ -388,6 +393,16 @@ impl Cursor {
             initial: false,
         };
         Ok(pc != 0 || activation)
+    }
+}
+
+// DEVIATION(misaligned-ip, unw_step man page): Unprivileged ISA §1.5 aligns
+// RV64GC instructions to halfwords.
+fn check_return_address(pc: u64) -> Result<(), UnwindError> {
+    if pc.is_multiple_of(2) {
+        Ok(())
+    } else {
+        Err(UnwindError::InvalidIp)
     }
 }
 

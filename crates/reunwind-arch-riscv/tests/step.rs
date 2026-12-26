@@ -466,6 +466,31 @@ fn remote_step_without_a_readable_link_register_does_not_retry_it() {
 }
 
 #[test]
+fn misaligned_ordinary_callers_are_rejected() {
+    // misaligned-ip: instructions may start at any halfword (Unprivileged ISA §1.5).
+    let memory = SliceMemory::new(0, &[]);
+    for (pc, signal, expected) in [
+        (0x2202, false, Ok(true)),
+        (0x2201, false, Err(UnwindError::InvalidIp)),
+        (0x2201, true, Ok(true)),
+    ] {
+        let regs = captured(0x1100, 0x8000, pc);
+        let mut frame = Cursor::new(&regs).unwrap();
+        let mut rules = CfiRegState::new(RA, 8, signal);
+        rules.cfa = CfaRule::RegisterOffset { reg: SP, offset: 0 };
+        let result = frame.step_dwarf(&rules, &memory, &memory, &regs);
+        assert_eq!(result, expected, "{pc:#x}");
+        if expected.is_err() {
+            assert_eq!((frame.pc(), frame.sp()), (0x1100, 0x8000));
+        }
+        // Without CFI the link register holds the caller.
+        let mut frame = Cursor::new(&regs).unwrap();
+        let result = frame.step_without_info_remote(&memory, &regs);
+        assert_eq!(result.is_ok(), pc % 2 == 0);
+    }
+}
+
+#[test]
 fn same_pc_and_sp_is_a_bad_frame() {
     let registers = captured(0x1000, 0x8000, 0x1000);
     let memory = SliceMemory::new(0, &[]);

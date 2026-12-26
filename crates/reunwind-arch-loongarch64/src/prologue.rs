@@ -19,7 +19,7 @@ use crate::{COLUMNS, Cursor, GPRS, RA, SP, read};
 // as for the RV64 scan.
 const MAX_SCAN_BYTES: u64 = 4096;
 // Vol. 1 §1.2: every instruction is 32 bits wide and word aligned.
-const INSN_BYTES: u64 = 4;
+pub(crate) const INSN_BYTES: u64 = 4;
 // PCS "General-purpose registers": r22 is $fp/$s9 and r23–r31 are $s0–$s8,
 // all preserved across calls.
 const FP: u64 = 22;

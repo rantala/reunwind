@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
 
-use reunwind_arch_loongarch64::{CFA, Cursor, PC, RA, SP};
+use reunwind_arch_loongarch64::{CFA, Cursor, PC, RA, SP, dwarf_step_result};
 use reunwind_core::{SliceMemory, UnwindError};
 use reunwind_dwarf::{CfaRule, CfiRegState, RegRule, RegisterLocation};
 
@@ -88,6 +88,34 @@ fn register_sources_use_the_architectural_zero_and_current_sp() {
     assert_eq!(cursor.read_public_reg(22, &stack, &regs), Ok(0));
     assert_eq!(cursor.read_public_reg(23, &stack, &regs), Ok(0x8010));
     assert_eq!(cursor.sp(), 0x8020);
+}
+
+#[test]
+fn misaligned_ordinary_callers_are_rejected() {
+    // misaligned-ip
+    let empty = SliceMemory::new(0, &[]);
+    let regs = [0u64; 34];
+    for (pc, signal, expected) in [
+        (0x2200, false, Ok(true)),
+        (0x2201, false, Err(UnwindError::InvalidIp)),
+        (0x2202, false, Err(UnwindError::InvalidIp)),
+        (0x2202, true, Ok(true)),
+    ] {
+        let mut cursor = Cursor::new(0x1100, 0x8000);
+        let mut row = CfiRegState::new(RA, 8, signal);
+        row.cfa = CfaRule::RegisterOffset {
+            reg: SP,
+            offset: 0x2200,
+        };
+        row.set_reg_rule(RA, RegRule::ValOffset(pc - 0xa200))
+            .unwrap();
+        let result = cursor.step_dwarf_remote(&row, &empty, &empty, &regs);
+        assert_eq!(result, expected, "{pc:#x}");
+        assert_eq!(dwarf_step_result(result), expected);
+        if expected.is_err() {
+            assert_eq!((cursor.pc(), cursor.sp()), (0x1100, 0x8000));
+        }
+    }
 }
 
 #[test]

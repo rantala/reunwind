@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+
+name: FreeBSD
+
+# packages.yml lints for FreeBSD on every push. The VMs here are slow, so start
+# them only when the tested packages change.
+on:
+  push:
+    paths: &paths
+      - '.github/workflows/freebsd.yml'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'crates/reunwind-core/**'
+      - 'crates/reunwind-dwarf/**'
+      - 'crates/reunwind-elf/**'
+      - 'crates/reunwind-os-freebsd/**'
+      - 'crates/reunwind-panic/**'
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: FreeBSD ${{ matrix.version }} ${{ matrix.architecture }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { version: '14.5', architecture: x86-64 }
+          - { version: '15.2', architecture: x86-64 }
+          # QEMU emulates this CPU.
+          - { version: '15.2', architecture: arm64 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Start the VM
+        uses: cross-platform-actions/action@db61eca8a6cb4d8310b1822dc596b86eac820d4e # v1.9.0
+        with:
+          operating_system: freebsd
+          version: ${{ matrix.version }}
+          architecture: ${{ matrix.architecture }}
+          cpu_count: 4
+      - name: Install Rust
+        shell: cpa.sh {0} --sync-files none
+        run: |
+          sudo pkg install -y rust
+          freebsd-version -ku
+          rustc -vV
+      # The other packages need reunwind-os-linux, at least for their tests.
+      - name: Run the tests of the portable packages
+        shell: cpa.sh {0} --sync-files runner-to-vm
+        run: |
+          export CARGO_TARGET_DIR=/tmp/target
+          cargo test --locked --lib --test build_id --test elf64 --test properties \
+              -p reunwind-core -p reunwind-dwarf -p reunwind-elf -p reunwind-os-freebsd -p reunwind-panic

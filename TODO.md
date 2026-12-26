@@ -75,9 +75,6 @@ compatibility decisions.
         do not plan a kernel i386 backend. FreeBSD has no `loongarch64`
         or `s390x` port. `PT_*` in FreeBSD's `sys/sys/ptrace.h` does
         not match Linux `PTRACE_*` numbering.
-  - [ ] Test [reunwind-os-freebsd](crates/reunwind-os-freebsd/README.md) on
-        arm64, and automate the [FreeBSD VM run](docs/building.md#clippy-by-target).
-        CI only [lints the crate](scripts/check-freebsd.sh).
   - [ ] Choose the OS crate by target. `reunwind-cabi-common`,
         `reunwind-arch-x86_64`, `reunwind-common-{arm,x86}`, `libunwind-cabi`
         and `libunwind-cabi-x86_64` depend on `reunwind-os-linux` directly, as do the

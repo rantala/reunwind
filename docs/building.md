@@ -118,7 +118,11 @@ rustup target add x86_64-unknown-freebsd
 ./scripts/check-freebsd.sh
 ```
 
-To run the `reunwind-os-freebsd` tests, unpack `lib`, `usr/lib` and
+The [FreeBSD workflow](../.github/workflows/freebsd.yml) runs the tests of
+`reunwind-os-freebsd` and the portable parsers in VMs, on FreeBSD 14.5 and 15.2
+amd64 and 15.2 arm64.
+
+To run the `reunwind-os-freebsd` tests by hand, unpack `lib`, `usr/lib` and
 `usr/include` from the release's `base.txz` into a sysroot and cross-link
 the test binary with Clang and LLD. Copy it to a FreeBSD machine or VM and
 start it there.

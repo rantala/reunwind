@@ -4,7 +4,7 @@
 # reunwind-os-freebsd
 
 Groundwork for a FreeBSD port. The C libraries and native cursors do not
-use this crate yet. Its tests pass on FreeBSD 15.2 amd64. See the
+use this crate yet. CI runs its tests on FreeBSD amd64 and arm64. See the
 [open work](https://github.com/rantala/rust-unwind/blob/master/TODO.md#freebsd-support).
 
 `vmmap` decodes the `kinfo_vmentry` records that FreeBSD 12 and later use

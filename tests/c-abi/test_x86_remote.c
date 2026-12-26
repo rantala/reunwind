@@ -9,6 +9,7 @@
      foreign address space (`foreign-addr-space`).
    - A registered DYNAMIC procedure is reported by IP and for a cursor
      (test_remote_dynamic.h, `remote-dyn-cursor-proc-info`).
+   - Only a zero accessor status is a success (test_remote_access.h).
    - CFI rules compare ESP and EIP register saves, same-value rules, stack
      slots and computed CFAs, and repeated writes through the saved register.
    - Cursor copies taken before and after a step that undefines EAX, EDX and
@@ -83,6 +84,7 @@
 #include <sys/mman.h>
 
 #include "test_alloc.h"
+#include "test_remote_access.h"
 #include "test_remote_dynamic.h"
 
 /* libunwind-x86.h and libunwind-dynamic.h use target words and host pointers. */
@@ -891,6 +893,8 @@ int main(int argc, char **argv)
     check_locations(as);
     if (!pinned) check_simd_cfi(as);
     check_remote_dynamic(pinned, 0, 1, 0); /* remote-dyn-cursor-proc-info */
+    if (!pinned)
+        check_remote_access(UNW_X86_EBX);
     check_exception_args(as, pinned);
     check_signal(as, 0, pinned);
     check_signal(as, 1, pinned);

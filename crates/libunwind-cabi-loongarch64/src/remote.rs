@@ -95,7 +95,8 @@ impl RegisterReader for Target {
         let reg = c_int::try_from(reg).map_err(|_| UnwindError::BadReg)?;
         let mut value = 0;
         let rc = self.register(reg, &mut value, 0);
-        if rc < 0 {
+        // unw_create_addr_space(3): only zero is success for accessor calls.
+        if rc != 0 {
             Err(UnwindError::from_c_code(rc).unwrap_or(UnwindError::BadReg))
         } else {
             Ok(value)
@@ -399,7 +400,7 @@ pub unsafe fn get_proc_info(cursor: *mut UnwCursor, pi: *mut UnwProcInfo) -> c_i
     } else if let Some(find) = accessors.find_proc_info {
         // SAFETY: The initialized target holds its original accessor argument and info is writable.
         let rc = unsafe { find(target.as_ptr, c.frame.lookup_ip(), &mut info, 1, target.arg) };
-        if rc >= 0 {
+        if rc == 0 {
             let mut public = info;
             // unw_get_proc_info(3) returns metadata; opaque data belongs to the provider.
             public.unwind_info = ptr::null_mut();

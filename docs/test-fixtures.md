@@ -35,6 +35,7 @@ they reach.
 | Fixture | Checks | Deviations |
 | --- | --- | --- |
 | [test_alloc.h](../tests/c-abi/test_alloc.h) | Helper: `test_alloc()` gives each fixture output buffer its own malloc block for ASan and Memcheck. | — |
+| [test_remote_access.h](../tests/c-abi/test_remote_access.h) | Shared by the i386, LoongArch64, RV64 and s390x remote fixtures: positive accessor statuses are failures. | — |
 | [test_remote_dynamic.h](../tests/c-abi/test_remote_dynamic.h) | Shared by the AArch64, i386, LoongArch64, RV64 and s390x remote fixtures: a registered DYNAMIC procedure by IP and for a cursor, also at an odd list generation. | [`remote-dyn-cursor-proc-info`](deviations.md#remote-dyn-cursor-proc-info-unw_get_proc_info_by_ip-man-page), [`remote-dyn-list-layout`](deviations.md#remote-dyn-list-layout-unw_create_addr_space-man-page) |
 | [asan.h](../tests/c-abi/asan.h) | Helper: `poison_region`/`unpoison_region` for ASan and Memcheck; no-ops in ordinary builds. | — |
 

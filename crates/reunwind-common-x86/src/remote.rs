@@ -485,7 +485,7 @@ impl RemoteCursor {
         // (commit 9f32da41). unw_get_reg reads the cache for UNW_REG_IP rather than
         // the save location. unw_set_reg(3) returns the accessor error and sets the
         // register only on success.
-        if reg == EIP && result >= 0 {
+        if reg == EIP && result == 0 {
             self.frame.set_pc_preserving_location(value);
         }
         result
@@ -833,7 +833,7 @@ pub unsafe fn get_proc_info(cursor: *mut UnwCursor, pi: *mut UnwProcInfo) -> c_i
             c.target.arg,
         )
     };
-    if rc >= 0 {
+    if rc == 0 {
         return rc;
     }
     // The pinned i386 ABI reports the exact PC as a one-byte procedure when lookup fails.

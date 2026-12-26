@@ -148,7 +148,8 @@ impl RegisterReader for Target {
             let rc = self.register(reg, &mut value, 0);
             (rc, value)
         };
-        if rc < 0 {
+        // unw_create_addr_space(3): only zero is success for accessor calls.
+        if rc != 0 {
             Err(UnwindError::from_c_code(rc).unwrap_or(UnwindError::BadReg))
         } else {
             Ok(value)
@@ -478,7 +479,7 @@ pub unsafe fn get_proc_info(cursor: *mut UnwCursor, pi: *mut UnwProcInfo) -> c_i
     let rc = unsafe {
         addr_space::get_proc_info_by_ip(c.target.as_ptr, c.frame.lookup_ip(), pi, c.target.arg)
     };
-    if rc >= 0 {
+    if rc == 0 {
         return rc;
     }
     // SAFETY: The C caller supplies writable procedure info storage.

@@ -20,6 +20,7 @@
    - Also covers the zRS return column, register-state replay, resume and name lookups.
    - A registered DYNAMIC procedure is reported by IP and for a cursor
      (test_remote_dynamic.h, `remote-dyn-cursor-proc-info`).
+   - Only a zero accessor status is a success (test_remote_access.h).
    `--pinned` skips the vector CFA, the stricter short-read checks and the stop. */
 
 #define _GNU_SOURCE
@@ -31,6 +32,7 @@
 #include <string.h>
 
 #include "test_alloc.h"
+#include "test_remote_access.h"
 #include "test_remote_dynamic.h"
 
 #ifdef PTRACE_VECTOR
@@ -844,6 +846,8 @@ int main(int argc, char **argv)
         unw_flush_cache(as, 0, 0);
     }
     check_remote_dynamic(pinned, 0, 1, 0); /* remote-dyn-cursor-proc-info */
+    if (!pinned)
+        check_remote_access(UNW_RISCV_X8);
     check_unwind(as, pinned);
     unw_flush_cache(as, 0, 0);
     check_signal_return_column(as);

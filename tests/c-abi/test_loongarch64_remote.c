@@ -14,6 +14,7 @@
    - Leaf rows and an unreadable r1 spill end the walk with 0.
    - A registered DYNAMIC procedure is reported by IP and for a cursor
      (test_remote_dynamic.h, `remote-dyn-cursor-proc-info`).
+   - Only a zero accessor status is a success (test_remote_access.h).
    `--pinned` skips the slot and signal checks, the recovered caller and the stop
    error, because the pin ends every frame without CFI and returns 0 for that stop. */
 
@@ -23,6 +24,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "test_remote_access.h"
 #include "test_remote_dynamic.h"
 
 /* Exercise the same callback path as perf with 64-bit target addresses. */
@@ -339,6 +341,8 @@ int main(int argc, char **argv)
                                  .put_unwind_info = put, .get_dyn_info_list_addr = no_dyn_list};
     accessors.resume = resume;
     check_remote_dynamic(pinned, 0, 4, 0); /* remote-dyn-cursor-proc-info */
+    if (!pinned)
+        check_remote_access(UNW_LOONGARCH64_R22);
     if (!pinned)
         check_signal();
     unw_addr_space_t as = unw_create_addr_space(&accessors, 0);

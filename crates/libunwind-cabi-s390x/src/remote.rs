@@ -80,7 +80,8 @@ impl Target {
             let rc = self.register(reg, &mut value, 0);
             (rc, value)
         };
-        if rc < 0 {
+        // unw_create_addr_space(3): only zero is success for accessor calls.
+        if rc != 0 {
             Err(UnwindError::from_c_code(rc).unwrap_or(UnwindError::BadReg))
         } else {
             Ok(value)

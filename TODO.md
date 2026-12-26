@@ -95,12 +95,6 @@ compatibility decisions.
         offset in [remote.rs](crates/reunwind-arch-x86_64/src/remote.rs)
         (matches `unw_get_proc_name(3)` and `x86-64-truncated-filename-offset`
         but differs from libunwind).
-  - [ ] Require `rc == 0` instead of `rc >= 0` for non-mem accessor results
-        in [RV64](crates/libunwind-cabi-riscv/src/remote.rs),
-        [LoongArch64](crates/libunwind-cabi-loongarch64/src/remote.rs)
-        (register reads and `get_proc_info`),
-        [s390x](crates/libunwind-cabi-s390x/src/remote.rs) and
-        [i386 EIP writes](crates/reunwind-common-x86/src/remote.rs).
   - [ ] **Verify** pin-parity decisions and document or align: non-stop
         `find_proc_info` errors (`-UNW_EBADVERSION`) falling back on RV64 or
         ending with 0 on LoongArch64; x86-64 `unw_is_signal_frame` returning

@@ -437,15 +437,6 @@ Row-retention and buffer-copy items remain under
 [Avoidable copies in the crates](#avoidable-copies-in-the-crates), and
 decoder crate upgrades under [Tooling and environment](#tooling-and-environment).
 
-- [ ] **Report malformed section, symbol, header and note metadata instead
-      of returning empty results.** In [`elf.rs`](tools/elf-unwind-audit/src/elf.rs)
-      and [`analyze.rs`](tools/elf-unwind-audit/src/analyze.rs), record
-      `header_problems` for `e_shoff == 0` with nonzero `shnum`, out-of-range
-      section-name indices, compressed `shstrtab`, invalid `sh_entsize` or
-      trailing partial entries, missing `MAX_ENTRIES` cap and unreadable
-      `.symtab` (currently `from-symtab=1, funcs-checked=0`), `PN_XNUM`
-      without section 0, `phoff == 0 && phnum > 0`, truncated notes and
-      unreadable `PT_NOTE` build-IDs.
 - [ ] **Bound sectionless `.eh_frame` discovery by `PT_GNU_EH_FRAME`
       `p_filesz`.** [`eh_frame_from_hdr`](tools/elf-unwind-audit/src/analyze.rs)
       can currently read `eh_frame_ptr` past a 4-byte `PT_GNU_EH_FRAME`;

@@ -91,6 +91,7 @@ pub struct Section {
     pub link: u32,
     pub info: u32,
     pub addralign: u64,
+    pub entsize: u64,
 }
 
 impl Section {
@@ -228,6 +229,10 @@ impl Elf {
         elf.load_sections(shoff, shentsize, shnum, shstrndx);
         let phnum = if phnum == 0xffff {
             // PN_XNUM: the real count is in sh_info of section 0 (gABI §4, Figure 4-7).
+            if elf.sections.is_empty() {
+                elf.header_problems
+                    .push("PN_XNUM without section header 0".into());
+            }
             elf.sections.first().map_or(0, |s| u64::from(s.info))
         } else {
             u64::from(phnum)
@@ -248,6 +253,10 @@ impl Elf {
 
     fn load_sections(&mut self, shoff: u64, shentsize: u16, shnum: u16, shstrndx: u16) {
         if shoff == 0 {
+            if shnum != 0 {
+                self.header_problems
+                    .push(format!("{shnum} section headers without a table"));
+            }
             return;
         }
         let want = if self.is64 { 64 } else { 40 };
@@ -305,6 +314,7 @@ impl Elf {
                     link: e.u32(b, 40).unwrap_or(0),
                     info: e.u32(b, 44).unwrap_or(0),
                     addralign: e.u64(b, 48).unwrap_or(0),
+                    entsize: e.u64(b, 56).unwrap_or(0),
                 }
             } else {
                 Section {
@@ -318,6 +328,7 @@ impl Elf {
                     link: e.u32(b, 24).unwrap_or(0),
                     info: e.u32(b, 28).unwrap_or(0),
                     addralign: u64::from(e.u32(b, 32).unwrap_or(0)),
+                    entsize: u64::from(e.u32(b, 36).unwrap_or(0)),
                 }
             };
             let name_off = e.u32(b, 0).unwrap_or(0);
@@ -326,10 +337,22 @@ impl Elf {
         let strtab = usize::try_from(strndx)
             .ok()
             .and_then(|i| sections.get(i))
+            // Section names cannot be compressed.
+            .filter(|(s, _)| s.flags & SHF_COMPRESSED == 0)
             .and_then(|(s, _)| self.read(s.offset, s.size));
         if strtab.is_none() && count > 0 {
             self.header_problems
                 .push("section name string table unreadable".into());
+        }
+        if let Some(tab) = &strtab {
+            let bad = sections
+                .iter()
+                .filter(|(_, name_off)| *name_off != 0 && *name_off as usize >= tab.len())
+                .count();
+            if bad > 0 {
+                self.header_problems
+                    .push(format!("{bad} section names outside the string table"));
+            }
         }
         self.sections = sections
             .into_iter()
@@ -351,7 +374,12 @@ impl Elf {
     }
 
     fn load_phdrs(&mut self, phoff: u64, phentsize: u16, phnum: u64) {
-        if phoff == 0 || phnum == 0 {
+        if phnum == 0 {
+            return;
+        }
+        if phoff == 0 {
+            self.header_problems
+                .push(format!("{phnum} program headers without a table"));
             return;
         }
         let want = if self.is64 { 56 } else { 32 };
@@ -429,20 +457,35 @@ impl Elf {
     }
 
     /// Read the symbol table of `s` (`SHT_SYMTAB` or `SHT_DYNSYM`) with names from its
-    /// linked string table.
-    pub fn symbols(&self, s: &Section) -> Vec<Sym> {
+    /// linked string table, or `None` if the table cannot be read. Adds what is wrong with
+    /// the table to `problems`.
+    pub fn symbols(&self, s: &Section, problems: &mut Vec<String>) -> Option<Vec<Sym>> {
         let mut out = Vec::new();
         let ent: usize = if self.is64 { 24 } else { 16 };
         let Some(data) = self.section_data(s) else {
-            return out;
+            problems.push(format!("{}: contents unreadable", s.name));
+            return None;
         };
+        if s.entsize != ent as u64 {
+            problems.push(format!("{}: sh_entsize {} is not {ent}", s.name, s.entsize));
+        }
+        if data.len() % ent != 0 {
+            problems.push(format!("{}: partial last entry", s.name));
+        }
+        if (data.len() / ent) as u64 > MAX_ENTRIES {
+            problems.push(format!("{}: over {MAX_ENTRIES} symbols", s.name));
+        }
         let strtab = usize::try_from(s.link)
             .ok()
             .and_then(|i| self.sections.get(i))
-            .and_then(|st| self.section_data(st))
-            .unwrap_or_default();
+            .and_then(|st| self.section_data(st));
+        if strtab.is_none() {
+            problems.push(format!("{}: string table unreadable", s.name));
+        }
+        let strtab = strtab.unwrap_or_default();
+        let mut bad_names = 0u64;
         let e = self.endian;
-        for b in data.chunks_exact(ent) {
+        for b in data.chunks_exact(ent).take(MAX_ENTRIES as usize) {
             let name_off = e.u32(b, 0).unwrap_or(0) as usize;
             let (value, size, info, shndx) = if self.is64 {
                 (
@@ -459,6 +502,7 @@ impl Elf {
                     e.u16(b, 14).unwrap_or(0),
                 )
             };
+            bad_names += u64::from(!strtab.is_empty() && name_off >= strtab.len());
             out.push(Sym {
                 name: cstr_at(&strtab, name_off),
                 value,
@@ -467,11 +511,18 @@ impl Elf {
                 shndx,
             });
         }
-        out
+        if bad_names > 0 {
+            problems.push(format!(
+                "{}: {bad_names} names outside the string table",
+                s.name
+            ));
+        }
+        Some(out)
     }
 
-    /// Iterate the notes in a `SHT_NOTE` section's bytes (gABI §5, Note Section).
-    pub fn notes(&self, data: &[u8], align: u64) -> Vec<Note> {
+    /// Iterate the notes in a `SHT_NOTE` section's bytes (gABI §5, Note Section). The second
+    /// value is `false` if they end in the middle of a note.
+    pub fn notes(&self, data: &[u8], align: u64) -> (Vec<Note>, bool) {
         let mut out = Vec::new();
         let e = self.endian;
         let align = if align == 8 { 8usize } else { 4usize };
@@ -509,31 +560,49 @@ impl Elf {
                 _ => break,
             }
         }
-        out
+        let rest = data.get(off..).unwrap_or(&[]);
+        (out, rest.iter().all(|&b| b == 0))
     }
 
     /// The `NT_GNU_BUILD_ID` descriptor, from `SHT_NOTE` sections or, without sections,
     /// from `PT_NOTE` segments.
     pub fn build_id(&self) -> Option<Vec<u8>> {
+        self.build_id_reporting(&mut Vec::new())
+    }
+
+    /// [`Self::build_id`], adding what is wrong with the notes read to `problems`.
+    pub fn build_id_reporting(&self, problems: &mut Vec<String>) -> Option<Vec<u8>> {
         for s in self.sections.iter().filter(|s| s.sh_type == SHT_NOTE) {
             let Some(data) = self.section_data(s) else {
+                problems.push(format!("{}: contents unreadable", s.name));
                 continue;
             };
-            for n in self.notes(&data, s.addralign) {
-                if n.name == b"GNU" && n.ntype == NT_GNU_BUILD_ID {
-                    return Some(n.desc);
-                }
+            let (notes, complete) = self.notes(&data, s.addralign);
+            if !complete {
+                problems.push(format!("{}: truncated note", s.name));
+            }
+            if let Some(n) = notes
+                .into_iter()
+                .find(|n| n.name == b"GNU" && n.ntype == NT_GNU_BUILD_ID)
+            {
+                return Some(n.desc);
             }
         }
         // PT_NOTE = 4 (gABI §5, Figure 5-2).
         for p in self.phdrs.iter().filter(|p| p.p_type == 4) {
             let Some(data) = self.read(p.offset, p.filesz) else {
+                problems.push(format!("PT_NOTE at {:#x}: contents unreadable", p.offset));
                 continue;
             };
-            for n in self.notes(&data, p.align) {
-                if n.name == b"GNU" && n.ntype == NT_GNU_BUILD_ID {
-                    return Some(n.desc);
-                }
+            let (notes, complete) = self.notes(&data, p.align);
+            if !complete {
+                problems.push(format!("PT_NOTE at {:#x}: truncated note", p.offset));
+            }
+            if let Some(n) = notes
+                .into_iter()
+                .find(|n| n.name == b"GNU" && n.ntype == NT_GNU_BUILD_ID)
+            {
+                return Some(n.desc);
             }
         }
         None

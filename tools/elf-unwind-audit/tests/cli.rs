@@ -209,6 +209,86 @@ fn long_names_do_not_stop_the_worker() {
     assert!(records.lines().all(|line| line.len() < 64 << 10));
 }
 
+/// Damaged metadata is reported, and does not look like a file that has none.
+#[test]
+fn malformed_metadata_is_reported() {
+    let dir = TempDir::new("metadata");
+    let set = |mut file: Vec<u8>, at: usize, bytes: &[u8]| {
+        file[at..at + bytes.len()].copy_from_slice(bytes);
+        file
+    };
+    let sections = |list: &[(&[u8], u32, &[u8])]| elf64_sections(list);
+    // Section header `index` of a file made by `elf64_sections`.
+    let header = |file: &[u8], index: usize| {
+        u64::from_le_bytes(file[40..48].try_into().unwrap()) as usize + 64 * index
+    };
+    let plain = elf64(|_| Vec::new(), 0, &[]);
+    let symtab = sections(&[(b".symtab", 2, &[0; 24])]);
+    let at = header(&symtab, 1);
+    let names = header(&symtab, 2);
+    // A note with a 20-byte description that is not there.
+    let mut note = [4u32, 20, 3].map(u32::to_le_bytes).concat();
+    note.extend_from_slice(b"GNU\0");
+    let phdr = |filesz| elf64(|at| vec![(4, at, 0, filesz, filesz)], 1, &note);
+    for (name, file, expected) in [
+        (
+            "shnum",
+            set(plain.clone(), 60, &[3]),
+            "3 section headers without a table",
+        ),
+        (
+            "phnum",
+            set(set(plain.clone(), 56, &[2]), 32, &[0]),
+            "2 program headers without a table",
+        ),
+        (
+            "xnum",
+            set(plain, 56, &[0xff, 0xff]),
+            "PN_XNUM without section header 0",
+        ),
+        (
+            "name",
+            set(symtab.clone(), at, &[0xff]),
+            "1 section names outside",
+        ),
+        (
+            "packed",
+            set(symtab.clone(), names + 9, &[8]),
+            "section name string table unreadable",
+        ),
+        (
+            "symoff",
+            set(symtab.clone(), at + 30, &[0xff]),
+            ".symtab: contents unreadable",
+        ),
+        (
+            "entsize",
+            set(symtab.clone(), at + 56, &[7]),
+            ".symtab: sh_entsize 7 is not 24",
+        ),
+        (
+            "partial",
+            sections(&[(b".symtab", 2, &[0; 25])]),
+            ".symtab: partial last entry",
+        ),
+        (
+            "strtab",
+            set(symtab, at + 40, &[9]),
+            ".symtab: string table unreadable",
+        ),
+        (
+            "note",
+            sections(&[(b".note", 7, &note)]),
+            ".note: truncated note",
+        ),
+        ("phnote", phdr(16), "truncated note"),
+        ("noteoff", phdr(1 << 20), "contents unreadable"),
+    ] {
+        let text = records(&dir.write(name, &file));
+        assert!(text.contains(expected), "{name}: {text}");
+    }
+}
+
 /// Segments that cannot be loaded are reported, and do not hide the ones that can.
 #[test]
 fn skipped_load_segments_are_reported() {

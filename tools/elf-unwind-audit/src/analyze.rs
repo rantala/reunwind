@@ -153,10 +153,14 @@ fn etype_name(t: u16) -> String {
 
 fn audit_elf(ctx: &mut Ctx, path: &Path, elf: &Elf, opts: &Opts) {
     let machine = elf::machine_name(elf.machine, elf.is64);
-    let build_id = elf.build_id();
+    let mut note_problems = Vec::new();
+    let build_id = elf.build_id_reporting(&mut note_problems);
     let mut features: Vec<String> = Vec::new();
     for p in &elf.header_problems {
         ctx.anom("elf-header-problem", 0, p.clone(), &[]);
+    }
+    for p in note_problems {
+        ctx.anom("elf-note-problem", 0, p, &[]);
     }
 
     // ---- Inventory --------------------------------------------------------------------
@@ -332,7 +336,7 @@ fn audit_elf(ctx: &mut Ctx, path: &Path, elf: &Elf, opts: &Opts) {
         build_image(ctx, elf)
     };
     let exec = exec_ranges(elf);
-    let syms = symbols(elf);
+    let syms = symbols(ctx, elf);
     let mut sections: Vec<CfiSection> = Vec::new();
 
     // A separate debug file keeps PT_GNU_EH_FRAME but not the .eh_frame_hdr contents.
@@ -596,14 +600,19 @@ impl Syms {
     }
 }
 
-fn symbols(elf: &Elf) -> Syms {
-    let symtab = elf.sections.iter().find(|s| s.sh_type == elf::SHT_SYMTAB);
-    let dynsym = elf.sections.iter().find(|s| s.sh_type == elf::SHT_DYNSYM);
-    let (list, from_symtab) = match (symtab, dynsym) {
-        (Some(s), _) => (elf.symbols(s), true),
-        (None, Some(d)) => (elf.symbols(d), false),
-        _ => (Vec::new(), false),
+fn symbols(ctx: &mut Ctx, elf: &Elf) -> Syms {
+    let mut problems = Vec::new();
+    let mut read = |sh_type| {
+        let section = elf.sections.iter().find(|s| s.sh_type == sh_type)?;
+        elf.symbols(section, &mut problems)
     };
+    let (list, from_symtab) = match read(elf::SHT_SYMTAB) {
+        Some(list) => (list, true),
+        None => (read(elf::SHT_DYNSYM).unwrap_or_default(), false),
+    };
+    for p in problems {
+        ctx.anom("elf-symbol-table-problem", 0, p, &[]);
+    }
     let mut by_addr: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
     for (i, s) in list.iter().enumerate() {
         if s.shndx != elf::SHN_UNDEF && s.shndx < elf::SHN_LORESERVE && !s.name.is_empty() {

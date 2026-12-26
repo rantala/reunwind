@@ -1,0 +1,620 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+
+//! Linux ET_CORE segments and notes (ELF gABI chapters 4–5 and core(5)).
+use super::{ByteOrder, Elf32File, Elf64File, PT_LOAD, PT_NOTE};
+
+/// Linux UAPI linux/elf.h, elfcore.h: process status and mapped files.
+pub const NT_PRSTATUS: u32 = 1;
+pub const NT_FILE: u32 = 0x4649_4c45;
+
+#[derive(Clone, Copy, Debug)]
+enum Headers<'a> {
+    Narrow(Elf32File<'a>),
+    Wide(Elf64File<'a>),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CoreFile<'a> {
+    bytes: &'a [u8],
+    headers: Headers<'a>,
+    count: usize,
+    ordered_loads: bool,
+    pub machine: u16,
+    pub order: ByteOrder,
+    pub word_size: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Segment {
+    pub kind: u32,
+    pub address: u64,
+    pub mem_size: u64,
+    pub offset: u64,
+    pub file_size: u64,
+}
+
+impl Segment {
+    pub fn contains(self, address: u64) -> bool {
+        address
+            .checked_sub(self.address)
+            .is_some_and(|off| off < self.mem_size)
+    }
+
+    fn bytes(self, file: &[u8]) -> Option<&[u8]> {
+        let start = usize::try_from(self.offset).ok()?;
+        let size = usize::try_from(self.file_size).ok()?;
+        file.get(start..start.checked_add(size)?)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Note<'a> {
+    pub owner: &'a [u8],
+    pub kind: u32,
+    pub data: &'a [u8],
+}
+
+// Linux fs/binfmt_elf.c uses ELF note alignment of four for both classes.
+fn next_note<'a>(input: &mut &'a [u8], order: ByteOrder) -> Option<Note<'a>> {
+    let name = order.u32(input, 0)? as usize;
+    let size = order.u32(input, 4)? as usize;
+    let kind = order.u32(input, 8)?;
+    let fields = input.get(12..)?;
+    let body = fields.get(name.checked_next_multiple_of(4)?..)?;
+    let note = Note {
+        owner: fields.get(..name)?,
+        kind,
+        data: body.get(..size)?,
+    };
+    *input = body.get(size.checked_next_multiple_of(4)?..)?;
+    Some(note)
+}
+
+fn area_records(
+    mut bytes: &[u8],
+    order: ByteOrder,
+    mut truncated: bool,
+) -> impl Iterator<Item = Option<Note<'_>>> + Clone {
+    core::iter::from_fn(move || {
+        if bytes.is_empty() {
+            return core::mem::take(&mut truncated).then_some(None);
+        }
+        let note = next_note(&mut bytes, order);
+        if note.is_none() {
+            bytes = &[];
+            truncated = false;
+        }
+        Some(note)
+    })
+}
+
+impl<'a> CoreFile<'a> {
+    pub fn parse(bytes: &'a [u8]) -> Option<Self> {
+        let (headers, count, machine, order, word_size) = if let Some(elf) = Elf64File::parse(bytes)
+        {
+            let hdr = elf.header();
+            // ELF gABI: PN_XNUM stores the extended program header count in sh_info[0].
+            let count = if hdr.e_phnum == u16::MAX {
+                elf.shdr(0)?.sh_info as usize
+            } else {
+                hdr.e_phnum.into()
+            };
+            (
+                Headers::Wide(elf),
+                count,
+                hdr.e_machine,
+                elf.byte_order(),
+                8,
+            )
+        } else {
+            let elf = Elf32File::parse(bytes)?;
+            (
+                Headers::Narrow(elf),
+                elf.program_header_count(),
+                elf.machine(),
+                // The supported ELF32 targets are little-endian i386 and armhf.
+                ByteOrder::Little,
+                4,
+            )
+        };
+        // ELF gABI chapter 4: e_type = ET_CORE (4).
+        if order.u16(bytes, 16)? != 4 || count == 0 {
+            return None;
+        }
+        let mut core = Self {
+            ordered_loads: true,
+            bytes,
+            headers,
+            count,
+            machine,
+            order,
+            word_size,
+        };
+        core.segment(count - 1)?;
+        let mut previous_end = 0;
+        for seg in core.raw_segments().filter(|s| s.kind == PT_LOAD) {
+            core.ordered_loads &= seg.address >= previous_end;
+            // Keep the fast path only for disjoint, representable ranges.
+            let Some(end) = seg.address.checked_add(seg.mem_size) else {
+                core.ordered_loads = false;
+                break;
+            };
+            previous_end = end;
+        }
+        Some(core)
+    }
+
+    fn segment(self, index: usize) -> Option<Segment> {
+        match self.headers {
+            Headers::Wide(elf) => {
+                let p = elf.phdr(index)?;
+                Some(Segment {
+                    kind: p.p_type,
+                    address: p.p_vaddr,
+                    mem_size: p.p_memsz,
+                    offset: p.p_offset,
+                    file_size: p.p_filesz,
+                })
+            }
+            Headers::Narrow(elf) => {
+                let p = elf.phdr(index)?;
+                Some(Segment {
+                    kind: p.kind,
+                    address: p.vaddr.into(),
+                    mem_size: p.mem_size.into(),
+                    offset: p.file_offset.into(),
+                    file_size: p.file_size.into(),
+                })
+            }
+        }
+    }
+
+    fn raw_segments(self) -> impl Iterator<Item = Segment> + Clone + 'a {
+        (0..self.count).filter_map(move |idx| self.segment(idx))
+    }
+
+    /// Whether a range ends within the class's address space (System V gABI
+    /// Ch. 4, Elf32_Addr and Elf64_Addr). An ELF32 range can end at 4 GiB. Mapping
+    /// ends are exclusive u64 addresses, so an ELF64 range cannot hold the last byte.
+    fn addressable(self, address: u64, size: u64) -> bool {
+        address
+            .checked_add(size)
+            .is_some_and(|end| self.word_size != 4 || end <= 1 << 32)
+    }
+
+    fn valid_load(self, seg: Segment) -> bool {
+        seg.file_size <= seg.mem_size
+            && self.addressable(seg.address, seg.mem_size)
+            && (seg.file_size == 0 || seg.bytes(self.bytes).is_some())
+    }
+
+    /// Headers usable by consumers of the core's memory layout.
+    pub fn segments(self) -> impl Iterator<Item = Segment> + Clone + 'a {
+        self.raw_segments()
+            .filter(move |s| s.kind != PT_LOAD || self.valid_load(*s))
+    }
+
+    /// Return the dumped portion of the load segment containing an address.
+    /// Embedded images such as the Linux vDSO borrow these bytes from the core.
+    pub fn dumped_segment(self, address: u64) -> Option<(Segment, &'a [u8])> {
+        let seg = self.segments().find(|s| {
+            s.kind == PT_LOAD && s.contains(address) && address - s.address < s.file_size
+        })?;
+        Some((seg, seg.bytes(self.bytes)?))
+    }
+
+    /// Read the complete records in a PT_NOTE range. A missing or malformed
+    /// suffix yields one None so consumers can discard the current thread.
+    pub fn note_records_in(
+        self,
+        offset: u64,
+        size: u64,
+    ) -> impl Iterator<Item = Option<Note<'a>>> + Clone + 'a {
+        let available = usize::try_from(offset)
+            .ok()
+            .and_then(|off| self.bytes.get(off..))
+            .unwrap_or(&[]);
+        let len = size.min(available.len() as u64) as usize;
+        area_records(&available[..len], self.order, size > len as u64)
+    }
+
+    /// Complete notes in header order. A missing or malformed tail yields a
+    /// single None so consumers can discard thread context before the next area.
+    pub fn note_records(self) -> impl Iterator<Item = Option<Note<'a>>> + 'a {
+        self.raw_segments()
+            .filter(|s| s.kind == PT_NOTE)
+            .flat_map(move |s| self.note_records_in(s.offset, s.file_size))
+    }
+
+    pub fn notes(self) -> impl Iterator<Item = Note<'a>> + 'a {
+        self.note_records().flatten()
+    }
+
+    pub fn linux_notes(self, kind: u32) -> impl Iterator<Item = &'a [u8]> {
+        self.notes()
+            .filter(move |n| n.owner == b"CORE\0" && n.kind == kind)
+            .map(|n| n.data)
+    }
+}
+
+/// One file interval in a Linux NT_FILE note (linux/elf.h, fs/binfmt_elf.c).
+#[derive(Clone, Copy, Debug)]
+pub struct FileMapping<'a> {
+    pub start: u64,
+    pub end: u64,
+    pub offset: u64,
+    pub path: &'a [u8],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FileMappings<'a> {
+    entries: &'a [u8],
+    names: &'a [u8],
+    page: u64,
+    width: usize,
+    order: ByteOrder,
+}
+
+impl<'a> FileMappings<'a> {
+    /// Whether this NT_FILE record has any remaining address ranges.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn parse(data: &'a [u8], width: usize, order: ByteOrder) -> Option<Self> {
+        if width != 4 && width != 8 {
+            return None;
+        }
+        let count = usize::try_from(order.unsigned(data.get(..width)?)?).ok()?;
+        let page = order.unsigned(data.get(width..2 * width)?)?;
+        if page == 0 {
+            return None;
+        }
+        let (entries, names) = data
+            .get(2 * width..)?
+            .split_at_checked(count.checked_mul(3 * width)?)?;
+        let mappings = Self {
+            entries,
+            names,
+            page,
+            order,
+            width,
+        };
+        (mappings.count() == count).then_some(mappings)
+    }
+}
+
+impl<'a> Iterator for FileMappings<'a> {
+    type Item = FileMapping<'a>;
+    fn next(&mut self) -> Option<Self::Item> {
+        let (entry, rest) = self.entries.split_at_checked(3 * self.width)?;
+        let (start, tail) = entry.split_at(self.width);
+        let (end, pages) = tail.split_at(self.width);
+        let start = self.order.unsigned(start)?;
+        let end = self.order.unsigned(end)?;
+        if end <= start {
+            return None;
+        }
+        let offset = self.order.unsigned(pages)?.checked_mul(self.page)?;
+        offset.checked_add(end - start)?;
+        let nul = self.names.iter().position(|&b| b == 0)?;
+        let path = self.names.get(..nul)?;
+        self.names = self.names.get(nul + 1..)?;
+        self.entries = rest;
+        Some(FileMapping {
+            start,
+            end,
+            offset,
+            path,
+        })
+    }
+}
+
+impl CoreFile<'_> {
+    /// Fill a memory read across PT_LOAD boundaries. Dumped bytes take priority;
+    /// the caller resolves undumped bytes using NT_FILE or explicit backing files.
+    pub fn read_memory(
+        self,
+        mut address: u64,
+        mut out: &mut [u8],
+        mut backing: impl FnMut(u64, &mut [u8]) -> Option<usize>,
+    ) -> Option<()> {
+        // Neither the core nor a backing file can supply a wrapped address.
+        if !self.addressable(address, out.len() as u64) {
+            return None;
+        }
+        while !out.is_empty() {
+            let mut len = out.len();
+            let mut dumped = None;
+            let mut invalid_dump = false;
+            // Core producers can describe overlapping loads. Use the first
+            // dumped copy in header order and consult the backing file only
+            // where no load supplies bytes. Split at starts even on overlap.
+            for seg in self.raw_segments().filter(|s| s.kind == PT_LOAD) {
+                if address < seg.address {
+                    len = len.min(usize::try_from(seg.address - address).unwrap_or(usize::MAX));
+                } else if dumped.is_none() && seg.contains(address) {
+                    let off = address - seg.address;
+                    len = len.min(usize::try_from(seg.mem_size - off).unwrap_or(usize::MAX));
+                    if !self.valid_load(seg) {
+                        invalid_dump = true;
+                    } else if off < seg.file_size {
+                        dumped = Some(seg.bytes(self.bytes)?.get(usize::try_from(off).ok()?..)?);
+                    }
+                }
+                if self.ordered_loads && address < seg.address + seg.mem_size {
+                    break;
+                }
+            }
+            let n = if let Some(bytes) = dumped {
+                let n = len.min(bytes.len());
+                out[..n].copy_from_slice(&bytes[..n]);
+                n
+            } else if invalid_dump {
+                return None;
+            } else {
+                backing(address, &mut out[..len])?
+            };
+            if n == 0 || n > len {
+                return None;
+            }
+            address = address.checked_add(n as u64)?;
+            out = out.get_mut(n..)?;
+        }
+        Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+
+    #[test]
+    fn elf32_core_uses_target_width_program_headers() {
+        // ELF gABI Elf32_Ehdr and Elf32_Phdr, EM_386 = 3.
+        let mut bytes = [0u8; 88];
+        bytes[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
+        bytes[16..18].copy_from_slice(&4u16.to_le_bytes());
+        bytes[18..20].copy_from_slice(&3u16.to_le_bytes());
+        bytes[28..32].copy_from_slice(&52u32.to_le_bytes());
+        bytes[42..44].copy_from_slice(&32u16.to_le_bytes());
+        bytes[44..46].copy_from_slice(&1u16.to_le_bytes());
+        for (i, n) in [PT_LOAD, 84, 0x1000, 0, 4, 8, 4, 4].into_iter().enumerate() {
+            bytes[52 + i * 4..56 + i * 4].copy_from_slice(&n.to_le_bytes());
+        }
+        bytes[84..].copy_from_slice(b"dump");
+        let core = CoreFile::parse(&bytes).unwrap();
+        assert_eq!((core.machine, core.word_size), (3, 4));
+        let mut value = [0; 8];
+        core.read_memory(0x1000, &mut value, |addr, part| {
+            assert_eq!(addr, 0x1004);
+            part.copy_from_slice(b"file");
+            Some(part.len())
+        })
+        .unwrap();
+        assert_eq!(&value, b"dumpfile");
+        let short = CoreFile::parse(&bytes[..87]).unwrap();
+        assert!(
+            short
+                .read_memory(0x1000, &mut value, |_, _| Some(1))
+                .is_none()
+        );
+    }
+
+    // System V gABI Ch. 4–5. An ET_CORE image with one PT_NOTE of `note`
+    // bytes and loads of (address, memory size, dumped bytes).
+    fn core_image(
+        word: usize,
+        order: ByteOrder,
+        note: &[u8],
+        loads: &[(u64, u64, &[u8])],
+        extended: bool,
+    ) -> std::vec::Vec<u8> {
+        let (ehsize, phsize, shsize) = if word == 4 {
+            (52, 32, 40)
+        } else {
+            (64, 56, 64)
+        };
+        let put = |out: &mut [u8], at: usize, width: usize, value: u64| {
+            let field = &mut out[at..at + width];
+            match order {
+                ByteOrder::Little => field.copy_from_slice(&value.to_le_bytes()[..width]),
+                ByteOrder::Big => field.copy_from_slice(&value.to_be_bytes()[8 - width..]),
+            }
+        };
+        let count = loads.len() + 1;
+        let shoff = ehsize + count * phsize;
+        let mut out = std::vec![0u8; shoff + if extended { shsize } else { 0 }];
+        out[..4].copy_from_slice(b"\x7fELF");
+        out[4] = if word == 4 { 1 } else { 2 };
+        out[5] = if order == ByteOrder::Little { 1 } else { 2 };
+        out[6] = 1;
+        put(&mut out, 16, 2, 4); // ET_CORE
+        put(&mut out, 18, 2, 1);
+        let (phoff_at, half) = if word == 4 { (28, 40) } else { (32, 52) };
+        put(&mut out, phoff_at, word, ehsize as u64);
+        put(&mut out, half + 2, 2, phsize as u64);
+        put(
+            &mut out,
+            half + 4,
+            2,
+            if extended { 0xffff } else { count as u64 },
+        );
+        if extended {
+            // PN_XNUM: section zero holds the count in sh_info.
+            put(&mut out, phoff_at + word, word, shoff as u64);
+            put(&mut out, half + 6, 2, shsize as u64);
+            put(&mut out, half + 8, 2, 1);
+            put(
+                &mut out,
+                shoff + if word == 4 { 28 } else { 44 },
+                4,
+                count as u64,
+            );
+        }
+        let segments = core::iter::once((PT_NOTE, 0, 0, note)).chain(
+            loads
+                .iter()
+                .map(|&(address, size, bytes)| (PT_LOAD, address, size, bytes)),
+        );
+        for (index, (kind, address, size, bytes)) in segments.enumerate() {
+            let at = ehsize + index * phsize;
+            let offset = out.len() as u64;
+            put(&mut out, at, 4, kind.into());
+            // Elf32_Phdr has p_flags near the end, Elf64_Phdr after p_type.
+            put(&mut out, at + word, word, offset);
+            put(&mut out, at + 2 * word, word, address);
+            put(&mut out, at + 4 * word, word, bytes.len() as u64);
+            put(&mut out, at + 5 * word, word, size);
+            out.extend_from_slice(bytes);
+        }
+        out
+    }
+
+    #[test]
+    fn loads_and_reads_stay_in_the_address_space_of_the_class() {
+        for (word, order, top) in [
+            (4, ByteOrder::Little, u64::from(u32::MAX)),
+            (8, ByteOrder::Little, u64::MAX - 1),
+            (8, ByteOrder::Big, u64::MAX - 1),
+        ] {
+            for extended in [false, true] {
+                let parse = |address| {
+                    core_image(
+                        word,
+                        order,
+                        &[],
+                        &[(0x1000, 8, b"low!"), (address, 4, b"high")],
+                        extended,
+                    )
+                };
+                let fits = parse(top - 3);
+                let core = CoreFile::parse(&fits).unwrap();
+                assert_eq!((core.word_size, core.order), (word, order));
+                let mut buf = [0; 4];
+                core.read_memory(top - 3, &mut buf, |_, _| None).unwrap();
+                assert_eq!(&buf, b"high");
+                assert_eq!(core.dumped_segment(top).unwrap().1, b"high");
+                // A read across the top never reaches the backing file.
+                let wrapped = core.read_memory(top - 1, &mut buf, |_, part| Some(part.len()));
+                assert_eq!(wrapped, None);
+                // An undumped tail is the caller's to resolve.
+                let mut sparse = [0; 8];
+                core.read_memory(0x1000, &mut sparse, |at, part| {
+                    assert_eq!(at, 0x1004);
+                    part.fill(b'f');
+                    Some(part.len())
+                })
+                .unwrap();
+                assert_eq!(&sparse, b"low!ffff");
+
+                let past = parse(top - 1);
+                let core = CoreFile::parse(&past).unwrap();
+                assert!(core.dumped_segment(top - 1).is_none());
+                assert_eq!(
+                    core.read_memory(top - 1, &mut buf[..1], |_, _| Some(1)),
+                    None
+                );
+                assert_eq!(core.segments().filter(|s| s.kind == PT_LOAD).count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn short_notes_end_the_records_in_both_byte_orders() {
+        for order in [ByteOrder::Little, ByteOrder::Big] {
+            let word = |n: u32| match order {
+                ByteOrder::Little => n.to_le_bytes(),
+                ByteOrder::Big => n.to_be_bytes(),
+            };
+            let note = [
+                &word(5)[..],
+                &word(4),
+                &word(NT_PRSTATUS),
+                b"CORE\0\0\0\0",
+                b"data",
+            ]
+            .concat();
+            for len in 0..=note.len() {
+                let image = core_image(8, order, &note[..len], &[], false);
+                let core = CoreFile::parse(&image).unwrap();
+                let data = core.linux_notes(NT_PRSTATUS).next();
+                assert_eq!(data, (len == note.len()).then_some(b"data".as_slice()));
+                let malformed = core.note_records().filter(Option::is_none).count();
+                assert_eq!(malformed, usize::from(len != 0 && len != note.len()));
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_loads_prefer_dumped_bytes_then_header_order() {
+        let mut bytes = [0u8; 158];
+        bytes[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
+        bytes[16..18].copy_from_slice(&4u16.to_le_bytes());
+        bytes[18..20].copy_from_slice(&3u16.to_le_bytes());
+        bytes[28..32].copy_from_slice(&52u32.to_le_bytes());
+        bytes[42..44].copy_from_slice(&32u16.to_le_bytes());
+        bytes[44..46].copy_from_slice(&3u16.to_le_bytes());
+        let loads = [
+            [PT_LOAD, 0, 0x1000, 0, 0, 8, 4, 1],
+            [PT_LOAD, 148, 0x1002, 0, 2, 2, 4, 1],
+            [PT_LOAD, 150, 0x1000, 0, 8, 8, 4, 1],
+        ];
+        for (ph, fields) in bytes[52..148].as_chunks_mut::<32>().0.iter_mut().zip(loads) {
+            for (dst, field) in ph.as_chunks_mut::<4>().0.iter_mut().zip(fields) {
+                dst.copy_from_slice(&field.to_le_bytes());
+            }
+        }
+        bytes[148..].copy_from_slice(b"XYabcdefgh");
+        let core = CoreFile::parse(&bytes).unwrap();
+        let mut word = [0; 8];
+        core.read_memory(0x1000, &mut word, |_, _| None).unwrap();
+        assert_eq!(&word, b"abXYefgh");
+        assert_eq!(core.dumped_segment(0x1002).unwrap().1, b"XY");
+    }
+
+    #[test]
+    fn note_fields_and_padding_must_fit_the_segment() {
+        let mut bytes = [0; 24];
+        bytes[..4].copy_from_slice(&5u32.to_be_bytes());
+        bytes[4..8].copy_from_slice(&1u32.to_be_bytes());
+        bytes[12..17].copy_from_slice(b"CORE\0");
+        bytes[20] = 42;
+        for len in 0..24 {
+            assert!(next_note(&mut &bytes[..len], ByteOrder::Big).is_none());
+        }
+        let mut rest = bytes.as_slice();
+        let note = next_note(&mut rest, ByteOrder::Big).unwrap();
+        assert_eq!(
+            (note.owner, note.data),
+            (b"CORE\0".as_slice(), [42].as_slice())
+        );
+        assert!(rest.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod mapping_tests {
+    use super::*;
+    #[test]
+    fn file_notes_validate_all_entries_before_lookup() {
+        let mut data = [0; 24];
+        for (i, n) in [1u32, 4096, 0x1000, 0x2000, 3].into_iter().enumerate() {
+            data[i * 4..i * 4 + 4].copy_from_slice(&n.to_le_bytes());
+        }
+        data[20..].copy_from_slice(b"abc\0");
+        let entry = FileMappings::parse(&data, 4, ByteOrder::Little)
+            .unwrap()
+            .next()
+            .unwrap();
+        assert_eq!((entry.offset, entry.path), (12288, b"abc".as_slice()));
+        for len in 0..data.len() {
+            assert!(FileMappings::parse(&data[..len], 4, ByteOrder::Little).is_none());
+        }
+        data[0] = 2;
+        assert!(FileMappings::parse(&data, 4, ByteOrder::Little).is_none());
+    }
+}

@@ -2,12 +2,14 @@
 // Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
 
 #![no_std]
+#![doc = include_str!("../README.md")]
 
 mod dynamic;
 mod elf32;
 
 pub use elf32::{Elf32File, Elf32Phdr, Elf32Shdr};
 pub use reunwind_core::ByteOrder;
+pub mod corefile;
 
 /// ELF identification magic bytes `\x7fELF` (System V gABI, ELF Ch. 4, `EI_MAG0..EI_MAG3`).
 pub const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];

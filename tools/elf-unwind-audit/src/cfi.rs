@@ -775,6 +775,15 @@ impl NRow {
         NRow { cfa, regs }
     }
 
+    /// Whether a DWARF expression gives the CFA or a register.
+    pub fn has_expression(&self) -> bool {
+        self.cfa == NCfa::Expr
+            || self
+                .regs
+                .values()
+                .any(|rule| matches!(rule, NRule::Expr | NRule::ValExpr))
+    }
+
     pub fn describe(&self) -> String {
         let mut s = match self.cfa {
             NCfa::Undef => "CFA=undef".to_string(),

@@ -63,6 +63,30 @@ fn readelf_rows_with_only_a_cfa() {
     assert_eq!(out[1].rows, [(0x2000, row(8)), (0x2004, row(16))]);
 }
 
+/// DWARF 5 §6.4.2.3: an undefined register differs from one with a saved value.
+#[test]
+fn readelf_undefined_registers_are_compared() {
+    let row = |cfa, regs: &[(u64, NRule)]| NRow {
+        cfa: NCfa::RegOff(7, cfa),
+        regs: regs.iter().copied().collect(),
+    };
+    let same = |mut rust: NRow, mut oracle: NRow| {
+        normalize_for_readelf(&mut rust, &mut oracle);
+        rust == oracle
+    };
+    let undefined = &[(3, NRule::Undef)][..];
+    let saved = &[(3, NRule::Off(-16))][..];
+    assert!(same(row(8, undefined), row(8, undefined)));
+    // readelf prints `u` before the first rule.
+    assert!(same(row(8, &[]), row(8, undefined)));
+    assert!(!same(row(8, undefined), row(8, &[])));
+    assert!(!same(row(8, undefined), row(8, saved)));
+    assert!(!same(row(8, saved), row(8, undefined)));
+    // Offsets are cut to an int only where readelf did so.
+    assert!(same(row(0x1_0000_0008, &[]), row(8, &[])));
+    assert!(!same(row(8, &[]), row(0x1_0000_0008, &[])));
+}
+
 #[test]
 fn llvm_rows_with_expressions() {
     let mut p = LlvmParser::new(EM_X86_64);

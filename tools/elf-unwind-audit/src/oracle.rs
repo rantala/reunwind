@@ -256,7 +256,7 @@ impl ReadelfParser {
                 continue;
             };
             let rule = match v.as_str() {
-                "u" => continue,
+                "u" => NRule::Undef,
                 "s" => NRule::Same,
                 "exp" => NRule::Expr,
                 "vexp" => NRule::ValExpr,
@@ -717,20 +717,19 @@ fn compare_fde(
         ctx.count(format!("oracle:{oracle}:ambiguous-return-column"), 1);
         resolve_readelf_ra(alt, &points, &rrows, &mut orows);
     }
-    let norm = |r: Option<&NRow>| -> Option<NRow> {
-        let mut r = r?.clone();
-        if readelf {
-            r.regs.retain(|_, v| readelf_prints_rule(v));
-        }
-        // readelf prints the CFA offset through an `int` conversion.
-        if readelf && let NCfa::RegOff(reg, off) = r.cfa {
-            r.cfa = NCfa::RegOff(reg, i64::from(off as i32));
-        }
-        Some(r)
-    };
+    if rrows.iter().any(|(_, row)| row.has_expression()) {
+        // Only the kind of rule is compared, not the operations.
+        ctx.count(
+            format!("oracle:{oracle}:fdes-with-uncompared-expressions"),
+            1,
+        );
+    }
     for p in points {
-        let a = norm(row_at(&rrows, p));
-        let b = norm(row_at(&orows, p));
+        let mut a = row_at(&rrows, p).cloned();
+        let mut b = row_at(&orows, p).cloned();
+        if readelf && let (Some(a), Some(b)) = (&mut a, &mut b) {
+            normalize_for_readelf(a, b);
+        }
         if a == b {
             continue;
         }
@@ -754,25 +753,33 @@ fn compare_fde(
     }
 }
 
-fn readelf_prints_rule(rule: &NRule) -> bool {
-    !matches!(rule, NRule::Undef | NRule::Const(_))
+/// Remove differences that come from how readelf prints a row.
+fn normalize_for_readelf(rust: &mut NRow, oracle: &mut NRow) {
+    // readelf has no column for the AArch64 signing state.
+    rust.regs.retain(|_, rule| !matches!(rule, NRule::Const(_)));
+    // It prints `u` for an undefined register and also for one whose first rule comes later
+    // in the FDE.
+    oracle
+        .regs
+        .retain(|reg, rule| *rule != NRule::Undef || rust.regs.contains_key(reg));
+    // It prints the CFA offset through an `int` conversion.
+    if let (NCfa::RegOff(_, a), NCfa::RegOff(_, b)) = (&mut rust.cfa, &oracle.cfa)
+        && i64::from(*a as i32) == *b
+    {
+        *a = *b;
+    }
 }
 
 fn resolve_readelf_ra(alt: u64, points: &[u64], rust: &[(u64, NRow)], oracle: &mut [(u64, NRow)]) {
     // A lone `ra` can refer to either register. Accept the alternate assignment only when
     // the same mapping works across the entire FDE and the other register has no printed rule.
-    let reg_at = |row: Option<&NRow>, reg| {
-        row.and_then(|r| {
-            r.regs
-                .get(&reg)
-                .filter(|rule| readelf_prints_rule(rule))
-                .copied()
-        })
-    };
+    let reg_at = |row: Option<&NRow>, reg| row.and_then(|r| r.regs.get(&reg).copied());
     if points.iter().all(|&p| {
         let a = row_at(rust, p);
-        let b = row_at(oracle, p);
-        reg_at(a, RISCV_RA).is_none() && reg_at(a, alt) == reg_at(b, RISCV_RA)
+        let b = reg_at(row_at(oracle, p), RISCV_RA);
+        let rule = reg_at(a, alt);
+        // `u` also stands for a register without a rule at this address.
+        reg_at(a, RISCV_RA).is_none() && (rule == b || (rule, b) == (None, Some(NRule::Undef)))
     }) {
         for (_, row) in oracle {
             if let Some(rule) = row.regs.remove(&RISCV_RA) {

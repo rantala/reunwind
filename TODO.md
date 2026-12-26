@@ -437,15 +437,6 @@ Row-retention and buffer-copy items remain under
 [Avoidable copies in the crates](#avoidable-copies-in-the-crates), and
 decoder crate upgrades under [Tooling and environment](#tooling-and-environment).
 
-- [ ] **Stop oracle normalization from masking real rule differences.**
-      - [ ] Parse `readelf` `u` entries into `NRule::Undef` instead of
-            dropping them and stripping `Undef`/`Const` on both sides in
-            [`oracle.rs`](tools/elf-unwind-audit/src/oracle.rs); avoid
-            truncating CFA offsets to `i32` beyond what `readelf` requires.
-      - [ ] Preserve or compare expression operands for `NCfa::Expr` and
-            `NRule::Expr`/`ValExpr` in [`cfi.rs`](tools/elf-unwind-audit/src/cfi.rs)
-            and [`oracle.rs`](tools/elf-unwind-audit/src/oracle.rs) (or mark
-            expression rows explicitly as partially compared).
 - [ ] **Harden compressed-section verification in [`elf.rs`](tools/elf-unwind-audit/src/elf.rs).**
       - [ ] Distinguish omitted vs explicit zero Zstandard `content_size`
             (RFC 8878 §3.1.1.1.4) so an explicit zero frame with nonzero

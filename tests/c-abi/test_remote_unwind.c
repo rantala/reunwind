@@ -4,7 +4,9 @@
 /* End-to-end remote x86_64 unwinding test driving the generic libunwind-x86_64.so.11 the
  * same way Linux perf does (unw_create_addr_space + _Ux86_64_dwarf_search_unwind_table +
  * unw_init_remote + unw_step + unw_get_reg + unw_is_signal_frame), including:
- *   1. Multi-frame call chain crossing into libc's bsearch() and back (like perf dwarf-unwind).
+ *   1. Multi-frame call chain crossing into libc's bsearch() and back (like perf dwarf-unwind),
+ *      also with an index count of one and with a reversed index
+ *      (`eh-frame-hdr-scan-fallback`).
  *   2. Hand-crafted DWARF expression (DW_CFA_expression) and out-of-range DW_CFA_register
  *      via upstream x64-test-dwarf-expressions.S.
  *   3. Global RS cache hit path and unw_flush_cache(). The address space is created on a
@@ -251,6 +253,10 @@ static bool stop_requested(struct remote_ctx *ctx) {
     return ++ctx->calls == ctx->stop_call;
 }
 
+/* eh-frame-hdr-scan-fallback: hide all but the first index entry, or reverse the index. */
+static enum { INTACT, SHORT, REVERSED } index_damage;
+static struct eh_hdr_lookup damaged_index;
+
 static int remote_find_proc_info(
     unw_addr_space_t as,
     unw_word_t ip,
@@ -283,7 +289,8 @@ static int remote_find_proc_info(
     di.end_ip = lk.end_ip;
     di.u.rti.segbase = lk.segbase;
     di.u.rti.table_data = lk.table_data;
-    di.u.rti.table_len = lk.fde_count;
+    di.u.rti.table_len = index_damage == SHORT ? 1 : lk.fde_count;
+    damaged_index = lk;
 
     return UNW_OBJ(dwarf_search_unwind_table)(as, ip, &di, pi, need_unwind_info, arg);
 }
@@ -319,6 +326,18 @@ static int remote_access_mem(
     }
     if (write || addr < 0x1000 || addr == ctx->unreadable_addr)
         return -UNW_EINVAL;
+    if (index_damage == REVERSED && addr + 8 > damaged_index.table_data &&
+        addr < damaged_index.table_data + 8 * damaged_index.fde_count) {
+        /* LSB Core 5.0 §10.6.2: four-byte words, two for each entry. */
+        for (unsigned half = 0; half < 2; ++half) {
+            uint64_t at = addr + 4 * half - damaged_index.table_data;
+            if (at / 8 < damaged_index.fde_count)
+                at = 8 * (damaged_index.fde_count - 1 - at / 8) + at % 8;
+            memcpy((char *)valp + 4 * half, (const char *)(uintptr_t)damaged_index.table_data + at,
+                   4);
+        }
+        return 0;
+    }
     memcpy(valp, (const void *)(uintptr_t)addr, sizeof(*valp));
     return 0;
 }
@@ -2021,12 +2040,16 @@ int main(void) {
     test_fallback_stops();
 
     /* 1. Multi-frame unwind across libc's bsearch() (perf dwarf-unwind pattern). */
-    assert(krava_1() > 0);
-    assert(found_compare);
-    assert(found_krava_3);
-    assert(found_krava_2);
-    assert(found_krava_1);
-    assert(found_main);
+    for (index_damage = INTACT; index_damage <= REVERSED; ++index_damage) {
+        found_compare = found_krava_3 = found_krava_2 = found_krava_1 = found_main = 0;
+        assert(krava_1() > 0);
+        assert(found_compare);
+        assert(found_krava_3);
+        assert(found_krava_2);
+        assert(found_krava_1);
+        assert(found_main);
+    }
+    index_damage = INTACT;
     test_failed_cfi_step();
     test_positive_find_proc_info();
 

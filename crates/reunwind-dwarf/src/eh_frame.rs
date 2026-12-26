@@ -37,6 +37,16 @@ pub enum TableFormat {
     Sdata4IpOffset,
 }
 
+impl TableFormat {
+    /// Byte size of one pair.
+    const fn entry_size(self) -> u64 {
+        match self {
+            Self::Sdata4Segbase | Self::Sdata4IpOffset => 8,
+            Self::Sdata8Segbase => 16,
+        }
+    }
+}
+
 /// Extent of a `.debug_frame` section, whose FDEs name their CIE by `CIE_pointer`, an offset
 /// from the start of the section (DWARF 5 §6.4.1).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -173,10 +183,7 @@ pub fn search_unwind_table_sized_with<M: MemoryAccess + ?Sized, T>(
         return Err(UnwindError::Invalid);
     }
     let mask = crate::address_mask(addr_size);
-    let entry_size = match format {
-        TableFormat::Sdata4Segbase | TableFormat::Sdata4IpOffset => 8,
-        TableFormat::Sdata8Segbase => 16,
-    };
+    let entry_size = format.entry_size();
     search_entries(
         entry_count,
         ip,
@@ -185,6 +192,142 @@ pub fn search_unwind_table_sized_with<M: MemoryAccess + ?Sized, T>(
         |idx| read_segbased_entry(mem, table_data, entry_size, base, format, mask, idx),
         resolve,
     )
+}
+
+/// As in [search_unwind_table_sized_with], for a table in target memory whose descriptor can
+/// come straight from a damaged `.eh_frame_hdr`. After a miss, use the header at `base` to
+/// look for entries that `entry_count` leaves out.
+#[allow(clippy::too_many_arguments)]
+pub fn search_remote_unwind_table<M: MemoryAccess + ?Sized, T>(
+    mem: &M,
+    table_data: u64,
+    entry_count: u64,
+    base: u64,
+    format: TableFormat,
+    ip: u64,
+    addr_size: u8,
+    mut resolve: impl FnMut(u64) -> Result<T, UnwindError>,
+) -> Result<T, UnwindError> {
+    if !matches!(addr_size, 4 | 8) {
+        return Err(UnwindError::Invalid);
+    }
+    let mask = crate::address_mask(addr_size);
+    let read = |idx| {
+        read_segbased_entry(
+            mem,
+            table_data,
+            format.entry_size(),
+            base,
+            format,
+            mask,
+            idx,
+        )
+    };
+    let header = || index_header(mem, table_data, base, format, addr_size);
+    let found = search_entries_within(
+        entry_count,
+        ip,
+        true,
+        // A declared count that is too large must not extend a scan into the records.
+        || Ok(header()?.map(|(_, capacity)| capacity.min(entry_count))),
+        read,
+        &mut resolve,
+    );
+    match found {
+        Err(UnwindError::NoInfo) => {
+            search_undeclared_entries(entry_count, ip, header, read, resolve)
+        }
+        result => result,
+    }
+}
+
+/// Return the start of `.eh_frame` and a bound on the number of index entries, if the
+/// header at `base` describes the table at `table_data` (LSB Core 5.0 §10.6.2).
+#[inline(never)]
+fn index_header<M: MemoryAccess + ?Sized>(
+    mem: &M,
+    table_data: u64,
+    base: u64,
+    format: TableFormat,
+    addr_size: u8,
+) -> Result<Option<(u64, u64)>, UnwindError> {
+    use crate::pe::{DW_EH_PE_DATAREL, DW_EH_PE_SDATA4, DW_EH_PE_SDATA8};
+    let encoding = match format {
+        TableFormat::Sdata4Segbase => DW_EH_PE_DATAREL | DW_EH_PE_SDATA4,
+        TableFormat::Sdata8Segbase => DW_EH_PE_DATAREL | DW_EH_PE_SDATA8,
+        TableFormat::Sdata4IpOffset => return Ok(None),
+    };
+    let bases = PointerBases {
+        addr_size,
+        ..PointerBases::new_64(Some(base))
+    };
+    let entry_size = format.entry_size();
+    let Some(first_end) = table_data.checked_add(entry_size) else {
+        return Ok(None);
+    };
+    let header = match parse_eh_frame_hdr(mem, base, first_end, &bases) {
+        Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+        Err(_) => return Ok(None),
+        Ok(header) => header,
+    };
+    let eh_frame = header.eh_frame_ptr;
+    Ok(header
+        .table
+        .filter(|table| table.addr == table_data && table.encoding == encoding)
+        .map(|table| match eh_frame.checked_sub(table_data) {
+            // Most linkers place .eh_frame after the header, where it bounds the table.
+            Some(size) => (eh_frame, size / entry_size),
+            // It can also come first. Each entry names a record there, which has at least a
+            // length and a CIE pointer (LSB Core 5.0 §10.6.1.2).
+            None => {
+                let records = base.saturating_sub(eh_frame) / 8;
+                (eh_frame, table.declared_count.min(records))
+            }
+        }))
+}
+
+/// Search the entries that follow the declared ones.
+#[inline(never)]
+fn search_undeclared_entries<T>(
+    count: u64,
+    ip: u64,
+    header: impl FnOnce() -> Result<Option<(u64, u64)>, UnwindError>,
+    read: impl Fn(u64) -> Result<(u64, u64), UnwindError>,
+    mut resolve: impl FnMut(u64) -> Result<T, UnwindError>,
+) -> Result<T, UnwindError> {
+    // DEVIATION(eh-frame-hdr-scan-fallback, LSB 5.0 §10.6.2): After a miss above the last
+    // declared entry, also search the entries between it and .eh_frame. If that section comes
+    // first, search those that the header declares.
+    // Why: A caller such as perf passes a short count on unchecked, and the pinned search
+    // (commit f020b240) stops there. Unused slots that LLD leaves are zero, so they end the
+    // sorted part. The lookup costs one more read otherwise.
+    let known = count.checked_sub(1).map(&read).transpose()?;
+    if known.is_some_and(|(start, _)| start > ip) {
+        return Err(UnwindError::NoInfo);
+    }
+    let (eh_frame, capacity) = header()?
+        .filter(|&(_, capacity)| capacity > count)
+        .ok_or(UnwindError::NoInfo)?;
+    let last = known.map_or_else(|| read(0), Ok)?.0;
+    let (mut lo, mut hi) = (count, capacity);
+    let mut candidate = None;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        match read(mid) {
+            Ok(entry) if (last..=ip).contains(&entry.0) => {
+                candidate = Some(entry.1);
+                lo = mid + 1;
+            }
+            Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+            _ => hi = mid,
+        }
+    }
+    match candidate.filter(|&addr| addr >= eh_frame).map(&mut resolve) {
+        // These entries are a guess, so a bad record is still a miss.
+        None | Some(Err(UnwindError::NoInfo)) => Err(UnwindError::NoInfo),
+        Some(Err(error)) if error != UnwindError::StopUnwind => Err(UnwindError::NoInfo),
+        Some(result) => result,
+    }
 }
 
 fn read_segbased_entry<M: MemoryAccess + ?Sized>(
@@ -233,14 +376,29 @@ pub fn search_entries<T>(
     ip: u64,
     complete: bool,
     read: impl Fn(u64) -> Result<(u64, u64), UnwindError>,
+    resolve: impl FnMut(u64) -> Result<T, UnwindError>,
+) -> Result<T, UnwindError> {
+    search_entries_within(count, ip, complete, || Ok(Some(count)), read, resolve)
+}
+
+/// As in [search_entries]. `extent` returns how many of the entries are known to belong to the
+/// index, which bounds a scan of an unsorted one.
+fn search_entries_within<T>(
+    count: u64,
+    ip: u64,
+    complete: bool,
+    extent: impl FnOnce() -> Result<Option<u64>, UnwindError>,
+    read: impl Fn(u64) -> Result<(u64, u64), UnwindError>,
     mut resolve: impl FnMut(u64) -> Result<T, UnwindError>,
 ) -> Result<T, UnwindError> {
     let (mut lo, mut hi) = (0, count);
     let mut candidate = None;
+    let mut successor = None;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         let entry = read(mid)?;
         if entry.0 > ip {
+            successor = Some(entry.0);
             hi = mid;
         } else {
             candidate = Some(entry);
@@ -253,22 +411,41 @@ pub fn search_entries<T>(
             result => return result,
         }
     }
-    search_neighbors(count, ip, complete, lo, candidate, read, resolve)
+    let around = (candidate, successor);
+    let mut sorted = true;
+    let found = search_neighbors(
+        count,
+        ip,
+        complete,
+        lo,
+        around,
+        &read,
+        &mut resolve,
+        &mut sorted,
+    );
+    match found {
+        Err(UnwindError::NoInfo) if !sorted => {
+            search_unsorted(ip, candidate, extent()?, read, resolve)
+        }
+        result => result,
+    }
 }
 
 /// Entries read on each side of the insertion point after a miss.
 const NEIGHBORS: u64 = 4;
 
 // Keep the miss path and its window out of the frame of a successful search.
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn search_neighbors<T>(
     count: u64,
     ip: u64,
     complete: bool,
     insertion: u64,
-    candidate: Option<(u64, u64)>,
+    (candidate, successor): (Option<(u64, u64)>, Option<u64>),
     read: impl Fn(u64) -> Result<(u64, u64), UnwindError>,
     mut resolve: impl FnMut(u64) -> Result<T, UnwindError>,
+    sorted: &mut bool,
 ) -> Result<T, UnwindError> {
     // DEVIATION(eh-frame-hdr-scan-fallback, LSB 5.0 §10.6.2): On a miss,
     // check nearby entries for a misplaced predecessor. This recovers the
@@ -280,17 +457,27 @@ fn search_neighbors<T>(
     let mut nearby = [None; 2 * NEIGHBORS as usize];
     let window =
         insertion.saturating_sub(NEIGHBORS)..count.min(insertion.saturating_add(NEIGHBORS));
+    let mut previous = 0;
+    let mut follow = |start| {
+        *sorted &= previous <= start;
+        previous = start;
+    };
     for (slot, idx) in nearby.iter_mut().zip(window) {
         // The immediate predecessor and successor were already compared.
         if idx == insertion || idx.checked_add(1) == Some(insertion) {
+            let known = if idx == insertion {
+                successor
+            } else {
+                candidate.map(|(start, _)| start)
+            };
+            known.into_iter().for_each(&mut follow);
             continue;
         }
         *slot = match read(idx) {
-            Ok((start, addr))
-                if start <= ip
-                    && (complete || candidate.is_none_or(|(nearest, _)| start > nearest)) =>
-            {
-                Some((start, addr))
+            Ok((start, addr)) => {
+                follow(start);
+                (start <= ip && (complete || candidate.is_none_or(|(nearest, _)| start > nearest)))
+                    .then_some((start, addr))
             }
             // Nothing has matched yet, so a request to stop still counts.
             Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
@@ -324,6 +511,37 @@ fn search_neighbors<T>(
         }
     }
     Err(UnwindError::NoInfo)
+}
+
+/// Find the entry with the greatest start up to `ip` among all `extent` entries, after the
+/// ones around the insertion point turned out to be out of order.
+#[inline(never)]
+fn search_unsorted<T>(
+    ip: u64,
+    candidate: Option<(u64, u64)>,
+    extent: Option<u64>,
+    read: impl Fn(u64) -> Result<(u64, u64), UnwindError>,
+    mut resolve: impl FnMut(u64) -> Result<T, UnwindError>,
+) -> Result<T, UnwindError> {
+    // DEVIATION(eh-frame-hdr-scan-fallback, LSB 5.0 §10.6.2): Read the whole index when a miss
+    // shows that it is not sorted there, to find an entry that is far from its place.
+    // Why: Where an entry traded places with another, that one breaks the order. A sorted
+    // index never comes here, so its gaps still cost O(log n).
+    let mut nearest = None;
+    for idx in 0..extent.unwrap_or(0) {
+        match read(idx) {
+            Ok(entry) if entry.0 <= ip && nearest.is_none_or(|(start, _)| start <= entry.0) => {
+                nearest = Some(entry);
+            }
+            Ok(_) => {}
+            Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+            Err(_) => break,
+        }
+    }
+    match nearest {
+        Some((start, addr)) if candidate.is_none_or(|(tried, _)| tried < start) => resolve(addr),
+        _ => Err(UnwindError::NoInfo),
+    }
 }
 
 /// A decoded `.eh_frame_hdr` search table (LSB Core 5.0 §10.6.2): `count`
@@ -1659,6 +1877,103 @@ mod tests {
                 |_| Err::<(), _>(UnwindError::NoInfo),
             );
             assert_eq!(result, Err(UnwindError::NoInfo));
+        }
+    }
+
+    #[test]
+    fn entries_far_from_their_place_are_found() {
+        const COUNT: u64 = 1000;
+        for (a, b) in [(3, 900), (500, 501), (0, 999), (499, 20), (250, 750)] {
+            let search = |ip| {
+                search_entries(
+                    COUNT,
+                    ip,
+                    true,
+                    |i| {
+                        let i = match i {
+                            _ if i == a => b,
+                            _ if i == b => a,
+                            _ => i,
+                        };
+                        Ok((0x1000 + 16 * i, i))
+                    },
+                    // Each record leaves the second half of its slot uncovered.
+                    |i| {
+                        ((0x1000 + 16 * i)..(0x1008 + 16 * i))
+                            .contains(&ip)
+                            .then_some(i)
+                            .ok_or(UnwindError::NoInfo)
+                    },
+                )
+            };
+            for i in 0..COUNT {
+                assert_eq!(search(0x1000 + 16 * i), Ok(i), "{a} {b}");
+                assert_eq!(search(0x100c + 16 * i), Err(UnwindError::NoInfo));
+            }
+        }
+    }
+
+    #[test]
+    fn remote_search_continues_past_a_short_count() {
+        use core::cell::Cell;
+        const COUNT: usize = 50;
+        const HDR: u64 = 0x1000;
+        const TABLE: u64 = HDR + 12;
+        // .eh_frame comes right after the index, after unused slots, or before the header.
+        for (spare, frame) in [
+            (0, TABLE + 8 * COUNT as u64),
+            (5, TABLE + 8 * (COUNT + 5) as u64),
+            (0, HDR - 8 * COUNT as u64),
+        ] {
+            let mut bytes = std::vec![1, 0x1b, 3, 0x3b];
+            bytes.extend((frame as i32 - (HDR as i32 + 4)).to_le_bytes());
+            bytes.extend((COUNT as u32).to_le_bytes());
+            for i in 0..COUNT as u32 {
+                bytes.extend((0x10000 + 16 * i).to_le_bytes());
+                bytes.extend(
+                    (frame.wrapping_sub(HDR) as u32)
+                        .wrapping_add(8 * i)
+                        .to_le_bytes(),
+                );
+            }
+            bytes.resize(bytes.len() + 8 * spare, 0);
+            let search = |bytes: &[u8], count, ip| {
+                let read_past = Cell::new(false);
+                let result = search_remote_unwind_table(
+                    &SliceMemory::new(HDR, bytes),
+                    TABLE,
+                    count,
+                    HDR,
+                    TableFormat::Sdata4Segbase,
+                    ip,
+                    8,
+                    |addr| {
+                        read_past.set(addr < frame);
+                        let start = HDR + 0x10000 + 2 * addr.wrapping_sub(frame);
+                        (start..start + 8)
+                            .contains(&ip)
+                            .then_some(addr)
+                            .ok_or(UnwindError::NoInfo)
+                    },
+                );
+                assert!(!read_past.get());
+                result
+            };
+            for count in [0, 1, 20, 49, 50] {
+                for i in 0..COUNT as u64 {
+                    let ip = HDR + 0x10000 + 16 * i;
+                    assert_eq!(search(&bytes, count, ip), Ok(frame + 8 * i), "{count} {i}");
+                    assert_eq!(search(&bytes, count, ip + 8), Err(UnwindError::NoInfo));
+                }
+            }
+            // Without a header that describes the table, only the declared entries count.
+            for (at, value) in [(0, 2), (3, 0x1b), (1, 0xff)] {
+                let mut other = bytes.clone();
+                other[at] = value;
+                let ip = |i: u64| HDR + 0x10000 + 16 * i;
+                assert_eq!(search(&other, 20, ip(19)), Ok(frame + 8 * 19));
+                assert_eq!(search(&other, 20, ip(20)), Err(UnwindError::NoInfo));
+            }
         }
     }
 

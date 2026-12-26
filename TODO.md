@@ -204,33 +204,11 @@ access, three recovered frames and a second stop after resume.
       walk, which a ptrace walk of a Go 1.27 program confirmed. A short
       `perf` stack read must end it too. On s390x, Go emits
       `DW_CFA_def_cfa(r15, 0)` plus `DW_CFA_val_offset(r15, 0)`.
-- [ ] **Bounded recovery from incomplete frame indexes.** The shared
-      lookup checks up to six additional entries around a binary-search
-      miss. This recovers adjacent swaps in `eh-hdr-unsorted`. An
-      ordinary gap in a complete sorted table does not scan records.
-      The header decoder can detect a short count when another complete
-      pair fits in the supplied extent. With record bounds it can then
-      scan intact `.eh_frame` records.
-      The ptrace and coredump libraries own the mapped file and scan
-      its section after a miss, but only for a file whose index lacks
-      records or is unreadable.
-  - [ ] Recover entries displaced beyond the probe window through the
-        generic and local dyn-info lookups, such as perf's, without
-        making every miss linear. A table descriptor has no section
-        bounds. Keep both `eh-hdr-unsorted` and `eh-hdr-short` as
-        full-chain tests. Corrupt records must never cause reads into
-        adjacent sections.
-  - [ ] Bound repeated scans in the ptrace and coredump libraries. LLD
-        drops the later of two FDEs with one start from the index (Edge
-        159 has 298), so each miss in such a file still walks the whole
-        section. Cache the unindexed ranges per image. Never cache
-        transient accessor errors as missing FDEs. Count reads across
-        repeated lookups and flushes. Address-indexed rule caches must
-        likewise never cache walk-dependent evaluation failures (short
-        sampled stack reads, unknown register values, or arithmetic
-        overflow on corrupt stack values). Any future x86-64 epilogue analysis must not treat
-        an intra-function `jmp` (`0xeb`/`0xe9`) after a `0x58`–`0x5f`
-        byte as a tail call.
+- Address-indexed rule caches must never cache walk-dependent evaluation
+  failures (short sampled stack reads, unknown register values, or
+  arithmetic overflow on corrupt stack values). Any future x86-64
+  epilogue analysis must not treat an intra-function `jmp` (`0xeb`/`0xe9`)
+  after a `0x58`–`0x5f` byte as a tail call.
 
 ## reunwind-os-linux
 

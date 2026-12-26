@@ -652,7 +652,7 @@ Code: `crates/reunwind-cabi-common/src/elf.rs`
 
 After a miss, scan the file's .eh_frame when its index is absent, has another version or encoding, is unsorted or has fewer entries than the section has records.
 
-**Why:** The records are complete without the index (§10.6.1). The pinned companions ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) search only the index. LLD also drops one of two FDEs with the same start. One check per file keeps an ordinary miss from scanning again.
+**Why:** The records are complete without the index (§10.6.1). The pinned companions ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) search only the index. LLD also drops one of two FDEs with the same start. One scan per file collects what later misses need.
 
 Code: `crates/reunwind-cabi-common/src/frame_scan.rs`
 
@@ -842,9 +842,9 @@ Code: `crates/reunwind-dwarf/src/cfi.rs`
 
 ## `eh-frame-hdr-scan-fallback` (LSB 5.0 §10.6.2)
 
-On a miss, check nearby entries for a misplaced predecessor. This recovers the swapped entries in `eh-hdr-unsorted` even through perf. A remote table alone cannot recover entries omitted by `eh-hdr-short`.
+After a miss above the last declared entry, also search the entries between it and .eh_frame. If that section comes first, search those that the header declares.
 
-**Why:** The pinned binary search ([commit f020b240](https://github.com/libunwind/libunwind/commit/f020b240)) assumes sorted entries. Bound speculative reads independently of the caller's count so gaps in large tables still cost O(log n).
+**Why:** A caller such as perf passes a short count on unchecked, and the pinned search ([commit f020b240](https://github.com/libunwind/libunwind/commit/f020b240)) stops there. Unused slots that LLD leaves are zero, so they end the sorted part. The lookup costs one more read otherwise.
 
 Code: `crates/reunwind-dwarf/src/eh_frame.rs`
 

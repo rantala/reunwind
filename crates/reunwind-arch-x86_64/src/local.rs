@@ -12,7 +12,7 @@ use reunwind_cabi_common::addr_space::AccessorMemory;
 use reunwind_core::{
     UnwDynInfoFormat, UnwDynOperation, UnwDynRegionInfo, UnwInitLocal2Flags, UnwRegnum, UnwindError,
 };
-use reunwind_dwarf::{PointerBases, TableFormat, parse_fde, search_unwind_table_sized_with};
+use reunwind_dwarf::{PointerBases, TableFormat, parse_fde, search_remote_unwind_table};
 use reunwind_os_linux::local_dwarf::with_proc_name;
 use reunwind_os_linux::maps::write_cstr_buf;
 use reunwind_os_linux::{mem_validate, phdr};
@@ -572,7 +572,7 @@ unsafe fn find_phdr_proc_info(
     };
     let bases = PointerBases::new_64(Some(hdr.segbase));
     let mut first_start = None;
-    let indexed = search_unwind_table_sized_with(
+    let indexed = search_remote_unwind_table(
         &mem,
         hdr.table_data,
         hdr.fde_count,

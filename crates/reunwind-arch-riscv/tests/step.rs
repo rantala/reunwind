@@ -1,0 +1,550 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+
+//! DWARF stepping over synthetic register sets and stacks.
+
+use reunwind_arch_riscv::{ALTERNATE_RETURN_COLUMN, Cursor, FP, GP, PC, RA, SP, TP, regnum};
+use reunwind_core::{SliceMemory, UnwindError};
+use reunwind_dwarf::{
+    CfaRule, CfiRegState, PointerBases, RegRule, RegisterLocation, RegisterReader, evaluate_cfi,
+    scan_section_for_fde,
+};
+use reunwind_elf::Elf64File;
+
+/// A captured register set in libunwind's numbering: x0–x31, then the PC at 64.
+struct Registers([u64; PC as usize + 1]);
+
+impl RegisterReader for Registers {
+    fn read_dwarf_reg(&self, reg: u64) -> Result<u64, UnwindError> {
+        usize::try_from(reg)
+            .ok()
+            .and_then(|index| self.0.get(index).copied())
+            .ok_or(UnwindError::BadReg)
+    }
+}
+
+fn captured(pc: u64, sp: u64, ra: u64) -> Registers {
+    let mut regs = Registers([0; PC as usize + 1]);
+    regs.0[PC as usize] = pc;
+    regs.0[SP as usize] = sp;
+    regs.0[RA as usize] = ra;
+    regs
+}
+
+fn row(cfa_reg: u64, offset: i64) -> CfiRegState {
+    let mut row = CfiRegState::new(RA, 8, false);
+    row.cfa = CfaRule::RegisterOffset {
+        reg: cfa_reg,
+        offset,
+    };
+    row
+}
+
+fn words(values: &[u64]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
+}
+
+#[test]
+fn explicit_cfi_uses_captured_ft0_and_vector_length() {
+    use reunwind_arch_riscv::VLENB;
+    struct Capture(Registers, Option<u64>);
+    impl RegisterReader for Capture {
+        fn read_dwarf_reg(&self, reg: u64) -> Result<u64, UnwindError> {
+            if reg == VLENB {
+                self.1.ok_or(UnwindError::BadReg)
+            } else {
+                self.0.read_dwarf_reg(reg)
+            }
+        }
+    }
+    // Clang RV64GCV, DWARF 5 §2.5: breg2 0, consts 32, plus,
+    // consts 1, bregx 7202 0, mul, plus.
+    let expr = [
+        0x72, 0, 0x11, 32, 0x22, 0x11, 1, 0x92, 0xa2, 0x38, 0, 0x1e, 0x22,
+    ];
+    let memory = SliceMemory::new(0x100, &expr);
+    let mut frame = row(SP, 0);
+    frame.cfa = CfaRule::Expression {
+        addr: 0x100,
+        len: 13,
+    };
+    // riscv-fp-register-source: ft0 (column 32) holds the caller address.
+    frame.set_reg_rule(RA, RegRule::Register(32)).unwrap();
+    for size in [None, Some(16), Some(32)] {
+        let mut regs = Capture(captured(0x1000, 0x8000, 0), size);
+        regs.0.0[32] = 0x3008;
+        let mut cursor = Cursor::new(&regs).unwrap();
+        assert_eq!(cursor.location(32), RegisterLocation::Null);
+        let result = cursor.step_dwarf(&frame, &memory, &memory, &regs);
+        if let Some(size) = size {
+            assert_eq!(result, Ok(true));
+            assert_eq!((cursor.pc(), cursor.sp()), (0x3008, 0x8020 + size));
+            assert_eq!(cursor.location(32), RegisterLocation::Null);
+        } else {
+            assert_eq!(result, Err(UnwindError::BadReg));
+            assert_eq!((cursor.pc(), cursor.sp()), (0x1000, 0x8000));
+        }
+    }
+}
+
+#[test]
+fn leaf_unwinds_from_live_ra_then_from_caller_stack() {
+    let registers = captured(0x1000, 0x8000, 0x2004);
+    let mut cursor = Cursor::new(&registers).unwrap();
+    let stack = words(&[0x9000, 0x3008]);
+    let memory = SliceMemory::new(0x8000, &stack);
+
+    let leaf = row(SP, 0);
+    assert_eq!(cursor.lookup_ip(), 0x1000);
+    assert!(
+        cursor
+            .step_dwarf(&leaf, &memory, &memory, &registers)
+            .unwrap()
+    );
+    assert_eq!(cursor.pc(), 0x2004);
+    // The caller's frame is looked up inside the call (2 or 4 bytes long) that returns here.
+    assert_eq!(cursor.lookup_ip(), 0x2003);
+    assert_eq!(cursor.read_reg(SP, &memory, &registers).unwrap(), 0x8000);
+
+    let mut caller = row(SP, 16);
+    caller.set_reg_rule(FP, RegRule::Offset(-16)).unwrap();
+    caller.set_reg_rule(RA, RegRule::Offset(-8)).unwrap();
+    assert!(
+        cursor
+            .step_dwarf(&caller, &memory, &memory, &registers)
+            .unwrap()
+    );
+    assert_eq!(cursor.pc(), 0x3008);
+    assert_eq!(cursor.read_reg(PC, &memory, &registers).unwrap(), 0x3008);
+    assert_eq!(cursor.read_reg(FP, &memory, &registers).unwrap(), 0x9000);
+    assert_eq!(cursor.read_reg(SP, &memory, &registers).unwrap(), 0x8010);
+    // a0 is an argument register, which calls do not preserve.
+    assert_eq!(
+        cursor.read_reg(10, &memory, &registers),
+        Err(UnwindError::BadReg)
+    );
+
+    caller.set_reg_rule(RA, RegRule::Undefined).unwrap();
+    assert!(
+        !cursor
+            .step_dwarf(&caller, &memory, &memory, &registers)
+            .unwrap()
+    );
+    assert_eq!(cursor.pc(), 0);
+    assert!(
+        !cursor
+            .step_dwarf(&caller, &memory, &memory, &registers)
+            .unwrap()
+    );
+}
+
+#[test]
+fn psabi_defaults_keep_callee_saved_registers_and_zero() {
+    let mut registers = captured(0x1000, 0x8000, 0x2004);
+    for (reg, value) in (0..).zip(&mut registers.0[..32]).skip(3) {
+        *value = 0x100 + reg;
+    }
+    // A bogus capture of x0 must not leak: x0 is hardwired to zero.
+    registers.0[0] = 0xdead;
+    let memory = SliceMemory::new(0, &[]);
+    let mut cursor = Cursor::new(&registers).unwrap();
+    assert_eq!(cursor.read_reg(0, &memory, &registers).unwrap(), 0);
+    assert_eq!(cursor.location(PC), RegisterLocation::Val(0x1000));
+
+    assert!(
+        cursor
+            .step_dwarf(&row(SP, 32), &memory, &memory, &registers)
+            .unwrap()
+    );
+    assert_eq!(cursor.read_reg(0, &memory, &registers).unwrap(), 0);
+    assert_eq!(cursor.read_reg(SP, &memory, &registers).unwrap(), 0x8020);
+    assert_eq!(cursor.read_reg(PC, &memory, &registers).unwrap(), 0x2004);
+    // gp, tp, s0–s1 and s2–s11 keep their values; the rest are not preserved across a call.
+    for reg in [GP, TP, FP, 9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27] {
+        assert_eq!(cursor.location(reg), RegisterLocation::Reg(reg as i32));
+        assert_eq!(
+            cursor.read_reg(reg, &memory, &registers).unwrap(),
+            0x100 + reg
+        );
+    }
+    for reg in [RA, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16, 17, 28, 29, 30, 31] {
+        assert_eq!(cursor.location(reg), RegisterLocation::Null, "x{reg}");
+    }
+    // Only integer registers are tracked: f8 (DWARF 40) and numbers past the PC are unknown.
+    for reg in [32, 40, 63, 65, u64::MAX] {
+        assert_eq!(
+            cursor.read_reg(reg, &memory, &registers),
+            Err(UnwindError::BadReg)
+        );
+    }
+}
+
+#[test]
+fn cfa_from_the_frame_pointer_and_rules_for_x0_are_ignored() {
+    let mut registers = captured(0x1000, 0x7ff0, 0x2004);
+    registers.0[FP as usize] = 0x8010;
+    let stack = words(&[0x9000, 0x3008]);
+    let memory = SliceMemory::new(0x8000, &stack);
+    let mut cursor = Cursor::new(&registers).unwrap();
+    let mut frame = row(FP, 0);
+    frame.set_reg_rule(FP, RegRule::Offset(-16)).unwrap();
+    frame.set_reg_rule(RA, RegRule::Offset(-8)).unwrap();
+    frame.set_reg_rule(0, RegRule::Offset(-16)).unwrap();
+
+    assert!(
+        cursor
+            .step_dwarf(&frame, &memory, &memory, &registers)
+            .unwrap()
+    );
+    assert_eq!(cursor.pc(), 0x3008);
+    assert_eq!(cursor.read_reg(SP, &memory, &registers).unwrap(), 0x8010);
+    assert_eq!(cursor.read_reg(FP, &memory, &registers).unwrap(), 0x9000);
+    assert_eq!(cursor.read_reg(0, &memory, &registers).unwrap(), 0);
+}
+
+#[test]
+fn caller_frame_without_a_return_address_rule_ends_the_stack() {
+    let registers = captured(0x1000, 0x8000, 0x2004);
+    let memory = SliceMemory::new(0, &[]);
+    let mut cursor = Cursor::new(&registers).unwrap();
+    assert!(
+        cursor
+            .step_dwarf(&row(SP, 0), &memory, &memory, &registers)
+            .unwrap()
+    );
+    // The live ra only belongs to the captured frame; in a caller it has been overwritten.
+    assert!(
+        !cursor
+            .step_dwarf(&row(SP, 16), &memory, &memory, &registers)
+            .unwrap()
+    );
+    assert_eq!(cursor.pc(), 0);
+}
+
+#[test]
+fn signal_frame_row_keeps_ra_and_the_exact_pc() {
+    let registers = captured(0x1000, 0x8000, 0x2004);
+    let stack = words(&[0x3000, 0x4004]);
+    let memory = SliceMemory::new(0x8000, &stack);
+    let mut cursor = Cursor::new(&registers).unwrap();
+    let mut signal = CfiRegState::new(RA, 8, true);
+    signal.cfa = CfaRule::RegisterOffset { reg: SP, offset: 0 };
+    signal.set_reg_rule(RA, RegRule::Offset(0)).unwrap();
+    signal.set_reg_rule(5, RegRule::Offset(8)).unwrap();
+
+    assert!(
+        cursor
+            .step_dwarf(&signal, &memory, &memory, &registers)
+            .unwrap()
+    );
+    assert_eq!(cursor.pc(), 0x3000);
+    assert_eq!(cursor.lookup_ip(), 0x3000);
+    assert_eq!(cursor.read_reg(RA, &memory, &registers).unwrap(), 0x3000);
+    assert_eq!(cursor.read_reg(5, &memory, &registers).unwrap(), 0x4004);
+}
+
+#[test]
+fn save_helper_uses_live_t0_at_entry() {
+    // At entry to GCC's RV64 __riscv_save_0, the CIE names t0 (x5) as the return column.
+    let mut registers = captured(0x1000, 0x8000, 0x3008);
+    registers.0[5] = 0x2004;
+    let memory = SliceMemory::new(0, &[]);
+    let mut cursor = Cursor::new(&registers).unwrap();
+    let mut helper = row(SP, 0);
+    helper.return_addr_reg = 5;
+
+    assert_eq!(
+        cursor.step_dwarf(&helper, &memory, &memory, &registers),
+        Ok(true)
+    );
+    assert_eq!(cursor.pc(), 0x2004);
+    assert_eq!(cursor.read_reg(RA, &memory, &registers), Ok(0x3008));
+}
+
+#[test]
+fn save_helper_uses_live_t0_and_restores_the_callers_ra() {
+    // By the helper's final instruction, the FDE saves s0 and x1 below sp+16.
+    let mut registers = captured(0x1006, 0x8000, 0x4004);
+    registers.0[5] = 0x2004;
+    let stack = words(&[0x9000, 0x3008]);
+    let memory = SliceMemory::new(0x8000, &stack);
+    let mut cursor = Cursor::new(&registers).unwrap();
+    let mut helper = row(SP, 16);
+    helper.return_addr_reg = 5;
+    helper.set_reg_rule(FP, RegRule::Offset(-16)).unwrap();
+    helper.set_reg_rule(RA, RegRule::Offset(-8)).unwrap();
+
+    assert_eq!(
+        cursor.step_dwarf(&helper, &memory, &memory, &registers),
+        Ok(true)
+    );
+    assert_eq!(cursor.pc(), 0x2004);
+    assert_eq!(cursor.pc_location(), RegisterLocation::Reg(5));
+    assert_eq!(cursor.read_reg(SP, &memory, &registers), Ok(0x8010));
+    assert_eq!(cursor.read_reg(FP, &memory, &registers), Ok(0x9000));
+    assert_eq!(cursor.read_reg(RA, &memory, &registers), Ok(0x3008));
+    assert_eq!(
+        cursor.read_reg(5, &memory, &registers),
+        Err(UnwindError::BadReg)
+    );
+
+    // At the call to the save helper, its caller's prologue has yet to spill x1.
+    assert_eq!(cursor.lookup_ip(), 0x2003);
+    assert_eq!(
+        cursor.step_dwarf(&row(SP, 0), &memory, &memory, &registers),
+        Ok(true)
+    );
+    assert_eq!(cursor.pc(), 0x3008);
+}
+
+#[test]
+#[ignore = "scripts/verify-riscv.sh links the RV64 libgcc fixture"]
+fn unwinds_gcc_save_and_restore_helpers() {
+    let path = std::env::var_os("REUNWIND_RISCV_LIBGCC_IMAGE").unwrap();
+    let ip = |name| std::env::var(name).unwrap().parse::<u64>().unwrap();
+    let save_entry = ip("REUNWIND_RISCV_LIBGCC_SAVE_ENTRY");
+    let save_end = ip("REUNWIND_RISCV_LIBGCC_SAVE_END");
+    let restore_entry = ip("REUNWIND_RISCV_LIBGCC_RESTORE_ENTRY");
+    let image = std::fs::read(path).unwrap();
+    let elf = Elf64File::parse(&image).unwrap();
+    let section = elf.find_section_by_name(b".eh_frame").unwrap();
+    let data = SliceMemory::new(section.sh_addr, elf.section_bytes(&section).unwrap());
+    let bases = PointerBases::new_64(None);
+    let stack = words(&[0x9000, 0x3008]);
+    let memory = SliceMemory::new(0x8000, &stack);
+    // At __riscv_save_0 entry x1 is still live. At its final instruction it is
+    // spilled, and at __riscv_restore_0 entry it supplies the caller PC.
+    for (pc, return_column, caller_pc, sp, fp, ra) in [
+        (save_entry, 5, 0x2004, 0x8000, 0x5000, Some(0x4004)),
+        (save_end - 1, 5, 0x2004, 0x8010, 0x9000, Some(0x3008)),
+        (restore_entry, 1, 0x3008, 0x8010, 0x9000, None),
+    ] {
+        let fde = scan_section_for_fde(
+            &data,
+            section.sh_addr,
+            section.sh_size,
+            false,
+            0,
+            &bases,
+            pc,
+        )
+        .unwrap();
+        let row = evaluate_cfi(&data, &fde, pc, &bases).unwrap();
+        assert_eq!(row.return_addr_reg, return_column, "pc={pc:#x}");
+        let mut registers = captured(pc, 0x8000, 0x4004);
+        registers.0[5] = 0x2004;
+        registers.0[FP as usize] = 0x5000;
+        let mut cursor = Cursor::new(&registers).unwrap();
+        assert_eq!(
+            cursor.step_dwarf(&row, &data, &memory, &registers),
+            Ok(true)
+        );
+        assert_eq!(cursor.pc(), caller_pc);
+        assert_eq!(cursor.read_reg(SP, &memory, &registers), Ok(sp));
+        assert_eq!(cursor.read_reg(FP, &memory, &registers), Ok(fp));
+        assert_eq!(
+            cursor.read_reg(RA, &memory, &registers),
+            ra.ok_or(UnwindError::BadReg)
+        );
+    }
+}
+
+#[test]
+fn unsupported_return_column_is_a_bad_frame() {
+    let registers = captured(0x1000, 0x8000, 0x2004);
+    let memory = SliceMemory::new(0, &[]);
+    let mut cursor = Cursor::new(&registers).unwrap();
+    // psABI v1.0 §11: 32–63 are f0–f31 and 65 is reserved; neither can hold a return address.
+    for column in [32, 63, 65, 4096] {
+        let mut row = row(SP, 0);
+        row.return_addr_reg = column;
+        assert_eq!(
+            cursor.step_dwarf(&row, &memory, &memory, &registers),
+            Err(UnwindError::BadFrame)
+        );
+        assert_eq!(cursor.pc(), 0x1000);
+        assert_eq!(cursor.lookup_ip(), 0x1000);
+    }
+}
+
+#[test]
+fn alternate_return_column_needs_a_tracked_rule() {
+    let registers = captured(0x1000, 0x8000, 0x2004);
+    let stack = words(&[0x3000]);
+    let memory = SliceMemory::new(0x8000, &stack);
+    let mut cursor = Cursor::new(&registers).unwrap();
+    let mut signal = CfiRegState::new(ALTERNATE_RETURN_COLUMN, 8, true);
+    signal.cfa = CfaRule::RegisterOffset { reg: SP, offset: 0 };
+    assert_eq!(
+        cursor.step_dwarf(&signal, &memory, &memory, &registers),
+        Err(UnwindError::NoInfo)
+    );
+    assert_eq!(cursor.pc(), 0x1000);
+
+    signal
+        .set_reg_rule(ALTERNATE_RETURN_COLUMN, RegRule::Offset(0))
+        .unwrap();
+    assert!(
+        cursor
+            .step_dwarf(&signal, &memory, &memory, &registers)
+            .unwrap()
+    );
+    assert_eq!(cursor.pc(), 0x3000);
+    assert_eq!(cursor.pc_location(), RegisterLocation::Mem(0x8000));
+}
+
+#[test]
+fn remote_step_without_cfi_uses_the_link_register_once() {
+    let registers = captured(0x1000, 0x8000, 0x1000);
+    let memory = SliceMemory::new(0, &[]);
+    let mut cursor = Cursor::new(&registers).unwrap();
+    assert!(
+        cursor
+            .step_without_info_remote(&memory, &registers)
+            .unwrap()
+    );
+    assert_eq!(cursor.pc(), 0x1000);
+    assert_eq!(cursor.lookup_ip(), 0xfff);
+    assert_eq!(cursor.read_reg(SP, &memory, &registers), Ok(0x8000));
+    assert_eq!(cursor.location(RA), RegisterLocation::Null);
+    assert!(
+        !cursor
+            .step_without_info_remote(&memory, &registers)
+            .unwrap()
+    );
+    assert_eq!(cursor.pc(), 0);
+}
+
+#[test]
+fn remote_step_without_a_readable_link_register_does_not_retry_it() {
+    struct MissingRa(Registers);
+    impl RegisterReader for MissingRa {
+        fn read_dwarf_reg(&self, reg: u64) -> Result<u64, UnwindError> {
+            if reg == RA {
+                Err(UnwindError::BadReg)
+            } else {
+                self.0.read_dwarf_reg(reg)
+            }
+        }
+    }
+
+    let registers = MissingRa(captured(0x1000, 0x8000, 0x2000));
+    let memory = SliceMemory::new(0, &[]);
+    let mut cursor = Cursor::new(&registers).unwrap();
+    assert_eq!(
+        cursor.step_without_info_remote(&memory, &registers),
+        Err(UnwindError::BadReg)
+    );
+    assert_eq!(cursor.pc(), 0x1000);
+    assert_eq!(cursor.pc_location(), RegisterLocation::Reg(RA as i32));
+    assert!(
+        !cursor
+            .step_without_info_remote(&memory, &registers)
+            .unwrap()
+    );
+    assert_eq!(cursor.pc(), 0);
+}
+
+#[test]
+fn same_pc_and_sp_is_a_bad_frame() {
+    let registers = captured(0x1000, 0x8000, 0x1000);
+    let memory = SliceMemory::new(0, &[]);
+    let mut cursor = Cursor::new(&registers).unwrap();
+    assert_eq!(
+        cursor.step_dwarf(&row(SP, 0), &memory, &memory, &registers),
+        Err(UnwindError::BadFrame)
+    );
+    assert_eq!(cursor.read_reg(RA, &memory, &registers).unwrap(), 0x1000);
+}
+
+#[test]
+fn unreadable_return_address_keeps_the_frame() {
+    let registers = captured(0x1000, 0x8000, 0x2004);
+    let memory = SliceMemory::new(0, &[]);
+    let mut cursor = Cursor::new(&registers).unwrap();
+    let mut frame = row(SP, 16);
+    frame.set_reg_rule(RA, RegRule::Offset(-8)).unwrap();
+    assert_eq!(
+        cursor.step_dwarf(&frame, &memory, &memory, &registers),
+        Err(UnwindError::Invalid)
+    );
+    assert_eq!(cursor.pc(), 0x1000);
+    assert_eq!(cursor.read_reg(RA, &memory, &registers).unwrap(), 0x2004);
+}
+
+#[test]
+fn rejects_four_byte_cfi_addresses() {
+    let registers = captured(0x1000, 0x8000, 0x2004);
+    let memory = SliceMemory::new(0, &[]);
+    let mut cursor = Cursor::new(&registers).unwrap();
+    let mut narrow = row(SP, 0);
+    narrow.addr_size = 4;
+    assert_eq!(
+        cursor.step_dwarf(&narrow, &memory, &memory, &registers),
+        Err(UnwindError::BadFrame)
+    );
+    assert_eq!(cursor.pc(), 0x1000);
+}
+
+#[test]
+fn libunwind_register_numbers_map_to_dwarf() {
+    assert_eq!(regnum::UNW_RISCV_PC, PC as i32);
+    assert_eq!(regnum::to_dwarf(regnum::UNW_RISCV_X0), Some(0));
+    assert_eq!(regnum::to_dwarf(5), Some(5));
+    assert_eq!(regnum::to_dwarf(regnum::UNW_RISCV_F0), Some(32));
+    assert_eq!(regnum::to_dwarf(63), Some(63));
+    // The PC has no DWARF column, and DWARF 64 is the alternate frame return column.
+    assert_eq!(regnum::to_dwarf(regnum::UNW_RISCV_PC), None);
+    assert_eq!(regnum::to_dwarf(-1), None);
+    assert_eq!(regnum::to_dwarf(65), None);
+    assert_eq!(regnum::from_dwarf(31), Some(31));
+    assert_eq!(regnum::from_dwarf(63), Some(63));
+    assert_eq!(regnum::from_dwarf(ALTERNATE_RETURN_COLUMN), None);
+    assert_eq!(regnum::from_dwarf(96), None);
+}
+
+struct FailingReader;
+impl RegisterReader for FailingReader {
+    fn read_dwarf_reg(&self, _reg: u64) -> Result<u64, UnwindError> {
+        Err(UnwindError::BadReg)
+    }
+}
+
+#[test]
+fn new_propagates_reader_errors() {
+    assert!(matches!(
+        Cursor::new(&FailingReader),
+        Err(UnwindError::BadReg)
+    ));
+}
+
+#[test]
+fn remote_row_keeps_caller_saved_locations_local_row_drops_them() {
+    // A0 (x10) has no rule in the row: remote stepping keeps the captured
+    // location, local stepping leaves it undefined in the caller frame.
+    const A0: u64 = 10;
+    let registers = captured(0x1000, 0x8000, 0x2004);
+    let stack = words(&[0x3008]);
+    let memory = SliceMemory::new(0x8000, &stack);
+    let mut frame_row = row(SP, 8);
+    frame_row.set_reg_rule(RA, RegRule::Offset(-8)).unwrap();
+
+    let mut remote = Cursor::new(&registers).unwrap();
+    assert!(
+        remote
+            .step_dwarf_remote(&frame_row, &memory, &memory, &registers)
+            .unwrap()
+    );
+    assert_eq!(remote.location(A0), RegisterLocation::Reg(A0 as i32));
+
+    let mut local = Cursor::new(&registers).unwrap();
+    assert!(
+        local
+            .step_dwarf(&frame_row, &memory, &memory, &registers)
+            .unwrap()
+    );
+    assert_eq!(local.location(A0), RegisterLocation::Null);
+}

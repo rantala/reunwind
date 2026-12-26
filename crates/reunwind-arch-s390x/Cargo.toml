@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+
+[package]
+name = "reunwind-arch-s390x"
+description = "System z DWARF frame stepping for reunwind"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+reunwind-core.workspace = true
+reunwind-dwarf.workspace = true
+
+[lints]
+workspace = true
+
+[target.'cfg(all(target_arch = "s390x", target_os = "linux"))'.dependencies]
+reunwind-os-linux.workspace = true

@@ -118,7 +118,7 @@ impl DecodedFrame {
         let reg = ENCODING_TO_DWARF[usize::from(enc & 15)];
         // DEVIATION(x86-64-last-pop, unw_step man page): The last
         // executed pop determines the caller's save slot (Intel SDM Vol. 2, POP).
-        // Why: Commit 9bec6eea retains the first slot on repeated pops.
+        // Why: Commit 7980a47f retains the first slot on repeated pops.
         self.saved[reg] = Some(self.ra_offset);
         self.ra_offset += 8;
     }

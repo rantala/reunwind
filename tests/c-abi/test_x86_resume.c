@@ -253,7 +253,7 @@ static void check_fp(unw_cursor_t *c, int reg, size_t width)
     for (size_t i = 0; i < sizeof(value); ++i) bits[i] = before[i] ^ 0x5a;
     assert(unw_set_fpreg(c, reg, value) == 0);
     /* x86-signal-fpreg-width: the pinned local library transfers 16 bytes.
-       Its generic path writes eight bytes and leaves the read output untouched. */
+       Its generic path transfers eight bytes, less than an x87 or XMM register. */
     size_t transferred = width;
     if (pinned) {
 #ifdef UNW_LOCAL_ONLY
@@ -266,15 +266,7 @@ static void check_fp(unw_cursor_t *c, int reg, size_t width)
     assert(memcmp(slot + transferred, before + transferred, sizeof(value) - transferred) == 0);
     memset(&readback, 0, sizeof(readback));
     assert(unw_get_fpreg(c, reg, &readback) == 0);
-#ifndef UNW_LOCAL_ONLY
-    if (pinned) {
-        unw_fpreg_t zero = {0};
-        assert(memcmp(&readback, &zero, sizeof(zero)) == 0);
-    } else
-#endif
-    {
-        assert(memcmp(&readback, bits, width) == 0);
-    }
+    assert(memcmp(&readback, bits, transferred) == 0);
     memcpy(slot, before, sizeof(before));
 }
 

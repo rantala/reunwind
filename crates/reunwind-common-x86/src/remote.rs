@@ -149,8 +149,8 @@ impl Local {
         // DEVIATION(x86-signal-fpreg-width, unw_set_fpreg man page): Transfer only
         // the selected i386 register. A 16-byte union write to a packed 10-byte
         // x87 slot or an 8-byte XMM half overwrites the next register in the
-        // pinned local library. Its generic library writes eight bytes and leaves
-        // the unw_get_fpreg output unchanged.
+        // pinned local library. Its generic library transfers only eight bytes,
+        // so it truncates x87 and full XMM registers.
         // Why: Upstream corrected the analogous adjacent-register overwrite on
         // PPC32 in PR #991 (commit 80b1165f). The i386 ABI still needs the 16-byte union
         // for full XMM registers, while Linux sigcontext.h packs shorter saves.
@@ -329,7 +329,7 @@ impl RemoteCursor {
         };
         // DEVIATION(x86-saved-pc-error, unw_step man page): Only a missing
         // recipe permits EBP recovery. Propagate NoInfo while applying a row.
-        // Why: The pin (commit 9bec6eea) retries the EBP chain on a failed
+        // Why: The pin (commit 7980a47f) retries the EBP chain on a failed
         // saved-PC read, potentially reporting an unrelated caller. Even
         // when returning Invalid it advances ESP. Keep the cursor unchanged.
         match result {
@@ -338,7 +338,7 @@ impl RemoteCursor {
             // DEVIATION(x86-fde-read-error, unw_step man page): Return NoInfo from reading an FDE
             // that lookup found, and keep the cursor unchanged. libunwind follows EBP then.
             // Why: The FDE shows that EBP need not hold a frame pointer. In a test with -O2 code
-            // the EBP chain of the pin (commit 9bec6eea) found the right caller for 15 of 303
+            // the EBP chain of the pin (commit 7980a47f) found the right caller for 15 of 303
             // frames, and reported the end of the stack for 286.
             Err(UnwindError::NoInfo) if !located => {
                 #[cfg(target_arch = "x86")]
@@ -485,7 +485,7 @@ impl RemoteCursor {
         }
         // DEVIATION(x86-readonly-esp, unw_set_reg man page): Reject writes to
         // ESP even when its reported save location is a memory address.
-        // Why: The i386 pin (commit 9bec6eea) accepts ESP writes and can
+        // Why: The i386 pin (commit 7980a47f) accepts ESP writes and can
         // overwrite the first word of the caller's stack at a computed CFA.
         if reg == CFA || unw_to_dwarf(reg) == Some(ESP) {
             return UnwindError::ReadOnlyReg.to_c_return();

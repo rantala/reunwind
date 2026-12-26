@@ -85,7 +85,7 @@ impl Cursor {
         }
         // DEVIATION(aarch64-signal-read, unw_is_signal_frame man page): Return
         // ENOINFO for unavailable instructions. Preserve accessor stop requests.
-        // Why: The pin (commit 9bec6eea) reports EINVAL for unreadable code.
+        // Why: The pin (commit 7980a47f) reports EINVAL for unreadable code.
         // The documented ENOINFO distinguishes failed classification from
         // invalid arguments without requiring code bytes for ordinary stepping.
         let read = |addr| {
@@ -188,14 +188,16 @@ impl Cursor {
         // step when the scan returns an error. Interop impact: a perf snapshot
         // that truncates __reserved still reaches the interrupted caller here;
         // the pin stops at the trampoline. A streaming length stored only in
-        // the extra area is visible here and not to the pin.
+        // the extra area is visible here and not to the pin. Without a
+        // record, a local pinned cursor reads the handler's own VG.
         // Why: commit 7001a99f scans only the 4096-byte reserved area and
         // returns its read error from the signal step. Linux sigcontext.h
         // places an oversized SVE record in extra_context. SME documentation
         // §4 enters the handler with streaming mode off, so the handler's VG
         // is not the interrupted length. AADWARF64 §4.1 defines VG as the
         // current vector size in bits divided by 64, which is vl in bytes
-        // divided by eight.
+        // divided by eight. The pin reads the live VG since commit 3dfb1000,
+        // which cannot know a length changed at signal entry.
         let vg = signal_vector_granule(memory, self.sp)?;
         let stepped = self.finish_step(locations, vg, pc, sp, true)?;
         // Linux arm64 sigcontext.h: the validated FPSIMD record holds

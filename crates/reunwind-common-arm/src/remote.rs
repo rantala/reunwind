@@ -69,7 +69,7 @@ impl Target {
         }
         // DEVIATION(arm-upper-vfp, AAPCS32 §6.1.2.1): Use the public
         // D16-D31 numbers for providers with the optional upper bank.
-        // Why: The pin (commit 9bec6eea) exposes only D0-D15 via legacy
+        // Why: The pin (commit 7980a47f) exposes only D0-D15 via legacy
         // S-slot aliases. Linux NT_ARM_VFP can also restore D16-D31.
         let remote_reg = fp_accessor_reg(reg).unwrap_or(reg);
         #[cfg(target_arch = "arm")]
@@ -132,7 +132,7 @@ impl Target {
         let result = action(&pi);
         // DEVIATION(arm-metadata-storage, unw_create_addr_space man page): Pair
         // each successful unwind storage request with a release after use.
-        // Why: The pinned Arm cursor (commit 9bec6eea) can retain EXIDX
+        // Why: The pinned Arm cursor (commit 7980a47f) can retain EXIDX
         // storage across queries without calling the release callback.
         if need != 0
             && let Some(put) = accessors.put_unwind_info
@@ -236,7 +236,7 @@ impl RemoteCursor {
         // DEVIATION(arm-exidx-return-ip, DWARF 5 §6.4.4): Look up the
         // call site after an EXIDX step too, including a tagged Thumb LR.
         // Cursor name and ELF filename queries use the same call site.
-        // Why: The pin (commit 9bec6eea) can select the next function's
+        // Why: The pin (commit 7980a47f) can select the next function's
         // recipe when a call ends its caller (EHABI32 §6).
         if self.frame.is_activation() {
             self.frame.pc() as UnwWord
@@ -996,7 +996,7 @@ unsafe fn proc_info_at(target: Target, ip: UnwWord, pi: *mut UnwProcInfo) -> c_i
     }
     // DEVIATION(arm-metadata-storage, unw_create_addr_space man page): Request
     // only metadata and publish neither an unwind pointer nor its size.
-    // Why: The pin (commit 9bec6eea) requests and exposes an EXIDX entry
+    // Why: The pin (commit 7980a47f) requests and exposes an EXIDX entry
     // even for a cursor metadata query. Its lifetime is provider-specific.
     let registered = match target.registered(ip, 0) {
         Ok(registered) => registered,

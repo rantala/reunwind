@@ -4,7 +4,7 @@
 # Public Header Provenance
 
 `libunwind.h` is an MIT-licensed dispatcher adapted from upstream's
-`include/api/libunwind.h.in` at commit `9bec6eeab9471ac3f0f84bbb99f9902291b09070`.
+`include/api/libunwind.h.in` at commit `7980a47fd0846aab8987d2750dba88e19e4e0b0c`.
 
 `scripts/stage-headers.sh` configures `libunwind-common.h` from the pinned
 libunwind submodule and stages the public headers from its `include/api/`

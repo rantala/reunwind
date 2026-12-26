@@ -454,7 +454,7 @@ pub unsafe fn set_reg(cursor: *mut UnwCursor, reg: c_int, val: UnwWord) -> c_int
 
     // DEVIATION(x86-64-readonly-rsp, unw_set_reg man page): Reject writes to
     // the frame's stack pointer on a fresh cursor too, as for the CFA.
-    // Why: At commit 9bec6eea, writing RSP before the first step changes the
+    // Why: At commit 7980a47f, writing RSP before the first step changes the
     // target register but not the cursor's CFA, so the frame no longer matches
     // its stack pointer. The same write fails once a step has recovered RSP.
     if reg == X86_64Regnum::Cfa as c_int || reg == X86_64Regnum::Rsp as c_int {
@@ -464,7 +464,7 @@ pub unsafe fn set_reg(cursor: *mut UnwCursor, reg: c_int, val: UnwWord) -> c_int
         // DEVIATION(x86-rejected-ip-write, unw_set_reg man page): Keep
         // the cached IP and its backing location intact on a failed write.
         // Why: The i386 port updates the cache first since commit 9f32da41.
-        // On both i386 and x86-64 at commit 9bec6eea, unw_get_reg can report
+        // On both i386 and x86-64 at commit 7980a47f, unw_get_reg can report
         // the requested IP after unw_set_reg returns an accessor error.
         // Updating the cache only on success keeps it consistent with the
         // target after either access_reg or access_mem rejects a write.
@@ -560,7 +560,7 @@ pub unsafe fn resume(cursor: *mut UnwCursor) -> c_int {
         // DEVIATION(x86-resume-write-error, unw_resume man page): On x86-64 and
         // i386, return any failed register recovery or installation to the caller
         // without invoking resume. Earlier writes may already have reached the target.
-        // Why: The pinned implementation (commit 9bec6eea) ignores non-IP/SP
+        // Why: The pinned implementation (commit 7980a47f) ignores non-IP/SP
         // read errors and invokes resume even after a rejected IP or SP write.
         // unw_create_addr_space(3) permits that callback to continue the process
         // immediately with corrupt register state.
@@ -692,7 +692,7 @@ pub unsafe fn get_save_loc_for_namespace(
     // supply locations for the other columns too.
     // DEVIATION(x86-64-scratch-saves, DWARF5 §6.4.2.3): Report scratch
     // locations recovered from explicit register rules or a signal context.
-    // Why: The pin (commit 9bec6eea) reports no save even when the cursor
+    // Why: The pin (commit 7980a47f) reports no save even when the cursor
     // reads and writes a real spill or a redirected register. Callers need
     // its actual location to inspect the saved state.
     let location = match reg {
@@ -841,7 +841,7 @@ pub unsafe fn get_proc_name(
     let rc = unsafe { get_proc_name_by_ip(c.as_ptr, c.lookup_ip(), buf, len, &mut off, c.as_arg) };
     // DEVIATION(x86-64-truncated-proc-name-offset, unw_get_proc_name man page): Return the
     // offset of the cursor's IP with a truncated procedure name too.
-    // Why: The pin (commit 9bec6eea) looks up a return address at the call, one byte
+    // Why: The pin (commit 7980a47f) looks up a return address at the call, one byte
     // lower, and leaves that offset uncorrected on `-UNW_ENOMEM`.
     // SAFETY: The caller supplies a writable word at a non-null `offp`.
     unsafe { c.write_offset(rc, off, offp) };
@@ -1154,7 +1154,7 @@ fn apply_cfi_step(
     // zero RIP from a zero return address ending the walk. Report the frame at address
     // zero, and take its caller from the top of the stack in the next step.
     // Why: The CALL to zero has pushed its return address (AMD64 psABI §3.2.2). The pinned
-    // libunwind (commit 9bec6eea) steps from a cursor that starts at a zero RIP, but ends a
+    // libunwind (commit 7980a47f) steps from a cursor that starts at a zero RIP, but ends a
     // walk that reaches it through the signal trampoline, so a crash handler sees no callers.
     if new_ip == 0 && !cfi.is_signal_frame {
         c.ip = 0;
@@ -1213,7 +1213,7 @@ fn is_linux_rt_sigreturn(mem: &dyn MemoryAccess, ip: u64) -> bool {
     }
     // DEVIATION(x86-64-restorer-syscall, sigreturn man page): Recognize
     // both instruction boundaries of the Linux rt_sigreturn sequence.
-    // Why: At 9bec6eea, a sample at syscall loses the interrupted frame
+    // Why: At 7980a47f, a sample at syscall loses the interrupted frame
     // if the restorer has no CFI. Require the complete preceding MOV.
     let start = match mem.read_u8(ip) {
         Ok(0x48) => ip,

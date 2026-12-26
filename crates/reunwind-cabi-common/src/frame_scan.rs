@@ -359,7 +359,7 @@ impl FrameIndexCheck {
         // .eh_frame when its index is absent, has another version or encoding, is unsorted or
         // has fewer entries than the section has records.
         // Why: The records are complete without the index (§10.6.1). The pinned companions
-        // (commit 9bec6eea) search only the index. LLD also drops one of two FDEs with the
+        // (commit 7980a47f) search only the index. LLD also drops one of two FDEs with the
         // same start. One scan per file collects what later misses need.
         let list = match self.0.get() {
             Some(list) => list,

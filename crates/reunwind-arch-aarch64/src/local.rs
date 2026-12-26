@@ -111,7 +111,8 @@ impl LocalCursor {
         cursor.vg = if let Some(frame) = signal_frame {
             // DEVIATION(aarch64-signal-vg, AADWARF64 §4.1): Use the same
             // interrupted VL as trampoline traversal, including extra_context.
-            // Why: commit 7001a99f only searches the inline signal records.
+            // Why: commit 7001a99f only searches the inline signal records,
+            // and commit 3dfb1000 reads the handler's VG if there is none.
             crate::linux::signal_vector_granule(&LocalMemory, frame)?
         } else {
             reunwind_os_linux::local_dwarf::live_vector_granule()
@@ -317,7 +318,7 @@ impl LocalCursor {
     // DEVIATION(aarch64-fpreg-width, AADWARF64 §4.1): Linux context slots are
     // independent 128-bit V registers. A DWARF memory save holds only the low
     // 64 bits by default. Accessing it must preserve the neighboring save.
-    // Why: libunwind (commit 9bec6eea) indexes the context in
+    // Why: libunwind (commit 7980a47f) indexes the context in
     // 64-bit words and copies a long double for a memory save.
     fn fp_slot(&self, reg: u64) -> Option<(u64, usize)> {
         let (location, width) = self.cursor.fpreg_location(reg).ok()?;

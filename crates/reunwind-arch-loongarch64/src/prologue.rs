@@ -91,7 +91,7 @@ impl Cursor {
         // recover the caller directly from the live r1.
         // Why: An indirect call to zero faults before the callee runs, leaving
         // the return address in r1; pinned libunwind already recovers callers
-        // on x86-64, AArch64, and frame-pointer i386 (commit 9bec6eea).
+        // on x86-64, AArch64, and frame-pointer i386 (commit 7980a47f).
         if self.pc == 0 && !self.activation {
             return Ok(false);
         }

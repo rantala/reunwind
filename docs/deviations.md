@@ -12,7 +12,7 @@ Differential and behavioural-diff tests may differ from libunwind only by the ID
 
 Reject big-endian AArch64 address spaces at creation.
 
-**Why:** The native pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) accepts both orders. This backend only supports little-endian register lanes and signal records.
+**Why:** The native pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) accepts both orders. This backend only supports little-endian register lanes and signal records.
 
 Code: `crates/libunwind-cabi-aarch64/src/lib.rs`
 
@@ -20,7 +20,7 @@ Code: `crates/libunwind-cabi-aarch64/src/lib.rs`
 
 When a frame has no CFI, -UNW_ESTOPUNWIND from get_proc_name, from access_mem while scanning an AArch64 leaf or RISC-V/LoongArch prologue, from AArch64 signal vector-record reads, from i386 signal probes or EBP-chain reads, from any accessor probed by the x86-64 heuristics, from RISC-V and s390x signal probes, or from remote dynamic-list reads and searches is returned by unw_step(3), like the same signal from find_proc_info. Interop impact: an accessor that ends the walk this way stops unw_step with -UNW_ESTOPUNWIND without advancing the cursor.
 
-**Why:** libunwind drops these stops in fallback and dynamic-list paths (commits 85558977, c5f1d12c, and 9bec6eea); only find_proc_info's stop is documented. unw_create_addr_space(3): the optional get_proc_name accessor reports the distance from the procedure start on success. unw_create_addr_space(3): on success offp gives the distance from the procedure start. A missing or truncated name is optional.
+**Why:** libunwind drops these stops in fallback and dynamic-list paths (commits 85558977, c5f1d12c, and 7980a47f); only find_proc_info's stop is documented. unw_create_addr_space(3): the optional get_proc_name accessor reports the distance from the procedure start on success. unw_create_addr_space(3): on success offp gives the distance from the procedure start. A missing or truncated name is optional.
 
 Code: `crates/libunwind-cabi-aarch64/src/remote.rs`, `crates/libunwind-cabi-loongarch64/src/remote.rs`, `crates/libunwind-cabi-riscv/src/remote.rs`, `crates/libunwind-cabi-s390x/src/remote.rs`, `crates/reunwind-arch-aarch64/src/leaf.rs`, `crates/reunwind-arch-aarch64/src/linux.rs`, `crates/reunwind-arch-loongarch64/src/prologue.rs`, `crates/reunwind-arch-riscv/src/prologue.rs`, `crates/reunwind-arch-s390x/src/lib.rs`, `crates/reunwind-arch-x86/src/lib.rs`, `crates/reunwind-arch-x86/src/linux.rs`, `crates/reunwind-arch-x86_64/src/remote.rs`, `crates/reunwind-cabi-common/src/dwarf/registration.rs`
 
@@ -28,7 +28,7 @@ Code: `crates/libunwind-cabi-aarch64/src/remote.rs`, `crates/libunwind-cabi-loon
 
 Report an instruction pointer of zero as -UNW_EINVALIDIP.
 
-**Why:** The AArch64, Arm and LoongArch64 pins ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) refuse to resume there too, but return -UNW_EINVAL, which the man page does not list.
+**Why:** The AArch64, Arm and LoongArch64 pins ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) refuse to resume there too, but return -UNW_EINVAL, which the man page does not list.
 
 Code: `crates/libunwind-cabi-aarch64/src/remote.rs`, `crates/libunwind-cabi-loongarch64/src/remote.rs`, `crates/reunwind-common-arm/src/remote.rs`
 
@@ -36,7 +36,7 @@ Code: `crates/libunwind-cabi-aarch64/src/remote.rs`, `crates/libunwind-cabi-loon
 
 Reject failed register installations before invoking the resume callback.
 
-**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) can continue after a failed write. unw_create_addr_space(3) allows the callback to resume immediately. Previous writes may already have reached the stopped thread.
+**Why:** The pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) can continue after a failed write. unw_create_addr_space(3) allows the callback to resume immediately. Previous writes may already have reached the stopped thread.
 
 Code: `crates/libunwind-cabi-aarch64/src/remote.rs`
 
@@ -52,7 +52,7 @@ Code: `crates/libunwind-cabi-aarch64/src/remote.rs`, `crates/libunwind-cabi-loon
 
 Report the registered range, GP, handler and flags of a remote DYNAMIC procedure both by IP and for a cursor. libunwind's by-IP query reports a zero handler and flags. Its cursor query returns -UNW_ENOINFO on AArch64 and Arm. On the other targets it reports one byte at the IP (four on LoongArch64) with zero metadata. Interop impact: both queries agree for JIT frames.
 
-**Why:** unw_get_proc_info_by_ip(3) returns the same kind of information as unw_get_proc_info(), looked up by IP instead of a cursor. Measured against libunwind on every target ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)).
+**Why:** unw_get_proc_info_by_ip(3) returns the same kind of information as unw_get_proc_info(), looked up by IP instead of a cursor. Measured against libunwind on every target ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)).
 
 Code: `crates/libunwind-cabi-aarch64/src/remote.rs`, `crates/libunwind-cabi-loongarch64/src/remote.rs`, `crates/libunwind-cabi-riscv/src/remote.rs`, `crates/libunwind-cabi-s390x/src/remote.rs`, `crates/reunwind-arch-x86_64/src/remote.rs`, `crates/reunwind-cabi-common/src/dwarf/registration.rs`, `crates/reunwind-common-arm/src/remote.rs`, `crates/reunwind-common-x86/src/remote.rs`
 
@@ -60,7 +60,7 @@ Code: `crates/libunwind-cabi-aarch64/src/remote.rs`, `crates/libunwind-cabi-loon
 
 Use the selected frame's D spill or full Linux FPSIMD slot instead of the live bank.
 
-**Why:** libunwind ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) transfers more than the saved D width and can overwrite an adjacent spill.
+**Why:** libunwind ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) transfers more than the saved D width and can overwrite an adjacent spill.
 
 Code: `crates/libunwind-cabi-aarch64/src/remote/vector.rs`, `crates/reunwind-arch-aarch64/src/lib.rs`, `crates/reunwind-arch-aarch64/src/local.rs`
 
@@ -68,7 +68,7 @@ Code: `crates/libunwind-cabi-aarch64/src/remote/vector.rs`, `crates/reunwind-arc
 
 Report an ordinary caller at a misaligned address as -UNW_EINVALIDIP, and refuse to resume at one.
 
-**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) steps to and resumes at odd return addresses on RISC-V, LoongArch64 and Arm, and resumes at them on s390x. Vol. 1 §1.2: instructions are word aligned.
+**Why:** The pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) steps to and resumes at odd return addresses on RISC-V, LoongArch64 and Arm, and resumes at them on s390x. Vol. 1 §1.2: instructions are word aligned.
 
 Code: `crates/libunwind-cabi-loongarch64/src/remote.rs`, `crates/libunwind-cabi-riscv/src/remote.rs`, `crates/libunwind-cabi-s390x/src/remote.rs`, `crates/reunwind-arch-arm/src/lib.rs`, `crates/reunwind-arch-loongarch64/src/lib.rs`, `crates/reunwind-arch-riscv/src/lib.rs`
 
@@ -76,7 +76,7 @@ Code: `crates/libunwind-cabi-loongarch64/src/remote.rs`, `crates/libunwind-cabi-
 
 Return a register's read or write error without invoking the resume callback, which can run a thread that has a caller's PC and another frame's registers. Earlier writes may already have reached the stopped thread.
 
-**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) skips unreadable registers and ignores failed writes on RISC-V, LoongArch64 and s390x.
+**Why:** The pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) skips unreadable registers and ignores failed writes on RISC-V, LoongArch64 and s390x.
 
 Code: `crates/libunwind-cabi-loongarch64/src/remote.rs`, `crates/libunwind-cabi-riscv/src/remote.rs`, `crates/libunwind-cabi-s390x/src/remote.rs`, `crates/reunwind-common-arm/src/remote.rs`
 
@@ -92,7 +92,7 @@ Code: `crates/libunwind-cabi-s390x/src/lib.rs`
 
 Include the logical PC in the snapshot and require the target to accept it before resume.
 
-**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) reinstalls the original PSW address with an older frame's stack pointer after a DWARF step.
+**Why:** The pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) reinstalls the original PSW address with an older frame's stack pointer after a DWARF step.
 
 Code: `crates/libunwind-cabi-s390x/src/remote.rs`
 
@@ -100,7 +100,7 @@ Code: `crates/libunwind-cabi-s390x/src/remote.rs`
 
 Propagate lookup failures.
 
-**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) fabricates a one-byte range even for a rejected FDE.
+**Why:** The pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) fabricates a one-byte range even for a rejected FDE.
 
 Code: `crates/libunwind-cabi-s390x/src/remote.rs`, `crates/libunwind-cabi/src/native64/metadata.rs`
 
@@ -108,7 +108,7 @@ Code: `crates/libunwind-cabi-s390x/src/remote.rs`, `crates/libunwind-cabi/src/na
 
 A Z spill also provides the upper half of the restored V register. Keep the interrupted high lane for an ordinary D spill.
 
-**Why:** libunwind ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) ignores Z8–Z15 spills and can resume with the callee's vector contents.
+**Why:** libunwind ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) ignores Z8–Z15 spills and can resume with the callee's vector contents.
 
 Code: `crates/libunwind-cabi/src/aarch64/resume.rs`, `crates/reunwind-arch-aarch64/src/lib.rs`
 
@@ -148,7 +148,7 @@ Code: `crates/libunwind-coredump-cabi/src/lib.rs`, `crates/libunwind-ptrace-cabi
 
 Accept the thread's XSAVE note, or else its FXSAVE note, for registers missing from the legacy x87 note.
 
-**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) loses FP data on GDB's XSTATE-only dumps.
+**Why:** The pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) loses FP data on GDB's XSTATE-only dumps.
 
 Code: `crates/libunwind-coredump-cabi/src/lib.rs`
 
@@ -164,7 +164,7 @@ Code: `crates/libunwind-coredump-cabi/src/lib.rs`
 
 Resolve DWARF column 7202 from the selected thread's NT_RISCV_VECTOR note or ptrace regset. This lets vector-dependent CFA expressions reach the caller without extending the public libunwind register enum.
 
-**Why:** The pinned libunwind register set ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) ends at PC and has no offset for the read-only vector length CSR.
+**Why:** The pinned libunwind register set ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) ends at PC and has no offset for the read-only vector length CSR.
 
 Code: `crates/libunwind-coredump-cabi/src/lib.rs`, `crates/libunwind-ptrace-cabi/src/linux.rs`
 
@@ -172,7 +172,7 @@ Code: `crates/libunwind-coredump-cabi/src/lib.rs`, `crates/libunwind-ptrace-cabi
 
 FOP and MXCSR require a separate extended bank even for integer reads.
 
-**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) does not expose these registers in core files.
+**Why:** The pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) does not expose these registers in core files.
 
 Code: `crates/libunwind-coredump-cabi/src/lib.rs`, `crates/libunwind-ptrace-cabi/src/linux.rs`, `crates/reunwind-ptrace/src/native/x86.rs`
 
@@ -180,7 +180,7 @@ Code: `crates/libunwind-coredump-cabi/src/lib.rs`, `crates/libunwind-ptrace-cabi
 
 Accept V registers and FPSR/FPCR from the active scalable note.
 
-**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) cannot read the FP state of GDB SVE-only dumps.
+**Why:** The pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) cannot read the FP state of GDB SVE-only dumps.
 
 Code: `crates/libunwind-coredump-cabi/src/lib.rs`
 
@@ -204,7 +204,7 @@ Code: `crates/libunwind-ptrace-cabi/src/linux.rs`, `crates/reunwind-ptrace/src/n
 
 Continue in the instruction set that bit 0 of the written PC selects, as an interworking return does.
 
-**Why:** The pin leaves CPSR.T alone, so Thumb code runs as Arm code or the reverse ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)).
+**Why:** The pin leaves CPSR.T alone, so Thumb code runs as Arm code or the reverse ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)).
 
 Code: `crates/libunwind-ptrace-cabi/src/linux.rs`
 
@@ -220,7 +220,7 @@ Code: `crates/libunwind-setjmp-cabi/src/musl.rs`
 
 Reject ELR_mode as a DWARF source. It has no slot in Linux user_pt_regs.
 
-**Why:** libunwind ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) resolves column 33 as the public PSTATE register and can install condition flags as a caller PC.
+**Why:** libunwind ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) resolves column 33 as the public PSTATE register and can install condition flags as a caller PC.
 
 Code: `crates/reunwind-arch-aarch64/src/lib.rs`
 
@@ -228,15 +228,15 @@ Code: `crates/reunwind-arch-aarch64/src/lib.rs`
 
 Resolve integer CFI sources through the current SIMD bank, including earlier spills.
 
-**Why:** The pinned generic library ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) returns EBADREG when an interrupted function saves LR in D0. Note 5 specifies the least significant 64 bits for a save without other size information.
+**Why:** The pinned generic library ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) returns EBADREG when an interrupted function saves LR in D0. Note 5 specifies the least significant 64 bits for a save without other size information.
 
 Code: `crates/reunwind-arch-aarch64/src/lib.rs`
 
 ## `aarch64-saved-vg` (AADWARF64 §4.1)
 
-Apply VG save rules and retain the location across rows with no rule. Pinned local and remote cursors report no VG save location. Losing the saved value can truncate a streaming caller's walk.
+Apply VG save rules and retain the location across rows with no rule. Pinned local and remote cursors report no VG save location. Losing the saved value can truncate a streaming caller's walk. A local cursor also starts with the live VG in the generic library, where the pin has none.
 
-**Why:** AADWARF64 “Changes in vector length” requires an FDE to describe the old VG. The upstream frame-record fix ([issue #1061](https://github.com/libunwind/libunwind/issues/1061), [commit 9ad21817](https://github.com/libunwind/libunwind/commit/9ad21817)) preserves VG in the fallback but does not cover this save.
+**Why:** AADWARF64 “Changes in vector length” requires an FDE to describe the old VG. The upstream frame-record fix ([issue #1061](https://github.com/libunwind/libunwind/issues/1061), [commit 9ad21817](https://github.com/libunwind/libunwind/commit/9ad21817)) preserves VG in the fallback but does not cover this save. [Commit 3dfb1000](https://github.com/libunwind/libunwind/commit/3dfb1000) reads the live VG only in the local library.
 
 Code: `crates/reunwind-arch-aarch64/src/lib.rs`, `crates/reunwind-arch-aarch64/src/local.rs`
 
@@ -244,7 +244,7 @@ Code: `crates/reunwind-arch-aarch64/src/lib.rs`, `crates/reunwind-arch-aarch64/s
 
 Strip the reported instruction PAC bits from both LR and frame records.
 
-**Why:** The pinned symbol-free fallback ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) keeps signed addresses, preventing lookup of the caller's FDE.
+**Why:** The pinned symbol-free fallback ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) keeps signed addresses, preventing lookup of the caller's FDE.
 
 Code: `crates/reunwind-arch-aarch64/src/lib.rs`
 
@@ -268,7 +268,7 @@ Code: `crates/reunwind-arch-aarch64/src/lib.rs`
 
 Require a word-aligned ordinary return PC after PAC removal. Preserve exact fault PCs.
 
-**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) accepts misaligned return addresses even though A64 instructions are 4-byte aligned (Arm ARM, A64 ISA).
+**Why:** The pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) accepts misaligned return addresses even though A64 instructions are 4-byte aligned (Arm ARM, A64 ISA).
 
 Code: `crates/reunwind-arch-aarch64/src/lib.rs`
 
@@ -276,7 +276,7 @@ Code: `crates/reunwind-arch-aarch64/src/lib.rs`
 
 Return ENOINFO for unavailable instructions. Preserve accessor stop requests.
 
-**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) reports EINVAL for unreadable code. The documented ENOINFO distinguishes failed classification from invalid arguments without requiring code bytes for ordinary stepping.
+**Why:** The pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) reports EINVAL for unreadable code. The documented ENOINFO distinguishes failed classification from invalid arguments without requiring code bytes for ordinary stepping.
 
 Code: `crates/reunwind-arch-aarch64/src/linux.rs`
 
@@ -290,9 +290,9 @@ Code: `crates/reunwind-arch-aarch64/src/linux.rs`
 
 ## `aarch64-signal-vg` (AADWARF64 §4.1)
 
-Replace the handler's VG with sve_context.vl divided by eight, including a record reached through extra_context. A missing, truncated, or malformed record leaves VG unavailable and the integer registers are still restored. Pinned libunwind stores the address of that u16 inside __reserved only, scales it when the register is read, and fails the signal step when the scan returns an error. Interop impact: a perf snapshot that truncates __reserved still reaches the interrupted caller here; the pin stops at the trampoline. A streaming length stored only in the extra area is visible here and not to the pin.
+Replace the handler's VG with sve_context.vl divided by eight, including a record reached through extra_context. A missing, truncated, or malformed record leaves VG unavailable and the integer registers are still restored. Pinned libunwind stores the address of that u16 inside __reserved only, scales it when the register is read, and fails the signal step when the scan returns an error. Interop impact: a perf snapshot that truncates __reserved still reaches the interrupted caller here; the pin stops at the trampoline. A streaming length stored only in the extra area is visible here and not to the pin. Without a record, a local pinned cursor reads the handler's own VG.
 
-**Why:** [commit 7001a99f](https://github.com/libunwind/libunwind/commit/7001a99f) scans only the 4096-byte reserved area and returns its read error from the signal step. Linux sigcontext.h places an oversized SVE record in extra_context. SME documentation §4 enters the handler with streaming mode off, so the handler's VG is not the interrupted length. AADWARF64 §4.1 defines VG as the current vector size in bits divided by 64, which is vl in bytes divided by eight.
+**Why:** [commit 7001a99f](https://github.com/libunwind/libunwind/commit/7001a99f) scans only the 4096-byte reserved area and returns its read error from the signal step. Linux sigcontext.h places an oversized SVE record in extra_context. SME documentation §4 enters the handler with streaming mode off, so the handler's VG is not the interrupted length. AADWARF64 §4.1 defines VG as the current vector size in bits divided by 64, which is vl in bytes divided by eight. The pin reads the live VG since [commit 3dfb1000](https://github.com/libunwind/libunwind/commit/3dfb1000), which cannot know a length changed at signal entry.
 
 Code: `crates/reunwind-arch-aarch64/src/linux.rs`, `crates/reunwind-arch-aarch64/src/local.rs`
 
@@ -300,7 +300,7 @@ Code: `crates/reunwind-arch-aarch64/src/linux.rs`, `crates/reunwind-arch-aarch64
 
 Reject a compact header with nonzero reserved bits 30:28 instead of stepping.
 
-**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) decodes 0x90a8b0b0 as a valid pop.
+**Why:** The pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) decodes 0x90a8b0b0 as a valid pop.
 
 Code: `crates/reunwind-arch-arm/src/ehabi.rs`
 
@@ -324,7 +324,7 @@ Code: `crates/reunwind-arch-arm/src/ehabi.rs`
 
 A second Finish requires a fresh LR source, even if the VSP changed.
 
-**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) can repeatedly reuse the same saved address. Distinct slots still allow recursion.
+**Why:** The pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) can repeatedly reuse the same saved address. Distinct slots still allow recursion.
 
 Code: `crates/reunwind-arch-arm/src/ehabi.rs`, `crates/reunwind-arch-arm/src/lib.rs`
 
@@ -340,7 +340,7 @@ Code: `crates/reunwind-arch-arm/src/lib.rs`, `crates/reunwind-arch-arm/src/vfp.r
 
 Distinguish an initial or signal-interrupted PC of zero from a zero return address ending the walk. On armhf, RV64, LoongArch64, and s390x, recover the caller from the live link register instead of stopping (or crashing, as pinned local armhf does on a signal context at PC zero). On x86-64, recover it from the top of the stack also when the walk reaches the zero PC through a signal trampoline. On i386, recover it from the top of the stack instead of through EBP.
 
-**Why:** An indirect call to zero faults before the callee runs, leaving the return address in the link register or on the stack; pinned libunwind already recovers callers on AArch64, and on x86-64 when the cursor starts at the zero PC ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)). On i386 it follows EBP, which omits the function that made the call, and finds no caller if that function keeps no frame pointer.
+**Why:** An indirect call to zero faults before the callee runs, leaving the return address in the link register or on the stack; pinned libunwind already recovers callers on AArch64, and on x86-64 when the cursor starts at the zero PC ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)). On i386 it follows EBP, which omits the function that made the call, and finds no caller if that function keeps no frame pointer.
 
 Code: `crates/reunwind-arch-arm/src/lib.rs`, `crates/reunwind-arch-loongarch64/src/prologue.rs`, `crates/reunwind-arch-riscv/src/lib.rs`, `crates/reunwind-arch-s390x/src/lib.rs`, `crates/reunwind-arch-x86/src/lib.rs`, `crates/reunwind-arch-x86_64/src/remote.rs`, `crates/reunwind-common-arm/src/remote.rs`
 
@@ -372,7 +372,7 @@ Code: `crates/reunwind-arch-arm/src/linux.rs`, `crates/reunwind-common-arm/src/r
 
 After a signal step UNW_REG_IP names the saved PC, so a write to it does not replace the interrupted `$ra`, which unw_resume restores separately.
 
-**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) reports and writes the saved r1.
+**Why:** The pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) reports and writes the saved r1.
 
 Code: `crates/reunwind-arch-loongarch64/src/linux.rs`
 
@@ -380,7 +380,7 @@ Code: `crates/reunwind-arch-loongarch64/src/linux.rs`
 
 A failed scan leaves the interrupted frame available for resume.
 
-**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) loses the restored mask and t0 when the next step stops without moving the cursor.
+**Why:** The pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) loses the restored mask and t0 when the next step stops without moving the cursor.
 
 Code: `crates/reunwind-arch-loongarch64/src/local.rs`
 
@@ -396,7 +396,7 @@ Code: `crates/reunwind-arch-loongarch64/src/prologue.rs`
 
 End the walk when a frame without CFI inherits the link register that already supplied its own PC. A call sets ra to the address after it (RISC-V psABI v1.0 §1.1), so ra holds no other caller here. libunwind reports the same frame a second time and then ends the walk.
 
-**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) keeps the RA location after a CFI step. A save found in this frame's own prologue still allows recursion from one call site.
+**Why:** The pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) keeps the RA location after a CFI step. A save found in this frame's own prologue still allows recursion from one call site.
 
 Code: `crates/reunwind-arch-riscv/src/lib.rs`
 
@@ -404,7 +404,7 @@ Code: `crates/reunwind-arch-riscv/src/lib.rs`
 
 Use captured f0–f31 for explicit rules in the initial frame.
 
-**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) loses a return address saved in ft0. RISC-V psABI §11 defines these source columns.
+**Why:** The pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) loses a return address saved in ft0. RISC-V psABI §11 defines these source columns.
 
 Code: `crates/reunwind-arch-riscv/src/lib.rs`
 
@@ -452,7 +452,7 @@ Code: `crates/reunwind-arch-riscv/src/prologue.rs`
 
 Drop unspecified volatile saves.
 
-**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) retains them, contrary to s390x ELF ABI §1.6.4. Match public numbers after mapping the interleaved FPR columns.
+**Why:** The pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) retains them, contrary to s390x ELF ABI §1.6.4. Match public numbers after mapping the interleaved FPR columns.
 
 Code: `crates/reunwind-arch-s390x/src/lib.rs`
 
@@ -460,7 +460,7 @@ Code: `crates/reunwind-arch-s390x/src/lib.rs`
 
 Reject impossible callers.
 
-**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) accepts odd PCs and misaligned ordinary frames. z/Architecture Principles of Operation §5 (instruction address) requires halfword alignment. ELF ABI §1.2.2 aligns SP to 8 bytes.
+**Why:** The pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) accepts odd PCs and misaligned ordinary frames. z/Architecture Principles of Operation §5 (instruction address) requires halfword alignment. ELF ABI §1.2.2 aligns SP to 8 bytes.
 
 Code: `crates/reunwind-arch-s390x/src/lib.rs`
 
@@ -468,7 +468,7 @@ Code: `crates/reunwind-arch-s390x/src/lib.rs`
 
 Restore the live signal context even without walking a trampoline.
 
-**Why:** Direct resume crashes on x86-64 or loses registers and the mask on s390x at [commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea).
+**Why:** Direct resume crashes on x86-64 or loses registers and the mask on s390x at [commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f).
 
 Code: `crates/reunwind-arch-s390x/src/local.rs`, `crates/reunwind-arch-x86_64/src/local.rs`
 
@@ -476,7 +476,7 @@ Code: `crates/reunwind-arch-s390x/src/local.rs`, `crates/reunwind-arch-x86_64/sr
 
 Use explicit XMM and MXCSR rules. Only the MXCSR control bits are preserved by default. Status bits are unspecified.
 
-**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) does not track these DWARF save locations.
+**Why:** The pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) does not track these DWARF save locations.
 
 Code: `crates/reunwind-arch-x86/src/lib.rs`
 
@@ -492,7 +492,7 @@ Code: `crates/reunwind-arch-x86/src/lib.rs`
 
 Keep recovered EBX, ESI and EDI locations through both native and remote frame-pointer steps (Intel386 psABI §2.2.1 preserved registers). This assumes the EBP-only frame left them unchanged. The chain does not describe spills. If a PIC callee saved EBX and reused it for its own GOT, resume can install the callee's GOT address.
 
-**Why:** At [commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea), resuming across an EBP-only frame after a CFI step lost EBX, ESI and EDI that the caller expects to survive.
+**Why:** At [commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f), resuming across an EBP-only frame after a CFI step lost EBX, ESI and EDI that the caller expects to survive.
 
 Code: `crates/reunwind-arch-x86/src/lib.rs`
 
@@ -508,7 +508,7 @@ Code: `crates/reunwind-arch-x86/src/linux.rs`
 
 The last executed pop determines the caller's save slot (Intel SDM Vol. 2, POP).
 
-**Why:** [Commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea) retains the first slot on repeated pops.
+**Why:** [Commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f) retains the first slot on repeated pops.
 
 Code: `crates/reunwind-arch-x86_64/src/fallback.rs`
 
@@ -524,7 +524,7 @@ Code: `crates/reunwind-arch-x86_64/src/local.rs`, `crates/reunwind-cabi-common/s
 
 On x86-64 and i386, return any failed register recovery or installation to the caller without invoking resume or transferring control. Earlier remote writes may already have reached the target.
 
-**Why:** The pinned implementation ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) ignores non-IP/SP read errors and invokes resume even after a rejected IP or SP write. Continuing with a partially restored frame causes silent register corruption.
+**Why:** The pinned implementation ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) ignores non-IP/SP read errors and invokes resume even after a rejected IP or SP write. Continuing with a partially restored frame causes silent register corruption.
 
 Code: `crates/reunwind-arch-x86_64/src/local.rs`, `crates/reunwind-arch-x86_64/src/remote.rs`, `crates/reunwind-common-x86/src/remote.rs`
 
@@ -548,7 +548,7 @@ Code: `crates/reunwind-arch-x86_64/src/local.rs`, `crates/reunwind-arch-x86_64/s
 
 Reject writes to the frame's stack pointer on a fresh cursor too, as for the CFA.
 
-**Why:** At [commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea), writing RSP before the first step changes the target register but not the cursor's CFA, so the frame no longer matches its stack pointer. The same write fails once a step has recovered RSP.
+**Why:** At [commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f), writing RSP before the first step changes the target register but not the cursor's CFA, so the frame no longer matches its stack pointer. The same write fails once a step has recovered RSP.
 
 Code: `crates/reunwind-arch-x86_64/src/remote.rs`
 
@@ -556,7 +556,7 @@ Code: `crates/reunwind-arch-x86_64/src/remote.rs`
 
 Keep the cached IP and its backing location intact on a failed write.
 
-**Why:** The i386 port updates the cache first since [commit 9f32da41](https://github.com/libunwind/libunwind/commit/9f32da41). On both i386 and x86-64 at [commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea), unw_get_reg can report the requested IP after unw_set_reg returns an accessor error. Updating the cache only on success keeps it consistent with the target after either access_reg or access_mem rejects a write.
+**Why:** The i386 port updates the cache first since [commit 9f32da41](https://github.com/libunwind/libunwind/commit/9f32da41). On both i386 and x86-64 at [commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f), unw_get_reg can report the requested IP after unw_set_reg returns an accessor error. Updating the cache only on success keeps it consistent with the target after either access_reg or access_mem rejects a write.
 
 Code: `crates/reunwind-arch-x86_64/src/remote.rs`, `crates/reunwind-common-x86/src/remote.rs`
 
@@ -564,7 +564,7 @@ Code: `crates/reunwind-arch-x86_64/src/remote.rs`, `crates/reunwind-common-x86/s
 
 Report scratch locations recovered from explicit register rules or a signal context.
 
-**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) reports no save even when the cursor reads and writes a real spill or a redirected register. Callers need its actual location to inspect the saved state.
+**Why:** The pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) reports no save even when the cursor reads and writes a real spill or a redirected register. Callers need its actual location to inspect the saved state.
 
 Code: `crates/reunwind-arch-x86_64/src/remote.rs`
 
@@ -572,7 +572,7 @@ Code: `crates/reunwind-arch-x86_64/src/remote.rs`
 
 Return the offset of the cursor's IP with a truncated procedure name too.
 
-**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) looks up a return address at the call, one byte lower, and leaves that offset uncorrected on `-UNW_ENOMEM`. SAFETY: The caller supplies a writable word at a non-null `offp`.
+**Why:** The pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) looks up a return address at the call, one byte lower, and leaves that offset uncorrected on `-UNW_ENOMEM`. SAFETY: The caller supplies a writable word at a non-null `offp`.
 
 Code: `crates/reunwind-arch-x86_64/src/remote.rs`
 
@@ -580,7 +580,7 @@ Code: `crates/reunwind-arch-x86_64/src/remote.rs`
 
 Recognize both instruction boundaries of the Linux rt_sigreturn sequence.
 
-**Why:** At 9bec6eea, a sample at syscall loses the interrupted frame if the restorer has no CFI. Require the complete preceding MOV.
+**Why:** At 7980a47f, a sample at syscall loses the interrupted frame if the restorer has no CFI. Require the complete preceding MOV.
 
 Code: `crates/reunwind-arch-x86_64/src/remote.rs`
 
@@ -604,7 +604,7 @@ Code: `crates/reunwind-arch-x86_64/src/remote.rs`
 
 Name remote registrations of every format, and fall back to the get_proc_name accessor after an unreadable or cancelled registered name. The pin names only remote DYNAMIC registrations, skipping TABLE and REMOTE_TABLE ones to the accessor or -UNW_ENOINFO, and returns -UNW_EINVAL with junk in the buffer for an unreadable DYNAMIC name. Interop impact: a JIT that registers tables is named.
 
-**Why:** libunwind-dynamic(3) gives every format a name_ptr, and a registration whose name cannot be read names no procedure, so the address space's own source still applies. Measured on x86-64 against the pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)).
+**Why:** libunwind-dynamic(3) gives every format a name_ptr, and a registration whose name cannot be read names no procedure, so the address space's own source still applies. Measured on x86-64 against the pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)).
 
 Code: `crates/reunwind-cabi-common/src/addr_space.rs`, `crates/reunwind-cabi-common/src/dwarf/registration.rs`
 
@@ -620,7 +620,7 @@ Code: `crates/reunwind-cabi-common/src/cache.rs`
 
 Search a .debug_frame in MiniDebugInfo, except in local steps.
 
-**Why:** The pinned lookup ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) takes only procedure names from it. A file stripped of .debug_frame can keep it there.
+**Why:** The pinned lookup ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) takes only procedure names from it. A file stripped of .debug_frame can keep it there.
 
 Code: `crates/reunwind-cabi-common/src/debug_frame.rs`
 
@@ -628,7 +628,7 @@ Code: `crates/reunwind-cabi-common/src/debug_frame.rs`
 
 Decompress a zlib or zstd .debug_frame in remote and explicit table discovery. Local steps skip it, as they must not take the time and memory in a signal handler.
 
-**Why:** The pinned lookup ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) does not use a compressed section. Go compresses .debug_frame and has no other CFI, so callers of a Go main were missing.
+**Why:** The pinned lookup ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) does not use a compressed section. Go compresses .debug_frame and has no other CFI, so callers of a Go main were missing.
 
 Code: `crates/reunwind-cabi-common/src/debug_frame.rs`
 
@@ -652,7 +652,7 @@ Code: `crates/reunwind-cabi-common/src/elf.rs`
 
 After a miss, scan the file's .eh_frame when its index is absent, has another version or encoding, is unsorted or has fewer entries than the section has records.
 
-**Why:** The records are complete without the index (§10.6.1). The pinned companions ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) search only the index. LLD also drops one of two FDEs with the same start. One scan per file collects what later misses need.
+**Why:** The records are complete without the index (§10.6.1). The pinned companions ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) search only the index. LLD also drops one of two FDEs with the same start. One scan per file collects what later misses need.
 
 Code: `crates/reunwind-cabi-common/src/frame_scan.rs`
 
@@ -660,7 +660,7 @@ Code: `crates/reunwind-cabi-common/src/frame_scan.rs`
 
 Return "???" for a negative register number, on every target.
 
-**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) checks only the upper bound and indexes its name table with the negative number.
+**Why:** The pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) checks only the upper bound and indexes its name table with the negative number.
 
 Code: `crates/reunwind-common-aarch64/src/lib.rs`, `crates/reunwind-common-loongarch64/src/lib.rs`, `crates/reunwind-common-riscv/src/lib.rs`, `crates/reunwind-common-x86/src/lib.rs`
 
@@ -668,7 +668,7 @@ Code: `crates/reunwind-common-aarch64/src/lib.rs`, `crates/reunwind-common-loong
 
 Honor method selection on native metadata queries before the first cursor.
 
-**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) can still select EXIDX when the environment disables it, or fail on a first-call range lookup.
+**Why:** The pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) can still select EXIDX when the environment disables it, or fail on a first-call range lookup.
 
 Code: `crates/reunwind-common-arm/src/lib.rs`
 
@@ -676,7 +676,7 @@ Code: `crates/reunwind-common-arm/src/lib.rs`
 
 Use the public D16-D31 numbers for providers with the optional upper bank.
 
-**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) exposes only D0-D15 via legacy S-slot aliases. Linux NT_ARM_VFP can also restore D16-D31.
+**Why:** The pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) exposes only D0-D15 via legacy S-slot aliases. Linux NT_ARM_VFP can also restore D16-D31.
 
 Code: `crates/reunwind-common-arm/src/remote.rs`
 
@@ -684,7 +684,7 @@ Code: `crates/reunwind-common-arm/src/remote.rs`
 
 Pair each successful unwind storage request with a release after use.
 
-**Why:** The pinned Arm cursor ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) can retain EXIDX storage across queries without calling the release callback.
+**Why:** The pinned Arm cursor ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) can retain EXIDX storage across queries without calling the release callback.
 
 Code: `crates/reunwind-common-arm/src/remote.rs`
 
@@ -692,7 +692,7 @@ Code: `crates/reunwind-common-arm/src/remote.rs`
 
 Look up the call site after an EXIDX step too, including a tagged Thumb LR. Cursor name and ELF filename queries use the same call site.
 
-**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) can select the next function's recipe when a call ends its caller (EHABI32 §6).
+**Why:** The pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) can select the next function's recipe when a call ends its caller (EHABI32 §6).
 
 Code: `crates/reunwind-common-arm/src/remote.rs`
 
@@ -716,7 +716,7 @@ Code: `crates/reunwind-common-arm/src/remote.rs`
 
 Accept the same D-register aliases that the generic cursor reports as saves.
 
-**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) reports slots S0..S15 for D0..D15. These are accessor numbers, not AADWARF32 single-precision columns.
+**Why:** The pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) reports slots S0..S15 for D0..D15. These are accessor numbers, not AADWARF32 single-precision columns.
 
 Code: `crates/reunwind-common-arm/src/remote/context.rs`
 
@@ -724,7 +724,7 @@ Code: `crates/reunwind-common-arm/src/remote/context.rs`
 
 Restore the saved signal mask even when resuming an older caller.
 
-**Why:** The Arm expectation in Ltest-sig-first-insn ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) bypasses sigreturn above the interrupted frame, which can leave the handler's temporary signal mask in effect in the resumed caller.
+**Why:** The Arm expectation in Ltest-sig-first-insn ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) bypasses sigreturn above the interrupted frame, which can leave the handler's temporary signal mask in effect in the resumed caller.
 
 Code: `crates/reunwind-common-arm/src/remote/context.rs`
 
@@ -732,7 +732,7 @@ Code: `crates/reunwind-common-arm/src/remote/context.rs`
 
 Require a non-null table containing complete index pairs inside the target address space. Otherwise allow the supplied DWARF table to describe the procedure.
 
-**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) can miss valid DWARF with empty, partial or wrapping EXIDX descriptors in the same range request.
+**Why:** The pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) can miss valid DWARF with empty, partial or wrapping EXIDX descriptors in the same range request.
 
 Code: `crates/reunwind-common-arm/src/tables.rs`
 
@@ -740,7 +740,7 @@ Code: `crates/reunwind-common-arm/src/tables.rs`
 
 Report the handler data after the unwinding instructions, where GNU personality routines look for their LSDA.
 
-**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) returns the address of the `.ARM.extab` entry itself, which holds the offset to the personality routine and the instructions (EHABI32 §7.2).
+**Why:** The pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) returns the address of the `.ARM.extab` entry itself, which holds the offset to the personality routine and the instructions (EHABI32 §7.2).
 
 Code: `crates/reunwind-common-arm/src/tables.rs`
 
@@ -748,7 +748,7 @@ Code: `crates/reunwind-common-arm/src/tables.rs`
 
 Use the descriptor's gp for data-relative FDE fields and retain it for row evaluation. The index remains relative to the header (LSB Core §10.6.2).
 
-**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) returns zero for gp even with distinct index and GOT addresses on the hosted Arm backend.
+**Why:** The pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) returns zero for gp even with distinct index and GOT addresses on the hosted Arm backend.
 
 Code: `crates/reunwind-common-arm/src/tables.rs`
 
@@ -764,13 +764,13 @@ Code: `crates/reunwind-common-arm/src/tables.rs`
 
 Name every FPR.
 
-**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) returns NULL where callers expect a static string.
+**Why:** The pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) returns NULL where callers expect a static string.
 
 Code: `crates/reunwind-common-s390x/src/lib.rs`
 
 ## `x86-signal-fpreg-width` (unw_set_fpreg man page)
 
-Transfer only the selected i386 register. A 16-byte union write to a packed 10-byte x87 slot or an 8-byte XMM half overwrites the next register in the pinned local library. Its generic library writes eight bytes and leaves the unw_get_fpreg output unchanged.
+Transfer only the selected i386 register. A 16-byte union write to a packed 10-byte x87 slot or an 8-byte XMM half overwrites the next register in the pinned local library. Its generic library transfers only eight bytes, so it truncates x87 and full XMM registers.
 
 **Why:** Upstream corrected the analogous adjacent-register overwrite on PPC32 in [PR #991](https://github.com/libunwind/libunwind/pull/991) ([commit 80b1165f](https://github.com/libunwind/libunwind/commit/80b1165f)). The i386 ABI still needs the 16-byte union for full XMM registers, while Linux sigcontext.h packs shorter saves.
 
@@ -780,7 +780,7 @@ Code: `crates/reunwind-common-x86/src/remote.rs`, `crates/reunwind-common-x86/sr
 
 Only a missing recipe permits EBP recovery. Propagate NoInfo while applying a row.
 
-**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) retries the EBP chain on a failed saved-PC read, potentially reporting an unrelated caller. Even when returning Invalid it advances ESP. Keep the cursor unchanged.
+**Why:** The pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) retries the EBP chain on a failed saved-PC read, potentially reporting an unrelated caller. Even when returning Invalid it advances ESP. Keep the cursor unchanged.
 
 Code: `crates/reunwind-common-x86/src/remote.rs`
 
@@ -788,7 +788,7 @@ Code: `crates/reunwind-common-x86/src/remote.rs`
 
 Return NoInfo from reading an FDE that lookup found, and keep the cursor unchanged. libunwind follows EBP then.
 
-**Why:** The FDE shows that EBP need not hold a frame pointer. In a test with -O2 code the EBP chain of the pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) found the right caller for 15 of 303 frames, and reported the end of the stack for 286.
+**Why:** The FDE shows that EBP need not hold a frame pointer. In a test with -O2 code the EBP chain of the pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) found the right caller for 15 of 303 frames, and reported the end of the stack for 286.
 
 Code: `crates/reunwind-common-x86/src/remote.rs`
 
@@ -796,7 +796,7 @@ Code: `crates/reunwind-common-x86/src/remote.rs`
 
 Reject writes to ESP even when its reported save location is a memory address.
 
-**Why:** The i386 pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) accepts ESP writes and can overwrite the first word of the caller's stack at a computed CFA.
+**Why:** The i386 pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) accepts ESP writes and can overwrite the first word of the caller's stack at a computed CFA.
 
 Code: `crates/reunwind-common-x86/src/remote.rs`
 
@@ -804,7 +804,7 @@ Code: `crates/reunwind-common-x86/src/remote.rs`
 
 Read and write only the low halfword of an i386 segment slot, including when a ucontext supplies the interrupted frame directly or through the local address-space register accessor.
 
-**Why:** Linux UAPI asm/sigcontext.h, sigcontext_32 separates the six selectors from their padding. The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) exposes and overwrites both halves of the greg even for a single selector.
+**Why:** Linux UAPI asm/sigcontext.h, sigcontext_32 separates the six selectors from their padding. The pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) exposes and overwrites both halves of the greg even for a single selector.
 
 Code: `crates/reunwind-common-x86/src/remote/context.rs`, `crates/reunwind-common-x86/src/remote/signal.rs`
 
@@ -812,7 +812,7 @@ Code: `crates/reunwind-common-x86/src/remote/context.rs`, `crates/reunwind-commo
 
 Read, edit and install the interrupted i386 EFLAGS on remote resume. The pin leaves the handler's flags in effect at the resumed instruction.
 
-**Why:** The i386 pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) omits this saved register, so a resumed conditional branch can take the wrong path.
+**Why:** The i386 pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) omits this saved register, so a resumed conditional branch can take the wrong path.
 
 Code: `crates/reunwind-common-x86/src/remote/signal.rs`
 
@@ -924,7 +924,7 @@ Code: `crates/reunwind-elf/src/elf32.rs`, `crates/reunwind-elf/src/lib.rs`
 
 Bound a Thumb function by its instruction addresses. Interop impact: the first byte of a Thumb function names that function, where pinned libunwind names an adjacent preceding one.
 
-**Why:** libunwind compares the PC with the tagged symbol value ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)).
+**Why:** libunwind compares the PC with the tagged symbol value ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)).
 
 Code: `crates/reunwind-elf/src/elf32.rs`
 

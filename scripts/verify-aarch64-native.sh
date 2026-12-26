@@ -222,4 +222,19 @@ sed 's/usleep (10000);/usleep (1000000);/' "$upstream/tests/aarch64-test-lr-fall
 if [[ -n "${REF_AARCH64_NATIVE_LIBDIR:-}" ]]; then
     "$qemu" -L "$sysroot" -E LD_LIBRARY_PATH="$REF_AARCH64_NATIVE_LIBDIR" "$fixture" verbose
 fi
+# VG has no slot in the captured context, so a local cursor reads the live
+# vector length. The default QEMU CPU has SVE. Pinned libunwind reads it only
+# in its local library (aarch64-saved-vg).
+for library in unwind unwind-aarch64; do
+    flags=()
+    if [[ $library == unwind ]]; then flags=(-DUNW_LOCAL_ONLY); fi
+    fixture="$stage/bin/upstream-vg-fallback-$library"
+    "$cc" -std=gnu11 -O2 -D_GNU_SOURCE "${flags[@]}" -I"$stage/include" -I"$upstream/include" \
+        "$upstream/tests/aarch64-test-vg-fallback.c" -L"$stage/lib" -Wl,-rpath-link,"$stage/lib" \
+        "-l$library" -o "$fixture"
+    "$qemu" -L "$sysroot" -E LD_LIBRARY_PATH="$stage/lib" "$fixture"
+    if [[ -n "${REF_AARCH64_NATIVE_LIBDIR:-}" && $library == unwind ]]; then
+        "$qemu" -L "$sysroot" -E LD_LIBRARY_PATH="$REF_AARCH64_NATIVE_LIBDIR" "$fixture"
+    fi
+done
 printf 'Native AArch64 fixtures passed under QEMU. Library staged in %s\n' "$stage"

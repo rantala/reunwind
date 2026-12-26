@@ -248,7 +248,7 @@ pub fn init_unwind_method(
     use core::sync::atomic::Ordering;
     // DEVIATION(arm-method-before-init, unw_get_proc_info_by_ip man page): Honor
     // method selection on native metadata queries before the first cursor.
-    // Why: The pin (commit 9bec6eea) can still select EXIDX when the
+    // Why: The pin (commit 7980a47f) can still select EXIDX when the
     // environment disables it, or fail on a first-call range lookup.
     if initialized.load(Ordering::Acquire) {
         return;
@@ -263,7 +263,7 @@ pub fn init_unwind_method(
         // SAFETY: getenv returns a NUL-terminated string owned by the environment.
         let bytes = unsafe { core::ffi::CStr::from_ptr(value) }.to_bytes();
         // Match the decimal prefix accepted by the pinned Arm ABI
-        // (9bec6eea), including leading C whitespace and an optional sign.
+        // (7980a47f), including leading C whitespace and an optional sign.
         let mut bytes = bytes
             .iter()
             .copied()

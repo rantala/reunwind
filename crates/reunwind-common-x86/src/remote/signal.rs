@@ -12,7 +12,7 @@ type Slot = (u64, usize);
 // only the low halfword of an i386 segment slot, including when a
 // ucontext supplies the interrupted frame directly.
 // Why: Linux UAPI asm/sigcontext.h, sigcontext_32 separates the six
-// selectors from their padding. The pin (commit 9bec6eea) exposes and
+// selectors from their padding. The pin (commit 7980a47f) exposes and
 // overwrites both halves of the greg even for a single selector.
 pub(super) fn greg_slot(sc: u64, reg: c_int) -> Option<Slot> {
     // libunwind-x86.h x86_regnum_t orders GS through CS consecutively.
@@ -128,7 +128,7 @@ impl Target {
         // DEVIATION(x86-signal-eflags, unw_resume man page): Read, edit and
         // install the interrupted i386 EFLAGS on remote resume. The pin
         // leaves the handler's flags in effect at the resumed instruction.
-        // Why: The i386 pin (commit 9bec6eea) omits this saved register,
+        // Why: The i386 pin (commit 7980a47f) omits this saved register,
         // so a resumed conditional branch can take the wrong path.
 
         // libunwind-x86.h: EFLAGS, x87 environment (no separate FOP in

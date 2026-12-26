@@ -23,7 +23,7 @@ pub(super) fn read_reg(context: usize, reg: c_int) -> Result<u32, UnwindError> {
     // ucontext supplies the interrupted frame directly or through the
     // local address-space register accessor.
     // Why: Linux UAPI asm/sigcontext.h, sigcontext_32 separates the six
-    // selectors from their padding. The pin (commit 9bec6eea) exposes and
+    // selectors from their padding. The pin (commit 7980a47f) exposes and
     // overwrites both halves of the greg even for a single selector.
 
     // GNU/Linux sys/ucontext.h: uc_mcontext follows uc_flags, uc_link and stack_t.

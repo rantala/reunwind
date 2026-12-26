@@ -17,9 +17,7 @@
  * - A SIGUSR1 handler on an alternate stack steps through the trampoline to
  *   the interrupted IP, SP and X19 and resumes there. A SIGUSR2 raised in the
  *   handler arrives only after unw_resume restores the interrupted mask.
- * --pinned expects no VG save location and skips the PROT_NONE query. The
- * pinned generic library loses the saved d8, so that comparison checks only
- * x0, x19 and signal-frame resume. */
+ * --pinned expects no VG save location and skips the PROT_NONE query. */
 
 #define _GNU_SOURCE
 #include <assert.h>
@@ -151,7 +149,7 @@ static unw_word_t resume_caller(void)
     return x19 + (unw_word_t)d8;
 }
 
-static void check_resume(int check_d8)
+static void check_resume(void)
 {
     register unw_word_t x19 __asm__("x19") = caller_x19;
     register double d8 __asm__("d8") = 51.0;
@@ -160,9 +158,7 @@ static void check_resume(int check_d8)
     __asm__ volatile ("" : "+r"(x19), "+w"(d8));
     assert(x0 == resume_x0);
     assert(x19 == caller_x19);
-    /* aarch64-fpreg-width: pinned generic resume loses this D-register save. */
-    if (check_d8)
-        assert(d8 == 51.0);
+    assert(d8 == 51.0);
 }
 
 static unsigned char altstack[64 * 1024];
@@ -344,11 +340,7 @@ int main(int argc, char **argv)
     check_local(pinned);
     if (!pinned)
         check_unreadable_pc();
-    int check_d8 = 1;
-#ifndef UNW_LOCAL_ONLY
-    check_d8 = !pinned;
-#endif
-    check_resume(check_d8);
+    check_resume();
     check_signal();
     check_null_call();
     return 0;

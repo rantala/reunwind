@@ -52,7 +52,7 @@ pub unsafe extern "C" fn _Uaarch64_create_addr_space(
 ) -> UnwAddrSpacePtr {
     // DEVIATION(aarch64-target-order, unw_create_addr_space man page): Reject
     // big-endian AArch64 address spaces at creation.
-    // Why: The native pin (commit 9bec6eea) accepts both orders. This
+    // Why: The native pin (commit 7980a47f) accepts both orders. This
     // backend only supports little-endian register lanes and signal records.
 
     // SAFETY: Forwards the caller's accessor table and byte order.

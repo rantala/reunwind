@@ -366,7 +366,7 @@ pub unsafe fn get_proc_name_by_ip<const N: usize, W: CAbiWord, F: Copy>(
     // Why: libunwind-dynamic(3) gives every format a name_ptr, and a
     // registration whose name cannot be read names no procedure, so the
     // address space's own source still applies. Measured on x86-64
-    // against the pin (commit 9bec6eea).
+    // against the pin (commit 7980a47f).
     //
     // SAFETY: The caller supplies a live address space, the `(buf, len)`
     // validated above, and an optional writable offset.

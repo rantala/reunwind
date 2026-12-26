@@ -203,7 +203,7 @@ impl RemoteCursor {
         }
         // DEVIATION(s390x-resume-ip, unw_resume man page): Include the logical
         // PC in the snapshot and require the target to accept it before resume.
-        // Why: The pin (commit 9bec6eea) reinstalls the original PSW address
+        // Why: The pin (commit 7980a47f) reinstalls the original PSW address
         // with an older frame's stack pointer after a DWARF step.
         let mut values = [None; PC as usize + 1];
         for (index, value) in values.iter_mut().enumerate() {
@@ -433,7 +433,7 @@ pub unsafe fn get_proc_info(cursor: *mut UnwCursor, pi: *mut UnwProcInfo) -> c_i
     // a remote DYNAMIC registration's metadata for a cursor too.
 
     // DEVIATION(s390x-proc-info, unw_get_proc_info man page): Propagate lookup failures.
-    // Why: The pin (commit 9bec6eea) fabricates a one-byte range even for a rejected FDE.
+    // Why: The pin (commit 7980a47f) fabricates a one-byte range even for a rejected FDE.
 
     // SAFETY: The cursor retains the live target and pi is writable.
     unsafe { addr_space::get_proc_info_by_ip(target.as_ptr, c.frame.lookup_ip(), pi, target.arg) }

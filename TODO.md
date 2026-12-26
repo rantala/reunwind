@@ -189,13 +189,6 @@ access, three recovered frames and a second stop after resume.
       `DW_CFA_AARCH64_set_ra_state` `0x2b` are already handled). Track
       producer adoption; PAC signing sub-operations cannot execute on
       foreign-arch remote hosts because PAC keys are privileged.
-- [ ] **Go regression checks.** Go's linker
-      (`src/cmd/link/internal/ld/dwarf.go`, `writeframes`) emits
-      `DW_CFA_undefined` for `runtime.goexit` and `runtime.mstart` only
-      on LR targets. On x86-64 and i386 a zeroed top stack slot ends the
-      walk, which a ptrace walk of a Go 1.27 program confirmed. A short
-      `perf` stack read must end it too. On s390x, Go emits
-      `DW_CFA_def_cfa(r15, 0)` plus `DW_CFA_val_offset(r15, 0)`.
 - Address-indexed rule caches must never cache walk-dependent evaluation
   failures (short sampled stack reads, unknown register values, or
   arithmetic overflow on corrupt stack values). Any future x86-64

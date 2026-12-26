@@ -318,6 +318,10 @@ fixture's stdout and send its own diagnostics to stderr. AArch64 compares
 both plain and PAC-signed walks. The strict comparison exposes the pinned
 [LoongArch64 register mismatch](ptrace-baselines.md#loongarch64).
 
+With Go installed, `./scripts/verify-go.sh` walks a goroutine and a runtime
+thread of a Go program with the same variables. The runner must pass a third
+argument on to the program.
+
 See the [ptrace C API](../crates/libunwind-ptrace-cabi/README.md)
 and [Linux ptrace baselines](ptrace-baselines.md) for the stopped-child
 protocol, syscall traces and performance experiments.

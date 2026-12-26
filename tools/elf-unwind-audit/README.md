@@ -5,7 +5,9 @@
 
 Command-line tool for inspecting ELF unwind metadata on Unix. Use `file`
 to print records for named binaries or `scan` to walk a directory tree.
-It decodes DWARF CFI in-process and checks Arm EHABI tables. GNU `readelf`
+It decodes DWARF CFI in-process. It also checks Arm EHABI tables, executes
+their instructions and compares the result with any `.debug_frame` rows of the
+same functions. GNU `readelf`
 and LLVM `llvm-dwarfdump` provide optional CFI row comparisons. Pass
 `--no-readelf --no-llvm` to use only the audit CLI's parsers.
 
@@ -41,6 +43,11 @@ directory scan wrapper, run these commands from the workspace root.
 cargo run --locked -p elf-unwind-audit -- file /path/to/elf
 ./scripts/elf-unwind-audit.sh --out /tmp/elf-unwind-audit /path/to/elf-directory
 ```
+
+The wrapper can also extract a container image with `--image`. To audit
+another system without Docker, unpack an
+[Ubuntu base archive](https://cdimage.ubuntu.com/ubuntu-base/releases/) or
+use `unsquashfs` on a snap, and pass the directory as `--root` too.
 
 When migrating from `scripts/cfi-audit.sh`, use `scripts/elf-unwind-audit.sh`
 and replace the `unwind-audit` executable name with `elf-unwind-audit`.

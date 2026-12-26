@@ -4,6 +4,7 @@
 #![doc = include_str!("../README.md")]
 mod analyze;
 mod cfi;
+mod ehabi;
 mod elf;
 mod exidx;
 mod image;

@@ -44,6 +44,7 @@ pub fn audit_exidx(
     ctx: &mut Ctx,
     elf: &Elf,
     img: &Image,
+    debug_img: &Image,
     exec: &[(u64, u64)],
     syms: &Syms,
     cfi_sections: &[CfiSection],
@@ -104,6 +105,7 @@ pub fn audit_exidx(
     let readable = img.slice(addr, size).map_or(0, |s| s.len() as u64 / 8);
     let mut fns: Vec<(u64, bool)> =
         Vec::with_capacity(usize::try_from(readable.min(n)).unwrap_or(0));
+    let mut entries: Vec<(u64, u64)> = Vec::with_capacity(fns.capacity());
     let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
     for i in 0..n {
         let Some(e) = i.checked_mul(8).and_then(|off| addr.checked_add(off)) else {
@@ -164,6 +166,7 @@ pub fn audit_exidx(
         }
         prev = Some(f);
         fns.push((f, cant));
+        entries.push((e, f));
         let kind = if cant {
             "cantunwind".to_string()
         } else if w1 & 0x8000_0000 != 0 {
@@ -235,6 +238,7 @@ pub fn audit_exidx(
     for (k, v) in kinds {
         ctx.count(format!("arm:exidx:{k}"), v);
     }
+    crate::ehabi::audit_execution(ctx, img, debug_img, &entries, cfi_sections);
     // Every function should start an entry of its own: a function without one is described
     // by the preceding entry, which is only right if the linker merged identical entries.
     let starts: BTreeMap<u64, bool> = fns.iter().copied().collect();

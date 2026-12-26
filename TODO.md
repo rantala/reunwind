@@ -342,6 +342,8 @@ workloads in distinct PID and mount namespaces.
   after the start of `.text`, so perror, abort and `__assert` have no entry.
   Of 220,033 functions on 26.04 armhf, 27,435 are covered only by
   `CANTUNWIND` regions.
+- In the 20.04 and 22.04 riscv64 base systems, about 6,500 functions with a
+  symbol have no FDE. The 24.04 base system has 21.
 - Ubuntu 20.04 riscv64 code built by GCC 9 often has no FDE because async
   unwind tables were disabled by default. The scanner needs a function
   start. Linux perf's `util/libunwind-arch/libunwind-riscv.c` still returns
@@ -371,8 +373,6 @@ and, under QEMU, on all six foreign targets with the workarounds in
 - [ ] Run the live signal tests on a real kernel or in a full-system VM
       for architectures tested only under qemu-user, which builds its own
       signal frames.
-- [ ] Extend the [CFI audit](scripts/elf-unwind-audit.sh) to the 20.04–24.04
-      foreign-architecture root filesystems, `/snap` and EHABI execution.
 - [ ] Upgrade `ruzstd` and `miniz_oxide` in
       [elf.rs](tools/elf-unwind-audit/src/elf.rs) once releases after
       `0.9.1` are published. zstd-rs `master` adds three unreleased

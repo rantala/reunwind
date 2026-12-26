@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 miniz_oxide.workspace = true
 ruzstd = "0.9.1"
+reunwind-arch-arm.workspace = true
 reunwind-core.workspace = true
 reunwind-dwarf.workspace = true
 reunwind-elf.workspace = true

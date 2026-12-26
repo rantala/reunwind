@@ -461,7 +461,7 @@ fn audit_elf(ctx: &mut Ctx, path: &Path, elf: &Elf, opts: &Opts) {
     }
 
     if elf.machine == elf::EM_ARM && !debug_only {
-        crate::exidx::audit_exidx(ctx, elf, &img, &exec, &syms, &sections);
+        crate::exidx::audit_exidx(ctx, elf, &img, &debug_img, &exec, &syms, &sections);
     }
 
     coverage_checks(ctx, elf, &syms, &sections);

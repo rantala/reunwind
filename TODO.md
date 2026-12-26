@@ -437,13 +437,6 @@ Row-retention and buffer-copy items remain under
 [Avoidable copies in the crates](#avoidable-copies-in-the-crates), and
 decoder crate upgrades under [Tooling and environment](#tooling-and-environment).
 
-- [ ] **Propagate output I/O failures, malformed summary lines and CLI
-      validation in [`main.rs`](tools/elf-unwind-audit/src/main.rs).** Fail
-      on write/flush errors (such as `/dev/full`) in `file` and `scan`,
-      diagnose invalid UTF-8 / malformed lines in `summarize` instead of
-      stopping silently with exit 0, validate `--timeout`/`--file-timeout`/
-      `--oracle-max-size` (reject `--timeout 0`), and return nonzero when
-      errors or worker crashes occur (or document exit semantics).
 - [ ] **Clean up audit diagnostics, accounting and robustness:** reject
       invalid machine/class combinations (such as ELF64 `EM_ARM`) in
       [`elf.rs`](tools/elf-unwind-audit/src/elf.rs); separate CIE decode

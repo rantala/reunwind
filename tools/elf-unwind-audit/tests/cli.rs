@@ -8,7 +8,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 const PT_LOAD: u32 = 1;
 const PT_GNU_EH_FRAME: u32 = 0x6474_e550;
@@ -331,6 +331,55 @@ fn malformed_metadata_is_reported() {
         let text = records(&dir.write(name, &file));
         assert!(text.contains(expected), "{name}: {text}");
     }
+}
+
+/// Problems with the arguments, the input and the output all show in the exit status.
+#[test]
+fn failures_show_in_the_exit_status() {
+    let dir = TempDir::new("status");
+    let run = |args: &[&str], paths: &[&Path], stdout: Stdio| {
+        Command::new(env!("CARGO_BIN_EXE_elf-unwind-audit"))
+            .args(args)
+            .args(paths)
+            .stdout(stdout)
+            .status()
+            .unwrap()
+            .code()
+    };
+    let elf = dir.write("elf", &elf64(|_| Vec::new(), 0, &[]));
+    let quiet = ["--no-readelf", "--no-llvm"];
+    let file = |more: &[&'static str]| [&["file"], more, &quiet].concat();
+    let full = || {
+        Stdio::from(
+            fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap(),
+        )
+    };
+    assert_eq!(run(&file(&[]), &[&elf], Stdio::null()), Some(0));
+    assert_eq!(run(&file(&[]), &[&elf], full()), Some(1));
+    for option in ["--timeout", "--file-timeout", "--oracle-max-size"] {
+        assert_eq!(run(&file(&[option, "0"]), &[&elf], Stdio::null()), Some(2));
+    }
+
+    let good = dir.write("good", b"C\t/a\tn:rows\t2\n");
+    let summarize = |path: &Path, out| run(&["summarize"], &[path], out);
+    assert_eq!(summarize(&good, Stdio::null()), Some(0));
+    assert_eq!(summarize(&good, full()), Some(1));
+    // A line that is not UTF-8 does not end the input.
+    let bad = dir.write("bad", b"C\t/\xff\tn:rows\t2\nC\t/a\tn:rows\t3\nX\n");
+    assert_eq!(summarize(&bad, Stdio::null()), Some(1));
+    let out = audit(&["summarize"], &[&bad]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("n:rows = 3"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("2 malformed lines"));
+
+    // The records of a scan go to a full device.
+    let results = dir.0.join("results");
+    fs::create_dir(&results).unwrap();
+    std::os::unix::fs::symlink("/dev/full", results.join("records.tsv")).unwrap();
+    let args = [&["scan", "--out", results.to_str().unwrap()][..], &quiet].concat();
+    assert_eq!(run(&args, &[&elf], Stdio::null()), Some(1));
 }
 
 /// EHABI32: function addresses without the Thumb bit, a terminal entry, and `.ARM.extab`

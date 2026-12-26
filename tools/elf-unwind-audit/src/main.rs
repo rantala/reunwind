@@ -49,7 +49,11 @@ options:
   --timeout SECS         oracle timeout per file (default 600)
   --oracle-max-size B    skip oracles for files larger than B bytes (default 1 GiB)
   --file-timeout SECS    kill a worker stuck on one file for this long (default 3600)
-  --no-dedup             do not skip files whose build-id was already seen";
+  --no-dedup             do not skip files whose build-id was already seen
+exit status:
+  0  every file was read. Findings, and files that are not valid ELF, are in the records
+  1  a file was not analyzed, a worker died, input records were malformed, or writing failed
+  2  bad usage";
 
 struct Cli {
     mode: String,
@@ -65,6 +69,15 @@ struct Cli {
 fn which(bin: &str) -> bool {
     std::env::var_os("PATH")
         .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
+}
+
+/// A number over 0. `timeout 0` would run an oracle without a limit.
+fn positive(option: &str, value: &str) -> Result<u64, String> {
+    match value.parse() {
+        Ok(0) => Err(format!("{option} must be over 0")),
+        Ok(value) => Ok(value),
+        Err(e) => Err(format!("{option}: {e}")),
+    }
 }
 
 fn parse_args() -> Result<Option<Cli>, String> {
@@ -119,19 +132,9 @@ fn parse_args() -> Result<Option<Cli>, String> {
                 llvm_given = true;
             }
             "--no-llvm" => no_llvm = true,
-            "--timeout" => {
-                cli.opts.oracle_timeout = text()?.parse().map_err(|e| format!("--timeout: {e}"))?;
-            }
-            "--oracle-max-size" => {
-                cli.opts.oracle_max_size = text()?
-                    .parse()
-                    .map_err(|e| format!("--oracle-max-size: {e}"))?;
-            }
-            "--file-timeout" => {
-                cli.file_timeout = text()?
-                    .parse()
-                    .map_err(|e| format!("--file-timeout: {e}"))?;
-            }
+            "--timeout" => cli.opts.oracle_timeout = positive(option, &text()?)?,
+            "--oracle-max-size" => cli.opts.oracle_max_size = positive(option, &text()?)?,
+            "--file-timeout" => cli.file_timeout = positive(option, &text()?)?,
             "--no-dedup" => cli.dedup = false,
             "-h" | "--help" => return Ok(None),
             s if s.starts_with("--") => return Err(format!("unknown option {s}\n{USAGE}")),
@@ -168,18 +171,8 @@ fn main() {
         }
     };
     let rc = match cli.mode.as_str() {
-        "worker" => worker(&cli.opts),
-        "file" => {
-            let stdout = std::io::stdout();
-            let mut out = stdout.lock();
-            for p in &cli.paths {
-                let shown = display_path(p, cli.opts.root.as_deref());
-                for r in analyze::analyze_file(p, &cli.opts) {
-                    let _ = writeln!(out, "{}", r.to_line(&shown));
-                }
-            }
-            0
-        }
+        "worker" => exit_status("worker", worker(&cli.opts)),
+        "file" => exit_status("write records", print_files(&cli)),
         "scan" => scan(&cli),
         "summarize" => summarize(&cli),
         _ => {
@@ -190,22 +183,44 @@ fn main() {
     std::process::exit(rc);
 }
 
+/// 0, or 1 after reporting that `what` failed.
+fn exit_status(what: &str, result: std::io::Result<()>) -> i32 {
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("elf-unwind-audit: {what}: {e}");
+            1
+        }
+    }
+}
+
+/// Analyze the named files in this process and print their records.
+fn print_files(cli: &Cli) -> std::io::Result<()> {
+    let mut out = std::io::stdout().lock();
+    for p in &cli.paths {
+        let shown = display_path(p, cli.opts.root.as_deref());
+        for r in analyze::analyze_file(p, &cli.opts) {
+            writeln!(out, "{}", r.to_line(&shown))?;
+        }
+    }
+    out.flush()
+}
+
 /// Worker loop: one NUL-delimited path on stdin, records then [`DONE`] on stdout.
-fn worker(opts: &Opts) -> i32 {
+fn worker(opts: &Opts) -> std::io::Result<()> {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut out = BufWriter::new(stdout.lock());
     for path in stdin.lock().split(0) {
-        let Ok(path) = path else { break };
-        let path = PathBuf::from(OsString::from_vec(path));
+        let path = PathBuf::from(OsString::from_vec(path?));
         let shown = display_path(&path, opts.root.as_deref());
         for r in analyze::analyze_file(&path, opts) {
-            let _ = writeln!(out, "{}", r.to_line(&shown));
+            writeln!(out, "{}", r.to_line(&shown))?;
         }
-        let _ = writeln!(out, "{DONE}");
-        let _ = out.flush();
+        writeln!(out, "{DONE}")?;
+        out.flush()?;
     }
-    0
+    Ok(())
 }
 
 /// Recursively collect regular ELF files under `paths`, skipping symlinks and hard links
@@ -417,6 +432,9 @@ fn scan(cli: &Cli) -> i32 {
         };
         let mut summary = Summary::default();
         let mut done = 0usize;
+        // The first write error, and records that say that a worker died.
+        let mut written = Ok(());
+        let mut crashes = 0u64;
         let mut last = Instant::now();
         for line in rx {
             if line == DONE {
@@ -430,8 +448,13 @@ fn scan(cli: &Cli) -> i32 {
                 }
                 continue;
             }
-            let _ = writeln!(recs, "{line}");
+            if written.is_ok() {
+                written = writeln!(recs, "{line}");
+            }
             if let Some((p, r)) = Rec::from_line(&line) {
+                if matches!(&r, Rec::Count { key, .. } if key == "worker-crash") {
+                    crashes += 1;
+                }
                 summary.add(&p, &r);
             }
         }
@@ -443,26 +466,32 @@ fn scan(cli: &Cli) -> i32 {
             let rec = Rec::Error {
                 msg: "not analyzed: cannot spawn a worker".into(),
             };
-            let _ = writeln!(recs, "{}", rec.to_line(&shown));
+            if written.is_ok() {
+                written = writeln!(recs, "{}", rec.to_line(&shown));
+            }
             summary.add(&shown, &rec);
         }
-        let _ = recs.flush();
-        let text = summary.render(&label);
+        written = written.and_then(|()| recs.flush());
         let sum_path = cli.out.join("summary.txt");
-        if let Err(e) = std::fs::write(&sum_path, text) {
-            eprintln!("write {}: {e}", sum_path.display());
-        }
+        let summarized = std::fs::write(&sum_path, summary.render(&label));
+        let write = |path: &Path| format!("write {}", path.display());
+        let mut rc =
+            exit_status(&write(&rec_path), written).max(exit_status(&write(&sum_path), summarized));
         eprintln!(
-            "elf-unwind-audit: {done} files in {:.0}s; wrote {} and {}",
+            "elf-unwind-audit: {done} files in {:.0}s; results in {} and {}",
             t0.elapsed().as_secs_f64(),
             rec_path.display(),
             sum_path.display()
         );
         if done != total {
             eprintln!("elf-unwind-audit: {} files not analyzed", total - done);
-            return 1;
+            rc = 1;
         }
-        0
+        if crashes > 0 {
+            eprintln!("elf-unwind-audit: workers died on {crashes} files");
+            rc = 1;
+        }
+        rc
     })
 }
 
@@ -581,20 +610,37 @@ fn worker_thread(
 /// Re-aggregate an existing records file.
 fn summarize(cli: &Cli) -> i32 {
     let mut summary = Summary::default();
+    let mut rc = 0;
     for p in &cli.paths {
-        let Ok(f) = File::open(p) else {
-            eprintln!("cannot open {}", p.display());
-            return 1;
+        let lines = match File::open(p) {
+            Ok(f) => BufReader::new(f).split(b'\n'),
+            Err(e) => {
+                eprintln!("cannot open {}: {e}", p.display());
+                return 1;
+            }
         };
-        for line in BufReader::new(f).lines().map_while(Result::ok) {
-            if let Some((path, r)) = Rec::from_line(&line) {
-                summary.add(&path, &r);
+        let mut malformed = 0u64;
+        for line in lines {
+            let line = match line {
+                Ok(line) => line,
+                Err(e) => {
+                    eprintln!("read {}: {e}", p.display());
+                    rc = 1;
+                    break;
+                }
+            };
+            match std::str::from_utf8(&line).ok().and_then(Rec::from_line) {
+                Some((path, r)) => summary.add(&path, &r),
+                None => malformed += 1,
             }
         }
+        if malformed > 0 {
+            eprintln!("{}: {malformed} malformed lines", p.display());
+            rc = 1;
+        }
     }
-    print!(
-        "{}",
-        summary.render(cli.label.as_deref().unwrap_or("records"))
-    );
-    0
+    let text = summary.render(cli.label.as_deref().unwrap_or("records"));
+    let mut out = std::io::stdout().lock();
+    let printed = out.write_all(text.as_bytes()).and_then(|()| out.flush());
+    rc.max(exit_status("write summary", printed))
 }

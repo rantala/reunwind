@@ -22,7 +22,8 @@ elf-unwind-audit scan --out audit-results /usr/bin
 A scan writes `records.tsv` and `summary.txt` under the output directory.
 Use `--root DIR` to resolve debuginfo from a separate filesystem tree.
 The supervisor isolates files in worker processes and records failures and
-timeouts. This package provides an executable. Rust code can use
+timeouts. The exit status is 1 if a file was not analyzed, a worker died or
+the results could not be written. Findings do not change it. This package provides an executable. Rust code can use
 `reunwind-elf` and `reunwind-dwarf` directly for parsing.
 
 ## Run from the checkout

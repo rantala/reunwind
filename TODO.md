@@ -437,12 +437,6 @@ Row-retention and buffer-copy items remain under
 [Avoidable copies in the crates](#avoidable-copies-in-the-crates), and
 decoder crate upgrades under [Tooling and environment](#tooling-and-environment).
 
-- [ ] **Bound emitted record fields instead of killing workers at 1 MiB.**
-      Unbounded producer strings (such as `.comment`) can exceed the 1 MiB
-      supervisor line cap in [`main.rs`](tools/elf-unwind-audit/src/main.rs),
-      killing the worker with `SIGKILL`, losing the file's remaining records
-      and misreporting `worker-crash`. Cap or truncate producer keys at the
-      source.
 - [ ] **Stop oracle normalization from masking real rule differences.**
       - [ ] Parse `readelf` `u` entries into `NRule::Undef` instead of
             dropping them and stripping `Undef`/`Const` on both sides in

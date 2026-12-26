@@ -41,7 +41,21 @@ pub enum Rec {
     Error { msg: String },
 }
 
+/// Longest field kept in a record, before escaping. Files control the text of many fields,
+/// and the supervisor stops a worker that prints a line over 1 MiB.
+const MAX_FIELD: usize = 8 << 10;
+
+/// Escape a field, cutting it to [`MAX_FIELD`] bytes.
 fn esc(s: &str) -> String {
+    if s.len() <= MAX_FIELD {
+        return esc_all(s);
+    }
+    // A character is at most four bytes long.
+    let kept = (0..=MAX_FIELD).rev().find_map(|end| s.get(..end));
+    format!("{}...", esc_all(kept.unwrap_or("")))
+}
+
+fn esc_all(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('\t', "\\t")
         .replace('\n', "\\n")
@@ -72,7 +86,7 @@ fn unesc(s: &str) -> String {
 impl Rec {
     /// Serialize as one line (without the newline) for file `path`.
     pub fn to_line(&self, path: &str) -> String {
-        let p = esc(path);
+        let p = esc_all(path);
         match self {
             Rec::File {
                 machine,

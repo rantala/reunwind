@@ -68,6 +68,39 @@ fn elf64(segments: impl FnOnce(u64) -> Vec<Segment>, count: usize, data: &[u8]) 
     out
 }
 
+/// An x86-64 shared object with the given sections: name, `sh_type` and contents.
+fn elf64_sections(sections: &[(&[u8], u32, &[u8])]) -> Vec<u8> {
+    let mut out = elf64(|_| Vec::new(), 0, &[]);
+    let mut names = vec![0u8];
+    let mut headers = vec![0u8; 64];
+    let mut add = |out: &mut Vec<u8>, name: u32, kind: u32, data: &[u8]| {
+        let mut header = Vec::new();
+        header.extend_from_slice(&name.to_le_bytes());
+        header.extend_from_slice(&kind.to_le_bytes());
+        for word in [0, 0, out.len() as u64, data.len() as u64, 0, 1, 0] {
+            header.extend_from_slice(&word.to_le_bytes());
+        }
+        assert_eq!(header.len(), 64);
+        out.extend_from_slice(data);
+        headers.extend_from_slice(&header);
+    };
+    for (name, kind, data) in sections {
+        let at = names.len() as u32;
+        names.extend_from_slice(name);
+        names.push(0);
+        add(&mut out, at, *kind, data);
+    }
+    add(&mut out, 0, 3, &names);
+    let shoff = out.len() as u64;
+    out.extend_from_slice(&headers);
+    out[40..48].copy_from_slice(&shoff.to_le_bytes());
+    let count = sections.len() as u16 + 2;
+    out[58..60].copy_from_slice(&64u16.to_le_bytes());
+    out[60..62].copy_from_slice(&count.to_le_bytes());
+    out[62..64].copy_from_slice(&(count - 1).to_le_bytes());
+    out
+}
+
 fn audit(args: &[&str], paths: &[&Path]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_elf-unwind-audit"))
         .args(args)
@@ -148,6 +181,32 @@ fn scan_accounts_for_files_without_a_worker() {
             assert!(records.contains(name), "{name}: {records}");
         }
     }
+}
+
+/// Text that a file controls must not make a record line longer than the supervisor accepts.
+#[test]
+fn long_names_do_not_stop_the_worker() {
+    let dir = TempDir::new("long");
+    let input = dir.0.join("in");
+    fs::create_dir(&input).unwrap();
+    // One producer string of 2 MiB.
+    let mut comment = "ä".repeat(1 << 20).into_bytes();
+    comment.push(0);
+    fs::write(
+        input.join("a"),
+        elf64_sections(&[(b".comment", 1, &comment)]),
+    )
+    .unwrap();
+    let out_dir = dir.0.join("out");
+    let result = audit(
+        &["scan", "--jobs", "1", "--out", out_dir.to_str().unwrap()],
+        &[&input],
+    );
+    assert!(result.status.success());
+    let records = fs::read_to_string(out_dir.join("records.tsv")).unwrap();
+    assert!(!records.contains("worker-crash"));
+    assert!(records.contains("producer:ää"));
+    assert!(records.lines().all(|line| line.len() < 64 << 10));
 }
 
 /// Segments that cannot be loaded are reported, and do not hide the ones that can.

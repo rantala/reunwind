@@ -112,6 +112,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "libunwind-cabi-loongarch64"
+version = "0.1.0"
+dependencies = [
+ "reunwind-arch-loongarch64",
+ "reunwind-cabi-build",
+ "reunwind-cabi-common",
+ "reunwind-common-loongarch64",
+ "reunwind-core",
+ "reunwind-dwarf",
+ "reunwind-panic",
+]
+
+[[package]]
 name = "libunwind-cabi-riscv"
 version = "0.1.0"
 dependencies = [
@@ -302,6 +315,15 @@ dependencies = [
  "reunwind-elf",
  "reunwind-native-debug",
  "reunwind-os-linux",
+]
+
+[[package]]
+name = "reunwind-common-loongarch64"
+version = "0.1.0"
+dependencies = [
+ "reunwind-cabi-common",
+ "reunwind-core",
+ "reunwind-native-debug",
 ]
 
 [[package]]

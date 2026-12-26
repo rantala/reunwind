@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+
+[package]
+name = "reunwind-common-loongarch64"
+description = "Shared loongarch64 libunwind C ABI types and entry points"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license = "MIT OR Apache-2.0"
+rust-version.workspace = true
+
+[dependencies]
+reunwind-cabi-common.workspace = true
+reunwind-core.workspace = true
+
+[target.'cfg(target_arch = "loongarch64")'.dependencies]
+reunwind-native-debug.workspace = true
+
+[lints]
+workspace = true

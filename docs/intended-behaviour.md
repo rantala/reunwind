@@ -286,6 +286,18 @@ Lookups at the interrupted PC are not affected.
 Code: [`step_dwarf`](../crates/reunwind-arch-arm/src/lib.rs),
 [`step_signal_context`](../crates/reunwind-arch-arm/src/linux.rs)
 
+## Cursors do not report vector, opmask or APX registers
+
+CFI can save registers that the libunwind headers give no number: on x86-64
+`xmm16`–`xmm31` (DWARF columns 67–82), `k0`–`k7` (118–125), `r16`–`r31`
+(130–145) and the AMX registers, and on RV64 `v0`–`v31` (96–127). A step skips
+their rules, so the walk and all other registers are unaffected. `unw_get_reg`
+and `unw_get_fpreg` return `-UNW_EBADREG`. Own numbers for them could collide
+with numbers that libunwind assigns later. A register that CFI says was moved
+into one of them (`DW_CFA_register`) is unavailable in the caller.
+
+Code: [`apply_registers`](../crates/reunwind-dwarf/src/frame.rs)
+
 ## s390x walks end at a frame without unwind information
 
 Without CFI or a signal frame, `unw_step` returns 0 on s390x. The ELF ABI

@@ -90,6 +90,41 @@ fn explicit_cfi_uses_captured_ft0_and_vector_length() {
     }
 }
 
+/// RISC-V psABI §11 numbers v0–v31 as columns 96–127 and a CSR as 4096 plus its address. A
+/// function with the vector calling convention saves v1–v7 and v24–v31 (§3.4).
+#[test]
+fn vector_and_csr_rules_do_not_affect_the_step() {
+    const SSP: u64 = 4096 + 0x011;
+    let registers = captured(0x1000, 0x8000, 0);
+    let stack = words(&[0x9000, 0x3008]);
+    let memory = SliceMemory::new(0x8000, &stack);
+    let mut frame = row(SP, 16);
+    frame.set_reg_rule(FP, RegRule::Offset(-16)).unwrap();
+    frame.set_reg_rule(RA, RegRule::Offset(-8)).unwrap();
+    // The location depends on vlenb, which this capture does not have.
+    let save = RegRule::Expression {
+        addr: 0x100,
+        len: 4,
+    };
+    for column in (97..=103).chain(120..=127).chain([SSP]) {
+        frame.set_reg_rule(column, save).unwrap();
+    }
+    let mut cursor = Cursor::new(&registers).unwrap();
+    assert!(
+        cursor
+            .step_dwarf(&frame, &memory, &memory, &registers)
+            .unwrap()
+    );
+    assert_eq!((cursor.pc(), cursor.sp()), (0x3008, 0x8010));
+    assert_eq!(cursor.read_reg(FP, &memory, &registers), Ok(0x9000));
+    for column in (96..=127).chain([SSP]) {
+        assert_eq!(
+            cursor.read_reg(column, &memory, &registers),
+            Err(UnwindError::BadReg)
+        );
+    }
+}
+
 #[test]
 fn leaf_unwinds_from_live_ra_then_from_caller_stack() {
     let registers = captured(0x1000, 0x8000, 0x2004);

@@ -372,6 +372,47 @@ mod tests {
         );
     }
 
+    /// The AMD64 psABI §3.6.2 numbers registers that a libunwind cursor cannot name: xmm16–31
+    /// are columns 67–82, k0–7 are 118–125, r16–31 are 130–145 and AMX uses 146–154. Their
+    /// saves must neither fail a step nor reach another register.
+    #[test]
+    fn rules_for_registers_outside_the_cursor_have_no_effect() {
+        const RA: u64 = 16;
+        const RBX: u64 = 3;
+        let mut row = CfiRegState::new(RA, 8, false);
+        row.cfa = CfaRule::RegisterOffset { reg: 7, offset: 8 };
+        row.set_reg_rule(RA, RegRule::Offset(-8)).unwrap();
+        let locations: [RegisterLocation; 17] =
+            core::array::from_fn(|r| RegisterLocation::Reg(r as UnwRegnum));
+        let mut expected = locations;
+        expected[RA as usize] = RegisterLocation::Mem(0x7000);
+
+        // An expression that cannot be read shows that nothing evaluates it.
+        let unreadable = RegRule::Expression {
+            addr: 0x9000,
+            len: 4,
+        };
+        for column in (67..=82).chain(118..=125).chain(130..=154) {
+            let mut row = row;
+            for rule in [unreadable, RegRule::Offset(-64), RegRule::Undefined] {
+                row.set_reg_rule(column, rule).unwrap();
+                let rules =
+                    FrameRules::new(&row, &NoMemory, &NoMemory, &StackPointer, &locations).unwrap();
+                let mut next = locations;
+                rules.apply_registers(&mut next).unwrap();
+                assert_eq!(next, expected, "column {column}");
+            }
+            // A register saved in one of them is lost, and only that register.
+            row.set_reg_rule(RBX, RegRule::Register(column)).unwrap();
+            let rules =
+                FrameRules::new(&row, &NoMemory, &NoMemory, &StackPointer, &locations).unwrap();
+            let mut next = locations;
+            rules.apply_registers(&mut next).unwrap();
+            assert_eq!(next[RBX as usize], RegisterLocation::Null);
+            assert_eq!(next[RA as usize], expected[RA as usize]);
+        }
+    }
+
     /// Asserts deviation `dw-cfa-register-current-frame` with the `cfi_reg_ra` case of the perf
     /// differential workloads (`cfi-edge`), where libunwind reports the caller's `%rbx`:
     ///

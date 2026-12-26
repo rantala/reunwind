@@ -153,14 +153,6 @@ access, three recovered frames and a second stop after resume.
 
 ## reunwind-dwarf
 
-- [ ] Verify and extend cursor mappings for high DWARF columns, including
-      x86-64 k4–k7. Primary ABI assignments:
-      the x86-64 psABI assigns `xmm16`–`xmm31` = 67–82,
-      `k0`–`k7` = 118–125, APX `r16`–`r31` = 130–145, AMX `tmm0`–`tmm7` =
-      146–153 and `tilecfg` = 154 (CET `SSP` remains unassigned);
-      the RISC-V ELF psABI assigns 64 (alternate frame return column),
-      96–127 (`v0`–`v31`) and `4096 + csr` (`ssp` = 4113, `vlenb` = 7202);
-      the LoongArch ABI v2.50 assigns only 0–31 (GPR) and 32–63 (FPR).
 - [ ] **x86-64 APX registers in CFI.** Support the APX registers
       `%r16`–`%r31` (DWARF columns 130–145 in the x86-64 psABI
       register numbering, exercised by the `apx_ra` and `apx_cfa`
@@ -176,6 +168,9 @@ access, three recovered frames and a second stop after resume.
       every mapping that crosses the C ABI (`access_reg`, ptrace and
       coredump register access) ready to enable once upstream
       assigns numbers.
+  - [ ] Raise `MAX_CFI_RULES` (56) with it. A frame that saves every GPR,
+        vector register and opmask has 72 rules once APX adds 16, and a row
+        that does not fit fails the step with `UNW_EBADFRAME`.
   - [ ] Record `apx_ra` and `apx_cfa` on hardware that supports
         [Linux 7.4's R16–R31 and SSP sampling](https://github.com/torvalds/linux/blob/v7.4/arch/x86/include/uapi/asm/perf_regs.h#L33).
         Check `PERF_SAMPLE_REGS_ABI_SIMD` because the masks overlap XMM.

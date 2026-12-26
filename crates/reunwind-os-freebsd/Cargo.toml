@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+
+[package]
+name = "reunwind-os-freebsd"
+description = "FreeBSD platform integration (memory validation, process mappings, signal trampoline) for reunwind"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+reunwind-core.workspace = true
+
+[target.'cfg(any(target_os = "freebsd", target_os = "linux"))'.dependencies]
+libc.workspace = true
+
+[lints]
+workspace = true

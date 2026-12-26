@@ -29,6 +29,9 @@ cargo +nightly miri test --locked -p reunwind-os-linux --lib "$@" \
     mmap_pool::tests:: local_dwarf::negative_load_bias \
     phdr::tests::empty_reads phdr::tests::hdr_reader phdr::tests::search_cb
 
+# The memory tests need the kernel to check addresses.
+cargo +nightly miri test --locked -p reunwind-os-freebsd --lib "$@" vmmap:: sigtramp::
+
 cargo +nightly miri test --locked --lib --tests \
     -p 'reunwind-arch-*' -p 'reunwind-common-*' -p reunwind-ptrace "$@"
 cargo +nightly miri test --locked -p elf-unwind-audit --bins "$@"

@@ -484,6 +484,14 @@ name = "reunwind-native-debug"
 version = "0.1.0"
 
 [[package]]
+name = "reunwind-os-freebsd"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "reunwind-core",
+]
+
+[[package]]
 name = "reunwind-os-linux"
 version = "0.1.0"
 dependencies = [

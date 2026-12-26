@@ -77,19 +77,32 @@ compatibility decisions.
         do not plan a kernel i386 backend. FreeBSD has no `loongarch64`
         or `s390x` port. `PT_*` in FreeBSD's `sys/sys/ptrace.h` does
         not match Linux `PTRACE_*` numbering.
+  - [ ] Test on a FreeBSD kernel.
+        [reunwind-os-freebsd](crates/reunwind-os-freebsd/README.md) reads local
+        memory, lists process mappings and finds the signal trampoline, but
+        CI only [lints it for the target](scripts/check-freebsd.sh). Run its
+        unit tests in a FreeBSD VM first.
+  - [ ] Choose the OS crate by target. `reunwind-cabi-common`,
+        `reunwind-arch-x86_64`, `reunwind-common-{arm,x86}`, `libunwind-cabi`
+        and `libunwind-cabi-x86_64` depend on `reunwind-os-linux` directly, as do the
+        `local` modules of the other cursors. Start with x86-64. The FreeBSD
+        crate still lacks memory writes, file images and separate debuginfo
+        lookup, `.eh_frame_hdr` lookup and the `local_dwarf` helpers.
   - [ ] Handle asymmetric signal trampolines: `amd64`
         (`sys/amd64/amd64/sigtramp.S`) maps
         `__vdso_sigcode` in an ELF shared-page VDSO with
         `.cfi_signal_frame` `.eh_frame` (including high DWARF columns
         49–59 for `%rflags`, segment registers and `%fs.base`/`%gs.base`),
         whereas `arm64` and `riscv64` still emit raw `sigcode` bytes
-        without `.eh_frame` CFI. Query `sysctl` `KERN_PROC_SIGTRAMP` (`41`,
-        preserving `errno`) rather than probing arbitrary instructions at
-        `PC`.
-  - [ ] Discover mappings without `/proc` via `dl_iterate_phdr` locally,
-        `sysctl` `KERN_PROC_VMMAP` (`32`) or `ptrace(PT_VM_ENTRY, ...)`
-        remotely, and `NT_PROCSTAT_VMMAP` (`10`) in core dumps, and reuse
-        ELF `NT_*` register parsers through `PT_GETREGSET` (`42`).
+        without `.eh_frame` CFI. Recognize those with
+        `SignalTrampoline::query` rather than probing instructions at `PC`,
+        and add their `sigframe` register offsets.
+  - [ ] Discover local images with `dl_iterate_phdr`. Check whether the
+        runtime linker's lock makes it unsafe in a signal handler.
+  - [ ] Add ptrace and coredump backends. Read registers with
+        `PT_GETREGSET` (`42`) and reuse the ELF `NT_*` register parsers.
+        Take mappings from `vmmap`, which decodes both the
+        `KERN_PROC_VMMAP` sysctl and `NT_PROCSTAT_VMMAP` (`10`) core notes.
 
 ## Linux ptrace and coredump backends
 

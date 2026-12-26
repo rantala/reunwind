@@ -80,7 +80,8 @@ gotos.
   call frame information, expressions and ELF lookups.
 - `reunwind-arch-<arch>` implements frame stepping. [reunwind-os-linux](crates/reunwind-os-linux/README.md)
   provides Linux runtime access and [reunwind-ptrace](crates/reunwind-ptrace/README.md)
-  describes kernel register layouts.
+  describes kernel register layouts. [reunwind-os-freebsd](crates/reunwind-os-freebsd/README.md)
+  is groundwork for a [FreeBSD port](TODO.md#freebsd-support).
 - [libunwind-cabi](crates/libunwind-cabi/README.md) builds `libunwind.so.11`
   and `libunwind.a`. The `libunwind-cabi-<arch>` packages build the generic
   libraries. They share [reunwind-cabi-common](crates/reunwind-cabi-common/README.md)

@@ -31,6 +31,7 @@ members = [
     "crates/reunwind-common-x86",
     "crates/libunwind-cabi-x86",
     "crates/reunwind-arch-x86_64",
+    "crates/reunwind-os-freebsd",
     "crates/reunwind-os-linux",
     "crates/reunwind-ptrace",
     "crates/libunwind-ptrace-cabi",

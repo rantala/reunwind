@@ -109,6 +109,15 @@ CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
     -p libunwind-setjmp-cabi -- -D warnings
 ```
 
+[check-freebsd.sh](../scripts/check-freebsd.sh) lints the packages that
+already build for FreeBSD. It needs only the Rust target, because Clippy
+does not link. The C libraries do not support FreeBSD yet.
+
+```sh
+rustup target add x86_64-unknown-freebsd
+./scripts/check-freebsd.sh
+```
+
 For a broader, opt-in audit, run
 
 ```sh

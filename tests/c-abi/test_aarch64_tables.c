@@ -49,6 +49,9 @@ int main(void)
     unw_word_t ip = (unw_word_t)function_start + 4;
     unw_addr_space_t as = unw_local_addr_space;
 
+    /* proc(5) has no directory for a negative process ID. */
+    assert(_Uaarch64_get_elf_image(as, &edi.ei, -1, ip, &segbase, &mapoff, NULL, 0,
+                                NULL) == -UNW_EUNSPEC);
     assert(_Uaarch64_get_elf_image(as, &edi.ei, getpid(), ip, &segbase, &mapoff,
                                    path, path_len, NULL) == 0);
     edi.di_cache.format = edi.di_debug.format = -1;

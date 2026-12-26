@@ -6,6 +6,7 @@
  * - procedure names, ELF filenames and _Ux86_64_get_elf_image paths, including truncation
  *   and the bytes on both sides of the output (`empty-name-buffer`, `elf-image-short-path`,
  *   `x86-64-truncated-filename-offset`);
+ * - -UNW_EUNSPEC from _Ux86_64_get_elf_image for a negative process ID or an unmapped address;
  * - _ULx86_64_dwarf_find_unwind_table and search, including .debug_frame;
  * - _U_dyn_register/_U_dyn_cancel, and the frame-pointer fallback for DYNAMIC entries
  *   without operations;
@@ -19,6 +20,7 @@
 #include <assert.h>
 #include <dlfcn.h>
 #include <libunwind.h>
+#include <limits.h>
 #include <link.h>
 #include <pthread.h>
 #include <signal.h>
@@ -114,6 +116,21 @@ static void check_output_bounds(enum output_kind kind, unw_word_t ip, const char
     }
 }
 
+/* _Ux86_64_get_elf_image() has no process for a negative ID and no mapping at address 0. */
+static void test_elf_image_misses(unw_word_t ip) {
+    const pid_t pids[] = {-1, INT_MIN, -getpid(), getpid()};
+    for (size_t i = 0; i < sizeof(pids) / sizeof(pids[0]); ++i) {
+        unw_word_t at = pids[i] < 0 ? ip : 0;
+        struct elf_image ei = {NULL, 0};
+        char path[PATH_MAX + 32] = "x";
+        assert(_Ux86_64_get_elf_image(unw_local_addr_space, NULL, pids[i], at, NULL, NULL,
+                                      path, sizeof(path), NULL) == -UNW_EUNSPEC);
+        assert(_Ux86_64_get_elf_image(unw_local_addr_space, &ei, pids[i], at, NULL, NULL,
+                                      path, sizeof(path), NULL) == -UNW_EUNSPEC);
+        assert(!ei.image && !strcmp(path, "x"));
+    }
+}
+
 /* 1. Test unw_get_proc_name, unw_get_elf_filename, truncation (-UNW_ENOMEM), and PLT check. */
 __attribute__((noinline))
 static void test_names_and_files(void) {
@@ -158,6 +175,7 @@ static void test_names_and_files(void) {
     unw_word_t ip = (unw_word_t)(uintptr_t)&test_names_and_files;
     check_output_bounds(ELF_FILENAME, ip, path);
     check_output_bounds(ELF_IMAGE_PATH, ip, path);
+    test_elf_image_misses(ip);
     free(path);
 
     /* Direct _by_ip lookups */

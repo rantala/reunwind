@@ -104,6 +104,9 @@ static void check_tables(int debug)
     const size_t path_len = 512;
     char *path = test_alloc(path_len);
     const unw_word_t start = (unw_word_t)eh_procedure;
+    /* proc(5) has no directory for a negative process ID. */
+    assert(_Ux86_get_elf_image(as, &image.ei, -1, start, &segbase, &mapoff, NULL, 0,
+                                NULL) == -UNW_EUNSPEC);
     assert(_Ux86_get_elf_image(as, &image.ei, getpid(), start, &segbase,
                                &mapoff, path, path_len, NULL) == 0);
     image.di_cache.format = image.di_debug.format = -1;

@@ -152,12 +152,6 @@ access, three recovered frames and a second stop after resume.
       Hand libunwind its own local space there, for example as the generic
       `unw_local_addr_space`, and run [the mixed cache fixture](scripts/verify-aarch64-native.sh#L92)
       in that order too.
-- [ ] Decide whether exported ELF helpers should keep treating every
-      negative PID as self. Compare `getpid()`, −1 and `INT_MIN` in
-      pathname-only and image modes on x86-64, AArch64, RV64, LoongArch64
-      and s390x. The pin returns `-UNW_EUNSPEC` for negative PIDs and for
-      unmapped IPs with valid PIDs. Rust returns `-UNW_ENOINFO` for the
-      latter. Track this separately from `elf-image-short-path`.
 - [ ] **Multi-process `UNW_CACHE_GLOBAL` isolation for `strace -f -k`.**
       strace's `src/unwind-libunwind.c` creates one global
       `unw_addr_space_t` with `UNW_CACHE_GLOBAL` and passes per-tracee

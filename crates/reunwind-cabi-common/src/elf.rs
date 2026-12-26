@@ -30,10 +30,12 @@ pub unsafe fn get_exe_image_path(path: *mut c_char) {
     }
 }
 
-/// Map the ELF image backing `ip` in process `pid` (`-1` for the calling process) and report
+/// Map the ELF image backing `ip` in process `pid` and report
 /// its load segment and pathname, following libunwind's `tdep_get_elf_image()`
 /// (`src/os-linux.c`, an exported internal with no man page):
 ///
+/// - a negative `pid`, an address that no mapping holds and a mapping without an ELF image fail
+///   with `-UNW_EUNSPEC`;
 /// - a non-null `path` with `pathlen == 0` fails with `-UNW_ENOMEM`;
 /// - with a null `ei`, only the pathname is reported: it is stored in `path` (a null `path` too
 ///   is `-UNW_EINVAL`), truncated with `-UNW_ENOMEM` when it does not fit;
@@ -70,6 +72,10 @@ pub unsafe fn get_elf_image<const N: usize, W: CAbiWord, F: Copy>(
     if !path.is_null() && pathlen == 0 {
         return UnwindError::NoMem.to_c_return();
     }
+    // proc(5) has no directory for a negative process ID. The mapping lookups take one for self.
+    if pid < 0 {
+        return UnwindError::Unspecified.to_c_return();
+    }
     let write_bases = |m: &MapMatch| {
         if !segbase.is_null() {
             // SAFETY: Caller supplies a writable `segbase` when non-null.
@@ -87,7 +93,7 @@ pub unsafe fn get_elf_image<const N: usize, W: CAbiWord, F: Copy>(
         }
         // SAFETY: The caller supplies `pathlen > 0` writable bytes at non-null `path`.
         let Some(m) = (unsafe { find_mapping_for_ip_raw(pid, ip.into(), path, pathlen) }) else {
-            return UnwindError::NoInfo.to_c_return();
+            return UnwindError::Unspecified.to_c_return();
         };
         write_bases(&m);
         return if m.path_truncated {
@@ -100,7 +106,7 @@ pub unsafe fn get_elf_image<const N: usize, W: CAbiWord, F: Copy>(
     // Leave room in front of the pathname for the `/proc/<pid>/root` prefix.
     let mut buf = [0u8; PROC_ROOT_MAX + PATH_MAX];
     let Some(m) = find_mapping_for_ip(pid, ip.into(), &mut buf[PROC_ROOT_MAX..]) else {
-        return UnwindError::NoInfo.to_c_return();
+        return UnwindError::Unspecified.to_c_return();
     };
     write_bases(&m);
     // DEVIATION(elf-image-short-path, unw_get_elf_filename_by_ip man page): Never open a truncated
@@ -147,16 +153,16 @@ pub unsafe fn get_elf_image<const N: usize, W: CAbiWord, F: Copy>(
         Some(mapped) => mapped,
         None => {
             if as_ptr.is_null() {
-                return UnwindError::NoInfo.to_c_return();
+                return UnwindError::Unspecified.to_c_return();
             }
             // SAFETY: The caller keeps this handle and its argument live.
             let Ok(mem) =
                 (unsafe { crate::addr_space::AccessorMemory::from_addr_space(as_ptr, arg) })
             else {
-                return UnwindError::NoInfo.to_c_return();
+                return UnwindError::Unspecified.to_c_return();
             };
             let name = &buf[PROC_ROOT_MAX..PROC_ROOT_MAX + m.path_len];
-            let mut error = UnwindError::NoInfo;
+            let mut error = UnwindError::Unspecified;
             let Some(copy) = MappedElf::copy_from_memory_limited(
                 m.segbase,
                 m.end - m.segbase,

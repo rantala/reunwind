@@ -487,7 +487,7 @@ static void test_failed_anonymous_image(void)
     struct elf_image ei = {NULL, 0};
     char path[64] = "untouched";
     CHECK(_Ux86_64_get_elf_image(unw_local_addr_space, &ei, getpid(), (unw_word_t)p,
-                                  NULL, NULL, path, sizeof(path), NULL) == -UNW_ENOINFO);
+                                  NULL, NULL, path, sizeof(path), NULL) == -UNW_EUNSPEC);
     CHECK(!ei.image && !ei.size && !strcmp(path, "untouched"));
     CHECK(munmap(p, page) == 0);
 }
@@ -748,7 +748,7 @@ static void test_ambiguous_path(const char *so_path) {
 
     struct elf_image ei = {NULL, 0};
     char path[PATH_MAX + 32];
-    CHECK(_Ux86_64_get_elf_image(unw_local_addr_space, &ei, -1, ip, NULL, NULL,
+    CHECK(_Ux86_64_get_elf_image(unw_local_addr_space, &ei, getpid(), ip, NULL, NULL,
                                  path, sizeof(path), NULL) == 0);
     /* Preserve the procfs spelling while selecting the original image. */
     CHECK(strstr(path, "/libru-\\012.so") != NULL);

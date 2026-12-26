@@ -18,9 +18,10 @@ else
 fi
 
 if [[ $# == 0 ]]; then
-    echo "==> 1. Format and lint checks"
+    echo "==> 1. Format, lint, and deviation docs checks"
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets -- -D warnings
+    "$ROOT/scripts/list-deviations.sh" --check
 
     echo "==> 2. Rust unit tests"
     cargo test --workspace
@@ -167,5 +168,532 @@ if [[ ${1:-} == --smoke ]]; then
     echo "==> x86-64 C ABI smoke test passed."
     exit 0
 fi
+
+cp "$TARGET_DIR/$PROFILE/libunwind_coredump.so" "$STAGE/lib/libunwind-coredump.so.0"
+ln -s libunwind-coredump.so.0 "$STAGE/lib/libunwind-coredump.so"
+cp "$TARGET_DIR/$PROFILE/libunwind_coredump.a" "$STAGE/lib/libunwind-coredump.a"
+sed "s|@PREFIX@|$STAGE|g" pkgconfig/libunwind-coredump.pc.in > "$STAGE/lib/pkgconfig/libunwind-coredump.pc"
+"$ROOT/scripts/check-symbols.sh" --coredump "$STAGE/lib/libunwind-coredump.so.0"
+if command -v abidw >/dev/null; then
+    "$ROOT/scripts/check-native-abi.sh" "$ABI_BASELINE/libunwind-coredump.abi" \
+        "$STAGE/lib/libunwind-coredump.so.0" "$STAGE/libunwind-coredump.abi"
+else
+    echo "SKIP: x86-64 coredump ABI XML comparison (abidw unavailable)"
+fi
+if command -v gdb >/dev/null; then
+    "$ROOT/scripts/verify-coredump.sh"
+else
+    echo "SKIP: x86-64 core walks (GDB unavailable)"
+fi
+cp "$TARGET_DIR/$PROFILE/libunwind_ptrace.so" "$STAGE/lib/libunwind-ptrace.so.0.0.0"
+ln -s libunwind-ptrace.so.0.0.0 "$STAGE/lib/libunwind-ptrace.so.0"
+ln -s libunwind-ptrace.so.0 "$STAGE/lib/libunwind-ptrace.so"
+cp "$TARGET_DIR/$PROFILE/libunwind_ptrace.a" "$STAGE/lib/libunwind-ptrace.a"
+sed "s|@PREFIX@|$STAGE|g" pkgconfig/libunwind-ptrace.pc.in > "$STAGE/lib/pkgconfig/libunwind-ptrace.pc"
+"$ROOT/scripts/check-symbols.sh" --ptrace "$STAGE/lib/libunwind-ptrace.so.0"
+for needed in libunwind.so.11 libunwind-x86_64.so.11; do
+    readelf -d "$STAGE/lib/libunwind-ptrace.so.0" | grep -F "Shared library: [$needed]"
+done
+read -ra ptrace_flags <<< "$(PKG_CONFIG_LIBDIR="$STAGE/lib/pkgconfig" pkg-config --cflags --libs libunwind-ptrace)"
+ptrace_sources=(tests/c-abi/test_ptrace.c tests/c-abi/x86_64_ptrace_accessors.c tests/c-abi/x86_64_ptrace_frames.S)
+for mode in shared debug-frame debuglink static; do
+    flags=("${ptrace_flags[@]}")
+    if [[ $mode == debug-frame ]]; then flags+=(-DPTRACE_DEBUG_FRAME); fi
+    if [[ $mode == debuglink ]]; then flags+=(-DPTRACE_TEST_DEBUGLINK); fi
+    if [[ $mode == static ]]; then
+        flags=(-I"$STAGE/include" "$STAGE/lib/libunwind-ptrace.a" "$STAGE/lib/libunwind-x86_64.a" "$STAGE/lib/libunwind.a")
+    fi
+    cc -std=c11 -O2 -Wall -Wextra -Werror -DPTRACE_BACKEND_TEST "${ptrace_sources[@]}" \
+        "${flags[@]}" -o "$STAGE/bin/ptrace-$mode"
+    fixture_env=()
+    if [[ $mode == debuglink ]]; then
+        objcopy --only-keep-debug "$STAGE/bin/ptrace-$mode" "$STAGE/bin/ptrace.debug"
+        objcopy --strip-all --add-gnu-debuglink="$STAGE/bin/ptrace.debug" "$STAGE/bin/ptrace-$mode"
+        fixture_env=(PTRACE_TEST_DEBUG_FILE="$STAGE/bin/ptrace.debug")
+    fi
+    env -u PTRACE_TEST_DEBUG_FILE "${fixture_env[@]}" timeout "${PTRACE_TIMEOUT:-120}" "$STAGE/bin/ptrace-$mode"
+done
+if [[ -n ${REF_PTRACE_LIBDIR:-} ]]; then
+    for so in libunwind-ptrace.so.0 libunwind-x86_64.so.11 libunwind.so.11; do
+        test -f "$REF_PTRACE_LIBDIR/$so" || { echo "Missing pinned library $so" >&2; exit 1; }
+    done
+    cc -std=c11 -O2 tests/c-abi/test_ptrace.c tests/c-abi/x86_64_ptrace_frames.S \
+        "${ptrace_flags[@]}" -o "$STAGE/bin/ptrace-diff"
+    timeout "${PTRACE_TIMEOUT:-120}" "$STAGE/bin/ptrace-diff" > "$STAGE/ptrace-rust.txt"
+    LD_LIBRARY_PATH="$REF_PTRACE_LIBDIR" timeout "${PTRACE_TIMEOUT:-120}" "$STAGE/bin/ptrace-diff" > "$STAGE/ptrace-reference.txt"
+    diff -u "$STAGE/ptrace-reference.txt" "$STAGE/ptrace-rust.txt"
+    mkdir -p "$STAGE/ptrace-mixed"
+    ln -s "$STAGE/lib/libunwind-ptrace.so.0" "$STAGE/ptrace-mixed/"
+    LD_LIBRARY_PATH="$STAGE/ptrace-mixed:$REF_PTRACE_LIBDIR" timeout "${PTRACE_TIMEOUT:-120}" "$STAGE/bin/ptrace-diff" \
+        > "$STAGE/ptrace-mixed.txt"
+    diff -u "$STAGE/ptrace-reference.txt" "$STAGE/ptrace-mixed.txt"
+else
+    echo "SKIP: pinned ptrace comparison (REF_PTRACE_LIBDIR unset)"
+fi
+if command -v abidw >/dev/null; then
+    "$ROOT/scripts/check-native-abi.sh" "$ABI_BASELINE/libunwind-ptrace.abi" \
+        "$STAGE/lib/libunwind-ptrace.so.0" "$STAGE/libunwind-ptrace.abi"
+else
+    echo "SKIP: x86-64 ptrace ABI XML comparison (abidw unavailable)"
+fi
+
+cc -std=c11 -g -Wall -Wextra -Werror -fno-optimize-sibling-calls -fno-omit-frame-pointer \
+    -DUNW_LOCAL_ONLY -I"$STAGE/include" \
+    "$ROOT/tests/c-abi/test_phase3_apis.c" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind -ldl -lpthread \
+    -o "$STAGE/bin/test-phase3-apis"
+"$STAGE/bin/test-phase3-apis"
+
+cc -std=c11 -g -Wall -Wextra -Werror -fno-optimize-sibling-calls -DUNW_LOCAL_ONLY \
+    -I"$STAGE/include" \
+    "$ROOT/tests/c-abi/test_resume_signal.c" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind \
+    -o "$STAGE/bin/test-resume-signal-local"
+"$STAGE/bin/test-resume-signal-local"
+
+cc -std=c11 -g -Wall -Wextra -Werror -fno-optimize-sibling-calls \
+    -I"$STAGE/include" \
+    "$ROOT/tests/c-abi/test_resume_signal.c" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind-x86_64 -lunwind \
+    -o "$STAGE/bin/test-resume-signal-generic"
+"$STAGE/bin/test-resume-signal-generic"
+
+if command -v objcopy >/dev/null 2>&1; then
+    mkdir -p "$STAGE/bin/.debug"
+    cp "$STAGE/bin/test-phase3-apis" "$STAGE/bin/test-phase3-apis-stripped"
+    objcopy --only-keep-debug "$STAGE/bin/test-phase3-apis-stripped" \
+        "$STAGE/bin/.debug/test-phase3-apis-stripped.debug"
+    objcopy --strip-all "$STAGE/bin/test-phase3-apis-stripped"
+    objcopy --add-gnu-debuglink="$STAGE/bin/.debug/test-phase3-apis-stripped.debug" \
+        "$STAGE/bin/test-phase3-apis-stripped"
+    "$STAGE/bin/test-phase3-apis-stripped"
+    echo "PASS: .gnu_debuglink separate debuginfo symbol resolution (stripped binary)"
+fi
+
+source "$ROOT/scripts/build-name-fixtures.sh"
+build_name_fixtures "$STAGE/bin" "$ROOT/tests/c-abi/test_name_lookup.c"
+NAME_LOOKUP_CFLAGS=(-std=c11 -g -Wall -Wextra -Werror -fno-optimize-sibling-calls -I"$STAGE/include")
+cc "${NAME_LOOKUP_CFLAGS[@]}" -DUNW_LOCAL_ONLY "$ROOT/tests/c-abi/test_name_lookup.c" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind -ldl \
+    -o "$STAGE/bin/test-name-lookup-local"
+"$STAGE/bin/test-name-lookup-local" "${NAME_FIXTURES[@]}"
+cc "${NAME_LOOKUP_CFLAGS[@]}" "$ROOT/tests/c-abi/test_name_lookup.c" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind-x86_64 -lunwind -ldl \
+    -o "$STAGE/bin/test-name-lookup-generic"
+"$STAGE/bin/test-name-lookup-generic" "${NAME_FIXTURES[@]}"
+# Detect early cancellation and generic lookups bypassing the local registry.
+for api in local generic; do
+    flags=(-DUNW_LOCAL_ONLY)
+    if [[ $api == generic ]]; then flags=(-lunwind-x86_64); fi
+    cc "${NAME_LOOKUP_CFLAGS[@]}" -O2 -pthread -Wl,--export-dynamic-symbol=process_vm_readv \
+        tests/c-abi/test_jit_cancel.c -L"$STAGE/lib" "${flags[@]}" -lunwind \
+        -o "$STAGE/bin/test-jit-cancel-$api"
+    LD_LIBRARY_PATH="$STAGE/lib" "$STAGE/bin/test-jit-cancel-$api"
+done
+
+# Neither weak _ULx86_64 name lookup dependency is present in this link.
+cc "${NAME_LOOKUP_CFLAGS[@]}" -pthread -Wl,--export-dynamic-symbol=process_vm_readv \
+    tests/c-abi/test_jit_standalone.c \
+    "$STAGE/lib/libunwind-x86_64.a" -o "$STAGE/bin/test-jit-standalone"
+"$STAGE/bin/test-jit-standalone"
+
+# The standalone fixture supplies its own registration list. Run it as a
+# shared link too: the Rust generic library then walks that external
+# version-0 list both on its matched local library and on libunwind's
+# local library, where completed registrations remain visible at either
+# generation parity. (The full name-lookup fixture is not run mixed: it
+# probes an unterminated JIT name at a guard page, which libunwind's
+# local name lookup faults on by design of its intern_string copy.)
+cc "${NAME_LOOKUP_CFLAGS[@]}" -pthread -Wl,--export-dynamic-symbol=process_vm_readv \
+    tests/c-abi/test_jit_standalone.c \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind-x86_64 -Wl,--no-as-needed -lunwind \
+    -o "$STAGE/bin/test-jit-standalone-shared"
+"$STAGE/bin/test-jit-standalone-shared"
+if [[ -n ${REF_PTRACE_LIBDIR:-} ]]; then
+    mkdir -p "$STAGE/jit-mixed"
+    ln -sfn "$STAGE/lib/libunwind-x86_64.so.11" "$STAGE/jit-mixed/libunwind-x86_64.so.11"
+    ln -sfn "$REF_PTRACE_LIBDIR/libunwind.so.11" "$STAGE/jit-mixed/libunwind.so.11"
+    LD_LIBRARY_PATH="$STAGE/jit-mixed" "$STAGE/bin/test-jit-standalone-shared" --pinned-local
+else
+    echo "SKIP: mixed x86-64 JIT and foreign cursor checks (REF_PTRACE_LIBDIR unset)"
+fi
+
+if [[ $PROFILE == release ]]; then
+    # Exercise the benchmark runner without imposing a timing threshold.
+    "$ROOT/scripts/bench-jit-name.py" --stage "$STAGE"
+fi
+
+# Both static archives, in either order, share one dynamic registration list.
+cc "${NAME_LOOKUP_CFLAGS[@]}" "$ROOT/tests/c-abi/test_name_lookup.c" \
+    "$STAGE/lib/libunwind-x86_64.a" "$STAGE/lib/libunwind.a" -ldl \
+    -o "$STAGE/bin/test-name-lookup-generic-static"
+"$STAGE/bin/test-name-lookup-generic-static" "${NAME_FIXTURES[@]}"
+cc "${NAME_LOOKUP_CFLAGS[@]}" "$ROOT/tests/c-abi/test_name_lookup.c" \
+    "$STAGE/lib/libunwind.a" "$STAGE/lib/libunwind-x86_64.a" -ldl \
+    -o "$STAGE/bin/test-name-lookup-generic-static-rev"
+"$STAGE/bin/test-name-lookup-generic-static-rev" "${NAME_FIXTURES[@]}"
+
+# Separate debuginfo in the global directory, populated by binding a fake tree over
+# /usr/lib/debug in a mount namespace (deviations debuglink-global-dir and
+# build-id-debug-file-match).
+if [ -d /usr/lib/debug ] && unshare -rm true 2>/dev/null; then
+    DD="$(realpath "$STAGE/bin")/debug-dirs"
+    rm -rf "$DD"
+    mkdir -p "$DD/src" "$DD/global" "$DD/build-id" "$DD/stale/.debug"
+    cc -std=c11 -g -Wall -Wextra -Werror -DUNW_LOCAL_ONLY -I"$STAGE/include" "$ROOT/tests/c-abi/test_debug_dirs.c" \
+        -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind -ldl -o "$STAGE/bin/test-debug-dirs"
+    cc -std=c11 -Wall -Wextra -Werror -shared -fPIC -Wl,--build-id -DRU_LONGPATH_PROBE_LIB \
+        "$ROOT/tests/c-abi/test_name_lookup.c" -o "$DD/src/libru-dd.so"
+    # Another build: the same code with the local function renamed, so another build ID.
+    cc -std=c11 -Wall -Wextra -Werror -shared -fPIC -Wl,--build-id -DRU_LONGPATH_PROBE_LIB \
+        -Dru_longpath_local=ru_stale_local "$ROOT/tests/c-abi/test_name_lookup.c" \
+        -o "$DD/src/libru-dd-stale.so"
+    build_id_file() { readelf -n "$1" | awk '/Build ID:/ { print substr($3, 1, 2) "/" substr($3, 3) ".debug" }'; }
+    BID="$(build_id_file "$DD/src/libru-dd.so")"
+    LOCAL_ADDR="$(nm "$DD/src/libru-dd.so" | awk '$3 == "ru_longpath_local" { print $1 }')"
+    if [ -z "$BID" ] || [ "$BID" = "$(build_id_file "$DD/src/libru-dd-stale.so")" ] ||
+        [ -z "$LOCAL_ADDR" ] ||
+        [ "$LOCAL_ADDR" != "$(nm "$DD/src/libru-dd-stale.so" | awk '$3 == "ru_stale_local" { print $1 }')" ]; then
+        echo "FAIL: the stale build must differ only in its build ID and local function name" >&2
+        exit 1
+    fi
+    objcopy --only-keep-debug "$DD/src/libru-dd.so" "$DD/src/libru-dd.debug"
+    objcopy --only-keep-debug "$DD/src/libru-dd-stale.so" "$DD/src/libru-dd-stale.debug"
+    # Each case gets its own image directory and fake /usr/lib/debug.
+    objcopy --strip-all "$DD/src/libru-dd.so" "$DD/build-id/libru-dd.so"
+    mkdir -p "$DD/build-id/root/.build-id/${BID%/*}"
+    cp "$DD/src/libru-dd.debug" "$DD/build-id/root/.build-id/$BID"
+    objcopy --strip-all --add-gnu-debuglink="$DD/src/libru-dd.debug" "$DD/src/libru-dd.so" \
+        "$DD/global/libru-dd.so"
+    mkdir -p "$DD/global/root$DD/global"
+    cp "$DD/src/libru-dd.debug" "$DD/global/root$DD/global/"
+    objcopy --strip-all --add-gnu-debuglink="$DD/src/libru-dd.debug" "$DD/src/libru-dd.so" \
+        "$DD/stale/libru-dd.so"
+    cp "$DD/src/libru-dd.debug" "$DD/stale/.debug/"
+    mkdir -p "$DD/stale/root/.build-id/${BID%/*}"
+    cp "$DD/src/libru-dd-stale.debug" "$DD/stale/root/.build-id/$BID"
+    cp -a "$DD/stale" "$DD/missing"
+    objcopy --remove-section=.note.gnu.build-id "$DD/src/libru-dd-stale.debug" \
+        "$DD/missing/root/.build-id/$BID"
+    for case in build-id global stale missing; do
+        # Expand positional arguments inside the mount namespace.
+        # shellcheck disable=SC2016
+        unshare -rm sh -c 'mount --bind "$1" /usr/lib/debug && exec "$2" "$3" ru_longpath_local' \
+            sh "$DD/$case/root" "$STAGE/bin/test-debug-dirs" "$DD/$case/libru-dd.so"
+    done
+    cc -std=c11 -g -Wall -Wextra -Werror -DDELETED_REMOTE -I"$STAGE/include" \
+        tests/c-abi/test_debug_dirs.c -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" \
+        -lunwind-ptrace -lunwind-x86_64 -lunwind -ldl -o "$STAGE/bin/test-deleted"
+    for id in sha1 0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef bad-bias combined; do
+        want=ru_longpath_local
+        layout=separate-code
+        if [[ $id == bad-bias ]]; then id=sha1; want=--missing; fi
+        if [[ $id == combined ]]; then id=sha1; layout=noseparate-code; fi
+        cc -std=c11 -shared -fPIC -Wl,--build-id="$id",-z,"$layout" -DRU_LONGPATH_PROBE_LIB \
+            tests/c-abi/test_name_lookup.c -o "$DD/deleted.so"
+        key="$(build_id_file "$DD/deleted.so")"
+        mkdir -p "$DD/build-id/root/.build-id/${key%/*}"
+        objcopy --only-keep-debug "$DD/deleted.so" "$DD/build-id/root/.build-id/$key"
+        if [[ $want == --missing ]]; then
+            # System V gABI Ch. 5. Keep the ID but move the executable
+            # PT_LOAD so the queried PC cannot lie in the stated segment.
+            python3 - "$DD/build-id/root/.build-id/$key" <<'PYTHON'
+import struct
+import sys
+from pathlib import Path
+file = Path(sys.argv[1])
+data = bytearray(file.read_bytes())
+offset, = struct.unpack_from('<Q', data, 32)
+size, count = struct.unpack_from('<HH', data, 54)
+for ph in range(offset, offset + size * count, size):
+    kind, flags = struct.unpack_from('<II', data, ph)
+    if kind == 1 and flags & 1:
+        struct.pack_into('<Q', data, ph + 16, 1 << 40)
+file.write_bytes(data)
+PYTHON
+        fi
+        objcopy --strip-all "$DD/deleted.so"
+        # shellcheck disable=SC2016
+        unshare -rm sh -c 'mount --bind "$1" /usr/lib/debug && exec "$2" "$3" "$4" "$5"' \
+            sh "$DD/build-id/root" "$STAGE/bin/test-deleted" "$DD/deleted.so" "$want" "$layout"
+    done
+    echo "PASS: separate debuginfo in /usr/lib/debug (build ID, <dir>/<link>, stale and missing build IDs)"
+else
+    echo "SKIP: separate debuginfo in /usr/lib/debug (needs /usr/lib/debug and unshare -rm)"
+fi
+
+# Dynamic registration takes effect without unw_flush_cache (dyn-registration-flushes-cache).
+DYN_CACHE_CFLAGS=(-std=c11 -pthread -g -Wall -Wextra -Werror -fno-optimize-sibling-calls -fno-omit-frame-pointer
+    -I"$STAGE/include")
+cc "${DYN_CACHE_CFLAGS[@]}" -DUNW_LOCAL_ONLY "$ROOT/tests/c-abi/test_dyn_cache.c" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind -o "$STAGE/bin/test-dyn-cache-local"
+"$STAGE/bin/test-dyn-cache-local"
+cc "${DYN_CACHE_CFLAGS[@]}" "$ROOT/tests/c-abi/test_dyn_cache.c" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind-x86_64 -lunwind -o "$STAGE/bin/test-dyn-cache-generic"
+"$STAGE/bin/test-dyn-cache-generic"
+cc "${DYN_CACHE_CFLAGS[@]}" "$ROOT/tests/c-abi/test_dyn_cache.c" \
+    "$STAGE/lib/libunwind-x86_64.a" "$STAGE/lib/libunwind.a" -o "$STAGE/bin/test-dyn-cache-generic-static"
+"$STAGE/bin/test-dyn-cache-generic-static"
+
+# The fixture uses local ELF helpers and a generic remote cursor
+# with a custom .debug_frame provider.
+cc -std=c11 -g -Wall -Wextra -Werror -fno-optimize-sibling-calls -fno-omit-frame-pointer \
+    -I"$STAGE/include" \
+    "$ROOT/tests/c-abi/test_debug_frame.c" \
+    "$ROOT/tests/c-abi/debug_frame_fixture.S" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind-x86_64 -lunwind \
+    -o "$STAGE/bin/test-debug-frame"
+"$STAGE/bin/test-debug-frame"
+# lld starts the code segment in the file page of the read-only segment before it, so the
+# load bias must come from the segment holding the IP.
+cc -std=c11 -g -Wall -Wextra -Werror -fno-optimize-sibling-calls -fno-omit-frame-pointer \
+    -fuse-ld=lld -I"$STAGE/include" \
+    "$ROOT/tests/c-abi/test_debug_frame.c" \
+    "$ROOT/tests/c-abi/debug_frame_fixture.S" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind-x86_64 -lunwind \
+    -o "$STAGE/bin/test-debug-frame-lld"
+"$STAGE/bin/test-debug-frame-lld"
+
+fixture="$STAGE/bin/test-debug-frame"
+objcopy --only-keep-debug "$fixture" "$fixture.debug"
+objcopy --strip-all "$fixture" "$fixture.stripped"
+"$fixture.stripped" --missing
+objcopy --add-gnu-debuglink="$fixture.debug" "$fixture.stripped" "$fixture.split"
+"$fixture.split"
+
+# A fixed link address lets the separate core reader query the same IP.
+fixture="$STAGE/bin/test-debug-companions"
+cc -std=c11 -g -Wall -Wextra -Werror -fno-optimize-sibling-calls -fno-omit-frame-pointer \
+    -no-pie -DCHECK_COMPANIONS -I"$STAGE/include" tests/c-abi/test_debug_frame.c \
+    tests/c-abi/debug_frame_fixture.S -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" \
+    -lunwind-ptrace -lunwind-coredump -lunwind-x86_64 -lunwind -o "$fixture"
+objcopy --only-keep-debug "$fixture" "$fixture.debug"
+objcopy --strip-all --add-gnu-debuglink="$fixture.debug" "$fixture" "$fixture.split"
+"$fixture.split"
+if command -v gdb >/dev/null; then
+    gdb -nx -batch -ex starti -ex "generate-core-file $fixture.core" "$fixture.split"
+    "$fixture.split" --core "$fixture.core"
+    rm -f "$fixture.core"
+fi
+
+for namespace in local generic; do
+    fixture="$STAGE/bin/test-find-debug-frame-$namespace"
+    if [[ $namespace == local ]]; then
+        flags=(-DUNW_LOCAL_ONLY)
+        libs=(-lunwind)
+    else
+        flags=()
+        libs=(-lunwind-x86_64 -lunwind)
+    fi
+    cc -std=c11 -O2 -Wall -Wextra -Werror -fPIE -pie "${flags[@]}" -I"$STAGE/include" \
+        tests/c-abi/test_find_debug_frame.c tests/c-abi/find_debug_frame.S \
+        -L"$STAGE/lib" "${libs[@]}" -ldl -o "$fixture"
+    "$fixture"
+    objcopy --only-keep-debug "$fixture" "$fixture.debug"
+    objcopy --strip-debug "$fixture" "$fixture.stripped"
+    "$fixture.stripped" --missing
+    objcopy --add-gnu-debuglink="$fixture.debug" "$fixture.stripped" "$fixture.split"
+    "$fixture.split"
+done
+
+echo "==> 6. Upstream libunwind test compile, link, and runtime checks"
+cc -std=c11 -I"$STAGE/include" -I"$UPSTREAM_TEST_INCLUDE" \
+    "$UPSTREAM_TESTS/test-strerror.c" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind-x86_64 \
+    -o "$STAGE/bin/upstream-test-strerror"
+"$STAGE/bin/upstream-test-strerror" -v >/dev/null
+echo "PASS: upstream test-strerror (libunwind-x86_64.so.11)"
+
+cc -std=c11 -DUNW_LOCAL_ONLY -I"$STAGE/include" -I"$UPSTREAM_TEST_INCLUDE" \
+    "$UPSTREAM_TESTS/test-strerror.c" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind \
+    -o "$STAGE/bin/upstream-test-strerror-local"
+"$STAGE/bin/upstream-test-strerror-local" -v >/dev/null
+echo "PASS: upstream test-strerror (libunwind.so.11)"
+
+cc -std=c11 -I"$STAGE/include" -I"$UPSTREAM_TEST_INCLUDE" \
+    "$UPSTREAM_TESTS/test-proc-info.c" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind-x86_64 \
+    -o "$STAGE/bin/upstream-test-proc-info"
+"$STAGE/bin/upstream-test-proc-info" -v >/dev/null
+echo "PASS: upstream test-proc-info (libunwind-x86_64.so.11)"
+
+cc -std=c11 -fno-optimize-sibling-calls -I"$STAGE/include" -I"$UPSTREAM_TEST_INCLUDE" \
+    "$UPSTREAM_TESTS/test-init-remote.c" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind-x86_64 -lunwind \
+    -o "$STAGE/bin/upstream-test-init-remote"
+"$STAGE/bin/upstream-test-init-remote"
+echo "PASS: upstream test-init-remote (shared libunwind-x86_64.so.11 + libunwind.so.11)"
+
+cc -std=c11 -fno-optimize-sibling-calls -I"$STAGE/include" -I"$UPSTREAM_TEST_INCLUDE" \
+    "$UPSTREAM_TESTS/Gx64-test-dwarf-expressions.c" \
+    "$UPSTREAM_TESTS/x64-test-dwarf-expressions.S" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind-x86_64 -lunwind \
+    -o "$STAGE/bin/upstream-Gx64-test-dwarf-expressions"
+"$STAGE/bin/upstream-Gx64-test-dwarf-expressions"
+echo "PASS: upstream Gx64-test-dwarf-expressions"
+
+cc -std=c11 -fno-optimize-sibling-calls -I"$STAGE/include" -I"$UPSTREAM_TEST_INCLUDE" \
+    "$UPSTREAM_TESTS/Lx64-test-dwarf-expressions.c" \
+    "$UPSTREAM_TESTS/x64-test-dwarf-expressions.S" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind \
+    -o "$STAGE/bin/upstream-Lx64-test-dwarf-expressions"
+"$STAGE/bin/upstream-Lx64-test-dwarf-expressions"
+echo "PASS: upstream Lx64-test-dwarf-expressions"
+
+cc -std=c11 -D_GNU_SOURCE -fno-optimize-sibling-calls -I"$STAGE/include" -I"$UPSTREAM_TEST_INCLUDE" \
+    "$UPSTREAM_TESTS/Ltest-nomalloc.c" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind -ldl \
+    -o "$STAGE/bin/upstream-Ltest-nomalloc"
+"$STAGE/bin/upstream-Ltest-nomalloc"
+echo "PASS: upstream Ltest-nomalloc (zero malloc during local unwind)"
+
+cc -std=c11 -D_GNU_SOURCE -fno-optimize-sibling-calls -I"$STAGE/include" -I"$UPSTREAM_TEST_INCLUDE" \
+    "$UPSTREAM_TESTS/Gtest-nomalloc.c" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind-x86_64 -lunwind -ldl \
+    -o "$STAGE/bin/upstream-Gtest-nomalloc"
+"$STAGE/bin/upstream-Gtest-nomalloc"
+echo "PASS: upstream Gtest-nomalloc (zero malloc during generic local unwind)"
+
+cc -std=c11 -D_GNU_SOURCE -I"$STAGE/include" -I"$UPSTREAM_TEST_INCLUDE" \
+    "$UPSTREAM_TESTS/test-mem.c" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind-x86_64 -lunwind \
+    -o "$STAGE/bin/upstream-test-mem"
+"$STAGE/bin/upstream-test-mem"
+echo "PASS: upstream test-mem (local unwind under RLIMIT_AS = 0)"
+
+# Upstream runs the two mem-validate tests on x86_64 only with CONSERVATIVE_CHECKS;
+# reunwind always validates local memory accesses.
+cc -std=c11 -D_GNU_SOURCE -I"$STAGE/include" -I"$UPSTREAM_TEST_INCLUDE" \
+    "$UPSTREAM_TESTS/Ltest-mem-validate.c" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind-x86_64 -lunwind \
+    -o "$STAGE/bin/upstream-Ltest-mem-validate"
+"$STAGE/bin/upstream-Ltest-mem-validate" >/dev/null
+echo "PASS: upstream Ltest-mem-validate (PROT_NONE stack page, closed descriptors)"
+
+cc -std=c11 -D_GNU_SOURCE -I"$STAGE/include" -I"$UPSTREAM_TEST_INCLUDE" \
+    "$UPSTREAM_TESTS/Ltest-mem-validate-fd-leak.c" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind -lpthread \
+    -o "$STAGE/bin/upstream-Ltest-mem-validate-fd-leak"
+"$STAGE/bin/upstream-Ltest-mem-validate-fd-leak" >/dev/null
+echo "PASS: upstream Ltest-mem-validate-fd-leak (no descriptors leaked by exited threads)"
+
+cc -std=c11 -D_GNU_SOURCE -DHAVE_SIGALTSTACK -I"$STAGE/include" -I"$UPSTREAM_TEST_INCLUDE" \
+    "$UPSTREAM_TESTS/Gtest-bt.c" "$UPSTREAM_TESTS/ident.c" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind-x86_64 -lunwind \
+    -o "$STAGE/bin/upstream-Gtest-bt"
+"$STAGE/bin/upstream-Gtest-bt"
+echo "PASS: upstream Gtest-bt (normal + SIGTERM + SIGSEGV + sigaltstack)"
+
+cc -std=c11 -D_GNU_SOURCE -DHAVE_SIGALTSTACK -I"$STAGE/include" -I"$UPSTREAM_TEST_INCLUDE" \
+    "$UPSTREAM_TESTS/Ltest-bt.c" "$UPSTREAM_TESTS/ident.c" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind \
+    -o "$STAGE/bin/upstream-Ltest-bt"
+"$STAGE/bin/upstream-Ltest-bt"
+echo "PASS: upstream Ltest-bt (normal + SIGTERM + SIGSEGV + sigaltstack)"
+
+cc -std=c11 -DUNW_LOCAL_ONLY -I"$STAGE/include" -I"$UPSTREAM_TEST_INCLUDE" \
+    "$UPSTREAM_TESTS/x64-test-rbp-fallback.c" \
+    "$UPSTREAM_TESTS/x64-test-rbp-fallback-asm.S" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind \
+    -o "$STAGE/bin/upstream-x64-test-rbp-fallback"
+"$STAGE/bin/upstream-x64-test-rbp-fallback"
+echo "PASS: upstream x64-test-rbp-fallback"
+
+cc -std=c11 -D_GNU_SOURCE -I"$STAGE/include" -I"$UPSTREAM_TEST_INCLUDE" \
+    "$UPSTREAM_TESTS/Ltest-nocalloc.c" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind -ldl -lpthread \
+    -o "$STAGE/bin/upstream-Ltest-nocalloc"
+"$STAGE/bin/upstream-Ltest-nocalloc"
+echo "PASS: upstream Ltest-nocalloc (zero malloc/calloc with 100 TSDs)"
+
+cc -std=c11 -D_GNU_SOURCE -I"$STAGE/include" -I"$UPSTREAM_TEST_INCLUDE" \
+    "$UPSTREAM_TESTS/Gtest-resume-sig.c" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind-x86_64 -lunwind \
+    -o "$STAGE/bin/upstream-Gtest-resume-sig"
+"$STAGE/bin/upstream-Gtest-resume-sig"
+echo "PASS: upstream Gtest-resume-sig"
+
+cc -std=c11 -D_GNU_SOURCE -I"$STAGE/include" -I"$UPSTREAM_TEST_INCLUDE" \
+    "$UPSTREAM_TESTS/Ltest-resume-sig.c" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind \
+    -o "$STAGE/bin/upstream-Ltest-resume-sig"
+"$STAGE/bin/upstream-Ltest-resume-sig"
+echo "PASS: upstream Ltest-resume-sig"
+
+cc -std=gnu11 -D_GNU_SOURCE -DHAVE__BUILTIN___CLEAR_CACHE \
+    -I"$STAGE/include" -I"$UPSTREAM_TEST_INCLUDE" \
+    "$UPSTREAM_TESTS/Gtest-dyn1.c" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind-x86_64 -lunwind \
+    -o "$STAGE/bin/upstream-Gtest-dyn1"
+"$STAGE/bin/upstream-Gtest-dyn1"
+echo "PASS: upstream Gtest-dyn1 (UNW_DYN_ALIAS cloned JIT frames)"
+
+cc -std=gnu11 -D_GNU_SOURCE -DHAVE__BUILTIN___CLEAR_CACHE \
+    -I"$STAGE/include" -I"$UPSTREAM_TEST_INCLUDE" \
+    "$UPSTREAM_TESTS/Ltest-dyn1.c" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind \
+    -o "$STAGE/bin/upstream-Ltest-dyn1"
+"$STAGE/bin/upstream-Ltest-dyn1"
+echo "PASS: upstream Ltest-dyn1 (UNW_DYN_ALIAS cloned JIT frames)"
+
+cc -std=c11 -D_GNU_SOURCE -DHAVE_SIGALTSTACK -I"$STAGE/include" -I"$UPSTREAM_TEST_INCLUDE" \
+    "$UPSTREAM_TESTS/Gtest-trace.c" "$UPSTREAM_TESTS/ident.c" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind-x86_64 -lunwind \
+    -o "$STAGE/bin/upstream-Gtest-trace"
+"$STAGE/bin/upstream-Gtest-trace"
+echo "PASS: upstream Gtest-trace (unw_step vs backtrace vs unw_backtrace vs unw_backtrace2)"
+
+cc -std=c11 -D_GNU_SOURCE -DHAVE_SIGALTSTACK -I"$STAGE/include" -I"$UPSTREAM_TEST_INCLUDE" \
+    "$UPSTREAM_TESTS/Ltest-trace.c" "$UPSTREAM_TESTS/ident.c" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind \
+    -o "$STAGE/bin/upstream-Ltest-trace"
+"$STAGE/bin/upstream-Ltest-trace"
+echo "PASS: upstream Ltest-trace (unw_step vs backtrace vs unw_backtrace vs unw_backtrace2)"
+
+cc -std=c11 -D_GNU_SOURCE -DUNW_LOCAL_ONLY -I"$STAGE/include" -I"$UPSTREAM_TEST_INCLUDE" \
+    "$UPSTREAM_TESTS/Ltest-init-local-signal.c" \
+    "$UPSTREAM_TESTS/Ltest-init-local-signal-lib.c" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind \
+    -o "$STAGE/bin/upstream-Ltest-init-local-signal"
+"$STAGE/bin/upstream-Ltest-init-local-signal"
+echo "PASS: upstream Ltest-init-local-signal"
+
+if command -v abidw >/dev/null 2>&1; then
+    echo "==> 7. Generate libabigail ABI XML descriptors & check upstream ELF symbol baselines"
+    abidw "$STAGE/lib/libunwind.so.11" \
+        --no-show-locs --no-comp-dir-path --no-corpus-path \
+        --drop-undefined-syms --drop-private-types \
+        --out-file "$STAGE/libunwind.abi"
+    abidw "$STAGE/lib/libunwind-x86_64.so.11" \
+        --no-show-locs --no-comp-dir-path --no-corpus-path \
+        --drop-undefined-syms --drop-private-types \
+        --out-file "$STAGE/libunwind-x86_64.abi"
+    abi_symbols() {
+        grep -E "soname=|<elf-symbol " "$1" | grep -v "is-defined='no'" |
+            sed -e "s/version='[^']*'/version='*'/" -e "s/ alias='[^']*'//g"
+    }
+    for lib in libunwind libunwind-x86_64; do
+        # The checked-in upstream XML uses Meson's x86-64 default. Enabling
+        # debug_frame adds a function with the same ELF binding and visibility
+        # as dwarf_find_unwind_table in each namespace.
+        abi_symbols "$ABI_BASELINE/$lib.abi" | awk '
+            /_UIx86_64_debug_level/ { next }
+            /_dwarf_find_unwind_table/ {
+                symbol = $0
+                sub(/_dwarf_find_unwind_table/, "_dwarf_find_debug_frame", symbol)
+                print symbol
+            }
+            { print }
+        ' > "$STAGE/$lib.expected-symbols"
+        diff -u "$STAGE/$lib.expected-symbols" <(abi_symbols "$STAGE/$lib.abi")
+    done
+    echo "OK: x86-64 ABI XML matches the debug-frame-enabled SONAMEs and defined symbols"
+else
+    echo "SKIP: x86-64 local and generic ABI XML comparisons (abidw unavailable)"
+fi
+
+echo "==> 8. Differential test against the pinned upstream libunwind"
+"$ROOT/scripts/diff-test.sh"
 
 echo "==> Verification succeeded."

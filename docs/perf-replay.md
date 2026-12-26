@@ -1,0 +1,278 @@
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<!-- Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com> -->
+
+# Replay Linux perf recordings on x86-64
+
+Use an x86-64 build of `perf` to compare reunwind and pinned libunwind
+on the same recording. The target is the architecture of the sampled
+process. For example, an i386 process recorded on x86-64 needs the
+`x86` backend.
+
+| Recorded process | Backend argument | Special considerations |
+| --- | --- | --- |
+| [AArch64](#aarch64) | `aarch64` | Check the arm64 feature macros. |
+| [Armv7](#armv7) | `arm` | EXIDX recordings need perf to forward [`.ARM.exidx`](#armv7). |
+| [i386](#i386) | `x86` | Check how perf detects 32-bit mappings. |
+| [LoongArch64](#loongarch64) | `loongarch64` | Enable the foreign cursor and DWARF lookup. |
+| [RV64](#rv64) | `riscv` | Record an LP64D process. |
+| [s390x](#s390x) | `s390x` | Use a native reference for big-endian comparisons. |
+
+For native x86-64 results see the [Ubuntu replay study](perf-ubuntu-replay.md).
+To measure CPU and memory use see [Benchmark perf replay](perf-benchmark.md).
+
+## Prepare the recording and reference
+
+1. On the recording system, collect user stacks with
+   `perf record --call-graph dwarf -- ./workload`. Keep the executable,
+   shared libraries and separate debug files at their recorded paths under
+   a common directory. Pass that directory as the symbol root (`--symfs`).
+2. On the x86-64 host, run `git submodule update --init --recursive` from
+   the reunwind checkout. For a foreign reference, build the pinned
+   libunwind with Meson's `host_machine` set to x86-64 Linux, an x86-64
+   compiler and `target_machine` set to the recorded architecture. The
+   s390x example uses a separate reference executable instead.
+3. Choose the appropriate Linux source tree below. Run the host commands
+   from the reunwind repository root. Replace the sample paths and
+   adjust `target/` if you set `CARGO_TARGET_DIR`.
+
+[verify-remote.sh](../scripts/verify-remote.sh) builds the x86-64 libraries,
+stages the target backend and runs its callback and export checks.
+[diff-remote-perf.sh](../scripts/diff-remote-perf.sh) verifies which library
+the loader selected, then compares `perf script` and `perf report` output
+for each recording. You can pass several recordings after the symbol root.
+The script prints differences and exits unsuccessfully on a mismatch or
+when both implementations produce empty callchains.
+
+## x86-64 frame-pointer controls
+
+With a libunwind-enabled perf, Linux 6.19 or newer and permission to sample
+`cpu-clock:u`, run the control once for each library directory.
+
+```sh
+./scripts/verify-perf-fp.sh /tmp/perf-reunwind-build/perf target/abi-stage/lib
+./scripts/verify-perf-fp.sh /tmp/perf-reunwind-build/perf target/libunwind-ref-debug-frame/src
+```
+
+The script compiles [perf_fp.c](../tests/perf/perf_fp.c) with frame pointers,
+asynchronous unwind tables and sibling calls disabled. It records the
+same binary separately with `--call-graph dwarf`, `fp` and `fp,defer`.
+Only DWARF replay uses the selected unwinder. The two kernel walks are
+independent controls. The deferred recording must contain
+`PERF_RECORD_CALLCHAIN_DEFERRED` events. Every mode must sample `leaf`
+and recover `leaf → middle → outer → main` for every such sample.
+The script compares names because the return PCs can differ.
+
+For a guest without a compiler, pass the path to a prebuilt workload as
+the third argument. Compile with `-O2 -fno-omit-frame-pointer
+-fno-optimize-sibling-calls -fasynchronous-unwind-tables` and keep the
+symbols.
+
+## AArch64
+
+Capture DWARF samples on an AArch64 kernel. The AArch64 verification
+and comparison scripts below wrap the common scripts with `aarch64`.
+With `abidw`, the ABI check compares the SONAME and defined symbols
+with the remote subset of the upstream native AArch64 baseline.
+
+Build `perf` against the staged headers and libraries. The extra flags are
+for Linux checkouts where the build probe defines `HAVE_LIBUNWIND_AARCH64_SUPPORT`
+and the arm64 backend checks `HAVE_LIBUNWIND_ARM64_SUPPORT`. The foreign
+backend supports `.eh_frame` via the remote table interface. Upstream's
+foreign build omits the native `.debug_frame` discovery entry point.
+
+```sh
+./scripts/verify-aarch64-remote.sh
+stage="$PWD/target/aarch64-remote-stage"
+mkdir -p /tmp/perf-reunwind-aarch64
+make -C ../linux/tools/perf O=/tmp/perf-reunwind-aarch64 LIBUNWIND=1 \
+    LIBUNWIND_DIR="$stage" \
+    EXTRA_CFLAGS='-DHAVE_LIBUNWIND_ARM64_SUPPORT -DNO_LIBUNWIND_DEBUG_FRAME_ARM64'
+./scripts/diff-aarch64-perf.sh /tmp/perf-reunwind-aarch64/perf "$stage/lib" \
+    /path/to/upstream-remote/lib /path/to/guest-root /path/to/arm64.perf.data
+```
+
+## Armv7
+
+`./scripts/verify-remote.sh arm` builds and stages an x86-64 ELF
+`libunwind-arm.so.11` in `target/arm-remote-stage/lib`. The C fixture covers
+32-bit callback words, four-byte cursor alignment, DWARF and EHABI stepping,
+and Linux signal frames. A separate C fixture checks reads from DWARF-saved
+VFP registers and the register or memory locations that hold them.
+DWARF-saved slots and split locations are read-only through this ABI.
+
+For DWARF replay, use a perf build that passes `.eh_frame_hdr` tables
+to its Arm backend. EHABI recordings also need perf to forward
+file-backed `.ARM.exidx`, clear the Thumb bit for table lookup and
+preserve the exact instruction address across a signal restorer.
+
+```sh
+./scripts/verify-remote.sh arm
+stage="$PWD/target/arm-remote-stage"
+mkdir -p /tmp/perf-reunwind-arm
+make -C ../linux/tools/perf O=/tmp/perf-reunwind-arm LIBUNWIND=1 LIBUNWIND_DIR="$stage"
+./scripts/diff-remote-perf.sh arm /tmp/perf-reunwind-arm/perf "$stage/lib" \
+    /path/to/upstream-remote/lib /path/to/guest-root /path/to/armhf.perf.data
+```
+
+Clients that supply `.ARM.exidx` can use `unw_get_proc_info_in_range` or
+`_Uarm_search_unwind_table`. For DWARF fixture replay, retain the mapping
+that contains the unwind table. For example, link Clang fixtures with
+`-fdwarf-exceptions -funwind-tables -Wl,--eh-frame-hdr,--no-rosegment`.
+The pinned foreign reference stops early on these DWARF-only callchains.
+See [documented deviations](deviations.md#arm-remote-dwarf-step-dwarf-5-64).
+
+### Arm and Thumb signal replay
+
+Use the EHABI build and the `stage` directory from the Armv7 example.
+The signal replay fixture interrupts a one-instruction loop. The handler
+checks the PC in the kernel ucontext. Build both instruction-set variants
+on the host with an Arm GNU/Linux sysroot and Clang/LLD.
+
+```bash
+cc=(clang --target=arm-linux-gnueabihf -fuse-ld=lld -march=armv7-a -marm
+    -mfpu=vfpv3-d16 -nostdlib -static -Wl,--no-rosegment)
+"${cc[@]}" tests/perf/arm_ehabi_signal.S -o probe-arm
+"${cc[@]}" -DTHUMB_INTERRUPTED tests/perf/arm_ehabi_signal.S -o probe-thumb
+```
+
+Copy the binaries to `/probe-arm` and `/probe-thumb` on Armv7 Linux. Record
+both and keep the same binaries at those paths under the replay guest root.
+
+```sh
+for isa in arm thumb; do
+    perf record -e cpu-clock:u -c 1000000 --call-graph dwarf,8192 \
+        -o "$isa.data" -- "/probe-$isa" || exit 1
+done
+```
+
+On x86-64, compare every callchain and the full report against the pinned
+backend. The fixture check also requires samples on both sides of signal
+delivery, the exact restorer and interrupted addresses, and the final `_start`.
+
+```sh
+./scripts/verify-arm-ehabi-perf.sh /tmp/perf-reunwind-arm/perf "$stage/lib" \
+    /path/to/upstream-remote/lib /path/to/guest-root arm.data thumb.data
+```
+
+A separate static glibc recording reached a terminal `EXIDX_CANTUNWIND`
+entry. In 236 of its 240 samples, pinned libunwind reported the final
+frame twice with unchanged PC and SP. All preceding frames matched.
+See [the terminal-frame deviation](deviations.md#arm-cantunwind-same-frame-unw_step-man-page).
+
+## i386
+
+`./scripts/verify-remote.sh x86` stages the i386 backend in
+`target/x86-remote-stage/lib`. The C fixture checks four-byte callback words
+and cursor alignment, DWARF stepping, frame-pointer fallback, and the
+by-value floating-point register union.
+
+Use a pinned Meson reference with an x86-64 Linux `host_machine` and an
+`x86` Linux `target_machine`. Configure it with `-Ddebug_frame=disabled`
+and `-Dc_args=-DSYS_sigreturn=119` (the i386 syscall number from the
+i686 headers). Perf must select the i386 backend once an ELF mapping
+identifies an i386 process in a recording from an x86-64 host. The
+foreign i386 backend reads `.eh_frame` through the remote table interface.
+With GCC 15, the perf build needed
+`EXTRA_CFLAGS='-Wno-error=int-conversion -Wno-error=incompatible-pointer-types'`.
+
+```sh
+./scripts/verify-remote.sh x86
+stage="$PWD/target/x86-remote-stage"
+mkdir -p /tmp/perf-reunwind-i386
+make -C ../linux/tools/perf O=/tmp/perf-reunwind-i386 LIBUNWIND=1 LIBUNWIND_DIR="$stage"
+./scripts/diff-remote-perf.sh x86 /tmp/perf-reunwind-i386/perf "$stage/lib" \
+    /path/to/upstream-remote/lib /path/to/guest-root /path/to/i386.perf.data
+```
+
+In December 2026, seven `elf32-check` recordings replayed with a matching
+symbol tree. Pinned libunwind matched reunwind on three recordings and
+returned fewer frames on the other four.
+
+## LoongArch64
+
+On x86-64, `./scripts/verify-remote.sh loongarch64` stages
+`libunwind-loongarch64.so.11` and checks its 34 exports and callback ABI.
+Host perf must enable the LoongArch64 cursor and DWARF table lookup when
+its feature probe succeeds. For the pinned libunwind comparison,
+use an x86-64 Linux Meson `host_machine` and a LoongArch64 Linux
+`target_machine`.
+
+Record on LoongArch64 with
+`perf record -e cpu-clock:u --call-graph dwarf,8192 -- ./workload`.
+Then replay the recording on the host.
+
+```sh
+./scripts/verify-remote.sh loongarch64
+stage="$PWD/target/loongarch64-remote-stage"
+mkdir -p /tmp/perf-reunwind-loongarch64
+make -C ../linux/tools/perf O=/tmp/perf-reunwind-loongarch64 LIBUNWIND=1 LIBUNWIND_DIR="$stage"
+./scripts/diff-remote-perf.sh loongarch64 /tmp/perf-reunwind-loongarch64/perf "$stage/lib" \
+    /path/to/upstream-remote/lib /path/to/guest-root /path/to/perf.data
+```
+
+Both `perf script` and `perf report` matched libunwind on recordings
+from a LoongArch64 Linux guest running a static C executable and a dynamically
+linked pthread workload.
+
+## RV64
+
+`./scripts/verify-remote.sh riscv` stages the RV64 LP64D remote backend at
+`target/riscv-remote-stage/lib/libunwind-riscv.so.11`, checks its exports
+against the RV64 ABI baseline, and runs an x86-64 C callback fixture.
+Capture DWARF samples with an RV64 kernel. The foreign perf backend
+reads `.eh_frame` through the remote table interface.
+
+```sh
+./scripts/verify-remote.sh riscv
+stage="$PWD/target/riscv-remote-stage"
+mkdir -p /tmp/perf-reunwind-riscv
+make -C ../linux/tools/perf O=/tmp/perf-reunwind-riscv LIBUNWIND=1 LIBUNWIND_DIR="$stage"
+./scripts/diff-remote-perf.sh riscv /tmp/perf-reunwind-riscv/perf "$stage/lib" \
+    /path/to/upstream-remote/lib /path/to/guest-root /path/to/rv64.perf.data
+```
+
+## s390x
+
+On x86-64, `./scripts/verify-remote.sh s390x` checks the 34 foreign exports
+and walks a big-endian stack through the public callbacks. An `access_mem`
+callback must translate eight target bytes into a host-order `unw_word_t`.
+Perf must read samples and DSOs in the target byte order.
+
+To reproduce the comparison, record an s390x workload built with DWARF
+unwind tables. Link a static executable with `-Wl,--eh-frame-hdr`. Check the sections with `readelf -WS`. Keep the executable and any DSOs
+under the recording's paths in the symfs.
+
+```sh
+# On s390x Linux
+perf record -e cpu-clock:u -F 49 --call-graph dwarf,8192 -o perf.data -- ./workload
+```
+
+On the x86-64 host, replay the same recording.
+
+```sh
+./scripts/verify-remote.sh s390x
+stage="$PWD/target/s390x-remote-stage"
+mkdir -p /tmp/perf-reunwind-s390x
+make -C ../linux/tools/perf O=/tmp/perf-reunwind-s390x LIBUNWIND=1 LIBUNWIND_DIR="$stage"
+./scripts/diff-remote-perf.sh s390x /tmp/perf-reunwind-s390x/perf "$stage/lib" \
+    --reference-perf /path/to/native-perf-wrapper /path/to/symfs /path/to/perf.data
+```
+
+The wrapper forwards its arguments to an s390x build of the same version
+of `perf` linked to pinned native libunwind. For example, it can use
+`exec qemu-s390x -L "$sysroot" -E LD_LIBRARY_PATH="$native_libdir" "$native_perf" "$@"`.
+Both replay processes need access to the recording and symfs at the supplied paths.
+
+In a full-system QEMU guest running Linux 6.12.121, all 91 samples of
+the indexed workload unwound from `capture_leaf` to `_start` through seven
+frames. On x86-64, reunwind matched the native pinned `perf script`
+output including IPs and symbol offsets, and the `perf report` call graph.
+The x86-64 build of pinned s390x libunwind produced empty callchains on
+the indexed recording. See [the cross-endian table deviation](deviations.md#s390x-cross-endian-table-unw_create_addr_space-man-page).
+
+The [standalone C reproducer](../tests/c-abi/repro_s390x_remote_table.c)
+exercises the same table lookup with 48 bytes of big-endian data and one
+memory callback. At upstream commit `9bec6eeab947`, the native s390x build
+returns the expected range `[0x1000, 0x1010)` and the x86-64-hosted s390x
+build returns `-UNW_ENOINFO`. Both reunwind builds return the expected
+range. Build and run commands are in the source file.

@@ -1,0 +1,44 @@
+<!--
+SPDX-License-Identifier: MIT OR Apache-2.0
+Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+-->
+
+# reunwind-arch-x86_64
+
+Low-level local and callback-driven unwinding for little-endian x86-64 Linux.
+The `no_std` crate includes SysV AMD64 register numbers, libunwind cursor
+and callback layouts, instruction decoders, and native context capture.
+The `local` and `remote` modules back the x86-64 C ABI libraries.
+
+On x86-64 Linux, collect instruction pointers from the current thread by
+pairing a local address space with its native accessors. Use static storage
+for the address space so its register-state cache stays off the thread stack.
+
+```rust
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+{
+    use std::{ffi::c_void, ptr};
+    use reunwind_arch_x86_64::{UNW_TDEP_CURSOR_LEN, UnwFpreg, local};
+    use reunwind_cabi_common::abi::LocalSpace;
+
+    static SPACE: LocalSpace<UNW_TDEP_CURSOR_LEN, UnwFpreg> =
+        LocalSpace::new(local::local_accessors());
+    let mut frames = [ptr::null_mut::<c_void>(); 8];
+    // SAFETY: The address space lives for the call and the array has eight writable slots.
+    let count = unsafe {
+        local::backtrace_local(SPACE.as_ptr(), frames.as_mut_ptr(), frames.len() as i32)
+    };
+    assert!(count > 0);
+    for &ip in &frames[..count as usize] {
+        println!("{ip:p}");
+    }
+}
+```
+
+For a remote address space, supply `UnwAccessors` callbacks for target
+memory, registers, and metadata. Keep their context and the address space
+alive throughout the walk. Initialize an `UnwCursor` with
+`remote::init_remote`, then call `remote::step` to advance and
+`remote::get_reg` to read recovered registers. These APIs use libunwind's
+signed return conventions. A positive step means another frame, zero ends
+the walk, and negative values encode an `UnwindError`.

@@ -64,14 +64,6 @@ compatibility decisions.
       returns. The pin also retains it. Install the untagged PC and
       matching T bit together and check the instruction set at the next stop.
 
-### Register recovery and incomplete unwind data
-
-- [ ] **Verify** [i386 EBP fallback](crates/reunwind-common-x86/src/remote.rs)
-      after `-UNW_ENOINFO` while decoding an already located FDE. Losing
-      the rule saving EIP in ESI selects an unrelated EBP caller in both
-      libraries. Decide whether to propagate the read error as for
-      `x86-saved-pc-error`. Keep a genuinely missing FDE as a control.
-
 ## FreeBSD support
 
 - [ ] Add FreeBSD support after the Linux milestones. Keep the shared

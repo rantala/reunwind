@@ -56,7 +56,8 @@
    - A valid EBP chain permits fallback only when CFI is absent. Lookup errors
      and failed saved-PC reads leave the cursor unchanged
      (`x86-saved-pc-error`); `--pinned` expects the pin's EBP retry on NoInfo
-     and its ESP advance on EINVAL.
+     and its ESP advance on EINVAL. The same holds for an FDE that lookup
+     found but access_mem then refuses (`x86-fde-read-error`).
    - At adjacent symbol boundaries, name and filename callbacks distinguish
      interrupted instructions from ordinary returns. A complete name reports
      the saved PC offset, one-byte buffers retain the provider's offset as on
@@ -180,6 +181,8 @@ struct fixture {
     int no_cfi;
     int lookup_error;
     int saved_pc_error;
+    int fde_error; /* access_mem refuses .eh_frame once lookup has succeeded */
+    int fde_found;
     int resumed;
     int reject_reg;
     int deny_writes;
@@ -209,6 +212,8 @@ static int mem(unw_addr_space_t as, unw_word_t addr, unw_word_t *value, int writ
     }
     if (!write && f->stop_mem_addr && addr == f->stop_mem_addr)
         return -UNW_ESTOPUNWIND;
+    if (!write && f->fde_found && addr >= CFI && addr - CFI < sizeof(eh_frame))
+        return f->fde_error;
     if (!write && addr == STACK && f->saved_pc_error)
         return f->saved_pc_error;
     if (write) {
@@ -326,7 +331,9 @@ static int find(unw_addr_space_t as, unw_word_t ip, unw_proc_info_t *pi, int nee
         di.u.ti.table_len = sizeof(debug_frame);
         di.u.ti.table_data = f->debug;
     }
-    return UNW_OBJ(dwarf_search_unwind_table)(as, ip, &di, pi, need, arg);
+    int rc = UNW_OBJ(dwarf_search_unwind_table)(as, ip, &di, pi, need, arg);
+    f->fde_found = rc == 0 && f->fde_error;
+    return rc;
 }
 
 static void put(unw_addr_space_t as, unw_proc_info_t *pi, void *arg)
@@ -1102,6 +1109,24 @@ int main(int argc, char **argv)
         assert(unw_step(cursor) == errors[i]);
         assert(value(cursor, UNW_REG_IP) == CODE + 8);
         assert(value(cursor, UNW_REG_SP) == STACK + (pinned && errors[i] == -UNW_EINVAL ? 4 : 0));
+    }
+    /* x86-fde-read-error: the FDE exists, so a failure to read it is no reason to
+       follow EBP. The pin does for NoInfo. */
+    for (size_t i = 0; i < sizeof(errors) / sizeof(*errors); ++i) {
+        struct fixture attempt = f;
+        attempt.no_cfi = 0;
+        attempt.fde_error = errors[i];
+        unw_flush_cache(as, 0, 0);
+        assert(unw_init_remote(cursor, as, &attempt) == 0);
+        if (pinned && errors[i] == -UNW_ENOINFO) {
+            assert(unw_step(cursor) == 1 && value(cursor, UNW_REG_IP) == CODE + 16);
+            continue;
+        }
+        assert(unw_step(cursor) == errors[i] && attempt.fde_found);
+        assert(value(cursor, UNW_REG_IP) == CODE + 8 && value(cursor, UNW_REG_SP) == STACK);
+        /* The unchanged cursor can step once the bytes are readable. */
+        attempt.fde_error = attempt.fde_found = 0;
+        if (!pinned) assert(unw_step(cursor) == 1 && value(cursor, UNW_REG_IP) == END);
     }
     unw_flush_cache(as, 0, 0);
     assert(unw_init_remote(cursor, as, &f) == 0);

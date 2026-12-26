@@ -784,6 +784,14 @@ Only a missing recipe permits EBP recovery. Propagate NoInfo while applying a ro
 
 Code: `crates/reunwind-common-x86/src/remote.rs`
 
+## `x86-fde-read-error` (unw_step man page)
+
+Return NoInfo from reading an FDE that lookup found, and keep the cursor unchanged. libunwind follows EBP then.
+
+**Why:** The FDE shows that EBP need not hold a frame pointer. In a test with -O2 code the EBP chain of the pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) found the right caller for 15 of 303 frames, and reported the end of the stack for 286.
+
+Code: `crates/reunwind-common-x86/src/remote.rs`
+
 ## `x86-readonly-esp` (unw_set_reg man page)
 
 Reject writes to ESP even when its reported save location is a memory address.

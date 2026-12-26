@@ -315,13 +315,15 @@ impl RemoteCursor {
                 }
             }
         }
+        let mut located = false;
         // SAFETY: The cursor keeps the target and its accessor argument live through apply.
         let result = unsafe {
-            dwarf::with_frame_cfi(
+            dwarf::with_located_cfi(
                 target.as_ptr,
                 target.arg,
                 self.frame.lookup_ip(),
                 skip_registered,
+                &mut located,
                 |_, row, expressions| self.apply(row, expressions),
             )
         };
@@ -333,7 +335,12 @@ impl RemoteCursor {
         match result {
             // Outer Err(NoInfo) is missing CFI; inner Ok(Err(..)) propagates apply errors.
             Ok(stepped) => stepped,
-            Err(UnwindError::NoInfo) => {
+            // DEVIATION(x86-fde-read-error, unw_step man page): Return NoInfo from reading an FDE
+            // that lookup found, and keep the cursor unchanged. libunwind follows EBP then.
+            // Why: The FDE shows that EBP need not hold a frame pointer. In a test with -O2 code
+            // the EBP chain of the pin (commit 9bec6eea) found the right caller for 15 of 303
+            // frames, and reported the end of the stack for 286.
+            Err(UnwindError::NoInfo) if !located => {
                 #[cfg(target_arch = "x86")]
                 if let Some(local) = self.local {
                     return self.frame.step_frame_pointer(&memory, &local);

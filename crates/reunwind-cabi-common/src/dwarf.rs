@@ -959,6 +959,25 @@ pub unsafe fn with_frame_cfi<const N: usize, W: CAbiWord, F: Copy, R>(
     skip_registered: bool,
     consume: impl FnOnce(UnwProcInfo, &CfiRegState, Option<&dyn MemoryAccess>) -> R,
 ) -> Result<R, UnwindError> {
+    // SAFETY: The caller upholds the same contract.
+    unsafe { with_located_cfi(as_ptr, arg, lookup_ip, skip_registered, &mut false, consume) }
+}
+
+/// Like [`with_frame_cfi`], and set `located` once an FDE for the address is known.
+///
+/// An `Err(NoInfo)` with `located` set means that reading the FDE failed with that code, not
+/// that the frame has no CFI.
+///
+/// # Safety
+/// As for [`with_frame_cfi`].
+pub unsafe fn with_located_cfi<const N: usize, W: CAbiWord, F: Copy, R>(
+    as_ptr: UnwAddrSpacePtr<N, W, F>,
+    arg: *mut c_void,
+    lookup_ip: u64,
+    skip_registered: bool,
+    located: &mut bool,
+    consume: impl FnOnce(UnwProcInfo, &CfiRegState, Option<&dyn MemoryAccess>) -> R,
+) -> Result<R, UnwindError> {
     // DEVIATION(foreign-addr-space, unw_create_addr_space man page): Evaluate no
     // CFI through a foreign space.
     //
@@ -1008,6 +1027,7 @@ pub unsafe fn with_frame_cfi<const N: usize, W: CAbiWord, F: Copy, R>(
             release = acc.put_unwind_info;
         }
 
+        *located = !pi.unwind_info.is_null() && is_dwarf_unwind_info(pi.format);
         // SAFETY: Remote providers keep their host sections readable until release.
         let row = unsafe {
             eval_proc_info_fde(as_ptr, arg, &pi, |mem, fde, bases| {

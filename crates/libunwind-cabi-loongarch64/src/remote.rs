@@ -7,7 +7,7 @@ use core::ffi::{c_char, c_int, c_void};
 use core::ptr;
 
 use reunwind_arch_loongarch64::{CFA, Cursor, PC, RA, SP};
-use reunwind_cabi_common::addr_space::{self, AccessorMemory};
+use reunwind_cabi_common::addr_space::{self, AccessorMemory, accessor_result};
 use reunwind_cabi_common::dwarf;
 use reunwind_common_loongarch64::{
     CURSOR_WORDS, UnwAccessors, UnwAddrSpacePtr, UnwCursor, UnwFpreg, UnwProcInfo,
@@ -207,6 +207,41 @@ impl RemoteCursor {
                 .eh_reg(reg)
                 .map_or_else(|| self.read_location(self.frame.location(reg)), Ok),
         }
+    }
+
+    /// Read every changed register before writing one, because a write could change
+    /// another register's source, then install them all.
+    fn restore(&self) -> Result<(), UnwindError> {
+        let mut values = [None; 32];
+        // LoongArch Procedure Call Standard, "General-purpose registers": r0 is zero.
+        for (index, value) in values.iter_mut().enumerate().skip(1) {
+            let reg = index as u64;
+            // libunwind-loongarch64.h declares r0..r31 followed by the separate PC. The
+            // logical IP goes there, and r1 receives the recovered link value.
+            let location = match (self.frame.eh_reg(reg), reg) {
+                (Some(argument), _) => RegisterLocation::Val(argument),
+                (None, RA) => self.frame.link_location(),
+                (None, _) => self.frame.location(reg),
+            };
+            // A register the walk left in place, or has no value for, keeps its contents.
+            if location != RegisterLocation::Null && location != RegisterLocation::Reg(index as i32)
+            {
+                *value = Some(self.read_location(location)?);
+            }
+        }
+        // DEVIATION(remote-resume-errors, unw_resume man page): Return a register's
+        // read or write error without invoking the resume callback, which can run a
+        // thread that has a caller's PC and another frame's registers. Earlier writes
+        // may already have reached the stopped thread.
+        // Why: The pin (commit 9bec6eea) skips unreadable registers and ignores failed
+        // writes on RISC-V, LoongArch64 and s390x.
+        for (index, value) in values.into_iter().enumerate() {
+            if let Some(mut value) = value {
+                accessor_result(self.target.register(index as c_int, &mut value, 1))?;
+            }
+        }
+        let mut pc = self.frame.pc();
+        accessor_result(self.target.register(PC as c_int, &mut pc, 1))
     }
 
     fn set_reg(&mut self, reg: u64, mut value: UnwWord) -> c_int {
@@ -534,24 +569,9 @@ pub unsafe fn resume(cursor: *mut UnwCursor) -> c_int {
     let Some(resume) = target.accessors().resume else {
         return UnwindError::Invalid.to_c_return();
     };
-
-    // unw_resume(3): snapshot the GPRs before changing the target. Register r1
-    // receives the recovered link value; the logical frame PC goes into PC.
-    // libunwind-loongarch64.h declares r0..r31 followed by the separate PC.
-    let registers: [_; 32] = core::array::from_fn(|r| {
-        if r == RA as usize {
-            c.read_location(c.frame.link_location()).ok()
-        } else {
-            c.get_reg(r as u64).ok()
-        }
-    });
-    let mut pc = c.frame.pc();
-    for (r, value) in registers.into_iter().enumerate() {
-        if let Some(mut value) = value {
-            target.register(r as c_int, &mut value, 1);
-        }
+    if let Err(e) = c.restore() {
+        return e.to_c_return();
     }
-    target.register(PC as c_int, &mut pc, 1);
 
     // Release the debug claim before the transfer, which need not return.
     c.release_claim();

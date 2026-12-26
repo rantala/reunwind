@@ -5,9 +5,11 @@
  * initial frame has live registers and no CFI.
  * - unw_create_addr_space(3) defines zero as the only success. A register read,
  *   register write or procedure lookup that returns 1 has no result.
+ * - A rejected IP write leaves the target stopped (`remote-resume-errors`,
+ *   `x86-resume-write-error` and `s390x-resume-ip`).
  *
- * libunwind takes positive statuses for success, so the callers skip these
- * checks with `--pinned`. Include libunwind-<arch>.h first. */
+ * libunwind takes positive statuses for success and resumes after rejected
+ * writes, so the callers skip these checks with `--pinned`. Include libunwind-<arch>.h first. */
 
 #ifndef RU_TEST_REMOTE_ACCESS_H
 #define RU_TEST_REMOTE_ACCESS_H
@@ -57,6 +59,59 @@ static int acc_list(unw_addr_space_t as, unw_word_t *out, void *arg)
 {
     (void)as; (void)out; (void)arg;
     return -UNW_ENOINFO;
+}
+
+struct acc_resume {
+    int reject, ip_reg; /* the register whose write fails, and the target PC */
+    unw_word_t sp, ip;
+    unsigned resumes;
+};
+
+static int acc_resume_reg(unw_addr_space_t as, unw_regnum_t reg, unw_word_t *value, int write,
+                          void *arg)
+{
+    (void)as;
+    struct acc_resume *t = arg;
+    if (write && reg == t->reject)
+        return -UNW_EREADONLYREG;
+    if (reg != UNW_REG_SP && reg != t->ip_reg) {
+        *value = write ? *value : 0;
+        return 0;
+    }
+    unw_word_t *slot = reg == UNW_REG_SP ? &t->sp : &t->ip;
+    if (write)
+        *slot = *value;
+    else
+        *value = *slot;
+    return 0;
+}
+
+static int acc_resume(unw_addr_space_t as, unw_cursor_t *cursor, void *arg)
+{
+    (void)as; (void)cursor;
+    ++((struct acc_resume *)arg)->resumes;
+    return 0;
+}
+
+/* `pc` is the register that the target continues at. */
+static void check_remote_resume(int pc)
+{
+    unw_accessors_t acc = {
+        .find_proc_info = acc_find, .put_unwind_info = acc_put,
+        .get_dyn_info_list_addr = acc_list, .access_mem = acc_mem,
+        .access_reg = acc_resume_reg, .resume = acc_resume,
+    };
+    unw_addr_space_t as = unw_create_addr_space(&acc, 0);
+    assert(as);
+    const int rejects[] = {pc, -1};
+    for (size_t i = 0; i < sizeof(rejects) / sizeof(*rejects); ++i) {
+        struct acc_resume t = {.reject = rejects[i], .ip_reg = pc, .sp = ACC_STACK, .ip = ACC_CODE};
+        unw_cursor_t c;
+        assert(unw_init_remote(&c, as, &t) == 0);
+        assert(unw_resume(&c) == (rejects[i] < 0 ? 0 : -UNW_EREADONLYREG));
+        assert(t.resumes == (rejects[i] < 0));
+    }
+    unw_destroy_addr_space(as);
 }
 
 /* `saved` is a general-purpose register that a fresh cursor reads through access_reg. */

@@ -8,7 +8,7 @@ use core::ptr;
 
 use reunwind_arch_riscv::regnum::{UNW_RISCV_F31, UNW_RISCV_PC, UNW_RISCV_X0};
 use reunwind_arch_riscv::{Cursor, PC, SP};
-use reunwind_cabi_common::addr_space::{self, AccessorMemory};
+use reunwind_cabi_common::addr_space::{self, AccessorMemory, accessor_result};
 use reunwind_cabi_common::dwarf;
 use reunwind_common_riscv::{
     CURSOR_WORDS, UnwAccessors, UnwAddrSpacePtr, UnwCursor, UnwFpreg, UnwProcInfo,
@@ -269,6 +269,29 @@ impl RemoteCursor {
             RegisterLocation::Mem(address) => self.target.memory()?.read_u64(address),
             RegisterLocation::Null => Err(UnwindError::BadReg),
         }
+    }
+
+    /// Read every changed register before writing one, because a write could change
+    /// another register's source, then install them all.
+    fn restore(&self) -> Result<(), UnwindError> {
+        let mut values = [None; UNW_RISCV_F31 as usize + 1];
+        // RISC-V psABI v1.0 §1.1: x0 is immutable.
+        for (index, value) in values.iter_mut().enumerate().skip(1) {
+            let reg = index as u64;
+            let location = self.frame.location(reg);
+            // A register the walk left in place, or has no value for, keeps its contents.
+            if location != RegisterLocation::Null && location != RegisterLocation::Reg(index as i32)
+            {
+                *value = Some(self.get_reg(reg)?);
+            }
+        }
+        // DEVIATION(remote-resume-errors, unw_resume man page): Stop at an error.
+        for (index, value) in values.into_iter().enumerate() {
+            if let Some(value) = value {
+                accessor_result(self.target.write_register(index as c_int, value))?;
+            }
+        }
+        accessor_result(self.target.write_register(UNW_RISCV_PC, self.frame.pc()))
     }
 
     fn set_reg(&mut self, reg: u64, value: UnwWord) -> c_int {
@@ -603,19 +626,9 @@ pub unsafe fn resume(cursor: *mut UnwCursor) -> c_int {
     let Some(resume) = target.accessors().resume else {
         return UnwindError::Invalid.to_c_return();
     };
-
-    // unw_resume(3) installs the cursor's register values before delegating to the resume
-    // accessor. Read them first so writes cannot change a different register's source value.
-    // The pinned RV64 ABI skips unreadable registers and returns the resume accessor's status
-    // after attempting the writes.
-    let registers: [_; UNW_RISCV_F31 as usize] =
-        core::array::from_fn(|index| c.get_reg(index as u64 + 1).ok());
-    for (index, value) in registers.into_iter().enumerate() {
-        if let Some(value) = value {
-            target.write_register(index as c_int + 1, value);
-        }
+    if let Err(e) = c.restore() {
+        return e.to_c_return();
     }
-    target.write_register(UNW_RISCV_PC, c.frame.pc());
 
     // Release the debug claim before the transfer, which need not return.
     c.release_claim();

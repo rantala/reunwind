@@ -14,7 +14,8 @@
    - Leaf rows and an unreadable r1 spill end the walk with 0.
    - A registered DYNAMIC procedure is reported by IP and for a cursor
      (test_remote_dynamic.h, `remote-dyn-cursor-proc-info`).
-   - Only a zero accessor status is a success (test_remote_access.h).
+   - Only a zero accessor status is a success, and an unreadable or rejected
+     register prevents resume (test_remote_access.h, `remote-resume-errors`).
    `--pinned` skips the slot and signal checks, the recovered caller and the stop
    error, because the pin ends every frame without CFI and returns 0 for that stop. */
 
@@ -238,6 +239,7 @@ struct signal_sample {
     unw_word_t regs[UNW_LOONGARCH64_PC + 1];
     unw_word_t frame[SC_WORD + 34];
     unw_word_t hidden; /* an address that access_mem does not have */
+    int reject; /* a register that cannot be written */
     unsigned lookups, resumes;
 };
 
@@ -269,6 +271,8 @@ static int signal_reg(unw_addr_space_t as, unw_regnum_t n, unw_word_t *v, int wr
     struct signal_sample *s = arg;
     if (n < 0 || n > UNW_LOONGARCH64_PC || n == 32)
         return -UNW_EBADREG;
+    if (write && s->reject == n)
+        return -UNW_EREADONLYREG;
     if (write)
         s->regs[n] = *v;
     else
@@ -318,6 +322,12 @@ static void check_signal(void)
     assert(unw_set_reg(&c, UNW_REG_IP, INTERRUPTED + 4) == 0);
     assert(get(&c, UNW_REG_IP) == INTERRUPTED + 4 && s.frame[SC_WORD] == INTERRUPTED + 4);
     assert(s.frame[SC_WORD + 2] == 0x1010);
+    s.hidden = STACK + (SC_WORD + 1 + 22) * 8;
+    assert(unw_resume(&c) == -UNW_ENOINFO && s.resumes == 0 && s.regs[1] == CALLER);
+    s.hidden = 0;
+    s.reject = 3;
+    assert(unw_resume(&c) == -UNW_EREADONLYREG && s.resumes == 0);
+    s.reject = 0;
     assert(unw_resume(&c) == 0 && s.resumes == 1);
     assert(s.regs[UNW_LOONGARCH64_PC] == INTERRUPTED + 4 && s.regs[1] == 0x1010);
 
@@ -341,8 +351,10 @@ int main(int argc, char **argv)
                                  .put_unwind_info = put, .get_dyn_info_list_addr = no_dyn_list};
     accessors.resume = resume;
     check_remote_dynamic(pinned, 0, 4, 0); /* remote-dyn-cursor-proc-info */
-    if (!pinned)
+    if (!pinned) {
         check_remote_access(UNW_LOONGARCH64_R22);
+        check_remote_resume(UNW_LOONGARCH64_PC);
+    }
     if (!pinned)
         check_signal();
     unw_addr_space_t as = unw_create_addr_space(&accessors, 0);

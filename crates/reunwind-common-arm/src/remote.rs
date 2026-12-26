@@ -20,7 +20,7 @@ use crate::{
 use reunwind_arch_arm::ehabi::IndexEntry;
 use reunwind_arch_arm::{Cursor, PC, SP};
 use reunwind_cabi_common::abi;
-use reunwind_cabi_common::addr_space;
+use reunwind_cabi_common::addr_space::{self, accessor_result};
 use reunwind_cabi_common::cache::current_thread_tag;
 use reunwind_cabi_common::dwarf;
 use reunwind_core::{
@@ -33,15 +33,6 @@ use super::{METHOD_DWARF, METHOD_EXIDX, METHOD_LR};
 
 const CURSOR_MAGIC: u32 = u32::from_le_bytes(*b"RUAR");
 const EXIDX_FORMAT: c_int = UnwDynInfoFormat::ArmExidx as c_int;
-
-// unw_create_addr_space(3): only zero is success for accessor calls.
-fn accessor_result(rc: c_int) -> Result<(), UnwindError> {
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(UnwindError::from_c_code(rc).unwrap_or(UnwindError::Unspecified))
-    }
-}
 
 #[derive(Debug, Clone, Copy)]
 struct Target {

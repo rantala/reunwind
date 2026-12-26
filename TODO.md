@@ -57,16 +57,6 @@ compatibility decisions.
 
 ### Remote resume, register writes and accessor stops
 
-- [ ] **Verify remote resume error handling on RV64, LoongArch64 and s390x.**
-      [RV64](crates/libunwind-cabi-riscv/src/remote.rs) and
-      [LoongArch64](crates/libunwind-cabi-loongarch64/src/remote.rs) discard
-      register-write errors (including PC/SP) and continue;
-      [s390x](crates/libunwind-cabi-s390x/src/remote.rs) checks PC and SP
-      writes only, and all three turn failed reads into `None` via `.ok()`,
-      allowing resume with stale SP or missing callee-saved registers.
-      Pinned RV64 and LoongArch64 also ignore write errors; decide whether
-      to abort before continuation per `unw_resume(3)` with a deviation
-      marker or document pin parity.
 - [ ] **Verify** [RV64 fallback](crates/reunwind-arch-riscv/src/lib.rs)
       reporting the same frame twice when a frame without CFI or prologue
       reuses the RA spill already consumed by the previous DWARF step.

@@ -14,11 +14,12 @@
    - All FPR names and invalid register numbers (`s390x-fpreg-names`).
    - Lookup failures match the by-IP API, including the last address (`s390x-proc-info`).
    - Legacy and realtime Linux signal frames.
-   - Only a zero accessor status is a success (test_remote_access.h).
+   - Only a zero accessor status is a success, and an unreadable or rejected
+     register prevents resume (test_remote_access.h, `remote-resume-errors`).
    - Stops from the trampoline probe and a final frame's saved SP
      (`fallback-stop-unwind`).
-   `--pinned` skips the stops, the statuses, the resume without an IP write, the register names and the cursor's
-   lookup failures. */
+   `--pinned` skips the stops, the statuses, the resume errors, the resume without an
+   IP write, the register names and the cursor's lookup failures. */
 
 #define _GNU_SOURCE
 #include <assert.h>
@@ -309,6 +310,11 @@ static void check_unwind(unw_addr_space_t as, int pinned)
     /* s390x-resume-ip: no intervening write to the captured PSW. */
     if (!pinned) {
         f.expected_ip = get(&c, UNW_REG_IP);
+        /* remote-resume-errors: the saved r12 is unreadable. */
+        f.stop_at = STACK + 320 - 64;
+        assert(unw_resume(&c) == -UNW_ESTOPUNWIND && f.resume_calls == 0);
+        assert(f.regs[UNW_REG_IP] == STOP && f.regs[UNW_REG_SP] == STACK);
+        f.stop_at = 0;
         assert(unw_resume(&c) == -UNW_ESTOPUNWIND && f.resume_calls == 1);
         f.resume_calls = 0;
     }
@@ -466,8 +472,10 @@ int main(int argc, char **argv)
     }
     assert(unw_is_fpreg(UNW_S390X_F8) && !unw_is_fpreg(UNW_REG_IP));
     check_remote_dynamic(pinned, 0, 1, 1); /* remote-dyn-cursor-proc-info */
-    if (!pinned)
+    if (!pinned) {
         check_remote_access(UNW_S390X_R6);
+        check_remote_resume(UNW_REG_IP);
+    }
     for (int i = 0; i < 2; ++i) {
         unw_addr_space_t as = unw_create_addr_space(&acc, i ? __BIG_ENDIAN : 0);
         assert(as && unw_get_accessors(as)->access_mem == access_mem);

@@ -7,7 +7,7 @@ use core::ffi::{c_char, c_int, c_void};
 use core::ptr;
 
 use reunwind_arch_s390x::{CFA, Cursor, PC, SP};
-use reunwind_cabi_common::addr_space::{self, AccessorMemory};
+use reunwind_cabi_common::addr_space::{self, AccessorMemory, accessor_result};
 use reunwind_cabi_common::dwarf;
 use reunwind_common_s390x::{
     CURSOR_WORDS, UnwAccessors, UnwAddrSpacePtr, UnwCursor, UnwFpreg, UnwProcInfo,
@@ -191,6 +191,34 @@ impl RemoteCursor {
             RegisterLocation::Mem(address) => self.target.memory()?.read_u64(address),
             RegisterLocation::Null => Err(UnwindError::BadReg),
         }
+    }
+
+    /// Read every changed register before writing one, because a write could change
+    /// another register's source, then install them all.
+    fn restore(&self) -> Result<(), UnwindError> {
+        // DEVIATION(s390x-resume-ip, unw_resume man page): Include the logical
+        // PC in the snapshot and require the target to accept it before resume.
+        // Why: The pin (commit 9bec6eea) reinstalls the original PSW address
+        // with an older frame's stack pointer after a DWARF step.
+        let mut values = [None; PC as usize + 1];
+        for (index, value) in values.iter_mut().enumerate() {
+            let reg = index as u64;
+            let location = self.frame.location(reg);
+            // A register the walk left in place, or has no value for, keeps its contents.
+            if reg == PC
+                || (location != RegisterLocation::Null
+                    && location != RegisterLocation::Reg(index as i32))
+            {
+                *value = Some(self.get_reg(reg)?);
+            }
+        }
+        // DEVIATION(remote-resume-errors, unw_resume man page): Stop at an error.
+        for (index, value) in values.into_iter().enumerate() {
+            if let Some(value) = value {
+                accessor_result(self.target.write_register(index as c_int, value))?;
+            }
+        }
+        Ok(())
     }
 
     fn set_reg(&mut self, reg: u64, value: UnwWord) -> c_int {
@@ -515,26 +543,8 @@ pub unsafe fn resume(cursor: *mut UnwCursor) -> c_int {
     let Some(resume) = target.accessors().resume else {
         return UnwindError::Invalid.to_c_return();
     };
-
-    // unw_resume(3) installs the cursor's register values before delegating to the resume
-    // accessor. Read them first so writes cannot change a different register's source value.
-    // DEVIATION(s390x-resume-ip, unw_resume man page): Include the logical
-    // PC in the snapshot and require the target to accept it before resume.
-    // Why: The pin (commit 9bec6eea) reinstalls the original PSW address
-    // with an older frame's stack pointer after a DWARF step.
-    let registers: [_; PC as usize + 1] =
-        core::array::from_fn(|index| c.get_reg(index as u64).ok());
-    for (index, value) in registers.into_iter().enumerate() {
-        if let Some(value) = value {
-            let rc = target.write_register(index as c_int, value);
-            if matches!(index as u64, PC | SP) && rc != 0 {
-                return if rc < 0 {
-                    rc
-                } else {
-                    UnwindError::Unspecified.to_c_return()
-                };
-            }
-        }
+    if let Err(e) = c.restore() {
+        return e.to_c_return();
     }
 
     // Release the debug claim before the transfer, which need not return.

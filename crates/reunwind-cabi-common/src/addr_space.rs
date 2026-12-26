@@ -424,6 +424,15 @@ pub unsafe fn get_elf_filename_by_ip<const N: usize, W: CAbiWord, F: Copy>(
     unsafe { f(as_ptr, ip, buf, len, offp, arg) }
 }
 
+/// Convert an accessor's status. unw_create_addr_space(3): only zero is success.
+pub fn accessor_result(rc: c_int) -> Result<(), UnwindError> {
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(UnwindError::from_c_code(rc).unwrap_or(UnwindError::Unspecified))
+    }
+}
+
 /// Safe `MemoryAccess` adapter backed by `unw_accessors_t::access_mem`,
 /// with a 1-word aligned read cache to avoid redundant FFI callbacks during byte-wise DWARF parsing.
 #[derive(Debug)]

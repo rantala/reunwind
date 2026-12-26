@@ -56,6 +56,14 @@ Use the selected frame's D spill or full Linux FPSIMD slot instead of the live b
 
 Code: `crates/libunwind-cabi-aarch64/src/remote/vector.rs`, `crates/reunwind-arch-aarch64/src/lib.rs`, `crates/reunwind-arch-aarch64/src/local.rs`
 
+## `remote-resume-errors` (unw_resume man page)
+
+Return a register's read or write error without invoking the resume callback, which can run a thread that has a caller's PC and another frame's registers. Earlier writes may already have reached the stopped thread.
+
+**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) skips unreadable registers and ignores failed writes on RISC-V, LoongArch64 and s390x.
+
+Code: `crates/libunwind-cabi-loongarch64/src/remote.rs`, `crates/libunwind-cabi-riscv/src/remote.rs`, `crates/libunwind-cabi-s390x/src/remote.rs`
+
 ## `s390x-cross-endian-table` (unw_create_addr_space man page)
 
 Decode big-endian table entries from host-order callback words. On x86-64 the pinned s390x library misses the FDE for the same callback data and loses the callchain.
@@ -64,14 +72,6 @@ Decode big-endian table entries from host-order callback words. On x86-64 the pi
 
 Code: `crates/libunwind-cabi-s390x/src/lib.rs`
 
-## `s390x-proc-info` (unw_get_proc_info man page)
-
-Propagate lookup failures.
-
-**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) fabricates a one-byte range even for a rejected FDE.
-
-Code: `crates/libunwind-cabi-s390x/src/remote.rs`, `crates/libunwind-cabi/src/native64/metadata.rs`
-
 ## `s390x-resume-ip` (unw_resume man page)
 
 Include the logical PC in the snapshot and require the target to accept it before resume.
@@ -79,6 +79,14 @@ Include the logical PC in the snapshot and require the target to accept it befor
 **Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) reinstalls the original PSW address with an older frame's stack pointer after a DWARF step.
 
 Code: `crates/libunwind-cabi-s390x/src/remote.rs`
+
+## `s390x-proc-info` (unw_get_proc_info man page)
+
+Propagate lookup failures.
+
+**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) fabricates a one-byte range even for a rejected FDE.
+
+Code: `crates/libunwind-cabi-s390x/src/remote.rs`, `crates/libunwind-cabi/src/native64/metadata.rs`
 
 ## `aarch64-z-alias` (AADWARF64 §4.1)
 

@@ -1476,7 +1476,9 @@ fn step_frame_pointer(c: &mut RemoteCursor) {
     }
     let ra_addr = rbp.wrapping_add(8);
     let new_cfa = rbp.wrapping_add(16);
-    c.locs[X86_64Regnum::Rbp as usize] = RegLoc::Val(caller_rbp);
+    // unw_get_save_loc(3), unw_set_reg(3): the frame record is the register's
+    // save slot, so report it and let the caller write to it.
+    c.locs[X86_64Regnum::Rbp as usize] = RegLoc::Mem(rbp);
     c.locs[X86_64Regnum::Rip as usize] = RegLoc::Mem(ra_addr);
     c.locs[X86_64Regnum::Rsp as usize] = RegLoc::Val(new_cfa);
     c.cfa = new_cfa;

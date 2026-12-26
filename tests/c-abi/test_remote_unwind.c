@@ -64,7 +64,8 @@
  *  15. Rejected and repeated IP writes to the live RIP register and a stack return word,
  *      checking both the cursor and the backing storage after each attempt, including the
  *      stack slot after a failed indirect call (`x86-rejected-ip-write`). SP and CFA writes
- *      fail before and after a step (`x86-64-readonly-rsp`).
+ *      fail before and after a step (`x86-64-readonly-rsp`). A frame-pointer step reports
+ *      the frame record as the save slot of RBP and writes through it.
  *  16. Rejected writes to the IP, SP and a preserved register, and an unreadable saved
  *      register, each abort unw_resume; the resume callback runs only after successful
  *      installation (`x86-resume-write-error`).
@@ -1754,6 +1755,15 @@ static void test_ip_writes(void) {
         check_ip(&cursor, caller + i, &stack[3]);
     }
     assert((uintptr_t)ctx.uc.uc_mcontext.gregs[REG_RIP] == entry + 2);
+
+    /* The frame record holds the caller's RBP and accepts a new value. */
+    unw_save_loc_t loc;
+    unw_word_t value;
+    assert(unw_get_save_loc(&cursor, UNW_X86_64_RBP, &loc) == 0);
+    assert(loc.type == UNW_SLT_MEMORY && loc.u.addr == (uintptr_t)&stack[2]);
+    ctx.writable_slot = &stack[2];
+    assert(unw_set_reg(&cursor, UNW_X86_64_RBP, 0x4560) == 0 && stack[2] == 0x4560);
+    assert(unw_get_reg(&cursor, UNW_X86_64_RBP, &value) == 0 && value == 0x4560);
 
     /* A failed indirect call also leaves a writable return word at RSP. */
     ctx.unreadable_addr = entry;

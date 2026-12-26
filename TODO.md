@@ -120,10 +120,6 @@ compatibility decisions.
       [LoongArch64](crates/libunwind-cabi-loongarch64/src/remote.rs) and
       [s390x](crates/libunwind-cabi-s390x/src/remote.rs) (split aligned
       read-modify-write or reject before invoking the callback).
-- [ ] Retain `RegLoc::Mem(rbp)` in [x86-64 `step_frame_pointer`](crates/reunwind-arch-x86_64/src/remote.rs)
-      instead of storing `RegLoc::Val(caller_rbp)`, which makes
-      `unw_get_save_loc(RBP)` report `UNW_SLT_NONE` and `unw_set_reg(RBP)`
-      return `-UNW_EREADONLYREG`.
 - [ ] **Verify** [i386 `_Ux86_set_fpreg`](crates/libunwind-cabi-x86/src/lib.rs)
       taking [`UnwFpreg([u8; 16])`](crates/reunwind-common-x86/src/lib.rs) by
       value when a C caller initializes only the 10-byte `val80` union

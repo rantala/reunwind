@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+
+use super::*;
+use crate::elf::{EM_RISCV, EM_X86_64};
+
+#[test]
+fn readelf_rows_and_register_column() {
+    let mut p = ReadelfParser::new(EM_X86_64);
+    let lines = [
+        "Contents of the .eh_frame section:",
+        "00000000 0000000000000014 00000000 CIE \"zR\" cf=1 df=-8 ra=16",
+        "   LOC           CFA      ra    ",
+        "0000000000000000 rsp+8    c-8   ",
+        "",
+        "00000018 0000000000000014 0000001c FDE cie=00000000 pc=0000000000001000..0000000000001020",
+        "",
+        "00000030 0000000000000024 00000034 FDE cie=00000000 pc=0000000000002000..0000000000002040",
+        "   LOC           CFA      rbx   r10   ra    ",
+        "0000000000002000 rsp+8    u     u     c-8   ",
+        "0000000000002004 rdi+0    r3 (rbx) c+16  c-8   ",
+    ];
+    let mut out = Vec::new();
+    for l in lines {
+        out.extend(p.line(l));
+    }
+    out.extend(p.flush());
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0].rows.len(), 1, "empty FDE takes the CIE row");
+    assert_eq!(out[0].rows[0].1.regs.get(&16), Some(&NRule::Off(-8)));
+    let r = &out[1].rows[1].1;
+    assert_eq!(r.cfa, NCfa::RegOff(5, 0));
+    assert_eq!(r.regs.get(&3), Some(&NRule::Reg(3)));
+    assert_eq!(r.regs.get(&10), Some(&NRule::Off(16)));
+}
+
+#[test]
+fn llvm_rows_with_expressions() {
+    let mut p = LlvmParser::new(EM_X86_64);
+    let lines = [
+        ".eh_frame contents:",
+        "00000030 00000024 00000034 FDE cie=00000000 pc=00004020...000046b0",
+        "  0x4020: CFA=RSP+16: RIP=[CFA-8]",
+        "  0x4030: CFA=DW_OP_breg7 RSP+8, DW_OP_breg16 RIP+0, DW_OP_plus: RBX=[CFA], RSI=RBX, RAX=[DW_OP_breg7 RSP+8, DW_OP_deref], RDX=DW_OP_lit0, DW_OP_lit1, RIP=undefined",
+    ];
+    let mut out = Vec::new();
+    for l in lines {
+        out.extend(p.line(l));
+    }
+    out.extend(p.flush());
+    let rows = &out[0].rows;
+    assert_eq!(rows[0].1.cfa, NCfa::RegOff(7, 16));
+    let r = &rows[1].1;
+    assert_eq!(r.cfa, NCfa::Expr);
+    assert_eq!(r.regs.get(&3), Some(&NRule::Off(0)));
+    assert_eq!(r.regs.get(&4), Some(&NRule::Reg(3)));
+    assert_eq!(r.regs.get(&0), Some(&NRule::Expr));
+    assert_eq!(r.regs.get(&1), Some(&NRule::ValExpr));
+    assert_eq!(r.regs.get(&16), Some(&NRule::Undef));
+    assert!(out[0].unmapped.is_empty() && out[0].unparsed.is_empty());
+}
+
+#[test]
+fn readelf_riscv_two_ra_columns_are_in_register_order() {
+    let mut p = ReadelfParser::new(EM_RISCV);
+    for line in [
+        "Contents of the .eh_frame section:",
+        "00000000 0000000000000010 00000000 CIE \"zR\" cf=1 df=-8 ra=5",
+        "00000014 0000000000000018 00000018 FDE cie=00000000 pc=0000000000001000..0000000000001002",
+        "   LOC           CFA      ra    gp    ra    t1",
+        "0000000000001000 sp+0     c-8   c-24  c-16  c-32",
+    ] {
+        assert!(p.line(line).is_none());
+    }
+    let fde = p.flush().unwrap();
+    let row = &fde.rows[0].1;
+    assert_eq!(row.regs.get(&1), Some(&NRule::Off(-8)));
+    assert_eq!(row.regs.get(&5), Some(&NRule::Off(-16)));
+}
+
+#[test]
+fn readelf_riscv_single_ra_keeps_one_assignment_for_the_fde() {
+    let row = |reg, off| NRow {
+        cfa: NCfa::RegOff(2, 16),
+        regs: BTreeMap::from([(reg, NRule::Off(off))]),
+    };
+    let mut p = ReadelfParser::new(EM_RISCV);
+    for line in [
+        "Contents of the .eh_frame section:",
+        "00000000 0000000000000010 00000000 CIE \"zR\" cf=1 df=-8 ra=5",
+        "00000014 0000000000000018 00000018 FDE cie=00000000 pc=0000000000001000..0000000000001004",
+        "   LOC           CFA      ra",
+        "0000000000001000 sp+16    c-8",
+        "0000000000001002 sp+16    c-16",
+    ] {
+        assert!(p.line(line).is_none());
+    }
+    let fde = p.flush().unwrap();
+    let alt = fde.readelf_alt_ra.unwrap();
+    assert_eq!(alt, 5);
+    let points = [0x1000, 0x1002];
+    let mut rows = fde.rows;
+    let x1_rows = [(0x1000, row(1, -8)), (0x1002, row(1, -16))];
+    assert_eq!(rows, x1_rows);
+    let mixed_rows = [(0x1000, row(5, -8)), (0x1002, row(1, -16))];
+    resolve_readelf_ra(alt, &points, &mixed_rows, &mut rows);
+    assert_eq!(rows, x1_rows);
+    let x5_rows = [(0x1000, row(5, -8)), (0x1002, row(5, -16))];
+    resolve_readelf_ra(alt, &points, &x5_rows, &mut rows);
+    assert_eq!(rows, x5_rows);
+}

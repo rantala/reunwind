@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+
+[package]
+name = "elf-unwind-audit"
+description = "Developer tool: audit ELF unwind tables with reunwind's parsers against readelf and llvm-dwarfdump"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "elf-unwind-audit"
+path = "src/main.rs"
+
+[dependencies]
+miniz_oxide = "0.9.1"
+ruzstd = "0.9.1"
+reunwind-core.workspace = true
+reunwind-dwarf.workspace = true
+reunwind-elf.workspace = true
+
+[lints]
+workspace = true

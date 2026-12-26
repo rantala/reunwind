@@ -1,0 +1,49 @@
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<!-- Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com> -->
+
+# elf-unwind-audit
+
+Command-line tool for inspecting ELF unwind metadata on Unix. Use `file`
+to print records for named binaries or `scan` to walk a directory tree.
+It decodes DWARF CFI in-process and checks Arm EHABI tables. GNU `readelf`
+and LLVM `llvm-dwarfdump` provide optional CFI row comparisons. Pass
+`--no-readelf --no-llvm` to use only the audit CLI's parsers.
+
+## Install and run
+
+From the workspace root, run
+
+```sh
+cargo install --locked --path tools/elf-unwind-audit
+elf-unwind-audit file --no-readelf --no-llvm /bin/sh
+elf-unwind-audit scan --out audit-results /usr/bin
+```
+
+A scan writes `records.tsv` and `summary.txt` under the output directory.
+Use `--root DIR` to resolve debuginfo from a separate filesystem tree.
+The supervisor isolates files in worker processes and records failures and
+timeouts. This package provides an executable. Rust code can use
+`reunwind-elf` and `reunwind-dwarf` directly for parsing.
+
+## Run from the checkout
+
+To inspect a file without installing the CLI or use the repository's
+directory scan wrapper, run these commands from the workspace root.
+
+```sh
+cargo run --locked -p elf-unwind-audit -- file /path/to/elf
+./scripts/elf-unwind-audit.sh --out /tmp/elf-unwind-audit /path/to/elf-directory
+```
+
+When migrating from `scripts/cfi-audit.sh`, use `scripts/elf-unwind-audit.sh`
+and replace the `unwind-audit` executable name with `elf-unwind-audit`.
+The wrapper defaults to `elf-unwind-audit-out`. Pass `--out cfi-audit-out`
+to keep the previous directory. The summary heading now starts with
+`# elf-unwind-audit summary`. The `records.tsv` format is unchanged.
+
+## Compressed debug information
+
+The CLI decodes legacy GNU `.zdebug_frame` and ELF `SHF_COMPRESSED`
+`.debug_frame` in-process using `miniz_oxide` for zlib and `ruzstd` for
+Zstandard. It checks the declared uncompressed size and the checksums in the
+compressed stream. The decoder crates are dependencies of `elf-unwind-audit` only.

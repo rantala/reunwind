@@ -1,0 +1,886 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+
+//! Differential check of reunwind's CFI row tables against `readelf
+//! --debug-dump=frames-interp` (GNU binutils) and `llvm-dwarfdump --eh-frame` (LLVM).
+//!
+//! Both tools are run as separate processes and their output is parsed as a stream, one
+//! FDE at a time, so memory stays bounded on large libraries.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read};
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use reunwind_dwarf::{PointerBases, evaluate_cfi_ranges};
+
+use crate::analyze::{CfiSection, Ctx, FdeRec, Opts};
+use crate::cfi::{Kind, NCfa, NRow, NRule};
+use crate::elf::{EM_RISCV, Elf};
+use crate::image::Image;
+use crate::regs::reg_number;
+
+const RISCV_RA: u64 = 1; // RISC-V psABI v1.0 §11.
+
+/// One FDE as printed by an oracle.
+#[derive(Debug, Default)]
+pub struct OFde {
+    pub kind: Option<Kind>,
+    pub off: u64,
+    pub cie_off: u64,
+    pub start: u64,
+    pub end: u64,
+    pub rows: Vec<(u64, NRow)>,
+    /// Alternate meaning of an ambiguous RISC-V `ra` header, stored provisionally as x1.
+    readelf_alt_ra: Option<u64>,
+    /// Register names the parser could not map to a DWARF number.
+    pub unmapped: Vec<String>,
+    /// Values the parser could not interpret.
+    pub unparsed: Vec<String>,
+}
+
+/// Parsed state of a readelf CIE, used for FDEs that print no rows of their own.
+#[derive(Clone, Debug, Default)]
+struct OCie {
+    ra: Option<u64>,
+    row: Option<NRow>,
+    readelf_alt_ra: Option<u64>,
+}
+
+fn hex(s: &str) -> Option<u64> {
+    u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()
+}
+
+fn signed(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if let Some(r) = s.strip_prefix('+') {
+        r.parse().ok()
+    } else {
+        s.parse().ok()
+    }
+}
+
+/// Split `NAME+N`, `NAME-N`, or `NAME` into the name and offset.
+fn split_reg_offset(s: &str) -> (&str, i64) {
+    if let Some(i) = s.rfind(['+', '-'])
+        && i > 0
+        && let Some(v) = signed(&s[i..])
+    {
+        return (&s[..i], v);
+    }
+    (s, 0)
+}
+
+fn readelf_column_numbers(
+    machine: u16,
+    ra: Option<u64>,
+    names: &[&str],
+) -> (Vec<Option<u64>>, Option<u64>) {
+    let mut regs: Vec<_> = names
+        .iter()
+        .map(|&name| {
+            if name == "ra" {
+                ra
+            } else {
+                reg_number(machine, name)
+            }
+        })
+        .collect();
+    // GNU readelf writes `ra` for the CIE return column and also for RISC-V x1.
+    // Its headers list columns in register order. Use neighbors when both labels would fit.
+    let Some(alt) = ra.filter(|&r| machine == EM_RISCV && r != RISCV_RA) else {
+        return (regs, None);
+    };
+    let mut aliases = names.iter().enumerate().filter(|&(_, name)| *name == "ra");
+    let Some((first, _)) = aliases.next() else {
+        return (regs, None);
+    };
+    if let Some((second, _)) = aliases.next() {
+        regs[first] = Some(RISCV_RA.min(alt));
+        regs[second] = Some(RISCV_RA.max(alt));
+        return (regs, None);
+    }
+    let before = regs[..first].iter().flatten().next_back();
+    let after = regs[first + 1..].iter().flatten().next();
+    let fits = |r| before.is_none_or(|&b| b < r) && after.is_none_or(|&a| r < a);
+    if fits(RISCV_RA) {
+        let ambiguous = fits(alt).then_some(alt);
+        regs[first] = Some(RISCV_RA);
+        (regs, ambiguous)
+    } else {
+        (regs, None)
+    }
+}
+
+/// Streaming parser for `readelf -wN --debug-dump=frames-interp`.
+pub struct ReadelfParser {
+    machine: u16,
+    kind: Option<Kind>,
+    cies: HashMap<(Kind, u64), OCie>,
+    cur: Option<OFde>,
+    cur_cie: Option<(Kind, u64)>,
+    columns: Vec<(String, Option<u64>)>,
+}
+
+impl ReadelfParser {
+    pub fn new(machine: u16) -> Self {
+        ReadelfParser {
+            machine,
+            kind: None,
+            cies: HashMap::new(),
+            cur: None,
+            cur_cie: None,
+            columns: Vec::new(),
+        }
+    }
+
+    /// Feed one line; returns a completed FDE when one ends.
+    pub fn line(&mut self, line: &str) -> Option<OFde> {
+        let t = line.trim_end();
+        if t.starts_with("Contents of the ") {
+            let done = self.flush();
+            self.kind = if t.contains("debug_frame") {
+                Some(Kind::Debug)
+            } else if t.contains("eh_frame") {
+                Some(Kind::Eh)
+            } else {
+                None
+            };
+            return done;
+        }
+        let f: Vec<&str> = t.split_whitespace().collect();
+        if f.get(1) == Some(&"ZERO") && f.get(2) == Some(&"terminator") {
+            self.columns.clear();
+            self.cur_cie = None;
+            return self.flush();
+        }
+        if f.len() >= 4 && (f[3] == "CIE" || f[3] == "FDE") && hex(f[0]).is_some() {
+            let done = self.flush();
+            let kind = self.kind?;
+            let off = hex(f[0])?;
+            self.columns.clear();
+            if f[3] == "CIE" {
+                let ra = f
+                    .iter()
+                    .find_map(|w| w.strip_prefix("ra="))
+                    .and_then(|v| v.parse().ok());
+                self.cies.insert(
+                    (kind, off),
+                    OCie {
+                        ra,
+                        ..OCie::default()
+                    },
+                );
+                self.cur_cie = Some((kind, off));
+            } else {
+                let cie_off = f
+                    .iter()
+                    .find_map(|w| w.strip_prefix("cie="))
+                    .and_then(hex)?;
+                let (s, e) = f
+                    .iter()
+                    .find_map(|w| w.strip_prefix("pc="))
+                    .and_then(|r| r.split_once(".."))?;
+                self.cur = Some(OFde {
+                    kind: Some(kind),
+                    off,
+                    cie_off,
+                    start: hex(s)?,
+                    end: hex(e)?,
+                    ..OFde::default()
+                });
+                self.cur_cie = None;
+            }
+            return done;
+        }
+        if f.first() == Some(&"LOC") && f.get(1) == Some(&"CFA") {
+            let cie = match (&self.cur, self.cur_cie, self.kind) {
+                (Some(fde), _, Some(kind)) => Some((kind, fde.cie_off)),
+                (None, key, _) => key,
+                _ => None,
+            };
+            let ra = cie.and_then(|key| self.cies.get(&key)).and_then(|c| c.ra);
+            let (regs, readelf_alt_ra) = readelf_column_numbers(self.machine, ra, &f[2..]);
+            self.columns = f[2..].iter().map(|s| s.to_string()).zip(regs).collect();
+            if let Some(fde) = &mut self.cur {
+                fde.readelf_alt_ra = readelf_alt_ra;
+            } else if let Some(c) = cie.and_then(|key| self.cies.get_mut(&key)) {
+                c.readelf_alt_ra = readelf_alt_ra;
+            }
+            return None;
+        }
+        if f.len() >= 2 && !self.columns.is_empty() && hex(f[0]).is_some() && f[0].len() >= 8 {
+            self.row(&f);
+        }
+        None
+    }
+
+    fn row(&mut self, f: &[&str]) {
+        let Some(loc) = hex(f[0]) else { return };
+        let mut unmapped = Vec::new();
+        let mut unparsed = Vec::new();
+        let cfa = match f[1] {
+            "exp" => NCfa::Expr,
+            c => {
+                let (name, off) = split_reg_offset(c);
+                match reg_number(self.machine, name) {
+                    // readelf prints the offset through an `int` conversion.
+                    Some(r) => NCfa::RegOff(r, off),
+                    None => {
+                        unmapped.push(name.to_string());
+                        NCfa::Undef
+                    }
+                }
+            }
+        };
+        // Values may be "r3 (rbx)" (two tokens) for DW_CFA_register.
+        let mut vals: Vec<String> = Vec::new();
+        for tok in &f[2..] {
+            if tok.starts_with('(') && tok.ends_with(')') {
+                if let Some(last) = vals.last_mut() {
+                    last.push(' ');
+                    last.push_str(tok);
+                }
+            } else {
+                vals.push((*tok).to_string());
+            }
+        }
+        let mut regs = BTreeMap::new();
+        for ((col, reg), v) in self.columns.iter().zip(vals.iter()) {
+            let Some(reg) = *reg else {
+                unmapped.push(col.clone());
+                continue;
+            };
+            let rule = match v.as_str() {
+                "u" => continue,
+                "s" => NRule::Same,
+                "exp" => NRule::Expr,
+                "vexp" => NRule::ValExpr,
+                other => {
+                    if let Some(o) = other.strip_prefix('c').and_then(signed) {
+                        NRule::Off(o)
+                    } else if let Some(o) = other.strip_prefix('v').and_then(signed) {
+                        NRule::ValOff(o)
+                    } else {
+                        let name = other.split_whitespace().next().unwrap_or(other);
+                        match reg_number(self.machine, name) {
+                            Some(r) => NRule::Reg(r),
+                            None => {
+                                unparsed.push(other.to_string());
+                                NRule::Other
+                            }
+                        }
+                    }
+                }
+            };
+            regs.insert(reg, rule);
+        }
+        let row = NRow { cfa, regs };
+        if let Some(fde) = &mut self.cur {
+            fde.rows.push((loc, row));
+            fde.unmapped.extend(unmapped);
+            fde.unparsed.extend(unparsed);
+        } else if let Some(key) = self.cur_cie
+            && let Some(c) = self.cies.get_mut(&key)
+            && c.row.is_none()
+        {
+            c.row = Some(row);
+        }
+    }
+
+    /// Finish the FDE in progress, if any.
+    pub fn flush(&mut self) -> Option<OFde> {
+        let mut fde = self.cur.take()?;
+        if fde.rows.is_empty() {
+            // readelf prints no table for an FDE without row-changing instructions; the
+            // CIE's initial row then applies from the start of the FDE.
+            let kind = fde.kind?;
+            if let Some(cie) = self.cies.get(&(kind, fde.cie_off))
+                && let Some(row) = cie.row.clone()
+            {
+                fde.rows.push((fde.start, row));
+                fde.readelf_alt_ra = cie.readelf_alt_ra;
+            }
+        }
+        Some(fde)
+    }
+}
+
+/// Streaming parser for `llvm-dwarfdump --eh-frame --debug-frame`.
+pub struct LlvmParser {
+    machine: u16,
+    kind: Option<Kind>,
+    cur: Option<OFde>,
+}
+
+impl LlvmParser {
+    pub fn new(machine: u16) -> Self {
+        LlvmParser {
+            machine,
+            kind: None,
+            cur: None,
+        }
+    }
+
+    pub fn line(&mut self, line: &str) -> Option<OFde> {
+        let t = line.trim_end();
+        if t.ends_with(" contents:") && t.starts_with('.') {
+            let done = self.flush();
+            self.kind = if t.starts_with(".debug_frame") {
+                Some(Kind::Debug)
+            } else if t.starts_with(".eh_frame") {
+                Some(Kind::Eh)
+            } else {
+                None
+            };
+            return done;
+        }
+        let f: Vec<&str> = t.split_whitespace().collect();
+        if f.len() >= 4 && (f[3] == "CIE" || f[3] == "FDE") && hex(f[0]).is_some() {
+            let done = self.flush();
+            if f[3] == "FDE" {
+                let kind = self.kind?;
+                let cie_off = f
+                    .iter()
+                    .find_map(|w| w.strip_prefix("cie="))
+                    .and_then(hex)?;
+                let (s, e) = f
+                    .iter()
+                    .find_map(|w| w.strip_prefix("pc="))
+                    .and_then(|r| r.split_once("..."))?;
+                self.cur = Some(OFde {
+                    kind: Some(kind),
+                    off: hex(f[0])?,
+                    cie_off,
+                    start: hex(s)?,
+                    end: hex(e)?,
+                    ..OFde::default()
+                });
+            }
+            return done;
+        }
+        if let Some(rest) = t.strip_prefix("  0x")
+            && let Some(fde) = &mut self.cur
+            && let Some((loc, body)) = rest.split_once(": ")
+            && let Some(loc) = hex(loc)
+        {
+            let (row, unmapped, unparsed) = parse_llvm_row(self.machine, body);
+            fde.rows.push((loc, row));
+            fde.unmapped.extend(unmapped);
+            fde.unparsed.extend(unparsed);
+        }
+        None
+    }
+
+    pub fn flush(&mut self) -> Option<OFde> {
+        self.cur.take()
+    }
+}
+
+/// Parse `CFA=RSP+8: RIP=[CFA-8], RBP=[CFA-16]`.
+fn parse_llvm_row(machine: u16, body: &str) -> (NRow, Vec<String>, Vec<String>) {
+    let mut unmapped = Vec::new();
+    let mut unparsed = Vec::new();
+    let (cfa_s, regs_s) = match body.split_once(": ") {
+        Some((c, r)) => (c, r),
+        None => (body, ""),
+    };
+    let cfa_s = cfa_s.strip_prefix("CFA=").unwrap_or(cfa_s);
+    let cfa = if cfa_s.starts_with("DW_OP") || cfa_s.starts_with("[DW_OP") {
+        NCfa::Expr
+    } else if cfa_s == "undefined" || cfa_s == "unspecified" {
+        NCfa::Undef
+    } else {
+        let (name, off) = split_reg_offset(cfa_s);
+        match reg_number(machine, name) {
+            Some(r) => NCfa::RegOff(r, off),
+            None => {
+                unmapped.push(name.to_string());
+                NCfa::Undef
+            }
+        }
+    };
+    // Register entries are ", "-separated, but expressions contain ", " too: a new entry
+    // starts only where a piece looks like `NAME=`.
+    let mut items: Vec<String> = Vec::new();
+    for piece in regs_s.split(", ") {
+        let starts_entry = piece.split_once('=').is_some_and(|(n, _)| {
+            !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        });
+        match items.last_mut() {
+            Some(last) if !starts_entry => {
+                last.push_str(", ");
+                last.push_str(piece);
+            }
+            _ if !piece.is_empty() => items.push(piece.to_string()),
+            _ => {}
+        }
+    }
+    let mut regs = BTreeMap::new();
+    for item in items {
+        let Some((name, val)) = item.split_once('=') else {
+            continue;
+        };
+        let Some(reg) = reg_number(machine, name) else {
+            unmapped.push(name.to_string());
+            continue;
+        };
+        let rule = if let Ok(v) = val.parse::<i64>() {
+            // A constant value; RA_SIGN_STATE=0 is the initial state reunwind leaves out.
+            if v == 0 && reg == 34 {
+                continue;
+            }
+            // Any other RA_SIGN_STATE means signed (see NRow::from_state).
+            NRule::Const(if reg == 34 { 1 } else { v })
+        } else if val == "undefined" {
+            NRule::Undef
+        } else if val == "same" {
+            NRule::Same
+        } else if val == "unspecified" {
+            continue;
+        } else if let Some(inner) = val.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
+            if inner.starts_with("DW_OP") {
+                NRule::Expr
+            } else if let Some(o) = inner.strip_prefix("CFA") {
+                if o.is_empty() {
+                    NRule::Off(0)
+                } else {
+                    match signed(o) {
+                        Some(v) => NRule::Off(v),
+                        None => {
+                            unparsed.push(val.to_string());
+                            NRule::Other
+                        }
+                    }
+                }
+            } else {
+                unparsed.push(val.to_string());
+                NRule::Other
+            }
+        } else if val.starts_with("DW_OP") {
+            NRule::ValExpr
+        } else if let Some(o) = val.strip_prefix("CFA") {
+            if o.is_empty() {
+                NRule::ValOff(0)
+            } else {
+                match signed(o) {
+                    Some(v) => NRule::ValOff(v),
+                    None => {
+                        unparsed.push(val.to_string());
+                        NRule::Other
+                    }
+                }
+            }
+        } else {
+            let (rname, off) = split_reg_offset(val);
+            match reg_number(machine, rname) {
+                Some(r) if off == 0 => NRule::Reg(r),
+                _ => {
+                    unparsed.push(val.to_string());
+                    NRule::Other
+                }
+            }
+        };
+        regs.insert(reg, rule);
+    }
+    (NRow { cfa, regs }, unmapped, unparsed)
+}
+
+/// Row table reunwind computes for an FDE, limited to the FDE's address range.
+fn rust_rows(f: &FdeRec, img: &Image, bases: &PointerBases) -> Result<Vec<(u64, NRow)>, String> {
+    let mut rows: Vec<(u64, NRow)> = Vec::new();
+    let (lo, hi) = (f.info.start_ip, f.info.end_ip);
+    evaluate_cfi_ranges(img, &f.info, bases, |s, _e, st| {
+        if s >= lo && s < hi {
+            rows.push((s, NRow::from_state(st)));
+        }
+        0
+    })
+    .map_err(|e| format!("{e:?}"))?;
+    Ok(rows)
+}
+
+fn row_at(rows: &[(u64, NRow)], at: u64) -> Option<&NRow> {
+    let i = rows.partition_point(|(l, _)| *l <= at);
+    rows.get(i.checked_sub(1)?).map(|(_, r)| r)
+}
+
+/// Run every configured oracle on `path` and compare its rows with reunwind's.
+pub fn compare_all(
+    ctx: &mut Ctx,
+    path: &Path,
+    elf: &Elf,
+    img: &Image,
+    debug_img: &Image,
+    sections: &[CfiSection],
+    opts: &Opts,
+) {
+    let mut by_off: HashMap<(Kind, u64), (&FdeRec, &Image, &PointerBases)> = HashMap::new();
+    for s in sections {
+        let im = if s.kind == Kind::Debug {
+            debug_img
+        } else {
+            img
+        };
+        for f in &s.fdes {
+            by_off.insert((s.kind, f.off), (f, im, &s.bases));
+        }
+    }
+    let mut runs: Vec<(String, Vec<String>, bool)> = Vec::new();
+    if let Some(r) = &opts.readelf {
+        runs.push((
+            r.clone(),
+            vec![
+                "-wN".into(),
+                "--debug-dump=frames-interp".into(),
+                path.display().to_string(),
+            ],
+            true,
+        ));
+    }
+    for l in &opts.llvm {
+        runs.push((
+            l.clone(),
+            vec![
+                "--eh-frame".into(),
+                "--debug-frame".into(),
+                path.display().to_string(),
+            ],
+            false,
+        ));
+    }
+    for (bin, args, is_readelf) in runs {
+        let name = Path::new(&bin)
+            .file_name()
+            .map_or_else(|| bin.clone(), |n| n.to_string_lossy().into_owned());
+        let mut seen: HashSet<(Kind, u64)> = HashSet::new();
+        let mut kinds_printed: HashSet<Kind> = HashSet::new();
+        let mut re = ReadelfParser::new(elf.machine);
+        let mut ll = LlvmParser::new(elf.machine);
+        let mut on_fde = |ctx: &mut Ctx, o: OFde| {
+            let Some(kind) = o.kind else { return };
+            kinds_printed.insert(kind);
+            seen.insert((kind, o.off));
+            compare_fde(
+                ctx,
+                &name,
+                &o,
+                by_off.get(&(kind, o.off)).copied(),
+                is_readelf,
+            );
+        };
+        let status = run_streaming(&bin, &args, opts.oracle_timeout, |line| {
+            let done = if is_readelf {
+                re.line(line)
+            } else {
+                ll.line(line)
+            };
+            if let Some(o) = done {
+                on_fde(ctx, o);
+            }
+        });
+        let last = if is_readelf { re.flush() } else { ll.flush() };
+        if let Some(o) = last {
+            on_fde(ctx, o);
+        }
+        match status {
+            Ok((true, _)) => {}
+            Ok((false, err)) => {
+                ctx.count(format!("oracle:{name}:nonzero-exit"), 1);
+                if !err.is_empty() {
+                    ctx.count(format!("oracle:{name}:stderr:{}", first_words(&err)), 1);
+                }
+            }
+            Err(e) => {
+                ctx.error(format!("{name}: {e}"));
+                continue;
+            }
+        }
+        for ((kind, off), (f, _, _)) in &by_off {
+            if kinds_printed.contains(kind) && !seen.contains(&(*kind, *off)) {
+                ctx.diff(
+                    &name,
+                    "fde-missing-in-oracle-output",
+                    *kind,
+                    *off,
+                    f.info.start_ip,
+                    format!("[{:#x},{:#x})", f.info.start_ip, f.info.end_ip),
+                );
+            }
+        }
+        ctx.count(format!("oracle:{name}:fdes-compared"), seen.len() as u64);
+    }
+}
+
+fn first_words(s: &str) -> String {
+    let line = s.lines().next().unwrap_or("");
+    // Drop addresses and paths so similar messages aggregate.
+    line.split_whitespace()
+        .filter(|w| !w.contains('/') && !w.starts_with("0x") && w.parse::<u64>().is_err())
+        .take(8)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn compare_fde(
+    ctx: &mut Ctx,
+    oracle: &str,
+    o: &OFde,
+    rust: Option<(&FdeRec, &Image, &PointerBases)>,
+    readelf: bool,
+) {
+    let kind = o.kind.unwrap_or(Kind::Eh);
+    let Some((f, img, bases)) = rust else {
+        ctx.diff(
+            oracle,
+            "fde-not-parsed-by-rust",
+            kind,
+            o.off,
+            o.start,
+            format!("oracle pc [{:#x},{:#x})", o.start, o.end),
+        );
+        return;
+    };
+    if let Some(n) = o.unmapped.first() {
+        ctx.diff(
+            oracle,
+            &format!("oracle-unmapped-register-name:{n}"),
+            kind,
+            o.off,
+            o.start,
+            String::new(),
+        );
+        return;
+    }
+    if (o.start, o.end) != (f.info.start_ip, f.info.end_ip) {
+        // llvm-dwarfdump prints 32-bit pc values truncated to the address size.
+        ctx.diff(
+            oracle,
+            "pc-range",
+            kind,
+            o.off,
+            o.start,
+            format!(
+                "oracle [{:#x},{:#x}) rust [{:#x},{:#x})",
+                o.start, o.end, f.info.start_ip, f.info.end_ip
+            ),
+        );
+        return;
+    }
+    let rrows = match rust_rows(f, img, bases) {
+        Ok(r) => r,
+        Err(e) => {
+            ctx.diff(
+                oracle,
+                &format!("rust-eval-error:{e}"),
+                kind,
+                o.off,
+                o.start,
+                format!("oracle printed {} rows", o.rows.len()),
+            );
+            return;
+        }
+    };
+    if o.rows.is_empty() {
+        ctx.count(format!("oracle:{oracle}:fde-without-rows"), 1);
+        return;
+    }
+    let (lo, hi) = (f.info.start_ip, f.info.end_ip);
+    let mut orows: Vec<(u64, NRow)> = o
+        .rows
+        .iter()
+        .filter(|(l, _)| *l >= lo && *l < hi)
+        .cloned()
+        .collect();
+    if orows.len() < o.rows.len() {
+        ctx.count(format!("oracle:{oracle}:rows-outside-fde"), 1);
+    }
+    let mut points: Vec<u64> = rrows
+        .iter()
+        .map(|(l, _)| *l)
+        .chain(orows.iter().map(|(l, _)| *l))
+        .chain(std::iter::once(lo))
+        .collect();
+    points.sort_unstable();
+    points.dedup();
+    if let Some(alt) = o.readelf_alt_ra {
+        ctx.count(format!("oracle:{oracle}:ambiguous-return-column"), 1);
+        resolve_readelf_ra(alt, &points, &rrows, &mut orows);
+    }
+    let norm = |r: Option<&NRow>| -> Option<NRow> {
+        let mut r = r?.clone();
+        if readelf {
+            r.regs.retain(|_, v| readelf_prints_rule(v));
+        }
+        // readelf prints the CFA offset through an `int` conversion.
+        if readelf && let NCfa::RegOff(reg, off) = r.cfa {
+            r.cfa = NCfa::RegOff(reg, i64::from(off as i32));
+        }
+        Some(r)
+    };
+    for p in points {
+        let a = norm(row_at(&rrows, p));
+        let b = norm(row_at(&orows, p));
+        if a == b {
+            continue;
+        }
+        let class = classify(a.as_ref(), b.as_ref());
+        ctx.diff(
+            oracle,
+            &class,
+            kind,
+            o.off,
+            p,
+            format!(
+                "rust {} | oracle {}",
+                a.map_or_else(|| "<no row>".into(), |r| r.describe()),
+                b.map_or_else(|| "<no row>".into(), |r| r.describe())
+            ),
+        );
+        break;
+    }
+    if !o.unparsed.is_empty() {
+        ctx.count(format!("oracle:{oracle}:unparsed-values"), 1);
+    }
+}
+
+fn readelf_prints_rule(rule: &NRule) -> bool {
+    !matches!(rule, NRule::Undef | NRule::Const(_))
+}
+
+fn resolve_readelf_ra(alt: u64, points: &[u64], rust: &[(u64, NRow)], oracle: &mut [(u64, NRow)]) {
+    // A lone `ra` can refer to either register. Accept the alternate assignment only when
+    // the same mapping works across the entire FDE and the other register has no printed rule.
+    let reg_at = |row: Option<&NRow>, reg| {
+        row.and_then(|r| {
+            r.regs
+                .get(&reg)
+                .filter(|rule| readelf_prints_rule(rule))
+                .copied()
+        })
+    };
+    if points.iter().all(|&p| {
+        let a = row_at(rust, p);
+        let b = row_at(oracle, p);
+        reg_at(a, RISCV_RA).is_none() && reg_at(a, alt) == reg_at(b, RISCV_RA)
+    }) {
+        for (_, row) in oracle {
+            if let Some(rule) = row.regs.remove(&RISCV_RA) {
+                row.regs.insert(alt, rule);
+            }
+        }
+    }
+}
+
+fn classify(a: Option<&NRow>, b: Option<&NRow>) -> String {
+    let (Some(a), Some(b)) = (a, b) else {
+        return format!(
+            "row-missing-in-{}",
+            if a.is_none() { "rust" } else { "oracle" }
+        );
+    };
+    if a.cfa != b.cfa {
+        let k = |c: &NCfa| match c {
+            NCfa::Undef => "undef",
+            NCfa::RegOff(..) => "reg+off",
+            NCfa::Expr => "expr",
+        };
+        return match (a.cfa, b.cfa) {
+            (NCfa::RegOff(r1, _), NCfa::RegOff(r2, _)) if r1 != r2 => "cfa-register".into(),
+            (NCfa::RegOff(..), NCfa::RegOff(..)) => "cfa-offset".into(),
+            _ => format!("cfa:{}-vs-{}", k(&a.cfa), k(&b.cfa)),
+        };
+    }
+    for reg in a.regs.keys().chain(b.regs.keys()) {
+        let (x, y) = (a.regs.get(reg), b.regs.get(reg));
+        if x != y {
+            return format!(
+                "reg:{}-vs-{}",
+                x.map_or("none", |r| r.kind()),
+                y.map_or("none", |r| r.kind())
+            );
+        }
+    }
+    "row".into()
+}
+
+/// Run `bin args`, feeding each stdout line to `on_line`. Returns whether the process
+/// exited successfully and the start of its stderr.
+fn run_streaming(
+    bin: &str,
+    args: &[String],
+    timeout: u64,
+    mut on_line: impl FnMut(&str),
+) -> Result<(bool, String), String> {
+    let mut child = Command::new("timeout")
+        .arg("-s")
+        .arg("KILL")
+        .arg(timeout.to_string())
+        .arg(bin)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawn {bin}: {e}"))?;
+    let stderr = child.stderr.take();
+    let err_thread = std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(mut e) = stderr {
+            // Keep only the first 4096 bytes but drain the rest, so a spewing
+            // oracle cannot OOM the worker or block on a full pipe.
+            let mut kept: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                match e.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if kept.len() < 4096 {
+                            let take = (4096 - kept.len()).min(n);
+                            kept.extend_from_slice(&chunk[..take]);
+                        }
+                    }
+                }
+            }
+            s = String::from_utf8_lossy(&kept).into_owned();
+        }
+        s
+    });
+    if let Some(out) = child.stdout.take() {
+        let mut r = BufReader::with_capacity(1 << 16, out);
+        // Accumulate one logical line at a time, capped at 1 MiB, so a spewing
+        // oracle cannot exhaust worker memory with a single giant line.
+        const MAX_ORACLE_LINE: usize = 1 << 20;
+        let mut logical: Vec<u8> = Vec::new();
+        loop {
+            let mut chunk = Vec::new();
+            let mut limited = r.by_ref().take(64 * 1024);
+            match limited.read_until(b'\n', &mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let ends_line = chunk.ends_with(b"\n");
+                    if logical.len() < MAX_ORACLE_LINE {
+                        let room = MAX_ORACLE_LINE - logical.len();
+                        logical.extend_from_slice(&chunk[..room.min(chunk.len())]);
+                    }
+                    if ends_line {
+                        on_line(&String::from_utf8_lossy(&logical));
+                        logical.clear();
+                    }
+                }
+            }
+        }
+        if !logical.is_empty() {
+            on_line(&String::from_utf8_lossy(&logical));
+        }
+    }
+    let status = child.wait().map_err(|e| format!("wait {bin}: {e}"))?;
+    let err = err_thread.join().unwrap_or_default();
+    if status.code() == Some(137) || status.code() == Some(124) {
+        return Err(format!("{bin} timed out after {timeout}s"));
+    }
+    Ok((status.success(), err))
+}
+
+#[cfg(test)]
+mod tests;

@@ -38,6 +38,7 @@ members = [
     "crates/reunwind-common-x86_64",
     "crates/libunwind-cabi",
     "crates/libunwind-cabi-x86_64",
+    "tools/elf-unwind-audit",
 ]
 
 [workspace.dependencies]

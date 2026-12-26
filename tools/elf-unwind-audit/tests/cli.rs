@@ -122,6 +122,34 @@ fn oracles_use_the_c_locale_and_must_print_known_headings() {
     }
 }
 
+/// Without a worker, every file still gets a record and the scan fails.
+#[test]
+fn scan_accounts_for_files_without_a_worker() {
+    let dir = TempDir::new("spawn");
+    let input = dir.0.join("in");
+    fs::create_dir(&input).unwrap();
+    for name in ["a", "b", "c"] {
+        let file = elf64(|at| vec![(PT_LOAD, at, 0x1000, 16, 16)], 1, &[0; 16]);
+        fs::write(input.join(name), file).unwrap();
+    }
+    for blocked in [0usize, 1, 2] {
+        let out_dir = dir.0.join(format!("out{blocked}"));
+        // The worker's stderr file cannot be opened when its name is a directory.
+        for idx in 0..blocked {
+            fs::create_dir_all(out_dir.join(format!("worker-{idx}.stderr"))).unwrap();
+        }
+        let out = out_dir.to_str().unwrap();
+        let result = audit(&["scan", "--jobs", "2", "--out", out], &[&input]);
+        let records = fs::read_to_string(out_dir.join("records.tsv")).unwrap();
+        let failed = records.matches("cannot spawn a worker").count();
+        assert_eq!(failed, if blocked == 2 { 3 } else { 0 }, "{records}");
+        assert_eq!(result.status.code(), Some(i32::from(blocked == 2)));
+        for name in ["/a", "/b", "/c"] {
+            assert!(records.contains(name), "{name}: {records}");
+        }
+    }
+}
+
 /// A header at the top of the address space, or with a size that reaches past it.
 #[test]
 fn eh_frame_hdr_bounds_do_not_overflow() {

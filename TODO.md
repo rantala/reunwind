@@ -437,11 +437,6 @@ Row-retention and buffer-copy items remain under
 [Avoidable copies in the crates](#avoidable-copies-in-the-crates), and
 decoder crate upgrades under [Tooling and environment](#tooling-and-environment).
 
-- [ ] **Account for queued files on worker startup failure.**
-      [`worker_thread`](tools/elf-unwind-audit/src/main.rs) returns on a
-      failed `spawn_worker`, abandoning remaining queued files while `scan`
-      exits 0. Ensure remaining files are processed or recorded as errors and
-      fail if completed counts mismatch total inputs.
 - [ ] **Validate `PT_LOAD` file ranges before allocating and report skipped
       segments.** [`build_image`](tools/elf-unwind-audit/src/analyze.rs)
       allocates `vec![0u8; filesz]` (up to 2 GiB) before checking

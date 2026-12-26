@@ -383,11 +383,12 @@ fn scan(cli: &Cli) -> i32 {
         // Watchdog: kill workers stuck on one file.
         let busy_w = Arc::clone(&busy);
         let limit = Duration::from_secs(cli.file_timeout);
-        let stop = Arc::new(Mutex::new(false));
-        let stop_w = Arc::clone(&stop);
+        // Dropping the sender ends the watchdog at once.
+        let (stop, stopped) = mpsc::channel::<()>();
         s.spawn(move || {
-            while !*stop_w.lock().unwrap_or_else(|e| e.into_inner()) {
-                std::thread::sleep(Duration::from_secs(5));
+            while stopped.recv_timeout(Duration::from_secs(5))
+                == Err(mpsc::RecvTimeoutError::Timeout)
+            {
                 let b = busy_w.lock().unwrap_or_else(|e| e.into_inner());
                 for (start, pid, path) in b.iter().flatten() {
                     if start.elapsed() > limit {
@@ -411,7 +412,6 @@ fn scan(cli: &Cli) -> i32 {
             Ok(f) => BufWriter::new(f),
             Err(e) => {
                 eprintln!("create {}: {e}", rec_path.display());
-                *stop.lock().unwrap_or_else(|e| e.into_inner()) = true;
                 return 1;
             }
         };
@@ -435,7 +435,17 @@ fn scan(cli: &Cli) -> i32 {
                 summary.add(&p, &r);
             }
         }
-        *stop.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        drop(stop);
+        // Every sender is gone, so files are left only if no worker could be started.
+        let left = std::mem::take(&mut *queue.lock().unwrap_or_else(|e| e.into_inner()));
+        for path in &left {
+            let shown = display_path(path, cli.opts.root.as_deref());
+            let rec = Rec::Error {
+                msg: "not analyzed: cannot spawn a worker".into(),
+            };
+            let _ = writeln!(recs, "{}", rec.to_line(&shown));
+            summary.add(&shown, &rec);
+        }
         let _ = recs.flush();
         let text = summary.render(&label);
         let sum_path = cli.out.join("summary.txt");
@@ -448,6 +458,10 @@ fn scan(cli: &Cli) -> i32 {
             rec_path.display(),
             sum_path.display()
         );
+        if done != total {
+            eprintln!("elf-unwind-audit: {} files not analyzed", total - done);
+            return 1;
+        }
         0
     })
 }
@@ -462,6 +476,17 @@ fn worker_thread(
 ) {
     let mut w: Option<WorkerProc> = None;
     loop {
+        // Start the worker before taking a file, so that a failure leaves the queue to the
+        // other threads. The supervisor accounts for files that none of them took.
+        if w.is_none() && !queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            match spawn_worker(cli, idx) {
+                Ok(p) => w = Some(p),
+                Err(e) => {
+                    eprintln!("elf-unwind-audit: cannot spawn worker: {e}");
+                    return;
+                }
+            }
+        }
         let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
         let Some(path) = next else { break };
         let shown = display_path(&path, cli.opts.root.as_deref());
@@ -478,24 +503,6 @@ fn worker_thread(
             );
             let _ = tx.send(DONE.into());
             continue;
-        }
-        if w.is_none() {
-            match spawn_worker(cli, idx) {
-                Ok(p) => w = Some(p),
-                Err(e) => {
-                    eprintln!("elf-unwind-audit: cannot spawn worker: {e}");
-                    // Account for the popped path so the supervisor's done total
-                    // stays complete instead of silently losing the file.
-                    let _ = tx.send(
-                        Rec::Error {
-                            msg: format!("cannot spawn worker: {e}"),
-                        }
-                        .to_line(&shown),
-                    );
-                    let _ = tx.send(DONE.into());
-                    return;
-                }
-            }
         }
         let Some(proc_) = w.as_mut() else { return };
         if let Some(slot) = busy.lock().unwrap_or_else(|e| e.into_inner()).get_mut(idx) {

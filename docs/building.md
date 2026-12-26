@@ -118,6 +118,23 @@ rustup target add x86_64-unknown-freebsd
 ./scripts/check-freebsd.sh
 ```
 
+To run the `reunwind-os-freebsd` tests, unpack `lib`, `usr/lib` and
+`usr/include` from the release's `base.txz` into a sysroot and cross-link
+the test binary with Clang and LLD. Copy it to a FreeBSD machine or VM and
+start it there.
+
+```sh
+export CARGO_TARGET_X86_64_UNKNOWN_FREEBSD_LINKER=clang
+RUSTFLAGS="-Clink-arg=--target=x86_64-unknown-freebsd15 \
+    -Clink-arg=--sysroot=$FREEBSD_SYSROOT -Clink-arg=-fuse-ld=lld" \
+    cargo test --locked --no-run --lib \
+    --target x86_64-unknown-freebsd -p reunwind-os-freebsd
+```
+
+The `BASIC-CI` images on download.freebsd.org accept SSH logins as root
+with an empty password. In QEMU without KVM, use `-cpu Nehalem`. With
+`-cpu max`, `sshd` from FreeBSD 15.2 crashed. Keep such a VM off the network.
+
 For a broader, opt-in audit, run
 
 ```sh

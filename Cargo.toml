@@ -11,6 +11,8 @@ members = [
     "crates/libunwind-cabi-aarch64",
     "crates/reunwind-common-arm",
     "crates/libunwind-cabi-arm",
+    "crates/reunwind-common-riscv",
+    "crates/libunwind-cabi-riscv",
     "crates/reunwind-panic",
     "crates/reunwind-native-debug",
     "crates/reunwind-dwarf",
@@ -40,6 +42,7 @@ reunwind-cabi-build = { version = "=0.1.0", path = "crates/reunwind-cabi-build" 
 reunwind-cabi-common = { version = "=0.1.0", path = "crates/reunwind-cabi-common" }
 reunwind-common-aarch64 = { version = "=0.1.0", path = "crates/reunwind-common-aarch64" }
 reunwind-common-arm = { version = "=0.1.0", path = "crates/reunwind-common-arm" }
+reunwind-common-riscv = { version = "=0.1.0", path = "crates/reunwind-common-riscv" }
 reunwind-common-x86 = { version = "=0.1.0", path = "crates/reunwind-common-x86" }
 reunwind-common-x86_64 = { version = "=0.1.0", path = "crates/reunwind-common-x86_64" }
 reunwind-core = { version = "=0.1.0", path = "crates/reunwind-core" }

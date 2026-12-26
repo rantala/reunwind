@@ -419,7 +419,8 @@ mod tests {
                 signed(addr)
             }
         }
-        let reads: [fn(&StopWatch<'_>, u64) -> Result<i64, UnwindError>; 3] = [
+        type Read = fn(&StopWatch<'_>, u64) -> Result<i64, UnwindError>;
+        let reads: [Read; 3] = [
             |mem, addr| mem.read_i16(addr).map(i64::from),
             |mem, addr| mem.read_i32(addr).map(i64::from),
             |mem, addr| mem.read_i64(addr),

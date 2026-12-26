@@ -437,17 +437,6 @@ Row-retention and buffer-copy items remain under
 [Avoidable copies in the crates](#avoidable-copies-in-the-crates), and
 decoder crate upgrades under [Tooling and environment](#tooling-and-environment).
 
-- [ ] **Fix oracle register-name mapping and AArch64 CIE augmentation /
-      signing handling.**
-      - [ ] Map x86-64 APX `R16`–`R31` to DWARF columns 130–145 before the
-            generic `r<N>` fallback in [`regs.rs`](tools/elf-unwind-audit/src/regs.rs)
-            (which maps `R16` to column 16), add RISC-V `ssp`/`vlenb` CSR
-            names, and narrow the generic `r<N>` fallback.
-      - [ ] Recognize AArch64 CIE augmentation `N` (AADWARF64 §4.3), gate
-            `S`/`B`/`G` flags on `known` after unknown letters, use v4
-            `address_size` for `eh` in [`cfi.rs`](tools/elf-unwind-audit/src/cfi.rs),
-            and preserve/report AArch64 signing-state values (0/1/2 vs
-            reserved 3–15) instead of silently folding `reg34=3` into `1`.
 - [ ] **Fix Arm EXIDX Thumb handling, terminal sentinels and compact bounds
       in [`exidx.rs`](tools/elf-unwind-audit/src/exidx.rs).** Clear Thumb bit
       0 consistently on EXIDX starts before range/sort/coverage checks,

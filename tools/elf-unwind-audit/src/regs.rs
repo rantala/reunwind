@@ -23,14 +23,25 @@ pub fn reg_number(machine: u16, name: &str) -> Option<u64> {
         EM_LOONGARCH => loongarch(n),
         _ => None,
     };
-    table.or_else(|| generic(n))
+    table.or_else(|| generic(machine, n))
 }
 
 /// `reg<N>` (llvm-dwarfdump without a name) and `r<N>` (readelf without a name).
-fn generic(n: &str) -> Option<u64> {
-    n.strip_prefix("reg")
-        .or_else(|| n.strip_prefix('r'))
+fn generic(machine: u16, n: &str) -> Option<u64> {
+    if let Some(d) = n.strip_prefix("reg") {
+        return d.parse().ok();
+    }
+    // readelf prints `r<N>` only for columns that it has no name for.
+    let named = match machine {
+        EM_X86_64 => 17,
+        EM_386 => 10,
+        EM_AARCH64 => 33,
+        EM_RISCV => 64,
+        _ => 0,
+    };
+    n.strip_prefix('r')
         .and_then(|d| d.parse().ok())
+        .filter(|&column| column >= named)
 }
 
 fn indexed(n: &str, prefix: &str, count: u64, base: u64) -> Option<u64> {
@@ -95,6 +106,13 @@ fn x86_64(n: &str) -> Option<u64> {
             .or_else(|| indexed(n, "st", 8, 33))
             .or_else(|| indexed(n, "mm", 8, 41))
             .or_else(|| indexed(n, "k", 8, 118))
+            // Intel APX registers r16 to r31. Columns 16 to 31 have names of their own.
+            .or_else(|| {
+                n.strip_prefix('r')
+                    .and_then(|d| d.parse::<u64>().ok())
+                    .filter(|d| (16..32).contains(d))
+                    .map(|d| 130 + d - 16)
+            })
     })
 }
 
@@ -197,8 +215,12 @@ fn riscv(n: &str) -> Option<u64> {
     if let Some(i) = ABI.iter().position(|&g| g == n) {
         return Some(i as u64);
     }
-    if n == "fp" {
-        return Some(8);
+    // A CSR's column is 4096 plus its number (RISC-V unprivileged ISA: vlenb, ssp).
+    match n {
+        "fp" => return Some(8),
+        "ssp" => return Some(4096 + 0x011),
+        "vlenb" => return Some(4096 + 0xc22),
+        _ => {}
     }
     if let Some(i) = FABI.iter().position(|&g| g == n) {
         return Some(32 + i as u64);
@@ -284,5 +306,14 @@ mod tests {
         assert_eq!(reg_number(EM_PPC64, "LR8"), Some(65));
         assert_eq!(reg_number(EM_PPC64, "VF31"), Some(108));
         assert_eq!(reg_number(EM_X86_64, "reg99"), Some(99));
+        assert_eq!(reg_number(EM_X86_64, "R16"), Some(130));
+        assert_eq!(reg_number(EM_X86_64, "r31"), Some(145));
+        assert_eq!(reg_number(EM_X86_64, "r154"), Some(154));
+        assert_eq!(reg_number(EM_RISCV, "ssp"), Some(4113));
+        assert_eq!(reg_number(EM_RISCV, "vlenb"), Some(7202));
+        assert_eq!(reg_number(EM_RISCV, "r4113"), Some(4113));
+        // These columns have other names.
+        assert_eq!(reg_number(EM_AARCH64, "r16"), None);
+        assert_eq!(reg_number(EM_RISCV, "r5"), None);
     }
 }

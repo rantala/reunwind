@@ -87,6 +87,15 @@ fn readelf_undefined_registers_are_compared() {
     assert!(!same(row(8, &[]), row(0x1_0000_0008, &[])));
 }
 
+/// AADWARF64 §4.1: RA_SIGN_STATE is column 34, and its values from 3 are reserved.
+#[test]
+fn llvm_signing_states() {
+    for (text, expected) in [("0", None), ("1", Some(1)), ("2", Some(1)), ("3", Some(3))] {
+        let (row, ..) = parse_llvm_row(183, &format!("CFA=WSP+16: RA_SIGN_STATE={text}"));
+        assert_eq!(row.regs.get(&34).copied(), expected.map(NRule::Const));
+    }
+}
+
 #[test]
 fn llvm_rows_with_expressions() {
     let mut p = LlvmParser::new(EM_X86_64);

@@ -170,6 +170,8 @@ pub struct CieHdr {
     pub signal: bool,
     pub bkey: bool,
     pub mte_tagged: bool,
+    /// Signed with PAuth_LR ('N', AADWARF64 §4.3).
+    pub pauth_lr: bool,
     /// Augmentation characters this decoder does not know.
     pub unknown_aug: String,
     /// Section offset of the first initial instruction.
@@ -287,6 +289,7 @@ pub fn decode_cie(
     h.augmentation = String::from_utf8_lossy(&rec[pos..pos + aug_end]).into_owned();
     pos += aug_end + 1;
     let aug = h.augmentation.clone();
+    // The pointer comes before a version 4 address_size, so its size is the target's.
     if aug.starts_with("eh") {
         pos += usize::from(default_addr_size);
     }
@@ -338,9 +341,10 @@ pub fn decode_cie(
                     h.pers_off = Some(off + p as u64);
                     skip_encoded(rec, &mut p, enc, addr_size, off).ok_or("bad P pointer")?;
                 }
-                'S' => h.signal = true,
-                'B' => h.bkey = true,
-                'G' => h.mte_tagged = true,
+                'S' if known => h.signal = true,
+                'B' if known => h.bkey = true,
+                'G' if known => h.mte_tagged = true,
+                'N' if known => h.pauth_lr = true,
                 other => {
                     known = false;
                     h.unknown_aug.push(other);
@@ -356,6 +360,8 @@ pub fn decode_cie(
             match c {
                 'S' => h.signal = true,
                 'B' => h.bkey = true,
+                'G' => h.mte_tagged = true,
+                'N' => h.pauth_lr = true,
                 other => h.unknown_aug.push(other),
             }
         }
@@ -878,6 +884,24 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn augmentation_letters_after_an_unknown_one_have_no_meaning() {
+        for (aug, signal, pauth_lr, unknown) in [
+            (&b"zRSN"[..], true, true, ""),
+            (b"zR?S", false, false, "?S"),
+            (b"zRNX", false, true, "X"),
+        ] {
+            // version 1, code factor 4, data factor -8, RA 30, one augmentation data byte
+            let mut rec = vec![0x14, 0, 0, 0, 0, 0, 0, 0, 1];
+            rec.extend_from_slice(aug);
+            rec.extend_from_slice(&[0, 4, 0x78, 30, 1, 0x1b]);
+            rec.resize(0x18, 0);
+            let h = decode_cie(&rec, 0, 0x18, false, Kind::Eh, 8).unwrap();
+            assert_eq!((h.signal, h.pauth_lr), (signal, pauth_lr), "{aug:?}");
+            assert_eq!(h.unknown_aug, unknown);
+        }
     }
 
     #[test]

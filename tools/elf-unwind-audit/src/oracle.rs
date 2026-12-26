@@ -266,8 +266,9 @@ impl ReadelfParser {
                     } else if let Some(o) = other.strip_prefix('v').and_then(signed) {
                         NRule::ValOff(o)
                     } else {
-                        let name = other.split_whitespace().next().unwrap_or(other);
-                        match reg_number(self.machine, name) {
+                        // `r<N>` is the column itself here, and a name may follow it.
+                        let column = other.split_whitespace().next().unwrap_or(other);
+                        match column.strip_prefix('r').and_then(|n| n.parse().ok()) {
                             Some(r) => NRule::Reg(r),
                             None => {
                                 unparsed.push(other.to_string());
@@ -434,8 +435,8 @@ fn parse_llvm_row(machine: u16, body: &str) -> (NRow, Vec<String>, Vec<String>) 
             if v == 0 && reg == 34 {
                 continue;
             }
-            // Any other RA_SIGN_STATE means signed (see NRow::from_state).
-            NRule::Const(if reg == 34 { 1 } else { v })
+            // States 1 and 2 both mean signed (see NRow::from_state). The others are reserved.
+            NRule::Const(if (reg, v) == (34, 2) { 1 } else { v })
         } else if val == "undefined" {
             NRule::Undef
         } else if val == "same" {

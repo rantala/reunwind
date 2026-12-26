@@ -884,6 +884,9 @@ fn audit_cie(
     if h.mte_tagged {
         ctx.count(format!("{kn}:cie:mte-G"), 1);
     }
+    if h.pauth_lr {
+        ctx.count(format!("{kn}:cie:pauth-lr-N"), 1);
+    }
     if let (Some(a), Some(s)) = (h.addr_size, h.segment_size) {
         ctx.count(format!("{kn}:cie:addr_size:{a}:seg:{s}"), 1);
     }

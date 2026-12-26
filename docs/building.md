@@ -231,6 +231,44 @@ AARCH64_ASAN_RUNTIME=/path/to/extracted/usr/lib/gcc/aarch64-linux-gnu/15/libasan
     ./scripts/verify-aarch64-asan.sh
 ```
 
+## Move the libunwind pin
+
+The pin decides the public headers, the ABI baselines and the behaviour that
+the deviations refer to. Move it in a commit of its own:
+
+1. Read the upstream log between the two commits. Look for changes in
+   `include/`, `src/abi/` and `tests/`, and for fixes of the behaviour that
+   [deviations.md](deviations.md) describes. Do not read implementation
+   changes for use in this repository. See the clean-room rule in
+   [AGENTS.md](../AGENTS.md).
+2. Check out the new commit in `vendor/libunwind` and stage the headers:
+
+   ```sh
+   scripts/stage-headers.sh /tmp/unwind-headers
+   cp /tmp/unwind-headers/libunwind-{common,aarch64,riscv}.h crates/libunwind-cabi/include/
+   ```
+
+   The other headers in that directory are links into the submodule. The script
+   stops if `include/aarch64-fpsimd.patch` no longer applies or if upstream
+   added a placeholder. Add a header for a new architecture only when a backend
+   needs it.
+3. Run [verify-phase0.sh](../scripts/verify-phase0.sh) and the scripts in
+   [native-targets.md](native-targets.md). They compare SONAMEs, exported
+   symbols and `abidw` output with the new baselines. Correct
+   `scripts/check-symbols.sh` and the export counts in
+   [native-targets.md](native-targets.md) if an export was added or removed.
+4. Rebuild the reference libraries outside the submodule and repeat the
+   comparisons that use them: `diff-test.sh`, `REF_PTRACE_LIBDIR`,
+   `REF_COREDUMP_LIBDIR` and the `REF_<ARCH>_NATIVE_LIBDIR` variables.
+5. Review every entry in [deviations.md](deviations.md) that a fixture run with
+   `--pinned` no longer confirms. If upstream now behaves as this
+   implementation does, remove the `DEVIATION` comment and the `--pinned`
+   branch of the test, and regenerate the list with `list-deviations.sh`. Hashes
+   in the `Why:` lines name the upstream commits that explain a difference, so
+   keep them. Replace the pin's own hash only where the claim was checked again.
+6. Review [intended-behaviour.md](intended-behaviour.md) in the same way, and
+   run the perf comparisons in [perf-replay.md](perf-replay.md) if frame stepping changed.
+
 ## Package the crates
 
 Use the initialized submodule to package or verify the public C headers.

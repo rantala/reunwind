@@ -136,16 +136,6 @@ access, three recovered frames and a second stop after resume.
 
 - [ ] Implement `libunwind-setjmp.so.0`.
 
-## Upstream pin updates
-
-- [ ] Document the procedure for moving `vendor/libunwind` to a newer commit:
-      re-stage `libunwind-common.h`, `libunwind-aarch64.h`, and
-      `libunwind-riscv.h` into `crates/libunwind-cabi/include/`; rerun the
-      `abidw` comparisons against the new baselines; review each entry in
-      [docs/deviations.md](docs/deviations.md), since an upstream fix can
-      turn a deviation into a match; and update the export counts quoted in
-      `README.md`.
-
 ## Shared C ABI
 
 - [ ] Route a local-first Rust `unw_flush_cache` to libunwind when its

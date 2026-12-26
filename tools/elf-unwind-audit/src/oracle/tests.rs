@@ -34,6 +34,39 @@ fn readelf_rows_and_register_column() {
     assert_eq!(r.regs.get(&10), Some(&NRule::Off(16)));
 }
 
+#[test]
+fn an_unknown_header_does_not_lose_the_previous_fde() {
+    let fde = "00000018 00000014 0000001c FDE cie=00000000 pc=";
+    let mut readelf = ReadelfParser::new(EM_X86_64);
+    assert!(readelf.line("Contents of the .eh_frame section:").is_none());
+    assert!(readelf.line(&format!("{fde}1000..1010")).is_none());
+    assert_eq!(readelf.line(&format!("{fde}?")).unwrap().start, 0x1000);
+    assert!(readelf.flush().is_none());
+    let mut llvm = LlvmParser::new(EM_X86_64);
+    assert!(llvm.line(".eh_frame contents:").is_none());
+    assert!(llvm.line(&format!("{fde}1000...1010")).is_none());
+    assert_eq!(llvm.line(&format!("{fde}?")).unwrap().start, 0x1000);
+    assert!(llvm.flush().is_none());
+}
+
+/// A second section of the same kind has the same offsets.
+#[test]
+fn only_the_first_section_of_a_kind_is_compared() {
+    let mut p = ReadelfParser::new(EM_X86_64);
+    let mut out = Vec::new();
+    for start in ["1000", "2000"] {
+        for line in [
+            "Contents of the .eh_frame section:",
+            &format!("00000018 00000014 0000001c FDE cie=00000000 pc={start}..2010"),
+        ] {
+            out.extend(p.line(line));
+        }
+    }
+    out.extend(p.flush());
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].start, 0x1000);
+}
+
 /// DWARF 5 §6.4.1: a row always has a CFA rule, but need not name a register.
 #[test]
 fn readelf_rows_with_only_a_cfa() {

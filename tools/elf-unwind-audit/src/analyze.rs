@@ -468,10 +468,15 @@ fn audit_elf(ctx: &mut Ctx, path: &Path, elf: &Elf, opts: &Opts) {
     coverage_checks(ctx, elf, &syms, &sections);
 
     // ---- Differential check -----------------------------------------------------------
-    if !elf.sections.is_empty()
-        && sections.iter().any(|s| !s.fdes.is_empty())
-        && elf.file_size <= opts.oracle_max_size
+    if (opts.readelf.is_none() && opts.llvm.is_empty())
+        || sections.iter().all(|s| s.fdes.is_empty())
     {
+        // Nothing to compare.
+    } else if elf.sections.is_empty() {
+        ctx.count("oracle:skipped-no-section-headers", 1);
+    } else if elf.file_size > opts.oracle_max_size {
+        ctx.count("oracle:skipped-large-file", 1);
+    } else {
         oracle::compare_all(ctx, path, elf, &img, &debug_img, &sections, opts);
     }
 }

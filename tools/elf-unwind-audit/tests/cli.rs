@@ -500,6 +500,34 @@ fn eh_frame_discovery_stays_inside_the_header() {
     }
 }
 
+/// FDEs printed before a timeout are compared, and a skipped comparison is counted.
+#[test]
+fn incomplete_and_skipped_oracles_are_counted() {
+    let dir = TempDir::new("incomplete");
+    let exe = std::env::current_exe().unwrap();
+    // End after a known heading and a few FDEs, then hang.
+    let script = "#!/bin/sh\nreadelf \"$@\" | head -n 200\nexec sleep 60\n";
+    let tool = dir.write("readelf", script.as_bytes());
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_elf-unwind-audit"))
+            .args(["file", "--no-llvm", "--readelf"])
+            .arg(&tool)
+            .args(args)
+            .arg(&exe)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let text = run(&["--timeout", "2"]);
+    assert!(text.contains("timed out after 2s"), "{text}");
+    assert!(text.contains("oracle:readelf:incomplete\t1"));
+    assert!(text.contains("oracle:readelf:fdes-compared"));
+    assert!(!text.contains("diff:"), "{text}");
+    let text = run(&["--oracle-max-size", "100"]);
+    assert!(text.contains("oracle:skipped-large-file\t1"), "{text}");
+}
+
 /// A header at the top of the address space, or with a size that reaches past it.
 #[test]
 fn eh_frame_hdr_bounds_do_not_overflow() {

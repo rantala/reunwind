@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -112,10 +113,44 @@ fn readelf_column_numbers(
     }
 }
 
+/// Parse `OFFSET LENGTH ID FDE cie=OFFSET pc=START..END`, where `range` separates the
+/// addresses.
+fn fde_header(kind: Kind, f: &[&str], range: &str) -> Option<OFde> {
+    let field = |name| f.iter().find_map(|w| w.strip_prefix(name));
+    let (start, end) = field("pc=")?.split_once(range)?;
+    Some(OFde {
+        kind: Some(kind),
+        off: hex(f.first()?)?,
+        cie_off: hex(field("cie=")?)?,
+        start: hex(start)?,
+        end: hex(end)?,
+        ..OFde::default()
+    })
+}
+
+/// Kind of a call frame section from the heading of its dump. Repeated sections use the same
+/// offsets, and the audit reads only the first one.
+fn section_kind(heading: &str, seen: &mut Vec<Kind>) -> Option<Kind> {
+    let kind = if heading.contains("debug_frame") {
+        Kind::Debug
+    } else if heading.contains("eh_frame") {
+        Kind::Eh
+    } else {
+        return None;
+    };
+    if seen.contains(&kind) {
+        return None;
+    }
+    seen.push(kind);
+    Some(kind)
+}
+
 /// Streaming parser for `readelf -wN --debug-dump=frames-interp`.
 pub struct ReadelfParser {
     machine: u16,
     kind: Option<Kind>,
+    /// Kinds of the sections printed so far.
+    seen: Vec<Kind>,
     cies: HashMap<(Kind, u64), OCie>,
     cur: Option<OFde>,
     cur_cie: Option<(Kind, u64)>,
@@ -129,6 +164,7 @@ impl ReadelfParser {
         ReadelfParser {
             machine,
             kind: None,
+            seen: Vec::new(),
             cies: HashMap::new(),
             cur: None,
             cur_cie: None,
@@ -142,13 +178,7 @@ impl ReadelfParser {
         let t = line.trim_end();
         if t.starts_with("Contents of the ") {
             let done = self.flush();
-            self.kind = if t.contains("debug_frame") {
-                Some(Kind::Debug)
-            } else if t.contains("eh_frame") {
-                Some(Kind::Eh)
-            } else {
-                None
-            };
+            self.kind = section_kind(t, &mut self.seen);
             return done;
         }
         let f: Vec<&str> = t.split_whitespace().collect();
@@ -158,10 +188,13 @@ impl ReadelfParser {
             return self.flush();
         }
         if f.len() >= 4 && (f[3] == "CIE" || f[3] == "FDE") && hex(f[0]).is_some() {
+            // The finished FDE counts even if this header has an unknown form.
             let done = self.flush();
-            let kind = self.kind?;
-            let off = hex(f[0])?;
             self.in_table = false;
+            self.cur_cie = None;
+            let (Some(kind), Some(off)) = (self.kind, hex(f[0])) else {
+                return done;
+            };
             if f[3] == "CIE" {
                 let ra = f
                     .iter()
@@ -176,23 +209,7 @@ impl ReadelfParser {
                 );
                 self.cur_cie = Some((kind, off));
             } else {
-                let cie_off = f
-                    .iter()
-                    .find_map(|w| w.strip_prefix("cie="))
-                    .and_then(hex)?;
-                let (s, e) = f
-                    .iter()
-                    .find_map(|w| w.strip_prefix("pc="))
-                    .and_then(|r| r.split_once(".."))?;
-                self.cur = Some(OFde {
-                    kind: Some(kind),
-                    off,
-                    cie_off,
-                    start: hex(s)?,
-                    end: hex(e)?,
-                    ..OFde::default()
-                });
-                self.cur_cie = None;
+                self.cur = fde_header(kind, &f, "..");
             }
             return done;
         }
@@ -315,6 +332,8 @@ impl ReadelfParser {
 pub struct LlvmParser {
     machine: u16,
     kind: Option<Kind>,
+    /// Kinds of the sections printed so far.
+    seen: Vec<Kind>,
     cur: Option<OFde>,
 }
 
@@ -323,6 +342,7 @@ impl LlvmParser {
         LlvmParser {
             machine,
             kind: None,
+            seen: Vec::new(),
             cur: None,
         }
     }
@@ -331,36 +351,14 @@ impl LlvmParser {
         let t = line.trim_end();
         if t.ends_with(" contents:") && t.starts_with('.') {
             let done = self.flush();
-            self.kind = if t.starts_with(".debug_frame") {
-                Some(Kind::Debug)
-            } else if t.starts_with(".eh_frame") {
-                Some(Kind::Eh)
-            } else {
-                None
-            };
+            self.kind = section_kind(t, &mut self.seen);
             return done;
         }
         let f: Vec<&str> = t.split_whitespace().collect();
         if f.len() >= 4 && (f[3] == "CIE" || f[3] == "FDE") && hex(f[0]).is_some() {
             let done = self.flush();
             if f[3] == "FDE" {
-                let kind = self.kind?;
-                let cie_off = f
-                    .iter()
-                    .find_map(|w| w.strip_prefix("cie="))
-                    .and_then(hex)?;
-                let (s, e) = f
-                    .iter()
-                    .find_map(|w| w.strip_prefix("pc="))
-                    .and_then(|r| r.split_once("..."))?;
-                self.cur = Some(OFde {
-                    kind: Some(kind),
-                    off: hex(f[0])?,
-                    cie_off,
-                    start: hex(s)?,
-                    end: hex(e)?,
-                    ..OFde::default()
-                });
+                self.cur = self.kind.and_then(|kind| fde_header(kind, &f, "..."));
             }
             return done;
         }
@@ -560,12 +558,14 @@ pub fn compare_all(
             .map_or_else(|| bin.clone(), |n| n.to_string_lossy().into_owned());
         let mut seen: HashSet<(Kind, u64)> = HashSet::new();
         let mut kinds_printed: HashSet<Kind> = HashSet::new();
+        let mut last_seen = None;
         let mut re = ReadelfParser::new(elf.machine);
         let mut ll = LlvmParser::new(elf.machine);
         let mut on_fde = |ctx: &mut Ctx, o: OFde| {
             let Some(kind) = o.kind else { return };
             kinds_printed.insert(kind);
             seen.insert((kind, o.off));
+            last_seen = Some((kind, o.off));
             compare_fde(
                 ctx,
                 &name,
@@ -584,10 +584,12 @@ pub fn compare_all(
                 on_fde(ctx, o);
             }
         });
+        // An FDE cut off by the timeout has only some of its rows.
         let last = if is_readelf { re.flush() } else { ll.flush() };
-        if let Some(o) = last {
+        if let Some(o) = last.filter(|_| status.is_ok()) {
             on_fde(ctx, o);
         }
+        let complete = status.is_ok();
         match status {
             Ok((true, _)) => {}
             Ok((false, err)) => {
@@ -598,17 +600,21 @@ pub fn compare_all(
             }
             Err(e) => {
                 ctx.error(format!("{name}: {e}"));
-                continue;
+                ctx.count(format!("oracle:{name}:incomplete"), 1);
             }
         }
         // Without this, output in an unknown form would look like a clean comparison.
         for kind in [Kind::Eh, Kind::Debug] {
-            if !kinds_printed.contains(&kind) && by_off.keys().any(|key| key.0 == kind) {
+            if complete && !kinds_printed.contains(&kind) && by_off.keys().any(|key| key.0 == kind)
+            {
                 ctx.error(format!("{name}: no FDE recognized for {}", kind.name()));
             }
         }
         for ((kind, off), (f, _, _)) in &by_off {
-            if kinds_printed.contains(kind) && !seen.contains(&(*kind, *off)) {
+            // Without the end of the output, only look before the last FDE printed.
+            let expected = kinds_printed.contains(kind)
+                && (complete || last_seen.is_none_or(|(k, last)| k != *kind || *off < last));
+            if expected && !seen.contains(&(*kind, *off)) {
                 ctx.diff(
                     &name,
                     "fde-missing-in-oracle-output",
@@ -896,7 +902,8 @@ fn run_streaming(
     }
     let status = child.wait().map_err(|e| format!("wait {bin}: {e}"))?;
     let err = err_thread.join().unwrap_or_default();
-    if status.code() == Some(137) || status.code() == Some(124) {
+    // `timeout -s KILL` ends with the signal that it sent.
+    if matches!(status.code(), Some(124 | 137)) || status.signal() == Some(9) {
         return Err(format!("{bin} timed out after {timeout}s"));
     }
     Ok((status.success(), err))

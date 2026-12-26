@@ -732,15 +732,18 @@ fn compare_fde(
         );
     }
     for p in points {
-        let mut a = row_at(&rrows, p).cloned();
-        let mut b = row_at(&orows, p).cloned();
-        if readelf && let (Some(a), Some(b)) = (&mut a, &mut b) {
-            normalize_for_readelf(a, b);
+        let (mut a, mut b) = (row_at(&rrows, p), row_at(&orows, p));
+        let normalized;
+        if readelf && let (Some(rust), Some(oracle)) = (a, b) {
+            let (mut rust, mut oracle) = (rust.clone(), oracle.clone());
+            normalize_for_readelf(&mut rust, &mut oracle);
+            normalized = (rust, oracle);
+            (a, b) = (Some(&normalized.0), Some(&normalized.1));
         }
         if a == b {
             continue;
         }
-        let class = classify(a.as_ref(), b.as_ref());
+        let class = classify(a, b);
         ctx.diff(
             oracle,
             &class,

@@ -1,0 +1,430 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+
+//! Common libunwind layouts parameterized by the target word and cursor length.
+
+use core::ffi::{c_char, c_int, c_void};
+use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64};
+
+use reunwind_core::{
+    ByteOrder, ElfDynInfo, UnwCachingPolicy, UnwDynInfo as CoreDynInfo,
+    UnwDynInfoList as CoreDynInfoList, UnwRegnum, UnwSaveLocType,
+};
+
+use crate::cache::RsCache;
+
+/// Machine word (`unw_word_t` on x86-64 and AArch64).
+pub type UnwWord = u64;
+
+/// Signed machine word (`unw_sword_t` on x86-64 and AArch64).
+pub type UnwSword = i64;
+
+/// Floating-point register representation (`unw_fpreg_t`, C `long double` on the supported hosts).
+///
+/// Size (16 bytes) and alignment (16 bytes) match AMD64 System V psABI v1.0 §3.1.2 (Table 3.1).
+/// Note: AMD64 psABI §3.2.3 classifies `long double` as `X87`/`X87UP` (passed on the stack
+/// in `MEMORY` class); `unw_set_fpreg` must respect that calling convention when implemented.
+#[repr(C, align(16))]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct UnwFpreg(pub [u8; 16]);
+
+/// Forward the third, by-value `long double` argument of an x86-64
+/// `unw_set_fpreg` entry point to its pointer-taking implementation.
+/// AMD64 System V psABI v1.0 §3.2.3 passes X87/X87UP in memory. The
+/// return address occupies the first eight bytes at entry.
+#[cfg(target_arch = "x86_64")]
+#[macro_export]
+macro_rules! x86_64_fpreg_trampoline {
+    ($target:path) => {
+        core::arch::naked_asm!(
+            "lea rdx, [rsp + 8]",
+            "jmp {target}",
+            target = sym $target,
+        )
+    };
+}
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for u32 {}
+    impl Sealed for u64 {}
+}
+
+/// A target's C `unw_word_t`. The host's pointer width is independent of this type.
+pub trait CAbiWord: sealed::Sealed + Copy + Default + Into<u64> + core::fmt::Debug {
+    /// Largest address representable by the target word.
+    const MAX_ADDRESS: u64;
+
+    /// Convert a value modulo the target word size. Check address bounds before narrowing.
+    fn from_u64(value: u64) -> Self;
+}
+
+impl CAbiWord for u32 {
+    const MAX_ADDRESS: u64 = u32::MAX as u64;
+
+    fn from_u64(value: u64) -> Self {
+        value as Self
+    }
+}
+
+impl CAbiWord for u64 {
+    const MAX_ADDRESS: u64 = u64::MAX;
+
+    fn from_u64(value: u64) -> Self {
+        value
+    }
+}
+
+/// Ownership tag stored in every address space this implementation creates,
+/// after the public accessor table and any padding that aligns a `u64` (four
+/// bytes on Arm, none elsewhere). `"RUASPC01"` in ASCII.
+pub const ADDR_SPACE_MAGIC: u64 = u64::from_le_bytes(*b"RUASPC01");
+
+/// Opaque address space object (`struct unw_addr_space`).
+#[repr(C)]
+#[derive(Debug)]
+pub struct UnwAddrSpace<const N: usize, W: CAbiWord = UnwWord, F: Copy = UnwFpreg> {
+    pub accessors: UnwAccessors<N, W, F>,
+    /// [`ADDR_SPACE_MAGIC`] when this implementation created the space. A
+    /// mixed install (for example libunwind's generic library beside this
+    /// local library) can bind another implementation's
+    /// `unw_local_addr_space` to these entry points; only the accessor
+    /// table above has a public layout (`unw_accessors_t`,
+    /// `unw_create_addr_space(3)`), so ownership must be established here
+    /// before any later, private field is interpreted.
+    pub owner_magic: u64,
+    /// Raw `unw_caching_policy_t` (`c_int`); atomic because `unw_set_caching_policy` may run
+    /// while other threads unwind through the same address space.
+    pub caching_policy: AtomicI32,
+    pub byte_order: ByteOrder,
+    pub is_local: bool,
+    /// The local and generic Arm libraries export independently writable unwind method flags.
+    #[cfg(target_arch = "arm")]
+    pub arm_unwind_method: Option<&'static AtomicI32>,
+    pub(crate) iterate_phdr_func: AtomicPtr<()>,
+    pub rs_cache: RsCache,
+    /// Key of the process's dynamic unwind info list ([`crate::registry::DynListState`]) when
+    /// `rs_cache` was last known to match it. Local address spaces flush their cache when the
+    /// key changes, since `_U_dyn_register(3)` and `_U_dyn_cancel(3)` change which unwind info
+    /// applies to an IP.
+    pub dyn_list_key: AtomicU64,
+}
+
+impl<const N: usize, W: CAbiWord, F: Copy> UnwAddrSpace<N, W, F> {
+    /// Construct a static local address space instance with default Linux local accessors.
+    pub const fn new_local(accessors: UnwAccessors<N, W, F>) -> Self {
+        Self {
+            accessors,
+            owner_magic: ADDR_SPACE_MAGIC,
+            caching_policy: AtomicI32::new(UnwCachingPolicy::Global as c_int),
+            byte_order: ByteOrder::NATIVE,
+            is_local: true,
+            #[cfg(target_arch = "arm")]
+            arm_unwind_method: None,
+            iterate_phdr_func: AtomicPtr::new(core::ptr::null_mut()),
+            rs_cache: RsCache::new(),
+            dyn_list_key: AtomicU64::new(0),
+        }
+    }
+
+    /// Whether `as_ptr` names a space this implementation created.
+    ///
+    /// # Safety
+    /// `as_ptr` must be null or point to a live `unw_addr_space_t` of some
+    /// libunwind implementation. Every such space extends past this
+    /// layout's tag offset. The tag is read unaligned, because another
+    /// implementation's space need only be aligned for its accessor table
+    /// (four bytes on Arm, where this layout pads to eight). Every bit
+    /// pattern is a valid `u64`, and no other field is interpreted.
+    pub unsafe fn is_own(as_ptr: *const Self) -> bool {
+        if as_ptr.is_null() {
+            return false;
+        }
+        // DEVIATION(foreign-addr-space, unw_create_addr_space man page): Tell
+        // our spaces apart by a tag after the public accessor table.
+        //
+        // SAFETY: The caller guarantees a live address space that covers
+        // the tag offset. The projection needs no alignment, and the tag
+        // is read unaligned.
+        unsafe { (&raw const (*as_ptr).owner_magic).read_unaligned() == ADDR_SPACE_MAGIC }
+    }
+
+    /// Classify a handle for native dispatch without interpreting a foreign
+    /// implementation's private bytes as a Rust bool.
+    ///
+    /// # Safety
+    /// Same as [`Self::is_own`].
+    pub unsafe fn locality(as_ptr: *const Self) -> Option<bool> {
+        // DEVIATION(foreign-addr-space, unw_create_addr_space man page): Reject
+        // unknown layouts before selecting local cursor or table semantics.
+        //
+        // SAFETY: The caller guarantees a live handle or null. Only the
+        // tagged layout contains an initialized is_local field here.
+        unsafe { Self::is_own(as_ptr).then(|| (*as_ptr).is_local) }
+    }
+}
+
+/// Pointer handle to an address space (`unw_addr_space_t`).
+pub type UnwAddrSpacePtr<const N: usize, W = UnwWord, F = UnwFpreg> = *mut UnwAddrSpace<N, W, F>;
+
+/// Shared prefix of local cursors initialized by either native library.
+#[repr(C)]
+#[derive(Debug)]
+pub struct CursorHeader<const N: usize, F: Copy> {
+    pub magic: u64,
+    pub space: UnwAddrSpacePtr<N, UnwWord, F>,
+}
+
+/// Each native library publishes its own statically initialized local address space.
+#[derive(Debug)]
+pub struct LocalSpace<const N: usize, F: Copy, W: CAbiWord = UnwWord>(
+    core::cell::UnsafeCell<UnwAddrSpace<N, W, F>>,
+);
+
+// SAFETY: Accessors are initialized before publication. Shared cache and
+// iterator configuration use the address space's synchronized fields.
+unsafe impl<const N: usize, F: Copy, W: CAbiWord> Sync for LocalSpace<N, F, W> {}
+
+impl<const N: usize, F: Copy, W: CAbiWord> LocalSpace<N, F, W> {
+    pub const fn new(accessors: UnwAccessors<N, W, F>) -> Self {
+        Self(core::cell::UnsafeCell::new(UnwAddrSpace::new_local(
+            accessors,
+        )))
+    }
+
+    #[cfg(target_arch = "arm")]
+    pub const fn new_arm(accessors: UnwAccessors<N, W, F>, method: &'static AtomicI32) -> Self {
+        let mut local = Self::new(accessors);
+        local.0.get_mut().arm_unwind_method = Some(method);
+        local
+    }
+
+    pub const fn as_ptr(&self) -> UnwAddrSpacePtr<N, W, F> {
+        self.0.get()
+    }
+}
+
+/// Public unwind cursor buffer (`unw_cursor_t`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct UnwCursor<const N: usize, W: CAbiWord = UnwWord> {
+    /// Private cursor overlays can contain padding and leave trailing words
+    /// untouched. Rust assignment must preserve their initialization state.
+    pub opaque: [core::mem::MaybeUninit<W>; N],
+}
+
+impl<const N: usize, W: CAbiWord> Default for UnwCursor<N, W> {
+    /// Storage for an initializer such as `unw_init_remote`.
+    fn default() -> Self {
+        Self {
+            opaque: [core::mem::MaybeUninit::uninit(); N],
+        }
+    }
+}
+
+/// Empty target-dependent placeholder matching `UNW_EMPTY_STRUCT` (`uint8_t unused`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct UnwTdepSaveLoc {
+    pub unused: u8,
+}
+
+/// Empty target-dependent auxiliary proc-info (`unw_tdep_proc_info_t`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct UnwTdepProcInfo {
+    pub unused: u8,
+}
+
+/// Procedure metadata (`unw_proc_info_t`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct UnwProcInfo<W: CAbiWord = UnwWord> {
+    pub start_ip: W,
+    pub end_ip: W,
+    pub lsda: W,
+    pub handler: W,
+    pub gp: W,
+    pub flags: W,
+    pub format: c_int,
+    pub unwind_info_size: c_int,
+    pub unwind_info: *mut c_void,
+    pub extra: UnwTdepProcInfo,
+}
+
+/// Save-location payload union inside `unw_save_loc_t`.
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union UnwSaveLocUnion<W: CAbiWord = UnwWord> {
+    pub addr: W,
+    pub regnum: UnwRegnum,
+}
+
+impl<W: CAbiWord> core::fmt::Debug for UnwSaveLocUnion<W> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("UnwSaveLocUnion(..)")
+    }
+}
+
+/// Register save-location descriptor (`unw_save_loc_t`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct UnwSaveLoc<W: CAbiWord = UnwWord> {
+    pub kind: UnwSaveLocType,
+    pub u: UnwSaveLocUnion<W>,
+    pub extra: UnwTdepSaveLoc,
+}
+
+/// Callback signature for `unw_reg_states_iterate`.
+pub type UnwRegStatesCallback<W = UnwWord> = Option<
+    unsafe extern "C" fn(
+        token: *mut c_void,
+        reg_states_data: *mut c_void,
+        reg_states_data_size: usize,
+        start_ip: W,
+        end_ip: W,
+    ) -> c_int,
+>;
+
+/// Opaque `struct dl_phdr_info` forward declaration.
+#[repr(C)]
+#[derive(Debug)]
+pub struct DlPhdrInfo {
+    _private: [u8; 0],
+}
+
+/// Callback type passed to `dl_iterate_phdr`-compatible hooks (`unw_iterate_phdr_callback_t`).
+pub type UnwIteratePhdrCallback =
+    Option<unsafe extern "C" fn(info: *mut DlPhdrInfo, size: usize, data: *mut c_void) -> c_int>;
+
+/// Custom `dl_iterate_phdr` replacement hook (`unw_iterate_phdr_func_t`).
+pub type UnwIteratePhdrFunc =
+    Option<unsafe extern "C" fn(cb: UnwIteratePhdrCallback, data: *mut c_void) -> c_int>;
+
+/// Address-space callback table (`unw_accessors_t`). `F` is the target's `unw_fpreg_t`.
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct UnwAccessors<const N: usize, W: CAbiWord = UnwWord, F: Copy = UnwFpreg> {
+    pub find_proc_info: Option<
+        unsafe extern "C" fn(
+            as_ptr: UnwAddrSpacePtr<N, W, F>,
+            ip: W,
+            pi: *mut UnwProcInfo<W>,
+            need_unwind_info: c_int,
+            arg: *mut c_void,
+        ) -> c_int,
+    >,
+    pub put_unwind_info: Option<
+        unsafe extern "C" fn(
+            as_ptr: UnwAddrSpacePtr<N, W, F>,
+            pi: *mut UnwProcInfo<W>,
+            arg: *mut c_void,
+        ),
+    >,
+    pub get_dyn_info_list_addr: Option<
+        unsafe extern "C" fn(
+            as_ptr: UnwAddrSpacePtr<N, W, F>,
+            dilap: *mut W,
+            arg: *mut c_void,
+        ) -> c_int,
+    >,
+    pub access_mem: Option<
+        unsafe extern "C" fn(
+            as_ptr: UnwAddrSpacePtr<N, W, F>,
+            addr: W,
+            valp: *mut W,
+            write: c_int,
+            arg: *mut c_void,
+        ) -> c_int,
+    >,
+    pub access_reg: Option<
+        unsafe extern "C" fn(
+            as_ptr: UnwAddrSpacePtr<N, W, F>,
+            regnum: UnwRegnum,
+            valp: *mut W,
+            write: c_int,
+            arg: *mut c_void,
+        ) -> c_int,
+    >,
+    pub access_fpreg: Option<
+        unsafe extern "C" fn(
+            as_ptr: UnwAddrSpacePtr<N, W, F>,
+            regnum: UnwRegnum,
+            valp: *mut F,
+            write: c_int,
+            arg: *mut c_void,
+        ) -> c_int,
+    >,
+    pub resume: Option<
+        unsafe extern "C" fn(
+            as_ptr: UnwAddrSpacePtr<N, W, F>,
+            cursor: *mut UnwCursor<N, W>,
+            arg: *mut c_void,
+        ) -> c_int,
+    >,
+    pub get_proc_name: Option<
+        unsafe extern "C" fn(
+            as_ptr: UnwAddrSpacePtr<N, W, F>,
+            ip: W,
+            buf: *mut c_char,
+            buf_len: usize,
+            offp: *mut W,
+            arg: *mut c_void,
+        ) -> c_int,
+    >,
+    pub get_elf_filename: Option<
+        unsafe extern "C" fn(
+            as_ptr: UnwAddrSpacePtr<N, W, F>,
+            ip: W,
+            buf: *mut c_char,
+            buf_len: usize,
+            offp: *mut W,
+            arg: *mut c_void,
+        ) -> c_int,
+    >,
+    pub get_proc_ip_range: Option<
+        unsafe extern "C" fn(
+            as_ptr: UnwAddrSpacePtr<N, W, F>,
+            ip: W,
+            start: *mut W,
+            end: *mut W,
+            arg: *mut c_void,
+        ) -> c_int,
+    >,
+    pub ptrauth_insn_mask:
+        Option<unsafe extern "C" fn(as_ptr: UnwAddrSpacePtr<N, W, F>, arg: *mut c_void) -> W>,
+}
+
+impl<const N: usize, W: CAbiWord, F: Copy> UnwAccessors<N, W, F> {
+    /// Construct an all-`None` accessor table.
+    pub const fn empty() -> Self {
+        Self {
+            find_proc_info: None,
+            put_unwind_info: None,
+            get_dyn_info_list_addr: None,
+            access_mem: None,
+            access_reg: None,
+            access_fpreg: None,
+            resume: None,
+            get_proc_name: None,
+            get_elf_filename: None,
+            get_proc_ip_range: None,
+            ptrauth_insn_mask: None,
+        }
+    }
+}
+
+impl<const N: usize, W: CAbiWord, F: Copy> core::fmt::Debug for UnwAccessors<N, W, F> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("UnwAccessors { .. }")
+    }
+}
+
+/// Concrete 64-bit `unw_dyn_info_t`.
+pub type UnwDynInfo = CoreDynInfo<UnwWord>;
+
+/// Concrete 64-bit `unw_dyn_info_list_t`.
+pub type UnwDynInfoList = CoreDynInfoList<UnwWord>;
+
+/// Concrete 64-bit `struct elf_dyn_info`.
+pub type UnwElfDynInfo = ElfDynInfo<UnwWord>;

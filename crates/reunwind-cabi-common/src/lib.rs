@@ -3,6 +3,8 @@
 
 #![no_std]
 
+pub mod abi;
+pub mod cache;
 pub mod registry;
 
 /// Error values returned by libunwind-compatible entry points.

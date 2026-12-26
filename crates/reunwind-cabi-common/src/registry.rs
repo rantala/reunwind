@@ -4,7 +4,7 @@
 //! Process-local dynamic registration list (libunwind-dynamic(3)).
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering, fence};
 use reunwind_core::{UnwDynInfoFormat, UnwindError};
 use reunwind_os_linux::mem_validate;
 
@@ -66,6 +66,65 @@ fn dyn_try_read() -> bool {
 /// maintain (`_U_dyn_info_list_addr`, exported by `libunwind.so.11` only).
 pub fn dyn_info_list_addr() -> UnwWord {
     DYN_INFO_LIST.0.get() as usize as UnwWord
+}
+
+/// The state of a registration list that cached rows depend on.
+#[derive(Clone, Copy, Debug)]
+pub struct DynListState {
+    generation: u32,
+    /// The list head, or zero for a version-1 list.
+    first: u64,
+}
+
+impl DynListState {
+    /// Our version-1 writer changes the generation on both sides of an update, so it alone
+    /// identifies the list. libunwind's writer (version 0) advances it once, before it changes
+    /// a link, and registers every entry at the head. Keep the head to notice when a
+    /// registration completes after the generation was read.
+    pub fn new(version: u32, generation: u32, first: u64) -> Self {
+        Self {
+            generation,
+            first: if version == 1 { 0 } else { first },
+        }
+    }
+
+    /// State of this library's own list.
+    pub fn own() -> Self {
+        Self::new(1, generation(), 0)
+    }
+
+    /// State of the list that the native local library owns.
+    ///
+    /// # Safety
+    /// `list` must point to a process-lifetime `unw_dyn_info_list_t` of another library.
+    pub unsafe fn shared(list: *const UnwDynInfoList) -> Self {
+        // SAFETY: The caller keeps the aligned header live. Its version never changes, and a
+        // version-1 writer publishes the generation atomically.
+        unsafe {
+            let version = (&raw const (*list).version).read();
+            let generation = AtomicU32::from_ptr((&raw const (*list).generation).cast_mut());
+            let generation = generation.load(Ordering::Acquire);
+            let first = if version == 1 {
+                core::ptr::null_mut()
+            } else {
+                AtomicPtr::from_ptr((&raw const (*list).first).cast_mut()).load(Ordering::Acquire)
+            };
+            Self::new(version, generation, first.addr() as u64)
+        }
+    }
+
+    /// Whether a cancellation can complete without another change to the state.
+    /// Rows of registered procedures must not be cached then.
+    pub fn cancels_silently(self) -> bool {
+        self.first != 0
+    }
+
+    /// Always differs when only the generation or only the head differs. When both do, the odd
+    /// multiplier (2^64 divided by the golden ratio) spreads the generation over bits in which
+    /// two pointers agree, so the changes do not cancel out in practice.
+    pub(crate) fn key(self) -> u64 {
+        u64::from(self.generation).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ self.first
+    }
 }
 
 /// Current generation of this library's list.

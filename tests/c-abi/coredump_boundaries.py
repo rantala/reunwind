@@ -106,6 +106,28 @@ core = lib._UCD_create(bytes(path))
 assert core
 assert add(core, base, 0, bytes(new)) == 0
 assert read(core, base) == b"0123abcd"
+# Invalid arguments fail even when NT_FILE already backs the address.
+assert add(core, base + 4, 0, None) == -8
+assert add(core, base + 4, 2**64 - 8, bytes(new)) == -8
+lib._UCD_destroy(core)
+# Two loads overlap and only the caller names files. The earlier registration
+# supplies the shared bytes, also for a word that starts below it.
+plain = note(1, bytes(336))
+start = 64 + 3 * phdr.size
+wide = bytearray(header)
+struct.pack_into("<H", wide, 56, 3)
+path.write_bytes(wide + phdr.pack(4, 0, start, 0, 0, len(plain), 0, 4)
+                 + phdr.pack(1, 4, 0, base + 8, 0, 0, 8, 1)
+                 + phdr.pack(1, 4, 0, base, 0, 0, 32, 1) + plain)
+late = out / "late"
+late.write_bytes(b"abcdefghijklmnopqrstuvwxyzABCDEF")
+core = lib._UCD_create(bytes(path))
+assert core
+assert add(core, base + 8, 0, bytes(new)) == 0
+assert add(core, base, 0, bytes(late)) == 0
+assert read(core, base + 8) == b"01234567"
+assert read(core, base + 4) == b"efgh0123"
+assert read(core, base + 12) == b"4567qrst"
 lib._UCD_destroy(core)
 # Caching a broad NT_FILE interval must preserve the precedence of a
 # narrower entry on either side of the cached address.

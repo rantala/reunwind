@@ -202,12 +202,6 @@ access, three recovered frames and a second stop after resume.
       `.debug_frame` miss.
 - [ ] **Align coredump accessor error codes, output clearing and backing-file
       order.**
-  - [ ] Validate NULL `path` and `offset + mem_size` overflow before the
-        already-mapped shortcut in
-        [`_UCD_add_backing_file_at_vaddr`](crates/libunwind-coredump-cabi/src/lib.rs),
-        and resolve overlapping explicit backing files in registration order
-        (first-wins per [README](crates/libunwind-coredump-cabi/README.md))
-        instead of newest-first [`List::iter`](crates/libunwind-coredump-cabi/src/list.rs).
   - [ ] **Verify** coredump write-rejection error codes: coredump returns
         `-UNW_EINVAL` for all writes (matching system libunwind), whereas
         ptrace returns `-UNW_EREADONLYREG` for architectural-zero, VG and

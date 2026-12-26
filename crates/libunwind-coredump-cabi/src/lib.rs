@@ -175,10 +175,19 @@ impl<'a> Handle<'a> {
                 next = next.min(m.start);
             }
         }
-        let m = self
-            .explicit
-            .iter()
-            .find(|m| (m.start..m.end).contains(&ip))?;
+        // Iteration is newest first and the earliest registration wins, so the
+        // last match counts. Entries after it also take precedence and end it.
+        let mut found = None;
+        for m in self.explicit.iter() {
+            if (m.start..m.end).contains(&ip) {
+                found = Some((m, next));
+            } else if let Some((_, end)) = &mut found
+                && m.start > ip
+            {
+                *end = (*end).min(m.start);
+            }
+        }
+        let (m, next) = found?;
         Some(FileMapping {
             start: m.start,
             end: m.end.min(next),
@@ -474,13 +483,13 @@ pub unsafe extern "C" fn _UCD_add_backing_file_at_vaddr(
     else {
         return NO_INFO;
     };
+    if path.is_null() || offset.checked_add(seg.mem_size).is_none() {
+        return INVALID;
+    }
     // libunwind-coredump ABI: the first backing name wins. Registration
     // records the file offset of the segment start and opens the file on use.
     if h.mapping(addr).is_some() {
         return 0;
-    }
-    if path.is_null() || offset.checked_add(seg.mem_size).is_none() {
-        return INVALID;
     }
     // SAFETY: the C caller supplies a terminated pathname.
     let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();

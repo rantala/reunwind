@@ -323,6 +323,30 @@ fn skipped_load_segments_are_reported() {
     assert!(records(&path).contains("too large"));
 }
 
+/// Without section headers, `.eh_frame` is found only through a complete header.
+#[test]
+fn eh_frame_discovery_stays_inside_the_header() {
+    let dir = TempDir::new("discovery");
+    // LSB Core 5.0 §10.6.2: version 1, eh_frame_ptr as pcrel sdata4 and no table. The
+    // pointer at +4 leads to the empty .eh_frame at +8.
+    let data = [1, 0x1b, 0xff, 0xff, 4, 0, 0, 0, 0, 0, 0, 0];
+    for (filesz, memsz, found) in [(8, 8, true), (4, 4, false), (2, 8, false)] {
+        let file = elf64(
+            |at| {
+                vec![
+                    (PT_LOAD, at, 0x1000, 12, 12),
+                    (PT_GNU_EH_FRAME, at, 0x1000, filesz, memsz),
+                ]
+            },
+            2,
+            &data,
+        );
+        let text = records(&dir.write("a", &file));
+        assert_eq!(text.contains("located-via-hdr"), found, "{filesz}: {text}");
+        assert_eq!(text.contains("filesz-not-memsz"), filesz != memsz);
+    }
+}
+
 /// A header at the top of the address space, or with a size that reaches past it.
 #[test]
 fn eh_frame_hdr_bounds_do_not_overflow() {

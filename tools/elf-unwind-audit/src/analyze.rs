@@ -346,6 +346,21 @@ fn audit_elf(ctx: &mut Ctx, path: &Path, elf: &Elf, opts: &Opts) {
         Some(_) => None,
         None => pt_eh.first().map(|p| p.vaddr),
     };
+    let hdr_size = hdr_sec
+        .map(|s| s.size)
+        .or_else(|| pt_eh.first().map(|p| p.filesz))
+        .unwrap_or(0);
+    if let Some(p) = pt_eh.first()
+        && !debug_only
+        && p.filesz != p.memsz
+    {
+        ctx.anom(
+            "pt-gnu-eh-frame-filesz-not-memsz",
+            p.vaddr,
+            format!("filesz {:#x} memsz {:#x}", p.filesz, p.memsz),
+            &[],
+        );
+    }
     let bases = PointerBases {
         addr_size: elf.addr_size(),
         text_base: None,
@@ -363,7 +378,7 @@ fn audit_elf(ctx: &mut Ctx, path: &Path, elf: &Elf, opts: &Opts) {
     {
         // Without section headers, find .eh_frame through eh_frame_ptr and bound it by the
         // end of its PT_LOAD segment (LSB Core 5.0 §10.6.2).
-        eh_extent = eh_frame_from_hdr(&img, h, &bases).and_then(|start| {
+        eh_extent = eh_frame_from_hdr(&img, h, hdr_size, &bases).and_then(|start| {
             let seg = elf.load_segment_for(start)?;
             let end = seg.vaddr.checked_add(seg.filesz)?;
             Some((start, end.checked_sub(start)?))
@@ -442,12 +457,8 @@ fn audit_elf(ctx: &mut Ctx, path: &Path, elf: &Elf, opts: &Opts) {
     }
 
     if let Some(h) = hdr_addr {
-        let hsize = hdr_sec
-            .map(|s| s.size)
-            .or_else(|| pt_eh.first().map(|p| p.memsz))
-            .unwrap_or(0);
         let eh = sections.iter().find(|s| s.kind == Kind::Eh);
-        audit_eh_frame_hdr(ctx, &img, h, hsize, eh, &bases);
+        audit_eh_frame_hdr(ctx, &img, h, hdr_size, eh, &bases);
     }
 
     if elf.machine == elf::EM_ARM && !debug_only {
@@ -626,10 +637,12 @@ fn symbols(ctx: &mut Ctx, elf: &Elf) -> Syms {
     }
 }
 
-fn eh_frame_from_hdr(img: &Image, hdr: u64, bases: &PointerBases) -> Option<u64> {
-    let enc = img.read_u8(hdr.checked_add(1)?).ok()?;
-    let mut cur = hdr.checked_add(4)?;
-    read_encoded_pointer(img, &mut cur, None, enc, bases).ok()?
+/// `eh_frame_ptr` from the `size` bytes of `.eh_frame_hdr` at `hdr`.
+fn eh_frame_from_hdr(img: &Image, hdr: u64, size: u64, bases: &PointerBases) -> Option<u64> {
+    let end = hdr.checked_add(size)?;
+    let mut cur = hdr.checked_add(4).filter(|&fields| fields <= end)?;
+    let enc = img.read_u8(hdr + 1).ok()?;
+    read_encoded_pointer(img, &mut cur, Some(end), enc, bases).ok()?
 }
 
 /// Audit one `.eh_frame` or `.debug_frame` section held in `bytes` at address `addr` of

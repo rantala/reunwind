@@ -437,11 +437,6 @@ Row-retention and buffer-copy items remain under
 [Avoidable copies in the crates](#avoidable-copies-in-the-crates), and
 decoder crate upgrades under [Tooling and environment](#tooling-and-environment).
 
-- [ ] **Bound sectionless `.eh_frame` discovery by `PT_GNU_EH_FRAME`
-      `p_filesz`.** [`eh_frame_from_hdr`](tools/elf-unwind-audit/src/analyze.rs)
-      can currently read `eh_frame_ptr` past a 4-byte `PT_GNU_EH_FRAME`;
-      validate the complete header before discovery and compare `p_filesz`
-      against `p_memsz`.
 - [ ] **Fix oracle register-name mapping and AArch64 CIE augmentation /
       signing handling.**
       - [ ] Map x86-64 APX `R16`–`R31` to DWARF columns 130–145 before the

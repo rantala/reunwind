@@ -44,7 +44,8 @@
    - After EHABI and signal steps, D8 reads and resume agree on the saved stack
      slot, and a rejected write leaves the live register alone. The signal case
      also covers D16 and D31 (`arm-upper-vfp`), zeroed host padding, a provider
-     with only D0-D15 and a failed D31 write.
+     with only D0-D15 and a failed D31 write. Without access_fpreg, resume
+     fails before writing a register (`remote-resume-errors`).
    - A return is distinguished from a sample at the same PC across a DWARF row
      boundary, also on a warm cache.
    - The resume callback sees the target PC, SP and R4, and a failed PC write
@@ -500,6 +501,26 @@ static void check_saved_d8(unw_addr_space_t as, unw_cursor_t *cursor, int signal
     }
 }
 
+/* remote-resume-errors: a saved D8 cannot be installed without access_fpreg,
+   so nothing is written and the thread does not continue. */
+static void check_saved_d8_without_fpreg(unw_addr_space_t as, unw_cursor_t *cursor)
+{
+    unw_accessors_t accessors = *unw_get_accessors(as);
+    accessors.access_fpreg = NULL;
+    as = unw_create_addr_space(&accessors, 0);
+    assert(as);
+    struct fixture f = {
+        .regs = {[UNW_REG_IP] = STOPPED_PC, [UNW_REG_SP] = STACK},
+        .stack = {0x89abcdef, 0x01234567, SAVED_R4, SAVED_LR},
+        .saved_d8 = STACK,
+    };
+    assert(unw_init_remote(cursor, as, &f) == 0);
+    assert(unw_step(cursor) == 1);
+    assert(unw_resume(cursor) == -UNW_EBADREG);
+    assert(f.regs[UNW_REG_IP] == STOPPED_PC && f.regs[UNW_REG_SP] == STACK);
+    unw_destroy_addr_space(as);
+}
+
 /* arm-sigreturn-recognition: Linux arch/arm64/kernel/sigreturn32.S.
    Reuse the ucontext following the 128-byte siginfo for both layouts. */
 static void check_compat_restorers(unw_addr_space_t as, unw_cursor_t *cursor)
@@ -908,6 +929,7 @@ int main(int argc, char **argv)
         check_method_cache(as, cursor);
         check_saved_d8(as, cursor, 0);
         check_saved_d8(as, cursor, 1);
+        check_saved_d8_without_fpreg(as, cursor);
         check_mixed_walk(as, cursor);
         /* unw_resume(3) installs the frame before the remote callback. */
         f.regs[UNW_REG_IP] = STOPPED_PC;

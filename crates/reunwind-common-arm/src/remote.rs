@@ -314,37 +314,40 @@ impl RemoteCursor {
             *slot = Some(self.get_reg(i as c_int)?);
         }
 
-        if self.target.accessors().access_fpreg.is_some() {
-            let mut doubles = [None; (D31 - D0 + 1) as usize];
-            for (i, slot) in doubles.iter_mut().enumerate() {
-                let reg = D0 + i as c_int;
-                let location = self.fpreg_location(reg);
-                match location {
-                    Some(RegisterLocation::Null) => continue,
-                    Some(RegisterLocation::Reg(src)) if src == reg => continue,
-                    _ => {}
-                }
-                // AAPCS32 §6.1.2.1: D16-D31 are optional. Keep the
-                // probe separate so its bytes cannot leak into a saved
-                // double in the wider host long double buffer.
-                if fp_accessor_reg(reg).is_none() {
-                    let mut probe = UnwFpreg::default();
-                    // SAFETY: Probe the live target with a full host register.
-                    let rc = unsafe { self.target.fpreg(reg, &mut probe, 0) };
-                    if rc == UnwindError::BadReg.to_c_return() {
-                        continue;
-                    }
-                    accessor_result(rc)?;
-                }
-                let value = slot.insert(UnwFpreg::default());
-                // SAFETY: Each value has space for the entire C register.
-                accessor_result(unsafe { self.read_fpreg(reg, location, value) })?;
+        let mut doubles = [None; (D31 - D0 + 1) as usize];
+        for (i, slot) in doubles.iter_mut().enumerate() {
+            let reg = D0 + i as c_int;
+            let location = self.fpreg_location(reg);
+            match location {
+                Some(RegisterLocation::Null) => continue,
+                Some(RegisterLocation::Reg(src)) if src == reg => continue,
+                _ => {}
             }
-            for (i, slot) in doubles.iter_mut().enumerate() {
-                if let Some(value) = slot {
-                    // SAFETY: All sources were read before any target writes.
-                    accessor_result(unsafe { self.target.fpreg(D0 + i as c_int, value, 1) })?;
+            // DEVIATION(remote-resume-errors, unw_resume man page): A value that
+            // cannot be installed fails the resume.
+            if self.target.accessors().access_fpreg.is_none() {
+                return Err(UnwindError::BadReg);
+            }
+            // AAPCS32 §6.1.2.1: D16-D31 are optional. Keep the
+            // probe separate so its bytes cannot leak into a saved
+            // double in the wider host long double buffer.
+            if fp_accessor_reg(reg).is_none() {
+                let mut probe = UnwFpreg::default();
+                // SAFETY: Probe the live target with a full host register.
+                let rc = unsafe { self.target.fpreg(reg, &mut probe, 0) };
+                if rc == UnwindError::BadReg.to_c_return() {
+                    continue;
                 }
+                accessor_result(rc)?;
+            }
+            let value = slot.insert(UnwFpreg::default());
+            // SAFETY: Each value has space for the entire C register.
+            accessor_result(unsafe { self.read_fpreg(reg, location, value) })?;
+        }
+        for (i, slot) in doubles.iter_mut().enumerate() {
+            if let Some(value) = slot {
+                // SAFETY: All sources were read before any target writes.
+                accessor_result(unsafe { self.target.fpreg(D0 + i as c_int, value, 1) })?;
             }
         }
         for (i, slot) in core.into_iter().enumerate() {

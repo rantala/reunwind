@@ -70,7 +70,7 @@ Return a register's read or write error without invoking the resume callback, wh
 
 **Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) skips unreadable registers and ignores failed writes on RISC-V, LoongArch64 and s390x.
 
-Code: `crates/libunwind-cabi-loongarch64/src/remote.rs`, `crates/libunwind-cabi-riscv/src/remote.rs`, `crates/libunwind-cabi-s390x/src/remote.rs`
+Code: `crates/libunwind-cabi-loongarch64/src/remote.rs`, `crates/libunwind-cabi-riscv/src/remote.rs`, `crates/libunwind-cabi-s390x/src/remote.rs`, `crates/reunwind-common-arm/src/remote.rs`
 
 ## `s390x-cross-endian-table` (unw_create_addr_space man page)
 

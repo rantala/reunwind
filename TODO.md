@@ -86,9 +86,6 @@ compatibility decisions.
       retained the old CPSR.T on both Arm-to-Thumb and Thumb-to-Arm
       returns. The pin also retains it. Install the untagged PC and
       matching T bit together and check the instruction set at the next stop.
-- [ ] Check that remote resume fails before continuing when a recovered
-      D8 must be restored but `access_fpreg` is absent. An EHABI step
-      recovered the stack save and resume silently skipped it.
 - [ ] **Verify** invalid continuations. Remote resume accepts IP 0 while
       local resume returns `-UNW_EINVAL`. EXIDX stepping accepts an
       Arm-state LR of `0x2002`. Check `-UNW_EINVALIDIP` against the

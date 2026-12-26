@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+
+[package]
+name = "libunwind-ptrace-cabi"
+description = "Drop-in C ABI shared/static library for libunwind-ptrace.so.0 on Linux"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "unwind_ptrace"
+crate-type = ["cdylib", "staticlib"]
+test = false
+doctest = false
+
+[build-dependencies]
+reunwind-cabi-build.workspace = true
+
+# The build script diagnoses unsupported targets before compiling OS-specific dependencies.
+[target.'cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm", target_arch = "loongarch64", target_arch = "riscv64", target_arch = "s390x", target_arch = "x86", target_arch = "x86_64")))'.dependencies]
+libc.workspace = true
+reunwind-core.workspace = true
+reunwind-cabi-common.workspace = true
+reunwind-os-linux.workspace = true
+reunwind-panic.workspace = true
+reunwind-native-debug.workspace = true
+reunwind-ptrace.workspace = true
+
+[lints]
+workspace = true

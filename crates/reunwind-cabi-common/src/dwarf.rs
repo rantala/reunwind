@@ -601,7 +601,7 @@ pub unsafe fn dwarf_find_unwind_table<const N: usize, F: Copy>(
 
 fn frame_bytes<'a>(elf: &Elf64File<'a>) -> Option<&'a [u8]> {
     let Some(range) = elf.debug_frame_range() else {
-        return crate::debug_frame::zlib_contents(elf.zlib_debug_frame());
+        return crate::debug_frame::compressed_contents(elf.compressed_debug_frame());
     };
     let off = usize::try_from(range.file_offset).ok()?;
     let size = usize::try_from(range.size).ok()?;

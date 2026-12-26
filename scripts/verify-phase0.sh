@@ -493,7 +493,7 @@ compress_frames() {
         echo "objcopy left .debug_frame of $2 uncompressed" >&2; exit 1
     }
 }
-for format in zlib zlib-gnu; do
+for format in zlib zlib-gnu zstd; do
     compress_frames "$format" "$fixture" "$fixture.$format"
     "$fixture.$format"
     compress_frames "$format" "$fixture.debug" "$fixture.$format.debug"
@@ -559,8 +559,10 @@ for namespace in local generic; do
     "$fixture.stripped" --missing
     objcopy --add-gnu-debuglink="$fixture.debug" "$fixture.stripped" "$fixture.split"
     "$fixture.split"
-    compress_frames zlib "$fixture" "$fixture.zlib"
-    "$fixture.zlib"
+    for format in zlib zstd; do
+        compress_frames "$format" "$fixture" "$fixture.$format"
+        "$fixture.$format"
+    done
     embed_debuginfo "$fixture.debug" "$fixture.stripped" "$fixture.mini"
     "$fixture.mini"
 done

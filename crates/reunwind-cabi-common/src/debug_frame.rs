@@ -18,7 +18,7 @@ type UnwDynInfo = reunwind_core::UnwDynInfo<UnwWord>;
 use reunwind_core::{SliceMemory, UnwDynInfoFormat, UnwDynInfoUnion, UnwDynTableInfo, UnwindError};
 use reunwind_dwarf::eh_frame::{search_entries, visit_section_fdes};
 use reunwind_dwarf::{DebugFrameSection, FdeInfo, PointerBases, parse_fde};
-use reunwind_elf::ZlibSection;
+use reunwind_elf::CompressedSection;
 use reunwind_os_linux::{maps::MappedElf, mmap_pool};
 
 // Arm and AArch64 libunwind.abi: unw_debug_frame_list and its eight-byte table_entry.
@@ -301,7 +301,7 @@ pub(crate) fn any_section(image: &MappedElf) -> Option<&[u8]> {
         let elf = image.elf32()?;
         #[cfg(target_pointer_width = "64")]
         let elf = image.elf()?;
-        zlib_contents(elf.zlib_debug_frame())
+        compressed_contents(elf.compressed_debug_frame())
     })
 }
 
@@ -319,10 +319,10 @@ fn embedded_section(image: &MappedElf) -> Option<&'static [u8]> {
 }
 
 /// The contents of a compressed `.debug_frame`, kept for the process lifetime.
-pub fn zlib_contents(section: Option<ZlibSection<'_>>) -> Option<&'static [u8]> {
-    // DEVIATION(compressed-debug-frame, SysV gABI Ch. 4): Decompress a zlib .debug_frame
-    // in remote and explicit table discovery. Local steps skip it, as they must not take the
-    // time and memory in a signal handler.
+pub fn compressed_contents(section: Option<CompressedSection<'_>>) -> Option<&'static [u8]> {
+    // DEVIATION(compressed-debug-frame, SysV gABI Ch. 4): Decompress a zlib or
+    // zstd .debug_frame in remote and explicit table discovery. Local steps skip it, as they
+    // must not take the time and memory in a signal handler.
     // Why: The pinned lookup (commit 9bec6eea) does not use a compressed section. Go
     // compresses .debug_frame and has no other CFI, so callers of a Go main were missing.
     crate::decoded::contents(&section?)

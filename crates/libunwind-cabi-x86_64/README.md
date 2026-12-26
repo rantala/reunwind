@@ -47,7 +47,7 @@ requirements](../libunwind-cabi/README.md#register-a-jit-procedure-name).
 Native x86-64 builds export `_Ux86_64_dwarf_find_debug_frame`. Build perf
 with `LIBUNWIND=1` and point `LIBUNWIND_DIR` at the staged headers and
 libraries so its link probe detects the helper.
-The helper locates uncompressed `.debug_frame` in the executable or its
+The helper locates `.debug_frame` in the executable or its
 separate debug file. The returned host-local `UNW_INFO_FORMAT_TABLE`
 descriptor and its index remain valid for the lifetime of the loaded
 library. Pass the descriptor to `_Ux86_64_dwarf_search_unwind_table` in

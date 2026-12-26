@@ -9,7 +9,7 @@ The archive includes the matching public headers in `include/`. Architecture
 headers derived from upstream libunwind retain their MIT notices.
 
 On x86-64 the library exports `_ULx86_64_dwarf_find_debug_frame` for
-on-demand discovery of uncompressed `.debug_frame` in the executable
+on-demand discovery of `.debug_frame` in the executable
 or separate debuginfo. Pass the resulting descriptor to
 `_ULx86_64_dwarf_search_unwind_table` in the same library.
 

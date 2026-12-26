@@ -11,7 +11,7 @@ use reunwind_common_x86::{UnwDynInfo, UnwWord};
 
 #[cfg(any(target_arch = "arm", target_arch = "x86"))]
 pub(super) use reunwind_cabi_common::debug_frame::{
-    fill_from_image, fill_from_section, zlib_contents,
+    compressed_contents, fill_from_image, fill_from_section,
 };
 
 pub(super) fn lookup(

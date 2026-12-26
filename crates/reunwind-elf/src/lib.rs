@@ -125,6 +125,8 @@ pub const SHF_COMPRESSED: u64 = 0x800;
 
 /// Zlib compression in an `SHF_COMPRESSED` header (`ELFCOMPRESS_ZLIB`, System V gABI Ch. 4, `1`).
 pub const ELFCOMPRESS_ZLIB: u32 = 1;
+/// Zstandard compression in an `SHF_COMPRESSED` header (`ELFCOMPRESS_ZSTD`, System V gABI Ch. 4, `2`).
+pub const ELFCOMPRESS_ZSTD: u32 = 2;
 
 /// Undefined section index `SHN_UNDEF` (System V gABI, ELF Ch. 4, `0`).
 pub const SHN_UNDEF: u16 = 0;
@@ -286,34 +288,55 @@ pub struct GnuDebugLink<'a> {
     pub crc32: u32,
 }
 
-/// A section compressed with zlib (System V gABI Ch. 4, Compression Header).
+/// How the data of a [`CompressedSection`] is encoded.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct ZlibSection<'a> {
-    /// The zlib stream (RFC 1950).
+pub enum Compression {
+    /// A zlib stream (RFC 1950).
+    Zlib,
+    /// Zstandard frames (RFC 8878).
+    Zstd,
+}
+
+/// The contents of a compressed section (System V gABI Ch. 4, Compression Header).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct CompressedSection<'a> {
+    /// The encoding of `data`.
+    pub format: Compression,
+    /// The compressed bytes, without the header.
     pub data: &'a [u8],
     /// Size of the uncompressed contents that the file states.
     pub size: u64,
 }
 
 /// Split the bytes of an `SHF_COMPRESSED` section of a file with `word`-byte addresses.
-fn parse_compressed(order: ByteOrder, word: usize, section: &[u8]) -> Option<ZlibSection<'_>> {
+fn parse_compressed(
+    order: ByteOrder,
+    word: usize,
+    section: &[u8],
+) -> Option<CompressedSection<'_>> {
     // System V gABI Ch. 4: Elf64_Chdr has a reserved word after ch_type, and both classes end
     // with ch_size and ch_addralign.
-    if order.u32(section, 0)? != ELFCOMPRESS_ZLIB {
-        return None;
-    }
+    let format = match order.u32(section, 0)? {
+        ELFCOMPRESS_ZLIB => Compression::Zlib,
+        ELFCOMPRESS_ZSTD => Compression::Zstd,
+        _ => return None,
+    };
     let size = order.unsigned(section.get(word..2 * word)?)?;
     let data = section.get(3 * word..)?;
-    Some(ZlibSection { data, size })
+    Some(CompressedSection { format, data, size })
 }
 
 /// Split the bytes of a GNU `.zdebug_*` section, which begin with "ZLIB" and the big-endian
 /// uncompressed size (GNU binutils, objcopy `--compress-debug-sections=zlib-gnu`).
-fn parse_zdebug(section: &[u8]) -> Option<ZlibSection<'_>> {
+fn parse_zdebug(section: &[u8]) -> Option<CompressedSection<'_>> {
     let rest = section.strip_prefix(b"ZLIB")?;
     let size = ByteOrder::Big.u64(rest, 0)?;
     let data = rest.get(size_of::<u64>()..)?;
-    Some(ZlibSection { data, size })
+    Some(CompressedSection {
+        format: Compression::Zlib,
+        data,
+        size,
+    })
 }
 
 /// Parse a debuglink payload according to GDB Manual §18.3.
@@ -1206,13 +1229,13 @@ impl<'a> Elf64File<'a> {
     /// Locate an uncompressed `.debug_frame` section.
     ///
     /// `SHF_COMPRESSED` sections start with `Chdr` (System V gABI Ch. 4), not a
-    /// DWARF CIE. See [`Self::zlib_debug_frame`].
+    /// DWARF CIE. See [`Self::compressed_debug_frame`].
     pub fn debug_frame_range(&self) -> Option<ElfRange> {
         self.section_range(b".debug_frame", SHF_COMPRESSED)
     }
 
-    /// Locate a `.debug_frame` or GNU `.zdebug_frame` section compressed with zlib.
-    pub fn zlib_debug_frame(&self) -> Option<ZlibSection<'a>> {
+    /// Locate a compressed `.debug_frame` or GNU `.zdebug_frame` section.
+    pub fn compressed_debug_frame(&self) -> Option<CompressedSection<'a>> {
         self.sections_named(b".debug_frame")
             .filter(|sh| sh.sh_flags & SHF_COMPRESSED != 0)
             .find_map(|sh| parse_compressed(self.byte_order, 8, self.section_bytes(&sh)?))

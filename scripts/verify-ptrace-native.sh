@@ -123,7 +123,7 @@ if [[ $arch == x86 || $arch == x86_64 ]]; then
         run_walk "$out/lib" "$split-miss"
         echo "PASS: $arch ptrace walk with .debug_frame in a separate file"
     fi
-    for format in zlib zlib-gnu; do
+    for format in zlib zlib-gnu zstd; do
         objcopy --compress-debug-sections="$format" "$split.full" "$split-$format"
         readelf -SW "$split-$format" | grep -Eq '\.zdebug_frame|\.debug_frame .* C '
         if [[ ${1:-} != --build-only ]]; then

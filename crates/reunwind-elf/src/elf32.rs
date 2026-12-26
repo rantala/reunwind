@@ -6,11 +6,11 @@
 use reunwind_core::ByteOrder;
 
 use crate::{
-    ELF_MAGIC, ELFCLASS32, ELFDATA2LSB, EM_ARM, EV_CURRENT, Elf64Sym, ElfRange, GnuDebugLink,
-    LoadSegment, PN_XNUM, PT_ARM_EXIDX, PT_DYNAMIC, PT_GNU_EH_FRAME, PT_LOAD, PT_NOTE, SHF_ALLOC,
-    SHN_XINDEX, SHT_DYNSYM, SHT_NOBITS, SHT_NOTE, SHT_NULL, SHT_STRTAB, SHT_SYMTAB,
-    SHT_SYMTAB_SHNDX, STT_FUNC, STT_GNU_IFUNC, SectionScope, SymbolLookup, SymbolMatch,
-    ZlibSection, find_gnu_build_id, load_offset_for_segment, parse_gnu_debuglink, read_cstr,
+    CompressedSection, ELF_MAGIC, ELFCLASS32, ELFDATA2LSB, EM_ARM, EV_CURRENT, Elf64Sym, ElfRange,
+    GnuDebugLink, LoadSegment, PN_XNUM, PT_ARM_EXIDX, PT_DYNAMIC, PT_GNU_EH_FRAME, PT_LOAD,
+    PT_NOTE, SHF_ALLOC, SHN_XINDEX, SHT_DYNSYM, SHT_NOBITS, SHT_NOTE, SHT_NULL, SHT_STRTAB,
+    SHT_SYMTAB, SHT_SYMTAB_SHNDX, STT_FUNC, STT_GNU_IFUNC, SectionScope, SymbolLookup, SymbolMatch,
+    find_gnu_build_id, load_offset_for_segment, parse_gnu_debuglink, read_cstr,
     readable_header_count, resolve_symbol_section,
 };
 
@@ -307,15 +307,15 @@ impl<'a> Elf32File<'a> {
     /// Locate an uncompressed `.debug_frame` section.
     ///
     /// `SHF_COMPRESSED` sections start with `Chdr` (System V gABI Ch. 4), not a
-    /// DWARF CIE. See [`Self::zlib_debug_frame`].
+    /// DWARF CIE. See [`Self::compressed_debug_frame`].
     pub fn debug_frame_range(&self) -> Option<ElfRange> {
         self.named_sections(b".debug_frame")?
             .filter(|section| u64::from(section.flags) & super::SHF_COMPRESSED == 0)
             .find_map(|section| self.range(section.file_offset, section.vaddr, section.size))
     }
 
-    /// Locate a `.debug_frame` or GNU `.zdebug_frame` section compressed with zlib.
-    pub fn zlib_debug_frame(&self) -> Option<ZlibSection<'a>> {
+    /// Locate a compressed `.debug_frame` or GNU `.zdebug_frame` section.
+    pub fn compressed_debug_frame(&self) -> Option<CompressedSection<'a>> {
         self.named_sections(b".debug_frame")?
             .filter(|section| u64::from(section.flags) & super::SHF_COMPRESSED != 0)
             .find_map(|section| {

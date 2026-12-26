@@ -626,7 +626,7 @@ Code: `crates/reunwind-cabi-common/src/debug_frame.rs`
 
 ## `compressed-debug-frame` (SysV gABI Ch. 4)
 
-Decompress a zlib .debug_frame in remote and explicit table discovery. Local steps skip it, as they must not take the time and memory in a signal handler.
+Decompress a zlib or zstd .debug_frame in remote and explicit table discovery. Local steps skip it, as they must not take the time and memory in a signal handler.
 
 **Why:** The pinned lookup ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) does not use a compressed section. Go compresses .debug_frame and has no other CFI, so callers of a Go main were missing.
 

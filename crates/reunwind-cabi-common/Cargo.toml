@@ -12,6 +12,7 @@ rust-version.workspace = true
 
 [dependencies]
 miniz_oxide.workspace = true
+zstd-zero.workspace = true
 reunwind-core.workspace = true
 reunwind-dwarf.workspace = true
 reunwind-elf.workspace = true

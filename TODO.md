@@ -54,8 +54,6 @@ AArch64, Arm and LoongArch64 backends, and the five remaining
 `x86_64`). See [intended behaviour](docs/intended-behaviour.md) for settled
 compatibility decisions.
 
-### Remote resume, register writes and accessor stops
-
 ### Arm and Thumb
 
 - [ ] **Verify ptrace resume on a live Arm kernel.** With a simulated
@@ -199,19 +197,13 @@ access, three recovered frames and a second stop after resume.
       `DW_CFA_AARCH64_set_ra_state` `0x2b` are already handled). Track
       producer adoption; PAC signing sub-operations cannot execute on
       foreign-arch remote hosts because PAC keys are privileged.
-- [ ] **Remaining compressed `.debug_frame` cases.** Remote and explicit
-      table discovery inflates zlib sections
-      ([compressed-debug-frame](docs/deviations.md#compressed-debug-frame-sysv-gabi-ch-4)).
-      zstd (`ELFCOMPRESS_ZSTD`) is skipped: `ruzstd` needs an allocator,
-      which the C libraries do not have. Use a decoder without one if
-      toolchains start to ship such sections.
-  - [ ] Add Go regression checks. Go's linker
-        (`src/cmd/link/internal/ld/dwarf.go`, `writeframes`) emits
-        `DW_CFA_undefined` for `runtime.goexit` and `runtime.mstart` only
-        on LR targets. On x86-64 and i386 a zeroed top stack slot ends the
-        walk, which a ptrace walk of a Go 1.27 program confirmed. A short
-        `perf` stack read must end it too. On s390x, Go emits
-        `DW_CFA_def_cfa(r15, 0)` plus `DW_CFA_val_offset(r15, 0)`.
+- [ ] **Go regression checks.** Go's linker
+      (`src/cmd/link/internal/ld/dwarf.go`, `writeframes`) emits
+      `DW_CFA_undefined` for `runtime.goexit` and `runtime.mstart` only
+      on LR targets. On x86-64 and i386 a zeroed top stack slot ends the
+      walk, which a ptrace walk of a Go 1.27 program confirmed. A short
+      `perf` stack read must end it too. On s390x, Go emits
+      `DW_CFA_def_cfa(r15, 0)` plus `DW_CFA_val_offset(r15, 0)`.
 - [ ] **Bounded recovery from incomplete frame indexes.** The shared
       lookup checks up to six additional entries around a binary-search
       miss. This recovers adjacent swaps in `eh-hdr-unsorted`. An
@@ -393,10 +385,9 @@ workloads in distinct PID and mount namespaces.
 - Go binaries have no `.eh_frame` for Go code, but the Go linker emits DWARF
   CFI in a zlib-compressed (`SHF_COMPRESSED`) `.debug_frame` section
   (covering `runtime.main`, `runtime.goexit.abi0` and `main.stackGrow`)
-  alongside `.gopclntab`. Runtime lookup currently skips compressed
-  `.debug_frame` and falls back to `%rbp`, which terminates at
-  `runtime.main` because `runtime.goexit.abi0` does not maintain a frame
-  pointer.
+  alongside `.gopclntab`. Remote lookups inflate it. Local steps skip it
+  and fall back to `%rbp`, which terminates at `runtime.main` because
+  `runtime.goexit.abi0` does not maintain a frame pointer.
 
 ## Tooling and environment
 

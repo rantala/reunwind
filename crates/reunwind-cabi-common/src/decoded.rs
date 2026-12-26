@@ -14,8 +14,12 @@ use core::{ptr, slice};
 use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};
 use reunwind_core::UnwindError;
-use reunwind_elf::ZlibSection;
+use reunwind_elf::{CompressedSection, Compression};
 use reunwind_os_linux::{maps::open_embedded_debuginfo, mmap_pool};
+use zstd_zero::{
+    Decoder, DecoderBuffers, FSE_ENTRIES, FSE_SCRATCH_LEN, FseEntry, HUFFMAN_ENTRIES, HeaderStatus,
+    HuffmanEntry, MAX_BLOCK_SIZE, StreamHeader, inspect_frame,
+};
 
 /// Followed in the same mapping by the compressed bytes and the contents. Damaged input has no
 /// contents, so that it is not decompressed again.
@@ -28,8 +32,41 @@ struct Node {
 static HEAD: AtomicPtr<Node> = AtomicPtr::new(ptr::null_mut());
 
 /// The most that one byte of a DEFLATE stream can expand to: a match copies up to 258 bytes and
-/// takes at least two bits (RFC 1951 §3.2.5).
+/// takes at least two bits (RFC 1951 §3.2.5). Zstandard has no such limit for repeated bytes, but
+/// CFI stays far below this one, and a small damaged file must not fill the memory.
 const MAX_RATIO: usize = 258 * 4;
+
+/// The largest window of a Zstandard frame to decode, as in the `zstd` tool by default
+/// (`zstd(1)`, `--memory`).
+const MAX_WINDOW: usize = 128 << 20;
+
+/// Working storage of the Zstandard decoder, too large for the stack of a caller.
+struct ZstdStorage {
+    block: [u8; MAX_BLOCK_SIZE],
+    literals: [u8; MAX_BLOCK_SIZE],
+    fse_scratch: [i16; FSE_SCRATCH_LEN],
+    fse: [FseEntry; FSE_ENTRIES],
+    huffman: [HuffmanEntry; HUFFMAN_ENTRIES],
+}
+
+impl ZstdStorage {
+    fn alloc() -> Option<*mut Self> {
+        let storage = mmap_pool::alloc_zeroed::<Self>()?;
+        // SAFETY: The new mapping is writable and aligned. Zero bytes are valid integers, and
+        // the loops write every table entry.
+        unsafe {
+            let fse = (&raw mut (*storage).fse).cast::<FseEntry>();
+            for index in 0..FSE_ENTRIES {
+                fse.add(index).write(FseEntry::new());
+            }
+            let huffman = (&raw mut (*storage).huffman).cast::<HuffmanEntry>();
+            for index in 0..HUFFMAN_ENTRIES {
+                huffman.add(index).write(HuffmanEntry::new());
+            }
+        }
+        Some(storage)
+    }
+}
 
 impl Node {
     // SAFETY: `node` heads a published mapping, which is immutable and never unmapped.
@@ -79,15 +116,83 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Option<bool> {
     Some(status == TINFLStatus::Done && written == out.len())
 }
 
+/// Decode Zstandard frames (RFC 8878) that must fill `out` exactly. `None` means that no memory
+/// was available for the decoder.
+fn decode_zstd(source: &[u8], out: &mut [u8]) -> Option<bool> {
+    let Ok(HeaderStatus::Complete {
+        header: StreamHeader::Zstandard(header),
+        ..
+    }) = inspect_frame(source)
+    else {
+        return Some(false);
+    };
+    // RFC 8878 §3.1.1.1.2: a match reaches back at most one window. A frame without its own
+    // window descriptor has the size of its contents.
+    let window = match usize::try_from(header.window_size) {
+        Ok(window) if window <= MAX_WINDOW.max(out.len()) => window.max(1),
+        _ => return Some(false),
+    };
+    let history = mmap_pool::alloc_bytes(window)?;
+    let result = ZstdStorage::alloc().map(|storage| {
+        // SAFETY: Both mappings are initialized, separate and exclusively owned.
+        let complete = unsafe {
+            decode_zstd_with(
+                source,
+                out,
+                slice::from_raw_parts_mut(history, window),
+                &mut *storage,
+            )
+        };
+        // SAFETY: The decoder is gone, and the entries own no other storage.
+        unsafe { mmap_pool::free_mapped(storage) };
+        complete
+    });
+    // SAFETY: As above.
+    unsafe { mmap_pool::free_bytes(history, window) };
+    result
+}
+
+fn decode_zstd_with(
+    source: &[u8],
+    out: &mut [u8],
+    history: &mut [u8],
+    storage: &mut ZstdStorage,
+) -> bool {
+    let Ok(mut decoder) = Decoder::new(DecoderBuffers {
+        fse_scratch: &mut storage.fse_scratch,
+        fse: &mut storage.fse,
+        huffman: &mut storage.huffman,
+        history,
+        block: &mut storage.block,
+        literals: &mut storage.literals,
+    }) else {
+        return false;
+    };
+    let mut written = 0;
+    let mut write = |bytes: &[u8]| {
+        let end = written + bytes.len();
+        out.get_mut(written..end).ok_or(())?.copy_from_slice(bytes);
+        written = end;
+        Ok::<(), ()>(())
+    };
+    // The decoder checks the XXH64 of a frame that has one (RFC 8878 §3.1.1).
+    let complete =
+        decoder.push(source, &mut write).is_ok() && decoder.finish_with(&mut write).is_ok();
+    complete && written == out.len()
+}
+
 /// Return the contents of a compressed section, or `None` if it is damaged.
-pub(crate) fn contents(section: &ZlibSection<'_>) -> Option<&'static [u8]> {
+pub(crate) fn contents(section: &CompressedSection<'_>) -> Option<&'static [u8]> {
     let source = section.data;
     cached(source, |head| {
         let size = usize::try_from(section.size).ok()?;
         if size > source.len().saturating_mul(MAX_RATIO) {
             return None;
         }
-        publish(source, size, head, |out| inflate(source, out))
+        publish(source, size, head, |out| match section.format {
+            Compression::Zlib => inflate(source, out),
+            Compression::Zstd => decode_zstd(source, out),
+        })
     })
 }
 
@@ -190,8 +295,12 @@ mod tests {
 
     #[test]
     fn decodes_once_and_rejects_damage() {
-        fn section(data: &[u8], size: u64) -> ZlibSection<'_> {
-            ZlibSection { data, size }
+        fn section(data: &[u8], size: u64) -> CompressedSection<'_> {
+            CompressedSection {
+                format: Compression::Zlib,
+                data,
+                size,
+            }
         }
         let first = contents(&section(&STREAM, 4)).unwrap();
         assert_eq!(first, b"abcd");
@@ -210,5 +319,54 @@ mod tests {
         }
         assert!(contents(&section(&STREAM[..14], 4)).is_none());
         assert!(contents(&section(&STREAM[..13], u64::MAX)).is_none());
+    }
+
+    #[test]
+    fn decodes_zstd_frames() {
+        fn section(data: &[u8], size: u64) -> Option<&'static [u8]> {
+            contents(&CompressedSection {
+                format: Compression::Zstd,
+                data,
+                size,
+            })
+        }
+        // RFC 8878 §3.1.1: a single-segment frame of four bytes with one raw block "abcd".
+        const FRAME: [u8; 13] = [
+            0x28, 0xb5, 0x2f, 0xfd, 0x20, 4, 0x21, 0, 0, b'a', b'b', b'c', b'd',
+        ];
+        assert_eq!(section(&FRAME, 4).unwrap(), b"abcd");
+        // Frames can follow each other. The second repeats one byte and has a 1 KiB window,
+        // which is larger than its contents.
+        let mut frames = [0; 23];
+        frames[..13].copy_from_slice(&[
+            0x28, 0xb5, 0x2f, 0xfd, 0, 0, 0x21, 0, 0, b'a', b'b', b'c', b'd',
+        ]);
+        frames[13..].copy_from_slice(&[0x28, 0xb5, 0x2f, 0xfd, 0, 0, 0x1b, 0, 0, b'x']);
+        assert_eq!(section(&frames, 7).unwrap(), b"abcdxxx");
+
+        assert!(section(&frames[..22], 7).is_none());
+        assert!(section(&FRAME[..12], 4).is_none());
+        for (at, value) in [
+            (0, 0),    // not a frame
+            (4, 0x21), // a dictionary
+            (5, 3),    // less content than the block has
+            (6, 0x27), // the reserved block type
+        ] {
+            let mut damaged = FRAME;
+            damaged[at] = value;
+            assert!(section(&damaged, 4).is_none(), "{at}");
+        }
+        // Contents of another size than the section header states.
+        assert!(
+            section(
+                &[&FRAME[..], &[0x50, 0x2a, 0x4d, 0x18, 0, 0, 0, 0]].concat(),
+                3
+            )
+            .is_none()
+        );
+        // RFC 8878 §3.1.1.1.2: a window of 256 MiB.
+        let mut window = frames;
+        window[5] = 18 << 3;
+        assert!(section(&window, 7).is_none());
     }
 }

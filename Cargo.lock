@@ -383,6 +383,7 @@ dependencies = [
  "reunwind-dwarf",
  "reunwind-elf",
  "reunwind-os-linux",
+ "zstd-zero",
 ]
 
 [[package]]
@@ -539,3 +540,9 @@ name = "xz4rust"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "606930b71bad6379f366994e4e6252a3462fa28bfc3695c33b07bef8f967d6d6"
+
+[[package]]
+name = "zstd-zero"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c9e7d61d9b0d8286f3a001c7dd673e2c2d1f51c157dd8f1e1e566b9cb50ab9e"

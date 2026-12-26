@@ -29,21 +29,21 @@ else
         }
     done
 fi
-for mode in crash signal debuglink sparse debugframe zlib mini; do
+for mode in crash signal debuglink sparse debugframe zlib zstd mini; do
     args=()
     [[ $mode == signal ]] && args=(signal)
     if [[ $mode == debuglink ]]; then
         objcopy --only-keep-debug "$out/frames" "$out/frames.debug"
         objcopy --strip-all --add-gnu-debuglink="$out/frames.debug" "$out/frames"
     fi
-    if [[ $mode == debugframe || $mode == zlib || $mode == mini ]]; then
+    if [[ $mode == debugframe || $mode == z* || $mode == mini ]]; then
         # The walk needs the .debug_frame of the separate file, which can be compressed or
         # embedded as MiniDebugInfo (GDB Manual §18.4). So do its procedure names.
         cc -std=c11 -O1 -g -Wall -Wextra -Werror -fno-optimize-sibling-calls -pthread \
             -fno-asynchronous-unwind-tables tests/c-abi/coredump_frames.c -o "$out/frames"
         objcopy --only-keep-debug "$out/frames" "$out/frames.debug"
-        if [[ $mode == zlib ]]; then
-            objcopy --compress-debug-sections=zlib "$out/frames.debug"
+        if [[ $mode == z* ]]; then
+            objcopy --compress-debug-sections="$mode" "$out/frames.debug"
             readelf -SW "$out/frames.debug" 2>/dev/null | grep -Eq '\.debug_frame .* C '
         fi
         link=(--add-gnu-debuglink="$out/frames.debug")

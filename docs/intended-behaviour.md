@@ -174,3 +174,14 @@ split. A local `unw_resume` never jumps to zero.
 
 Code: [AArch64 `restore`](../crates/libunwind-cabi-aarch64/src/remote.rs),
 [RV64 `restore`](../crates/libunwind-cabi-riscv/src/remote.rs)
+
+## An Arm signal frame known only from CFI has an untagged PC
+
+A signal frame that is recognized by its trampoline takes the instruction set
+from the saved CPSR and sets bit 0 of a Thumb PC. A CFI row with the `S`
+augmentation cannot: AADWARF32 §4.1 allocates no column to the CPSR, so the row
+restores the interrupted PC exactly as the kernel saved it, without the bit.
+Lookups at the interrupted PC are not affected.
+
+Code: [`step_dwarf`](../crates/reunwind-arch-arm/src/lib.rs),
+[`step_signal_context`](../crates/reunwind-arch-arm/src/linux.rs)

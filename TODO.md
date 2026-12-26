@@ -80,9 +80,6 @@ compatibility decisions.
       retained the old CPSR.T on both Arm-to-Thumb and Thumb-to-Arm
       returns. The pin also retains it. Install the untagged PC and
       matching T bit together and check the instruction set at the next stop.
-- [ ] **Verify** Thumb state recovery for DWARF-only signal frames.
-      The recovered PC lacks the Thumb bit. Recognized Linux trampolines
-      already recover it from CPSR.T. Check what the CFI alone can supply.
 
 ### Register recovery and incomplete unwind data
 

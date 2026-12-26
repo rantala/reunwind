@@ -3,6 +3,7 @@
 
 #![no_std]
 
+pub mod cfi;
 pub mod eh_frame;
 pub mod expr;
 pub mod leb128;
@@ -10,6 +11,7 @@ pub mod pe;
 
 pub use reunwind_core::{ByteOrder, MemoryAccess, SliceMemory, UnwindError};
 
+pub use cfi::{CfaRule, CfiRegState, RaSignState, RegRule, evaluate_cfi, evaluate_cfi_ranges};
 pub use eh_frame::{
     CieInfo, DebugFrameSection, EhFrameHdr, EhFrameSearchTable, FdeInfo, TableFormat,
     find_fde_in_eh_frame_hdr, parse_cie, parse_eh_frame_hdr, parse_fde, scan_section_for_fde,

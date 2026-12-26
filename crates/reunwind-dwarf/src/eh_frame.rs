@@ -1857,6 +1857,32 @@ mod tests {
         assert_eq!(fde.insns_end, 0x30028);
     }
 
+    #[test]
+    fn reads_s390x_linker_eh_frame() {
+        // Clang's s390x assembler and GNU ld -Ttext=0x1000 --eh-frame-hdr.
+        // stmg %r14,%r15,112(%r15); aghi %r15,-160; lmg %r14,%r15,272(%r15); br %r14.
+        // readelf -wf reports CFA r15+320 and saved r14 at CFA-48 after the aghi.
+        let bytes = [
+            0, 0, 0, 0x14, 0, 0, 0, 0, 1, 0x7a, 0x52, 0, 1, 0x78, 14, 1, 0x1b, 0x0c, 15, 0xa0, 1,
+            0, 0, 0, 0, 0, 0, 0x1c, 0, 0, 0, 0x1c, 0xff, 0xff, 0xff, 0xb8, 0, 0, 0, 0x12, 0, 0x46,
+            0x8e, 6, 0x8f, 5, 0x44, 0x0e, 0xc0, 2, 0x46, 0xce, 0xcf, 0x0e, 0xa0, 1,
+        ];
+        let mem = SliceMemory::with_byte_order(0x1028, &bytes, reunwind_core::ByteOrder::Big);
+        let bases = PointerBases::new_64(None);
+        let fde = parse_fde(&mem, 0x1040, None, &bases).unwrap();
+        assert_eq!((fde.start_ip, fde.end_ip), (0x1000, 0x1012));
+        assert_eq!(fde.cie.return_addr_reg, 14);
+        let row = crate::evaluate_cfi(&mem, &fde, 0x100a, &bases).unwrap();
+        assert_eq!(
+            row.cfa,
+            crate::CfaRule::RegisterOffset {
+                reg: 15,
+                offset: 320
+            }
+        );
+        assert_eq!(row.reg_rule(14), crate::RegRule::Offset(-48));
+    }
+
     /// A `.debug_frame` CIE as GNU as emits it for `.cfi_signal_frame` with
     /// `.cfi_sections .debug_frame`: augmentation `aug` and no augmentation data.
     fn debug_frame_cie_with_augmentation(aug: &[u8]) -> ([u8; 32], u64) {

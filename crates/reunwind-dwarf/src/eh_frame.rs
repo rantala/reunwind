@@ -1906,7 +1906,9 @@ mod tests {
                     },
                 )
             };
-            for i in 0..COUNT {
+            // Miri is too slow to look up every entry.
+            let step = if cfg!(miri) { 101 } else { 1 };
+            for i in (0..COUNT).step_by(step).chain([a, b]) {
                 assert_eq!(search(0x1000 + 16 * i), Ok(i), "{a} {b}");
                 assert_eq!(search(0x100c + 16 * i), Err(UnwindError::NoInfo));
             }

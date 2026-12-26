@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+
+//! Linux LoongArch64 signal trampoline and integer rt_sigframe layout.
+
+use reunwind_core::{MemoryAccess, UnwindError};
+use reunwind_dwarf::RegisterLocation;
+
+use crate::{Cursor, GPRS, PC, SP};
+
+// Linux arch/loongarch/vdso/sigreturn.S loads __NR_rt_sigreturn (139 in
+// asm-generic/unistd.h) into a7 (r11), then executes syscall 0. Encodings:
+// LoongArch Reference Manual vol. 1, ORI and SYSCALL instruction formats.
+const LOAD_RT_SIGRETURN: u32 = 0x0382_2c0b;
+const SYSCALL: u32 = 0x002b_0000;
+const INSN_SIZE: u64 = size_of::<u32>() as u64;
+
+// Linux arch/loongarch/include/asm/sigframe.h: rt_sigframe starts with siginfo
+// (SI_MAX_SIZE in asm-generic/siginfo.h), followed by the ucontext. In the
+// LoongArch UAPI asm/ucontext.h its two pointers/words, stack_t and padded
+// sigmask occupy 168 bytes, rounded up to 176 for sigcontext alignment.
+pub const SIGINFO_BYTES: u64 = 128;
+pub const MCONTEXT: u64 = 176;
+// LoongArch UAPI asm/sigcontext.h: __u64 sc_pc, then __u64 sc_regs[32].
+const WORD: u64 = size_of::<u64>() as u64;
+
+pub(crate) fn register_slot(mcontext: u64, reg: u64) -> Result<u64, UnwindError> {
+    let index = match reg {
+        PC => 0,
+        0..=31 => 1 + reg,
+        _ => return Err(UnwindError::BadReg),
+    };
+    mcontext
+        .checked_add(index * WORD)
+        .ok_or(UnwindError::BadFrame)
+}
+
+impl Cursor {
+    /// Recognize the Linux vDSO signal restorer at its entry PC.
+    pub fn is_linux_signal_trampoline(&self, memory: &dyn MemoryAccess) -> bool {
+        self.signal_trampoline(memory).unwrap_or(false)
+    }
+
+    /// The public unw_is_signal_frame(3) API propagates memory-access failures.
+    pub fn signal_trampoline(&self, memory: &dyn MemoryAccess) -> Result<bool, UnwindError> {
+        if self.pc == 0 || !self.pc.is_multiple_of(INSN_SIZE) {
+            return Ok(false);
+        }
+        let next = self
+            .pc
+            .checked_add(INSN_SIZE)
+            .ok_or(UnwindError::BadFrame)?;
+        let syscall = memory.read_u32(next)?;
+        let load = memory.read_u32(self.pc)?;
+        Ok(load == LOAD_RT_SIGRETURN && syscall == SYSCALL)
+    }
+
+    /// Recover the interrupted integer context from the signal restorer's stack.
+    /// Keep save locations for subsequent CFI rules and use the exact interrupted PC.
+    pub fn step_linux_signal(&mut self, memory: &dyn MemoryAccess) -> Result<bool, UnwindError> {
+        // An unreadable code sample may still have usable CFI. An explicit
+        // accessor stop must reach the caller (unw_create_addr_space(3)).
+        match self.signal_trampoline(memory) {
+            Ok(true) => {}
+            Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+            _ => return Err(UnwindError::NoInfo),
+        }
+        let context = self
+            .sp
+            .checked_add(SIGINFO_BYTES + MCONTEXT)
+            .ok_or(UnwindError::BadFrame)?;
+        // Validate the last byte of sc_regs before computing individual slot addresses.
+        context
+            .checked_add((1 + GPRS as u64) * WORD - 1)
+            .ok_or(UnwindError::BadFrame)?;
+        let gprs = register_slot(context, 0)?;
+        let pc = memory.read_u64(context)?;
+        let sp = memory.read_u64(register_slot(context, SP)?)?;
+        if (pc, sp) == (self.pc, self.sp) {
+            return Err(UnwindError::BadFrame);
+        }
+        let locations = core::array::from_fn(|r| {
+            if r < GPRS {
+                RegisterLocation::Mem(gprs + r as u64 * WORD)
+            } else {
+                RegisterLocation::Null
+            }
+        });
+        *self = Self {
+            locations,
+            pc,
+            pc_location: RegisterLocation::Mem(context),
+            ip_save: None,
+            sp,
+            activation: true,
+            eh_args: self.eh_args,
+        };
+        Ok(true)
+    }
+}

@@ -19,6 +19,7 @@ members = [
     "crates/reunwind-elf",
     "crates/reunwind-arch-aarch64",
     "crates/reunwind-arch-arm",
+    "crates/reunwind-arch-loongarch64",
     "crates/reunwind-arch-riscv",
     "crates/reunwind-arch-x86",
     "crates/reunwind-common-x86",
@@ -35,6 +36,7 @@ libc = { version = "0.2", default-features = false }
 proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
 reunwind-arch-aarch64 = { version = "=0.1.0", path = "crates/reunwind-arch-aarch64" }
 reunwind-arch-arm = { version = "=0.1.0", path = "crates/reunwind-arch-arm" }
+reunwind-arch-loongarch64 = { version = "=0.1.0", path = "crates/reunwind-arch-loongarch64" }
 reunwind-arch-riscv = { version = "=0.1.0", path = "crates/reunwind-arch-riscv" }
 reunwind-arch-x86 = { version = "=0.1.0", path = "crates/reunwind-arch-x86" }
 reunwind-arch-x86_64 = { version = "=0.1.0", path = "crates/reunwind-arch-x86_64" }

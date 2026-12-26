@@ -192,6 +192,14 @@ impl Elf {
         if machine == EM_RISCV && !is64 {
             return Err("unsupported ELF32 RISC-V".into());
         }
+        // These machines have a psABI for one class only.
+        if (is64 && matches!(machine, EM_386 | EM_ARM)) || (!is64 && machine == EM_PPC64) {
+            return Err(format!(
+                "{} cannot be ELF{}",
+                machine_name(machine, is64),
+                if is64 { 64 } else { 32 }
+            ));
+        }
         let (phoff, shoff, _eflags, phentsize, phnum, shentsize, shnum, shstrndx) = if is64 {
             (
                 e.u64(h, 32).ok_or_else(bad)?,

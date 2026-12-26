@@ -442,6 +442,55 @@ fn arm_exidx_entries_are_checked() {
     }
 }
 
+#[test]
+fn machines_have_one_class() {
+    let dir = TempDir::new("class");
+    let mut file = elf64(|_| Vec::new(), 0, &[]);
+    file[18] = 40; // EM_ARM
+    assert!(records(&dir.write("arm", &file)).contains("arm cannot be ELF64"));
+}
+
+/// `.debug_frame` records in either order. A forward reference to a CIE is valid, and one to
+/// a CIE that cannot be decoded is not a dangling pointer.
+#[test]
+fn debug_frame_cie_references_are_told_apart() {
+    let dir = TempDir::new("cie");
+    let cie = |version: u8| {
+        let mut record = [12u32, u32::MAX].map(u32::to_le_bytes).concat();
+        record.extend_from_slice(&[version, 0, 1, 0x78, 16, 0, 0, 0]);
+        record
+    };
+    let fde = |cie: u32| {
+        let mut record = [20, cie].map(u32::to_le_bytes).concat();
+        record.extend_from_slice(&[0x1000u64, 16].map(u64::to_le_bytes).concat());
+        record
+    };
+    for (name, frame, expected) in [
+        (
+            "forward",
+            [fde(24), cie(1)].concat(),
+            "debug_frame:fde-cie-pointer-forward",
+        ),
+        // Version 4 with address_size 1.
+        (
+            "bad",
+            [cie(4), fde(0)].concat(),
+            "debug_frame:fde-with-undecodable-cie",
+        ),
+        (
+            "dangling",
+            [cie(1), fde(4)].concat(),
+            "anom:fde-cie-pointer-not-a-cie",
+        ),
+    ] {
+        let file = elf64_sections(&[(b".debug_frame", 1, &frame)]);
+        let text = records(&dir.write(name, &file));
+        let dangling = text.contains("fde-cie-pointer-not-a-cie");
+        assert_eq!(dangling, name == "dangling", "{name}: {text}");
+        assert!(text.contains(&format!("{expected}\t1")), "{name}: {text}");
+    }
+}
+
 /// Segments that cannot be loaded are reported, and do not hide the ones that can.
 #[test]
 fn skipped_load_segments_are_reported() {

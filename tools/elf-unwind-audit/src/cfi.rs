@@ -466,6 +466,8 @@ pub fn walk_ops(prog: &[u8], ctx: &ProgCtx) -> OpStats {
     let mut pos = 0usize;
     let mut loc = ctx.start_loc;
     let mut depth = 0usize;
+    // Rows saved deeper than this are not tracked. Producers stay below 8.
+    const MAX_SAVED: usize = 1 << 12;
     let mut cfa_reg = ctx.cfa_reg_defined;
     let mut cfa_expr = false;
     // CFA rule kinds saved by DW_CFA_remember_state (DWARF 5 §6.4.2.4).
@@ -594,7 +596,9 @@ pub fn walk_ops(prog: &[u8], ctx: &ProgCtx) -> OpStats {
                     note_reg(&mut st, r2);
                 }
                 0x0a => {
-                    saved.push((cfa_reg, cfa_expr));
+                    if depth < MAX_SAVED {
+                        saved.push((cfa_reg, cfa_expr));
+                    }
                     depth += 1;
                     st.max_depth = st.max_depth.max(depth);
                     if ctx.is_cie {
@@ -607,7 +611,9 @@ pub fn walk_ops(prog: &[u8], ctx: &ProgCtx) -> OpStats {
                     } else {
                         depth -= 1;
                     }
-                    if let Some((r, e)) = saved.pop() {
+                    if depth < MAX_SAVED
+                        && let Some((r, e)) = saved.pop()
+                    {
                         cfa_reg = r;
                         cfa_expr = e;
                     }
@@ -835,6 +841,30 @@ mod tests {
         assert_eq!(st.past_end, Some((0x5004, 0x1000 + 4 + 200)));
         assert_eq!(st.ops.get("GNU_args_size"), Some(&1));
         assert!(st.truncated.is_none());
+    }
+
+    #[test]
+    fn deep_remember_state_keeps_the_outer_rows() {
+        // DWARF 5 §6.4.2.4: save an expression rule, nest deeply and return to it.
+        let mut prog = vec![0x0f, 0, 0x0a, 0x0c, 7, 8];
+        prog.extend([0x0a; 5000]);
+        prog.extend([0x0b; 5001]);
+        prog.extend([0x0e, 16]);
+        let ctx = ProgCtx {
+            endian: ByteOrder::Little,
+            is_cie: false,
+            code_align: 1,
+            fde_enc: 0x1b,
+            addr_size: 8,
+            start_loc: 0x1000,
+            end_loc: 0x1010,
+            cfa_reg_defined: true,
+            prog_addr: 0,
+        };
+        let st = walk_ops(&prog, &ctx);
+        assert_eq!((st.max_depth, st.depth_at_end), (5001, 0));
+        assert_eq!(st.restore_underflow, None);
+        assert_eq!(st.cfa_offset_after_expr, Some(prog.len() as u64 - 2));
     }
 
     #[test]

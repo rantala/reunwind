@@ -437,22 +437,6 @@ Row-retention and buffer-copy items remain under
 [Avoidable copies in the crates](#avoidable-copies-in-the-crates), and
 decoder crate upgrades under [Tooling and environment](#tooling-and-environment).
 
-- [ ] **Clean up audit diagnostics, accounting and robustness:** reject
-      invalid machine/class combinations (such as ELF64 `EM_ARM`) in
-      [`elf.rs`](tools/elf-unwind-audit/src/elf.rs); separate CIE decode
-      failure from valid forward `.debug_frame` references in
-      [`analyze.rs`](tools/elf-unwind-audit/src/analyze.rs); count total
-      errors independently of the 200-example retention cap in
-      [`report.rs`](tools/elf-unwind-audit/src/report.rs); emit
-      `oracle:skipped-*` counts for sectionless/oversized files, run the
-      missing-FDE sweep on oracle timeout and preserve completed FDEs when a
-      later oracle header line fails to parse in
-      [`oracle.rs`](tools/elf-unwind-audit/src/oracle.rs); key duplicate
-      frame sections without `(kind, offset)` collisions; avoid truncating
-      >64-byte build-IDs in dedup keys and debuginfo paths; bound `walk_ops`
-      `DW_CFA_remember_state` stack growth in
-      [`cfi.rs`](tools/elf-unwind-audit/src/cfi.rs); and document or extend
-      the big-endian (beyond s390x-64) and `ET_REL` skip policy.
 
 ## Perf compatibility
 

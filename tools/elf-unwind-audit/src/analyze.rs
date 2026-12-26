@@ -16,7 +16,7 @@ use crate::cfi::{self, Kind, NRow, ProgCtx, RawRecord};
 use crate::elf::{self, Elf, Section};
 use crate::image::Image;
 use crate::oracle;
-use crate::report::{Rec, hex_bytes};
+use crate::report::{Rec, hex_bytes, hex_digits};
 
 /// Options shared by all files of a scan.
 #[derive(Clone, Debug, Default)]
@@ -261,7 +261,7 @@ fn audit_elf(ctx: &mut Ctx, path: &Path, elf: &Elf, opts: &Opts) {
         etype: etype_name(elf.e_type),
         build_id: build_id
             .as_ref()
-            .map_or_else(|| "-".into(), |b| hex_bytes(b, 64).replace(' ', "")),
+            .map_or_else(|| "-".into(), |b| hex_digits(b)),
         features: features.join(","),
     };
     // The File record goes first so the supervisor can attribute later records.
@@ -752,21 +752,25 @@ fn audit_cfi_section(
                     Kind::Debug => Some(*cie_ptr),
                 };
                 if cie_off.is_none_or(|c| !cie_hdrs.contains_key(&c)) {
-                    let forward = cie_off.is_some_and(|c| {
+                    let cie = cie_off.filter(|c| {
                         walk.records
                             .iter()
-                            .any(|r| matches!(r, RawRecord::Cie { off, .. } if *off == c))
+                            .any(|r| matches!(r, RawRecord::Cie { off, .. } if off == c))
                     });
-                    ctx.anom(
-                        if forward {
-                            "fde-cie-pointer-forward"
-                        } else {
-                            "fde-cie-pointer-not-a-cie"
-                        },
-                        addr + off,
-                        format!("{kn} FDE CIE pointer {cie_ptr:#x} -> {cie_off:?}"),
-                        rec_bytes(off),
-                    );
+                    match cie {
+                        // DWARF 5 §6.4.1: a .debug_frame CIE can be anywhere in the section.
+                        Some(c) if c > off => {
+                            ctx.count(format!("{kn}:fde-cie-pointer-forward"), 1);
+                        }
+                        // The CIE itself was already reported.
+                        Some(_) => ctx.count(format!("{kn}:fde-with-undecodable-cie"), 1),
+                        None => ctx.anom(
+                            "fde-cie-pointer-not-a-cie",
+                            addr + off,
+                            format!("{kn} FDE CIE pointer {cie_ptr:#x} -> {cie_off:?}"),
+                            rec_bytes(off),
+                        ),
+                    }
                 }
                 match parse_fde(img, addr + off, debug, &bases) {
                     Ok(info) => {
@@ -1732,7 +1736,7 @@ fn debuginfo_checks(ctx: &mut Ctx, path: &Path, elf: &Elf, build_id: Option<&[u8
             ctx.anom("build-id-too-short", 0, format!("{} bytes", id.len()), id);
         } else {
             ctx.count(format!("build-id-size:{}", id.len()), 1);
-            let hex = hex_bytes(id, 64).replace(' ', "");
+            let hex = hex_digits(id);
             let p = under(&format!(
                 "usr/lib/debug/.build-id/{}/{}.debug",
                 &hex[..2],

@@ -26,6 +26,12 @@ timeouts. The exit status is 1 if a file was not analyzed, a worker died or
 the results could not be written. Findings do not change it. This package provides an executable. Rust code can use
 `reunwind-elf` and `reunwind-dwarf` directly for parsing.
 
+Unwind tables are checked in linked executables and shared objects.
+Relocatable objects (`ET_REL`) are only inventoried, because their tables
+need relocations. So are core files, and big-endian files other than s390x,
+which reunwind does not support. Counters that start with `skip:` give
+their number.
+
 ## Run from the checkout
 
 To inspect a file without installing the CLI or use the repository's

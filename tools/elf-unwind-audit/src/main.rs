@@ -349,7 +349,7 @@ fn dedup_key(p: &Path) -> Option<String> {
     let has_text = e.sections.iter().any(|s| s.is_exec() && s.has_file_data());
     Some(format!(
         "{}:{}:{}:{}:{}",
-        report::hex_bytes(&id, 64).replace(' ', ""),
+        report::hex_digits(&id),
         e.e_type,
         e.machine,
         has_eh,

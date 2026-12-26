@@ -190,6 +190,14 @@ pub fn hex_bytes(b: &[u8], max: usize) -> String {
     s
 }
 
+/// `b` as hexadecimal digits.
+pub fn hex_digits(b: &[u8]) -> String {
+    b.iter().fold(String::new(), |mut s, x| {
+        let _ = write!(s, "{x:02x}");
+        s
+    })
+}
+
 #[derive(Default)]
 struct ClassAgg {
     count: u64,
@@ -203,11 +211,15 @@ pub struct Summary {
     machines: BTreeMap<String, BTreeMap<String, u64>>,
     anoms: BTreeMap<(String, String), ClassAgg>,
     diffs: BTreeMap<(String, String, String), ClassAgg>,
+    /// The first errors, and how many there were.
     errors: Vec<String>,
+    error_count: u64,
     file_machine: BTreeMap<String, String>,
 }
 
 const EXAMPLES: usize = 4;
+/// Errors listed in the summary.
+const MAX_ERRORS: usize = 200;
 
 impl Summary {
     pub fn add(&mut self, path: &str, rec: &Rec) {
@@ -294,7 +306,8 @@ impl Summary {
                 }
             }
             Rec::Error { msg } => {
-                if self.errors.len() < 200 {
+                self.error_count = self.error_count.saturating_add(1);
+                if self.errors.len() < MAX_ERRORS {
                     self.errors.push(format!("{path}: {msg}"));
                 }
             }
@@ -356,9 +369,13 @@ impl Summary {
                 let _ = writeln!(s, "    {e}");
             }
         }
-        let _ = writeln!(s, "\n# Errors ({})\n", self.errors.len());
+        let _ = writeln!(s, "\n# Errors ({})\n", self.error_count);
         for e in &self.errors {
             let _ = writeln!(s, "  {e}");
+        }
+        let more = self.error_count.saturating_sub(self.errors.len() as u64);
+        if more > 0 {
+            let _ = writeln!(s, "  ... and {more} more in records.tsv");
         }
         s
     }
@@ -437,6 +454,18 @@ mod tests {
                 _ => panic!("wrong kind: {back:?} vs {r:?}"),
             }
         }
+    }
+
+    #[test]
+    fn summary_counts_errors_that_it_does_not_list() {
+        let mut s = Summary::default();
+        for i in 0..MAX_ERRORS + 5 {
+            let msg = format!("error {i}");
+            s.add("/a", &Rec::Error { msg });
+        }
+        let text = s.render("x");
+        assert!(text.contains("# Errors (205)"));
+        assert!(text.contains("... and 5 more"));
     }
 
     #[test]

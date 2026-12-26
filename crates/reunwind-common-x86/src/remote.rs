@@ -284,9 +284,9 @@ impl RemoteCursor {
         if self.frame.pc() == 0 {
             #[cfg(target_arch = "x86")]
             if let Some(local) = self.local {
-                return self.frame.step_frame_pointer(&memory, &local);
+                return self.frame.step_null_call(&memory, &local);
             }
-            return self.frame.step_frame_pointer(&memory, &target);
+            return self.frame.step_null_call(&memory, &target);
         }
         if let Some(signal) = self.frame.try_signal_frame(&memory)? {
             let stepped = self.frame.step_signal_frame(&memory, signal)?;

@@ -330,11 +330,11 @@ Code: `crates/reunwind-arch-arm/src/lib.rs`, `crates/reunwind-arch-arm/src/vfp.r
 
 ## `null-call-recovery` (unw_step man page)
 
-Distinguish an initial or signal-interrupted PC of zero from a zero return address ending the walk. On armhf, RV64, LoongArch64, and s390x, recover the caller from the live link register instead of stopping (or crashing, as pinned local armhf does on a signal context at PC zero). On x86-64, recover it from the top of the stack also when the walk reaches the zero PC through a signal trampoline.
+Distinguish an initial or signal-interrupted PC of zero from a zero return address ending the walk. On armhf, RV64, LoongArch64, and s390x, recover the caller from the live link register instead of stopping (or crashing, as pinned local armhf does on a signal context at PC zero). On x86-64, recover it from the top of the stack also when the walk reaches the zero PC through a signal trampoline. On i386, recover it from the top of the stack instead of through EBP.
 
-**Why:** An indirect call to zero faults before the callee runs, leaving the return address in the link register or on the stack; pinned libunwind already recovers callers on AArch64, on frame-pointer i386, and on x86-64 when the cursor starts at the zero PC ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)).
+**Why:** An indirect call to zero faults before the callee runs, leaving the return address in the link register or on the stack; pinned libunwind already recovers callers on AArch64, and on x86-64 when the cursor starts at the zero PC ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)). On i386 it follows EBP, which omits the function that made the call, and finds no caller if that function keeps no frame pointer.
 
-Code: `crates/reunwind-arch-arm/src/lib.rs`, `crates/reunwind-arch-loongarch64/src/prologue.rs`, `crates/reunwind-arch-riscv/src/lib.rs`, `crates/reunwind-arch-s390x/src/lib.rs`, `crates/reunwind-arch-x86_64/src/remote.rs`, `crates/reunwind-common-arm/src/remote.rs`
+Code: `crates/reunwind-arch-arm/src/lib.rs`, `crates/reunwind-arch-loongarch64/src/prologue.rs`, `crates/reunwind-arch-riscv/src/lib.rs`, `crates/reunwind-arch-s390x/src/lib.rs`, `crates/reunwind-arch-x86/src/lib.rs`, `crates/reunwind-arch-x86_64/src/remote.rs`, `crates/reunwind-common-arm/src/remote.rs`
 
 ## `arm-cantunwind-same-frame` (unw_step man page)
 

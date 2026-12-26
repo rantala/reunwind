@@ -385,6 +385,72 @@ fn frame_pointer_walk_rejects_implausible_records() {
     assert_eq!(cursor.pc(), 0x3005);
 }
 
+/// Asserts deviation `null-call-recovery` for every length of an indirect call and for a direct
+/// call to a function that jumped to zero (Intel SDM Vol. 2A, CALL).
+#[test]
+fn null_call_takes_the_caller_from_the_top_of_the_stack() {
+    let calls: [&[u8]; 9] = [
+        &[0xff, 0xd0],                               // call *%eax
+        &[0xff, 0x13],                               // call *(%ebx)
+        &[0xff, 0x53, 0x0c],                         // call *12(%ebx)
+        &[0xff, 0x14, 0x24],                         // call *(%esp)
+        &[0xff, 0x54, 0x24, 0x08],                   // call *8(%esp)
+        &[0xe8, 0x00, 0x01, 0x00, 0x00],             // call rel32
+        &[0xff, 0x93, 0x00, 0x01, 0x00, 0x00],       // call *256(%ebx)
+        &[0xff, 0x15, 0x00, 0x01, 0x00, 0x00],       // call *256
+        &[0xff, 0x14, 0x85, 0x00, 0x01, 0x00, 0x00], // call *256(,%eax,4)
+    ];
+    for call in calls {
+        let mut image = vec![0; 0x40];
+        image[0x10 - call.len()..0x10].copy_from_slice(call);
+        // The top of the stack, and the frame record of the function that made the call.
+        image[0x20..0x24].copy_from_slice(&words(&[0x8010]));
+        image[0x30..0x38].copy_from_slice(&words(&[0, 0x4005]));
+        let memory = SliceMemory::new(0x8000, &image);
+        let registers = captured(0, 0x8020, 0x8030);
+        let mut cursor = Cursor::new(&registers).unwrap();
+        assert!(cursor.step_null_call(&memory, &registers).unwrap());
+        assert_eq!(cursor.pc(), 0x8010, "{call:x?}");
+        assert_eq!(cursor.lookup_ip(), 0x800f);
+        assert_eq!(cursor.sp(), 0x8024);
+        assert_eq!(cursor.pc_location(), RegisterLocation::Mem(0x8020));
+        // No callee ran, so scratch registers survive too.
+        for reg in [EAX, ECX, EDX, EBX, EBP, ESI, EDI] {
+            assert_eq!(cursor.location(reg), RegisterLocation::Reg(reg as i32));
+        }
+    }
+}
+
+/// Without a call instruction before the address at the top of the stack, `%ebp` leads on.
+#[test]
+fn zero_pc_without_a_call_follows_the_ebp_chain() {
+    let others: [&[u8]; 4] = [
+        &[],
+        &[0xff, 0xe0],             // jmp *%eax
+        &[0xff, 0xd0, 0x90],       // call *%eax; nop
+        &[0xff, 0x14, 0x24, 0x90], // call *(%esp); nop
+    ];
+    for code in others {
+        let mut image = vec![0; 0x40];
+        image[0x10 - code.len()..0x10].copy_from_slice(code);
+        image[0x20..0x24].copy_from_slice(&words(&[0x8010]));
+        image[0x30..0x38].copy_from_slice(&words(&[0, 0x4005]));
+        let memory = SliceMemory::new(0x8000, &image);
+        let registers = captured(0, 0x8020, 0x8030);
+        let mut cursor = Cursor::new(&registers).unwrap();
+        assert!(cursor.step_null_call(&memory, &registers).unwrap());
+        assert_eq!(cursor.pc(), 0x4005, "{code:x?}");
+        assert_eq!(cursor.sp(), 0x8038);
+    }
+
+    // An unreadable stack top and no frame pointer end the walk.
+    let memory = SliceMemory::new(0x8000, &[]);
+    let registers = captured(0, 0x8020, 0);
+    let mut cursor = Cursor::new(&registers).unwrap();
+    assert!(!cursor.step_null_call(&memory, &registers).unwrap());
+    assert!(!cursor.step_null_call(&memory, &registers).unwrap());
+}
+
 /// Asserts deviation `x86-ebp-resume`: an EBP-only step keeps callee-saved
 /// spill locations from a preceding CFI frame while dropping caller-saved regs.
 #[test]

@@ -505,6 +505,38 @@ impl Cursor {
         Ok(stepped)
     }
 
+    /// Step an activation at `%eip` 0, where a call through a null pointer faulted. CALL has
+    /// pushed the return address by then, so it is at the top of the stack (i386 psABI v1.2
+    /// §2.2.2, Table 2.2). No callee ran, so every other register still has the caller's value.
+    ///
+    /// Follows `%ebp` ([`Cursor::step_frame_pointer`]) if the top word does not point behind a
+    /// call instruction, for example after a return to zero.
+    pub fn step_null_call(
+        &mut self,
+        memory: &dyn MemoryAccess,
+        registers: &dyn RegisterReader,
+    ) -> Result<bool, UnwindError> {
+        if self.exhausted {
+            return Ok(false);
+        }
+        // DEVIATION(null-call-recovery, unw_step man page): Take the caller from the top of the
+        // stack. libunwind follows EBP.
+        let ra = match memory.read_u32(self.sp) {
+            Ok(ra) => u64::from(ra),
+            Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+            Err(_) => return self.step_frame_pointer(memory, registers),
+        };
+        let caller_sp = match add32(self.sp, 4) {
+            Some(caller_sp) if follows_call(memory, ra)? => caller_sp,
+            _ => return self.step_frame_pointer(memory, registers),
+        };
+        reunwind_core::FrameSource::StackTop.note();
+        let mut locations = self.locations;
+        locations[EIP as usize] = RegisterLocation::Mem(self.sp);
+        locations[ESP as usize] = RegisterLocation::Val(caller_sp);
+        self.finish_step(locations, ra, caller_sp, false)
+    }
+
     fn finish_step(
         &mut self,
         mut locations: [RegisterLocation; NUM_REGS],
@@ -548,6 +580,49 @@ impl RegisterReader for FrameRegisters<'_> {
     fn read_dwarf_reg(&self, reg: u64) -> Result<u64, UnwindError> {
         self.cursor.read_reg(reg, self.memory, self.registers)
     }
+}
+
+/// Whether a near call instruction ends at `address` (Intel SDM Vol. 2A, CALL): `E8 rel32`, or
+/// `FF /2` with a 32-bit ModRM operand. Unreadable bytes are not a call.
+fn follows_call(memory: &dyn MemoryAccess, address: u64) -> Result<bool, UnwindError> {
+    let byte = |distance: u64| {
+        let Some(address) = address.checked_sub(distance) else {
+            return Ok(None);
+        };
+        match memory.read_u8(address) {
+            Ok(value) => Ok(Some(value)),
+            Err(UnwindError::StopUnwind) => Err(UnwindError::StopUnwind),
+            Err(_) => Ok(None),
+        }
+    };
+    if byte(5)? == Some(0xe8) {
+        return Ok(true);
+    }
+    for length in [2, 3, 4, 6, 7] {
+        if byte(length)? != Some(0xff) {
+            continue;
+        }
+        let Some(modrm) = byte(length - 1)? else {
+            continue;
+        };
+        if modrm >> 3 & 7 != 2 {
+            continue;
+        }
+        // Intel SDM Vol. 2A §2.1.5, Tables 2-2 and 2-3: the SIB byte and displacement.
+        let (mode, rm) = (modrm >> 6, modrm & 7);
+        let sib = mode != 3 && rm == 4;
+        let displacement = match mode {
+            0 if rm == 5 => 4,
+            0 if sib && byte(length - 2)?.is_some_and(|sib| sib & 7 == 5) => 4,
+            1 => 1,
+            2 => 4,
+            _ => 0,
+        };
+        if length == 2 + u64::from(sib) + displacement {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// `base + offset` if it stays within the 32-bit address space.

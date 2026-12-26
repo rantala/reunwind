@@ -12,7 +12,9 @@
      before control transfers (skipped with `--pinned`). A plain resume
      installs an EAX override. A signal after any instruction of the
      resume must not corrupt it. After a call through a null pointer, the
-     backtrace functions report the zero PC and the callers.
+     backtrace functions report the zero PC and the callers, with and
+     without a frame pointer (`null-call-recovery`; the pin omits the
+     function that made the call).
    - direct and walk: a SIGUSR1 handler on an alternate stack resumes from
      unw_init_local2(UNW_INIT_SIGNAL_FRAME) or by walking through the
      trampoline. Both check that all six segment selectors exclude the high
@@ -123,8 +125,9 @@ static void ordinary(void)
     assert(0);
 }
 
-/* Intel386 psABI §2.2.1: call through a null pointer below an EBP frame.
-   Recovery follows the frame record, so it starts at that frame's caller. */
+/* null-call-recovery: a function calls through a null pointer. The return
+   address is at the top of the stack (Intel386 psABI §2.2.2). The pin follows
+   the EBP frame record, which skips that function. */
 extern void null_outer(void);
 extern const char after_null_caller[], after_null_call[];
 __asm__(".text\n"
@@ -138,6 +141,30 @@ __asm__(".text\n"
         "after_null_call:\n leave\n ret\n"
         ".size null_outer,.-null_outer\n");
 
+/* The same without a frame pointer. EBP holds zero, so only the top of the
+   stack leads to the callers. */
+extern void null_frameless(void);
+extern const char after_frameless_caller[], after_frameless_call[];
+__asm__(".text\n"
+        ".type null_frameless,@function\n"
+        "null_frameless:\n.cfi_startproc\n"
+        "push %ebp\n.cfi_adjust_cfa_offset 4\n.cfi_rel_offset %ebp,0\n"
+        "xor %ebp,%ebp\n"
+        "call 1f\n"
+        "after_frameless_caller:\n"
+        "pop %ebp\n.cfi_adjust_cfa_offset -4\n.cfi_restore %ebp\n"
+        "ret\n.cfi_endproc\n"
+        ".size null_frameless,.-null_frameless\n"
+        ".type null_frameless_inner,@function\n"
+        "null_frameless_inner:\n.cfi_startproc\n"
+        "1: sub $12,%esp\n.cfi_adjust_cfa_offset 12\n"
+        "xor %eax,%eax\n call *%eax\n"
+        "after_frameless_call:\n"
+        "add $12,%esp\n.cfi_adjust_cfa_offset -12\n"
+        "ret\n.cfi_endproc\n"
+        ".size null_frameless_inner,.-null_frameless_inner\n");
+
+static const char *null_callers[2];
 static volatile sig_atomic_t saw_null_call;
 __attribute__((force_align_arg_pointer)) static void handle_null_call(int sig, siginfo_t *info,
                                                                       void *arg)
@@ -148,15 +175,19 @@ __attribute__((force_align_arg_pointer)) static void handle_null_call(int sig, s
     (void)info;
     assert(sig == SIGSEGV && uc->uc_mcontext.gregs[REG_EIP] == 0);
     int n = unw_backtrace2(trace, 16, arg, UNW_INIT_SIGNAL_FRAME);
-    assert(n > 1 && trace[0] == NULL && trace[1] == after_null_caller);
-    if (!pinned) {
+    if (pinned) {
+        assert(n > 1 && trace[0] == NULL && trace[1] == null_callers[1]);
+    } else {
+        assert(n > 2 && trace[0] == NULL);
+        assert(trace[1] == null_callers[0] && trace[2] == null_callers[1]);
         n = unw_backtrace(trace, 16);
         while (zero < n && trace[zero] != NULL) zero++;
-        assert(zero + 1 < n && trace[zero + 1] == after_null_caller);
+        assert(zero + 2 < n);
+        assert(trace[zero + 1] == null_callers[0] && trace[zero + 2] == null_callers[1]);
     }
-    uc->uc_mcontext.gregs[REG_EIP] = (greg_t)after_null_call;
+    uc->uc_mcontext.gregs[REG_EIP] = (greg_t)null_callers[0];
     uc->uc_mcontext.gregs[REG_ESP] += sizeof(void *);
-    saw_null_call = 1;
+    saw_null_call++;
 }
 
 static void check_null_call(void)
@@ -164,8 +195,15 @@ static void check_null_call(void)
     struct sigaction action = {.sa_sigaction = handle_null_call, .sa_flags = SA_SIGINFO}, old;
     sigemptyset(&action.sa_mask);
     assert(sigaction(SIGSEGV, &action, &old) == 0);
+    null_callers[0] = after_null_call;
+    null_callers[1] = after_null_caller;
     null_outer();
-    assert(saw_null_call && sigaction(SIGSEGV, &old, NULL) == 0);
+    if (!pinned) {
+        null_callers[0] = after_frameless_call;
+        null_callers[1] = after_frameless_caller;
+        null_frameless();
+    }
+    assert(saw_null_call == (pinned ? 1 : 2) && sigaction(SIGSEGV, &old, NULL) == 0);
 }
 
 /* Intel386 psABI §2.2.2: a signal handler may use everything below ESP.

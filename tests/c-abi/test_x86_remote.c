@@ -58,6 +58,8 @@
      (`x86-saved-pc-error`); `--pinned` expects the pin's EBP retry on NoInfo
      and its ESP advance on EINVAL. The same holds for an FDE that lookup
      found but access_mem then refuses (`x86-fde-read-error`).
+   - At EIP 0 the walk takes the caller from the top of the stack if a call
+     instruction ends there (`null-call-recovery`), and else follows EBP.
    - At adjacent symbol boundaries, name and filename callbacks distinguish
      interrupted instructions from ordinary returns. A complete name reports
      the saved PC offset, one-byte buffers retain the provider's offset as on
@@ -253,6 +255,8 @@ static int mem(unw_addr_space_t as, unw_word_t addr, unw_word_t *value, int writ
         memcpy(value, (const char *)search_table + addr - TABLE, sizeof(*value));
     else if (addr >= STACK && addr <= STACK + sizeof(f->stack) - sizeof(*value))
         memcpy(value, (const char *)f->stack + addr - STACK, sizeof(*value));
+    else if (addr == CODE + 0x38)
+        *value = 0xe8909090; /* CALL rel32, which ends at CODE + 0x40. */
     else if (addr >= CODE && addr < END + 4)
         *value = 0x90909090; /* Intel SDM Vol. 2, x86 NOP. */
     else
@@ -1281,7 +1285,7 @@ int main(int argc, char **argv)
         }
     }
 
-    /* Null-call recovery with two valid EBP records, plus no-FP stop. */
+    /* EIP 0 with two valid EBP records and no return address at ESP, plus no-FP stop. */
     {
         unw_flush_cache(as, 0, 0);
         struct fixture nf = {
@@ -1302,6 +1306,29 @@ int main(int argc, char **argv)
             nf.regs[UNW_X86_EBP] = STACK;
             assert(unw_init_remote(cursor, as, &nf) == 0);
             assert(unw_step(cursor) == 0 && unw_step(cursor) == 0);
+
+            /* null-call-recovery: the caller is at the top of the stack, and
+               its EBP still leads on. */
+            struct fixture nc = {
+                .regs = {[UNW_REG_SP] = STACK, [UNW_X86_EBP] = STACK + 8, [UNW_X86_ECX] = 77},
+                .stack = {CODE + 0x40, 0, 0, CODE + 0x20},
+                .no_cfi = 1,
+            };
+            const unw_word_t stops[] = {STACK, CODE + 0x38};
+            for (size_t i = 0; i < 2; ++i) {
+                nc.stop_mem_addr = stops[i];
+                assert(unw_init_remote(cursor, as, &nc) == 0);
+                assert(unw_step(cursor) == -UNW_ESTOPUNWIND && value(cursor, UNW_REG_IP) == 0);
+            }
+            nc.stop_mem_addr = 0;
+            assert(unw_step(cursor) == 1 && value(cursor, UNW_REG_IP) == CODE + 0x40);
+            assert(value(cursor, UNW_REG_SP) == STACK + 4 && value(cursor, UNW_X86_ECX) == 77);
+            assert(unw_step(cursor) == 1 && value(cursor, UNW_REG_IP) == CODE + 0x20);
+            assert(unw_step(cursor) == 0);
+            nc.regs[UNW_X86_EBP] = 0;
+            assert(unw_init_remote(cursor, as, &nc) == 0);
+            assert(unw_step(cursor) == 1 && value(cursor, UNW_REG_IP) == CODE + 0x40);
+            assert(unw_step(cursor) == 0);
         }
     }
 

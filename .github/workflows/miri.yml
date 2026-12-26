@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+
+name: Miri
+
+on:
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  miri:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Install nightly Rust with Miri
+        run: rustup toolchain install nightly --profile minimal --component miri,rust-src
+      - name: Prepare the Miri sysroot
+        run: cargo +nightly miri setup
+      - name: Run host tests under Miri
+        run: ./scripts/verify-miri.sh

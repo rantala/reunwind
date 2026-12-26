@@ -1,0 +1,272 @@
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<!-- Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com> -->
+
+# Build and verify reunwind
+
+These commands run from the repository root on x86-64 Linux. For other
+targets, see [native Linux verification](native-targets.md). To work on
+a single package, use its README or run `cargo doc -p <package> --open`.
+
+## Build the workspace
+
+The minimum Rust version is 1.88. Use current stable Rust with rustfmt
+and Clippy for development. Install a C toolchain and GNU binutils.
+The pinned submodule provides public C headers, tests and ABI baselines.
+
+```sh
+git submodule update --init --recursive
+cargo build --workspace --locked
+```
+
+With Rust 1.88.0 on x86-64 Linux, set `RUSTFLAGS=-Cforce-unwind-tables=yes`
+for release builds. With `panic = "abort"`, that compiler can omit the
+frame description for `unw_backtrace` itself. The walk then stops before
+it reaches the C caller.
+
+## Verify the x86-64 C ABI
+
+Choose one of the following [verification modes](../scripts/verify-phase0.sh).
+Both stage the headers and libraries together with pkg-config metadata.
+Paths below are relative to `CARGO_TARGET_DIR`, which defaults to `target`.
+
+| Command | Staging directory | Checks |
+| --- | --- | --- |
+| `./scripts/verify-phase0.sh --smoke` | `abi-smoke/` | Local and generic libraries, SONAMEs, exported symbols, C layouts, shared and static linkage, remote stepping and SIGPROF |
+| `./scripts/verify-phase0.sh` | `abi-stage/` | Workspace checks, full C fixtures, ptrace and coredump companions, upstream tests and differential checks |
+
+The full suite needs LLD, pkg-config, Python 3 and permission to trace a
+child process. Install GDB for core captures and libabigail tools for ABI
+XML comparisons. Check the log for skipped tests. The
+[companion tests](native-targets.md#ptrace-and-coredump) support additional
+options, including `REF_PTRACE_LIBDIR` and `REF_COREDUMP_LIBDIR`.
+Setting `REF_PTRACE_LIBDIR` also runs the x86-64 generic library against
+libunwind's local library to check JIT list traversal and rejection of
+a foreign address space at cursor initialization.
+
+With Meson and Ninja installed, [diff-test.sh](../scripts/diff-test.sh)
+builds the pinned reference out of tree with debug-frame support. Set
+`REF_LIBUNWIND_SO` to use an existing reference shared object. Without
+those tools or an explicit reference, the script falls back to an
+installed library in legacy mode. See [documented deviations](deviations.md)
+for intentional differences.
+
+Run all three configurations for the full ABI matrix. Separate target
+directories keep the release and GNU ld.bfd builds independent.
+
+```sh
+./scripts/verify-phase0.sh
+REUNWIND_PROFILE=release CARGO_TARGET_DIR=/tmp/ru-rel ./scripts/verify-phase0.sh
+RUSTFLAGS=-Clink-arg=-fuse-ld=bfd CARGO_TARGET_DIR=/tmp/ru-bfd ./scripts/verify-phase0.sh
+```
+
+## Run workspace checks separately
+
+The full verifier already runs these checks. During development you can
+run each one independently.
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+./scripts/list-deviations.sh --check
+cargo test --workspace
+```
+
+See [Test coverage](test-coverage.md) for collecting and comparing
+coverage from the Rust tests and the [external C fixtures](test-fixtures.md).
+
+### Clippy by target
+
+The workspace denies `clippy::undocumented_unsafe_blocks`. Put a
+`// SAFETY:` comment next to each unsafe operation and explain which
+caller guarantees or local checks make it valid.
+
+Clippy also denies `panic!`, `unwrap()` and `expect()` in runtime code.
+Return an unwind error for invalid input. Tests may use these operations
+to report failures. Use a standalone `#![cfg(test)]` in integration test
+files whose helpers need the same exemption. Build scripts use scoped
+`#[expect]` attributes for failures that must stop the build.
+
+Run Clippy with `--target` for each affected architecture. The host command
+checks foreign backends but skips code gated on another `target_arch`.
+For example, to check the native AArch64 libraries and tests, run
+
+```sh
+CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
+    cargo clippy --target aarch64-unknown-linux-gnu --all-targets \
+    -p reunwind-arch-aarch64 -p reunwind-common-aarch64 \
+    -p libunwind-cabi -p libunwind-cabi-aarch64 \
+    -p libunwind-ptrace-cabi -p libunwind-coredump-cabi -- -D warnings
+```
+
+For a broader, opt-in audit, run
+
+```sh
+cargo clippy --workspace --all-targets -- \
+    -W clippy::pedantic -W clippy::nursery \
+    -W clippy::indexing_slicing -W clippy::arithmetic_side_effects
+```
+
+### Property tests and fuzzing
+
+The workspace tests include Proptest checks for target memory reads, DWARF
+decoding and ELF metadata. To run more than the default 256 cases per property,
+use
+
+```sh
+PROPTEST_CASES=10000 cargo test --locked -p reunwind-core -p reunwind-dwarf -p reunwind-elf --test properties
+```
+
+Proptest saves failing seeds beside the tests in `*.proptest-regressions`
+files. Keep useful seeds under version control so the next run replays them.
+Add a focused regression test when a failure reveals a specific boundary case.
+
+The [fuzz targets](../fuzz/README.md#running) exercise the LEB128, encoded
+pointer, frame, CFI, expression and ELF parsers. Seed cases include GCC
+RISC-V, LLD, OCaml 5 and libgcrypt producer bugs. Use nightly Rust and
+cargo-fuzz. Copy the seeds to a temporary directory before the run so
+libFuzzer leaves the tracked corpus unchanged. With a warm Cargo cache
+you can also set `CARGO_NET_OFFLINE=true`.
+
+```sh
+corpus=$(mktemp -d)
+cp -r fuzz/corpus/cie_fde "$corpus/seeds"
+cargo +nightly fuzz run cie_fde "$corpus/seeds" -- -max_total_time=60
+```
+
+### Miri
+
+The [Miri workflow](../.github/workflows/miri.yml) runs weekly and on manual
+dispatch. To run the same checks on x86-64 Linux, use
+
+```sh
+rustup toolchain install nightly --profile minimal --component miri,rust-src
+cargo +nightly miri setup
+./scripts/verify-miri.sh
+```
+
+Miri checks the parsers, host-side architecture and ptrace tests, the audit
+CLI, and selected Linux and C ABI tests. These include cursor claims,
+concurrent cache access, and reads of partially initialized buffers.
+Only the build helper and property tests run with isolation disabled for
+filesystem access. Tests that require inline assembly, live process memory
+or external tools still run through the native checks.
+
+## Memory checks
+
+### ASan and Memcheck
+
+On x86-64 GNU/Linux, run either check from the repository root. Both
+use the staged headers, `cc`, `objcopy` and LLD. Each builds its own
+libraries and fixtures under `CARGO_TARGET_DIR` (default `target`).
+
+```sh
+./scripts/verify-memory.sh asan
+./scripts/verify-memory.sh memcheck
+```
+
+Both runs exercise x86-64 local and remote unwinding, dynamic registration
+through both libraries, and the AArch64, Arm, LoongArch64, RV64, s390x
+and i386 remote APIs. Both tools guard released DWARF data, cancelled
+descriptors and unused buffer tails. The tests check that registered
+name lookups stop at the first NUL and that resume finishes reading
+the saved context before leaving its stack.
+
+ASan needs nightly Rust and Clang with the shared x86-64 ASan runtime.
+Set `CLANG` to select a versioned compiler. The script uses an explicit
+Cargo target with `-Zsanitizer=address -Zexternal-clangrt` and links the
+C programs with `-fsanitize=address -shared-libasan` so Rust and C use
+the same runtime. [The test helpers](../tests/c-abi/asan.h) check that
+the first forbidden byte is poisoned. Ordinary builds keep the sentinel
+and return-code checks with the annotations disabled.
+
+If LeakSanitizer reports a fatal error because the sandbox blocks `ptrace`,
+run the address checks with leak detection disabled for this command only.
+For leak coverage, run Memcheck or repeat the default ASan command in an
+environment that permits tracing.
+
+```sh
+ASAN_OPTIONS=detect_leaks=0 ./scripts/verify-memory.sh asan
+```
+
+Memcheck needs Valgrind and its C headers. It runs without ASan, tracks
+origins, checks for leaks and exits with an error on a finding. If Valgrind
+omits `AT_SYSINFO_EHDR`, only the vDSO part of the name lookup test is
+skipped. ASan and ordinary builds always require that part.
+
+### Native AArch64 ASan
+
+Run `./scripts/verify-aarch64-asan.sh` to instrument the AArch64 Rust
+library and C fixtures together. It exercises procedure and ELF metadata
+and the backtrace guards for implicit, explicit and signal contexts.
+The static link puts libunwind before GCC's ASan runtime so the test
+can verify that `backtrace` aliases `unw_backtrace`.
+
+Install nightly Rust with `rust-src` and an AArch64 GNU compiler with
+`libasan.a`. The script runs directly on AArch64. On other hosts it
+defaults to `aarch64-linux-gnu-gcc`, `qemu-aarch64` and
+`/usr/aarch64-linux-gnu`. Override these with `AARCH64_CC`,
+`AARCH64_QEMU` and `AARCH64_SYSROOT`. Set `AARCH64_ASAN_RUNTIME` to use a
+specific `libasan.a` instead of the compiler's. The QEMU run disables leak
+detection because LeakSanitizer cannot trace guest threads.
+
+The Ubuntu GCC 15 cross `libasan.a` for AArch64 crashes at startup under
+QEMU, even with an empty C program. Its writable `real_strcat` object is in
+`.text`. The native arm64 `libgcc-15-dev` 15.2.0-16ubuntu1 archive puts it
+in `.bss`. The script reads the runtime with the compiler's `objdump` and
+stops, before building, when that object is in `.text`. Extract the native
+package and pass its archive. The GCC 14 and 16 cross runtimes crash in
+the same way and trip the same check.
+
+```sh
+AARCH64_ASAN_RUNTIME=/path/to/extracted/usr/lib/gcc/aarch64-linux-gnu/15/libasan.a \
+    ./scripts/verify-aarch64-asan.sh
+```
+
+## Package the crates
+
+Use the initialized submodule to package or verify the public C headers.
+The `libunwind-cabi` archive includes the configured headers under `include/`.
+To stage headers from the checkout into an include directory, run
+`./scripts/stage-headers.sh <output-include-directory>`.
+
+Internal dependencies specify an exact release version alongside their local
+path. Update these versions together when preparing a release. On x86-64 Linux,
+`./scripts/verify-packages.sh` builds the Cargo archives, checks their license
+files, builds the unpacked sources, and exercises the packaged C headers.
+Use a current stable Cargo for workspace packaging. Pass `--allow-dirty`
+to check uncommitted changes. For standalone verification of the C ABI
+packages, use `CARGO_PROFILE_DEV_PANIC=abort` for dev builds and
+`CARGO_PROFILE_RELEASE_PANIC=abort` for release builds.
+
+## Continuous integration
+
+On pushes and pull requests, CI builds the locked workspace with Rust 1.88.0.
+It also runs the x86-64 release smoke test with unwind tables enabled.
+The signal-stack fixture checks that seven uncached local steps fit in
+28 KiB, including the kernel signal frame.
+The stable toolchain runs Clippy, workspace tests and doctests, verifies the
+Cargo archives, and builds the documentation with warnings denied. On x86-64
+Linux, CI builds the pinned reference and runs `verify-phase0.sh` and
+`verify-coredump-native.sh`, including ABI checks, stopped-child walks and
+GDB core comparisons. It runs `verify-musl-signal.sh` for signal cleanup
+and `verify-extended-elf.sh` for extended ELF numbering on glibc and musl.
+See the [Cargo packages workflow](../.github/workflows/packages.yml).
+
+### x86-64 musl signal cleanup
+
+Run `./scripts/verify-musl-signal.sh` with musl-gcc and the Rust
+`x86_64-unknown-linux-musl` target. The static test uses musl's internal
+VM lock to reproduce an interrupt during process-shared mutex unlock.
+A five-second alarm bounds the lookup. It checks errno and measures the
+alternate stack with a fill pattern. Private unwind images and pools use
+the Linux munmap syscall directly so cleanup cannot wait on that lock.
+
+### Extended ELF section numbering on x86-64
+
+Run `./scripts/verify-extended-elf.sh` with GCC and musl-gcc. It unlinks a
+65,299-section DSO after loading it and walks through it with the loader
+lookup disabled. It repeats the walk with the program header table moved
+to a later load segment and an inflated `PT_GNU_EH_FRAME` memory size.
+On glibc it also tests that layout with
+`_dl_find_object` and no access to `/proc`. Extended program header counts
+require a file with section zero.

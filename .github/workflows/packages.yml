@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+
+name: Cargo packages
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  msrv:
+    name: Rust 1.88 workspace build and release smoke test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Install Rust 1.88.0
+        run: rustup toolchain install 1.88.0 --profile minimal
+      - name: Build the locked workspace
+        run: cargo +1.88.0 build --workspace --locked
+      - name: Check release unwinding and signal-stack use
+        env:
+          RUSTUP_TOOLCHAIN: 1.88.0
+          REUNWIND_PROFILE: release
+          RUSTFLAGS: -Cforce-unwind-tables=yes
+        run: ./scripts/verify-phase0.sh --smoke
+
+  packages:
+    runs-on: ubuntu-24.04
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Install current stable Rust
+        run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - name: Lint all workspace targets
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Run workspace tests and doctests
+        run: cargo test --workspace --locked
+      - name: Build the pinned x86-64 reference libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y abigail-tools gdb meson ninja-build lld musl-tools
+          meson setup target/ci-reference vendor/libunwind -Ddocumentation=disabled -Ddebug_frame=enabled -Dptrace=enabled -Dcoredump=enabled
+          ninja -C target/ci-reference src/libunwind-ptrace.so.0.0.0 src/libunwind-coredump.so.0.1.0
+      - name: Verify the x86-64 C ABI and companion differentials
+        run: |
+          for tool in gdb abidw abidiff; do command -v "$tool"; done
+          export REF_PTRACE_LIBDIR="$PWD/target/ci-reference/src"
+          export REF_COREDUMP_LIBDIR="$REF_PTRACE_LIBDIR"
+          export REF_LIBUNWIND_SO="$REF_PTRACE_LIBDIR/libunwind.so.11"
+          ./scripts/verify-phase0.sh
+          ./scripts/verify-coredump-native.sh
+      - name: Check signal cleanup and extended ELF numbering
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          ./scripts/verify-musl-signal.sh
+          ./scripts/verify-extended-elf.sh
+      - name: Verify the Cargo archives
+        run: ./scripts/verify-packages.sh
+      - name: Build workspace documentation
+        run: cargo doc --workspace --locked --no-deps

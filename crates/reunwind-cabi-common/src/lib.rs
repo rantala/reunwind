@@ -4,6 +4,7 @@
 #![no_std]
 
 pub mod abi;
+pub mod addr_space;
 pub mod cache;
 pub mod cursor_claim;
 pub mod debug_frame;

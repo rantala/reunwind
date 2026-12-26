@@ -1,0 +1,680 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+
+//! Shared address-space management and callback-backed target memory.
+
+use core::cell::Cell;
+use core::ffi::{c_char, c_int, c_void};
+use core::sync::atomic::Ordering;
+
+use reunwind_core::{ByteOrder, MemoryAccess, UnwindError};
+use reunwind_os_linux::mmap_pool::{alloc_zeroed, free_mapped};
+
+use crate::abi::{
+    CAbiWord, UnwAccessors, UnwAddrSpace, UnwAddrSpacePtr, UnwFpreg, UnwIteratePhdrFunc, UnwWord,
+};
+
+/// Standard little-endian marker (`__LITTLE_ENDIAN = 1234`, glibc `<endian.h>`).
+const LITTLE_ENDIAN_BYTE_ORDER: c_int = 1234;
+/// Standard big-endian marker (glibc `<endian.h>`).
+const BIG_ENDIAN_BYTE_ORDER: c_int = 4321;
+
+/// Allocate a remote address space.
+///
+/// # Safety
+/// A non-null `acc` must point to a readable accessor table.
+pub unsafe fn create_addr_space<const N: usize, W: CAbiWord, F: Copy>(
+    acc: *mut UnwAccessors<N, W, F>,
+    byteorder: c_int,
+) -> UnwAddrSpacePtr<N, W, F> {
+    // SAFETY: The caller guarantees that acc is null or a readable table.
+    unsafe { create_addr_space_ordered(acc, byteorder, ByteOrder::Little) }
+}
+
+/// Allocate an address space for a fixed-endian target. Zero selects the target default
+/// (unw_create_addr_space(3)); explicit orders must match that architecture.
+///
+/// # Safety
+/// A non-null `acc` must point to a readable accessor table.
+pub unsafe fn create_addr_space_ordered<const N: usize, W: CAbiWord, F: Copy>(
+    acc: *mut UnwAccessors<N, W, F>,
+    byteorder: c_int,
+    target_order: ByteOrder,
+) -> UnwAddrSpacePtr<N, W, F> {
+    let order = match target_order {
+        ByteOrder::Little => LITTLE_ENDIAN_BYTE_ORDER,
+        ByteOrder::Big => BIG_ENDIAN_BYTE_ORDER,
+    };
+    if acc.is_null() || (byteorder != 0 && byteorder != order) {
+        return core::ptr::null_mut();
+    }
+    let Some(ptr) = alloc_zeroed::<UnwAddrSpace<N, W, F>>() else {
+        return core::ptr::null_mut();
+    };
+    // Initialize directly in the mapping. A by-value constructor can put
+    // the entire cache on the caller's stack even in optimized builds.
+    // SAFETY: acc is readable and ptr is fresh, aligned storage for one address space.
+    unsafe { UnwAddrSpace::init_remote_at(ptr, *acc, target_order) };
+    ptr
+}
+
+/// Release a remote address space.
+///
+/// # Safety
+/// A non-null pointer must be a live address space with no remaining users.
+pub unsafe fn destroy_addr_space<const N: usize, W: CAbiWord, F: Copy>(
+    as_ptr: UnwAddrSpacePtr<N, W, F>,
+) {
+    if as_ptr.is_null() {
+        return;
+    }
+    // SAFETY: Caller passes a valid address space handle. Ownership is
+    // established before reading `is_local`: a foreign space was allocated
+    // by its owner, so leave its release to that owner (never unmap static
+    // local storage either).
+    unsafe {
+        // DEVIATION(foreign-addr-space, unw_create_addr_space man page): Leave a foreign
+        // space to its owner.
+        if UnwAddrSpace::is_own(as_ptr) && !(*as_ptr).is_local {
+            free_mapped(as_ptr);
+        }
+    }
+}
+
+/// Flush the address space's register-state cache.
+///
+/// # Safety
+/// A non-null pointer must be a live address space.
+pub unsafe fn flush_cache<const N: usize, W: CAbiWord, F: Copy>(
+    as_ptr: UnwAddrSpacePtr<N, W, F>,
+    lo: W,
+    hi: W,
+) {
+    // DEVIATION(foreign-addr-space, unw_create_addr_space man page): Skip a foreign
+    // space's cache.
+    //
+    // SAFETY: The caller passes a valid address space. Flush only this
+    // implementation's own cache. With local-first symbol binding there
+    // may be no route to the foreign owner's flush (see TODO.md).
+    if !unsafe { UnwAddrSpace::is_own(as_ptr) } {
+        return;
+    }
+    // SAFETY: Only the `rs_cache` field is borrowed,
+    // shared; `RsCache::flush` just advances an atomic epoch, so it never blocks, even from a
+    // signal handler that interrupted a cache lookup on this thread.
+    let cache = unsafe { &(*as_ptr).rs_cache };
+    cache.flush(lo.into(), hi.into());
+}
+
+/// Return the address space's accessor table.
+///
+/// # Safety
+/// A non-null pointer must be a live address space.
+pub unsafe fn get_accessors<const N: usize, W: CAbiWord, F: Copy>(
+    as_ptr: UnwAddrSpacePtr<N, W, F>,
+) -> *mut UnwAccessors<N, W, F> {
+    if as_ptr.is_null() {
+        return core::ptr::null_mut();
+    }
+    // No ownership check: the accessor table is the public prefix of every
+    // implementation's space (`unw_get_accessors(3)`), and the generic
+    // library's forwarding accessors deliberately read the base library's
+    // table through here even when that base is a foreign implementation.
+    // SAFETY: `as_ptr` was validated non-null above.
+    unsafe { &raw mut (*as_ptr).accessors }
+}
+
+/// Configure register-state cache size (`unw_set_cache_size(3)`).
+///
+/// # Safety
+///
+/// `as_ptr` must be null or point to a valid `UnwAddrSpace`.
+pub unsafe fn set_cache_size<const N: usize, W: CAbiWord, F: Copy>(
+    as_ptr: UnwAddrSpacePtr<N, W, F>,
+    size: usize,
+    flag: c_int,
+) -> c_int {
+    if as_ptr.is_null() {
+        return UnwindError::Invalid.to_c_return();
+    }
+    // `unw_set_cache_size(3)`: "Flag is currently unused and must be 0." Reject other values
+    // with `-UNW_EUNSPEC`, as libunwind does, so callers cannot come to rely on them.
+    if flag != 0 {
+        return UnwindError::Unspecified.to_c_return();
+    }
+    // DEVIATION(foreign-addr-space, unw_create_addr_space man page): Return
+    // -UNW_EINVAL for a foreign space.
+    //
+    // SAFETY: The caller passes a valid address space; a foreign owner's
+    // cache size is set through its own `unw_set_cache_size`.
+    if !unsafe { UnwAddrSpace::is_own(as_ptr) } {
+        return UnwindError::Invalid.to_c_return();
+    }
+    // SAFETY: `as_ptr` is this implementation's own space. Only the `rs_cache` field is
+    // borrowed, shared, and `RsCache` mutates solely through atomics and shard-locked cells.
+    let cache = unsafe { &(*as_ptr).rs_cache };
+    match cache.set_size(size) {
+        Ok(()) => UnwindError::Success.to_c_return(),
+        Err(e) => e.to_c_return(),
+    }
+}
+
+/// Register a custom `dl_iterate_phdr`-compatible iterator hook (`unw_set_iterate_phdr_function`).
+///
+/// # Safety
+///
+/// `as_ptr` must be null or point to a valid `UnwAddrSpace`.
+pub unsafe fn set_iterate_phdr_function<const N: usize, W: CAbiWord, F: Copy>(
+    as_ptr: UnwAddrSpacePtr<N, W, F>,
+    func: UnwIteratePhdrFunc,
+) {
+    // DEVIATION(foreign-addr-space, unw_create_addr_space man page): Install no hook
+    // in a foreign space.
+    //
+    // SAFETY: The caller passes a valid address space; a foreign owner's
+    // iterator hook is installed through its own setter.
+    if !unsafe { UnwAddrSpace::is_own(as_ptr) } {
+        return;
+    }
+    let pointer = func.map_or(core::ptr::null_mut(), |f| f as *mut ());
+    // SAFETY: Borrow only the synchronized fields of the caller's live address space.
+    let (hook, cache) = unsafe { (&(*as_ptr).iterate_phdr_func, &(*as_ptr).rs_cache) };
+    if hook.swap(pointer, Ordering::AcqRel) != pointer {
+        cache.flush(0, 0);
+    }
+}
+
+/// Read the currently installed iterator without holding a lock across the callback.
+///
+/// # Safety
+/// A non-null pointer must be a live address space. The caller that installed
+/// the hook must keep its code live while it can be invoked.
+pub unsafe fn iterate_phdr_function<const N: usize, W: CAbiWord, F: Copy>(
+    as_ptr: UnwAddrSpacePtr<N, W, F>,
+) -> Option<reunwind_os_linux::phdr::RawIteratePhdrFunc> {
+    // DEVIATION(foreign-addr-space, unw_create_addr_space man page): Read no hook
+    // from a foreign space.
+    //
+    // SAFETY: The caller guarantees a live address space; only this
+    // implementation's own spaces carry a hook slot to read.
+    if !unsafe { UnwAddrSpace::is_own(as_ptr) } {
+        return None;
+    }
+    // SAFETY: The slot is atomic.
+    let pointer = unsafe { (*as_ptr).iterate_phdr_func.load(Ordering::Acquire) };
+    if pointer.is_null() {
+        None
+    } else {
+        // SAFETY: Only a C unw_iterate_phdr_func_t is stored here. The OS layer
+        // represents the callback's opaque dl_phdr_info pointer as void *.
+        Some(unsafe {
+            core::mem::transmute::<*mut (), reunwind_os_linux::phdr::RawIteratePhdrFunc>(pointer)
+        })
+    }
+}
+
+/// Set caching policy on an address space (`unw_set_caching_policy(3)`).
+///
+/// Takes raw `c_int` at the C ABI boundary so unnamed enum values passed from C
+/// cannot trigger Rust invalid-discriminant UB.
+///
+/// # Safety
+///
+/// `as_ptr` must be null or point to a valid `UnwAddrSpace`.
+pub unsafe fn set_caching_policy<const N: usize, W: CAbiWord, F: Copy>(
+    as_ptr: UnwAddrSpacePtr<N, W, F>,
+    policy: c_int,
+) -> c_int {
+    if as_ptr.is_null() {
+        return UnwindError::Invalid.to_c_return();
+    }
+    // DEVIATION(foreign-addr-space, unw_create_addr_space man page): Return
+    // -UNW_EINVAL for a foreign space.
+    //
+    // SAFETY: The caller passes a valid address space; a foreign owner's
+    // caching policy is set through its own `unw_set_caching_policy`.
+    if !unsafe { UnwAddrSpace::is_own(as_ptr) } {
+        return UnwindError::Invalid.to_c_return();
+    }
+    // SAFETY: `as_ptr` is this implementation's own space. Only the atomic
+    // `caching_policy` and the internally synchronized `rs_cache` fields are borrowed, shared,
+    // so threads unwinding through `as_ptr` concurrently never alias a `&mut`.
+    let (cur_policy, cache) = unsafe { (&(*as_ptr).caching_policy, &(*as_ptr).rs_cache) };
+    // Store the policy before flushing: `fetch_frame_cfi` snapshots the epoch before reading
+    // the policy, so a lookup that read the old policy started under the old epoch and its
+    // insert is discarded.
+    if cur_policy.swap(policy, Ordering::Relaxed) != policy {
+        cache.flush(0, 0);
+    }
+    UnwindError::Success.to_c_return()
+}
+
+/// Common prologue of the name and filename lookups: reject an empty buffer, which cannot hold
+/// even the NUL terminator, with the truncation error (`-UNW_ENOMEM`,
+/// `unw_get_proc_name_by_ip(3)` ERRORS) before touching `buf`, `offp` or any accessor. Otherwise
+/// store an empty string first, so a failed lookup still leaves `buf` a valid C string, as
+/// libunwind's `unw_get_proc_name_by_ip()` and `unw_get_elf_filename_by_ip()` do.
+///
+/// # Safety
+///
+/// When `len > 0`, `buf` must be valid for writing `len` bytes.
+unsafe fn start_name_lookup(buf: *mut c_char, len: usize) -> Option<c_int> {
+    // DEVIATION(empty-name-buffer, unw_get_proc_name_by_ip man page): Guard both
+    // by-IP lookups before initializing the output or dispatching to an accessor.
+    if len == 0 {
+        return Some(UnwindError::NoMem.to_c_return());
+    }
+    if buf.is_null() {
+        return Some(UnwindError::Invalid.to_c_return());
+    }
+    // SAFETY: `buf` holds at least `len >= 1` writable bytes per the caller.
+    unsafe { *buf = 0 };
+    None
+}
+
+/// Resolve procedure name for an arbitrary `ip` (`unw_get_proc_name_by_ip(3)`).
+///
+/// # Safety
+///
+/// `as_ptr` and `buf` (when `len > 0`) must be valid pointers.
+pub unsafe fn get_proc_name_by_ip<const N: usize, W: CAbiWord, F: Copy>(
+    as_ptr: UnwAddrSpacePtr<N, W, F>,
+    ip: W,
+    buf: *mut c_char,
+    len: usize,
+    offp: *mut W,
+    arg: *mut c_void,
+) -> c_int {
+    if as_ptr.is_null() {
+        return UnwindError::Invalid.to_c_return();
+    }
+    // SAFETY: Caller supplies `(buf, len)`.
+    if let Some(rc) = unsafe { start_name_lookup(buf, len) } {
+        return rc;
+    }
+    // SAFETY: `as_ptr` validated non-null above; the accessor table is the
+    // public prefix of every implementation's space.
+    let acc = unsafe { (*as_ptr).accessors };
+    let Some(f) = acc.get_proc_name else {
+        return UnwindError::NoInfo.to_c_return();
+    };
+    // SAFETY: Invokes address-space `get_proc_name` callback.
+    unsafe { f(as_ptr, ip, buf, len, offp, arg) }
+}
+
+/// Resolve ELF filename and offset for an arbitrary `ip` (`unw_get_elf_filename_by_ip(3)`).
+///
+/// # Safety
+///
+/// `as_ptr` and `buf` (when `len > 0`) must be valid pointers.
+pub unsafe fn get_elf_filename_by_ip<const N: usize, W: CAbiWord, F: Copy>(
+    as_ptr: UnwAddrSpacePtr<N, W, F>,
+    ip: W,
+    buf: *mut c_char,
+    len: usize,
+    offp: *mut W,
+    arg: *mut c_void,
+) -> c_int {
+    if as_ptr.is_null() {
+        return UnwindError::Invalid.to_c_return();
+    }
+    // SAFETY: Caller supplies `(buf, len)`.
+    if let Some(rc) = unsafe { start_name_lookup(buf, len) } {
+        return rc;
+    }
+    // SAFETY: `as_ptr` validated non-null above.
+    let acc = unsafe { (*as_ptr).accessors };
+    let Some(f) = acc.get_elf_filename else {
+        return UnwindError::NoInfo.to_c_return();
+    };
+    // SAFETY: Invokes address-space `get_elf_filename` callback.
+    unsafe { f(as_ptr, ip, buf, len, offp, arg) }
+}
+
+/// Safe `MemoryAccess` adapter backed by `unw_accessors_t::access_mem`,
+/// with a 1-word aligned read cache to avoid redundant FFI callbacks during byte-wise DWARF parsing.
+#[derive(Debug)]
+pub struct AccessorMemory<const N: usize, W: CAbiWord = UnwWord, F: Copy = UnwFpreg> {
+    as_ptr: UnwAddrSpacePtr<N, W, F>,
+    access_mem:
+        unsafe extern "C" fn(UnwAddrSpacePtr<N, W, F>, W, *mut W, c_int, *mut c_void) -> c_int,
+    arg: *mut c_void,
+    cached_word: Cell<Option<(u64, u64)>>,
+    byte_order: ByteOrder,
+}
+
+impl<const N: usize, W: CAbiWord, F: Copy> AccessorMemory<N, W, F> {
+    const WORD_SIZE: u64 = size_of::<W>() as u64;
+    const WORD_MASK: u64 = Self::WORD_SIZE - 1;
+
+    /// Construct a memory reader from an `UnwAddrSpacePtr` and caller `arg`.
+    ///
+    /// # Safety
+    ///
+    /// `as_ptr` must point to a live address space whose memory accessor accepts `arg`.
+    /// The handle, callback, and argument must remain valid while the reader is used.
+    pub unsafe fn from_addr_space(
+        as_ptr: UnwAddrSpacePtr<N, W, F>,
+        arg: *mut c_void,
+    ) -> Result<Self, UnwindError> {
+        if as_ptr.is_null() {
+            return Err(UnwindError::Invalid);
+        }
+        // DEVIATION(foreign-addr-space, unw_create_addr_space man page): Read no
+        // target memory through a foreign space.
+        // The target byte order below is a private field: a foreign space
+        // stores other data there, so its memory can only be read by its
+        // owner's implementation.
+        //
+        // SAFETY: Caller guarantees `as_ptr` points to a valid address space.
+        if !unsafe { UnwAddrSpace::is_own(as_ptr) } {
+            return Err(UnwindError::Invalid);
+        }
+        // SAFETY: `as_ptr` is this implementation's own space.
+        let access_mem = unsafe { (*as_ptr).accessors.access_mem }.ok_or(UnwindError::Invalid)?;
+        // SAFETY: Byte order is immutable for the life of the caller’s address space.
+        let byte_order = unsafe { (*as_ptr).byte_order };
+        Ok(Self {
+            byte_order,
+            as_ptr,
+            access_mem,
+            arg,
+            cached_word: Cell::new(None),
+        })
+    }
+
+    #[inline]
+    fn read_raw_word(&self, addr: u64) -> Result<u64, UnwindError> {
+        // A 32-bit callback cannot read a word that crosses the target's address limit.
+        if W::MAX_ADDRESS < u64::MAX && addr > W::MAX_ADDRESS - Self::WORD_MASK {
+            return Err(UnwindError::Invalid);
+        }
+        let mut word = W::default();
+        // SAFETY: Invokes caller-supplied `access_mem` callback with a valid writable pointer.
+        let rc =
+            unsafe { (self.access_mem)(self.as_ptr, W::from_u64(addr), &mut word, 0, self.arg) };
+        // unw_create_addr_space(3): only zero is success. Linux perf returns
+        // 1 and clears the word on a short DSO read. Never cache that word.
+        if rc != 0 {
+            Err(UnwindError::from_c_code(rc).unwrap_or(UnwindError::Unspecified))
+        } else {
+            Ok(word.into())
+        }
+    }
+
+    #[inline]
+    fn read_aligned_word(&self, aligned_addr: u64) -> Result<u64, UnwindError> {
+        if let Some((cached_addr, cached_val)) = self.cached_word.get()
+            && cached_addr == aligned_addr
+        {
+            return Ok(cached_val);
+        }
+        let val = self.read_raw_word(aligned_addr)?;
+        self.cached_word.set(Some((aligned_addr, val)));
+        Ok(val)
+    }
+}
+
+impl<const N: usize, W: CAbiWord, F: Copy> MemoryAccess for AccessorMemory<N, W, F> {
+    fn byte_order(&self) -> ByteOrder {
+        self.byte_order
+    }
+
+    fn read_u8(&self, addr: u64) -> Result<u8, UnwindError> {
+        let aligned = addr & !Self::WORD_MASK;
+        // unw_create_addr_space(3): the callback supplies an integer in host byte order.
+        let byte = |word: u64, index: u64| {
+            let position = match self.byte_order {
+                ByteOrder::Little => index,
+                ByteOrder::Big => Self::WORD_MASK - index,
+            };
+            (word >> (position * 8)) as u8
+        };
+        // A failed word is authoritative, including an explicit stop.
+        // Retrying at addr would request different, possibly unmapped bytes.
+        Ok(byte(self.read_aligned_word(aligned)?, addr - aligned))
+    }
+
+    fn read_u16(&self, addr: u64) -> Result<u16, UnwindError> {
+        let mut b = [0u8; 2];
+        self.read_bytes(addr, &mut b)?;
+        self.byte_order.u16(&b, 0).ok_or(UnwindError::Invalid)
+    }
+
+    fn read_u32(&self, addr: u64) -> Result<u32, UnwindError> {
+        let mut b = [0u8; 4];
+        self.read_bytes(addr, &mut b)?;
+        self.byte_order.u32(&b, 0).ok_or(UnwindError::Invalid)
+    }
+
+    fn read_u64(&self, addr: u64) -> Result<u64, UnwindError> {
+        if Self::WORD_SIZE == size_of::<u64>() as u64 && addr & Self::WORD_MASK == 0 {
+            return self.read_aligned_word(addr);
+        }
+        let mut b = [0u8; 8];
+        self.read_bytes(addr, &mut b)?;
+        self.byte_order.u64(&b, 0).ok_or(UnwindError::Invalid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_word_reads_never_retry_at_byte_addresses() {
+        struct Log {
+            calls: [u64; 4],
+            count: usize,
+        }
+        // SAFETY: The test passes a writable word and a live exclusive log.
+        unsafe extern "C" fn record<W: CAbiWord>(
+            _: UnwAddrSpacePtr<1, W>,
+            addr: W,
+            value: *mut W,
+            _: c_int,
+            arg: *mut c_void,
+        ) -> c_int {
+            // SAFETY: Each synchronous invocation gets exclusive outputs.
+            let log = unsafe { &mut *arg.cast::<Log>() };
+            let addr = addr.into();
+            if let Some(slot) = log.calls.get_mut(log.count) {
+                *slot = addr;
+            }
+            log.count += 1;
+            if addr == 0x1000 {
+                return UnwindError::StopUnwind.to_c_return();
+            }
+            // SAFETY: This is the caller's writable word.
+            unsafe { *value = W::default() };
+            0
+        }
+
+        fn check<W: CAbiWord>() {
+            let mut accessors = UnwAccessors::empty();
+            accessors.access_mem = Some(record::<W>);
+            let mut space = UnwAddrSpace::new_remote(accessors, ByteOrder::Little);
+            let mut log = Log {
+                calls: [0; 4],
+                count: 0,
+            };
+            // SAFETY: Both space and log remain live until the last read.
+            let mem = unsafe {
+                AccessorMemory::from_addr_space(&mut space, (&raw mut log).cast()).unwrap()
+            };
+            assert_eq!(mem.read_u8(0x1001), Err(UnwindError::StopUnwind));
+            assert_eq!(mem.read_u32(0xfff), Err(UnwindError::StopUnwind));
+            assert_eq!(log.count, 3);
+            assert_eq!(
+                log.calls,
+                [0x1000, 0x1000 - size_of::<W>() as u64, 0x1000, 0]
+            );
+        }
+        check::<u32>();
+        check::<u64>();
+    }
+
+    #[test]
+    fn reads_32_bit_callback_words_without_wrapping_target_addresses() {
+        unsafe extern "C" fn access_mem(
+            _as_ptr: UnwAddrSpacePtr<1, u32>,
+            addr: u32,
+            value: *mut u32,
+            write: c_int,
+            arg: *mut c_void,
+        ) -> c_int {
+            // SAFETY: The FFI caller supplies a writable word and the live call counter.
+            unsafe {
+                let calls = &*arg.cast::<Cell<u32>>();
+                calls.set(calls.get() + 1);
+                let word = match addr {
+                    0xffff_fff8 => 0x0403_0201,
+                    0xffff_fffc => 0x0807_0605,
+                    _ => return UnwindError::Invalid.to_c_return(),
+                };
+                if write != 0 {
+                    return UnwindError::Invalid.to_c_return();
+                }
+                *value = word;
+            }
+            0
+        }
+
+        let mut accessors = UnwAccessors::empty();
+        accessors.access_mem = Some(access_mem);
+        let mut space = UnwAddrSpace::new_remote(accessors, ByteOrder::Little);
+        let mut calls = Cell::new(0);
+        // SAFETY: The address space and callback counter remain live for all reads.
+        let memory = unsafe {
+            AccessorMemory::from_addr_space(&mut space, (&raw mut calls).cast::<c_void>()).unwrap()
+        };
+        assert_eq!(memory.read_u64(0xffff_fff8), Ok(0x0807_0605_0403_0201));
+        assert_eq!(calls.get(), 2);
+        assert_eq!(memory.read_u8(0xffff_ffff), Ok(8));
+        assert_eq!(calls.get(), 2);
+        assert_eq!(memory.read_u8(0x1_0000_0000), Err(UnwindError::Invalid));
+        assert_eq!(memory.read_u16(0xffff_ffff), Err(UnwindError::Invalid));
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn name_lookup_rejects_null_buffer_with_positive_len() {
+        let mut accessors = UnwAccessors::empty();
+        let mut space = UnwAddrSpace::new_remote(accessors, ByteOrder::Little);
+        let _ = &mut accessors;
+        // SAFETY: `space` is live; the null buffer must be rejected before any callback.
+        let rc = unsafe {
+            get_proc_name_by_ip::<1, UnwWord, UnwFpreg>(
+                &mut space,
+                0x1000,
+                core::ptr::null_mut(),
+                16,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, UnwindError::Invalid.to_c_return());
+    }
+
+    #[test]
+    fn set_cache_size_rejects_requests_above_capacity_on_local_and_remote_spaces() {
+        use crate::abi::UnwProcInfo;
+        use crate::cache::RS_CACHE_ENTRIES;
+        use reunwind_dwarf::CfiRegState;
+
+        let mut spaces = [
+            UnwAddrSpace::<1, UnwWord, UnwFpreg>::new_local(UnwAccessors::empty()),
+            UnwAddrSpace::<1, UnwWord, UnwFpreg>::new_remote(
+                UnwAccessors::empty(),
+                ByteOrder::Little,
+            ),
+        ];
+        for space in &mut spaces {
+            // SAFETY: `space` is a live address space for the duration of this loop.
+            unsafe {
+                assert_eq!(set_cache_size(space, 16, 0), 0);
+                // SAFETY: All fields admit zero (integers, null pointer, POD extra).
+                let pi: UnwProcInfo = core::mem::zeroed();
+                let row = CfiRegState::new(16, 8, false);
+                let epoch = space.rs_cache.epoch();
+                space.rs_cache.insert(epoch, 0x2000, &pi, row);
+                assert!(space.rs_cache.get(0x2000).is_some());
+
+                for oversized in [RS_CACHE_ENTRIES + 1, usize::MAX] {
+                    // Null handle and invalid flag take precedence over size errors.
+                    assert_eq!(
+                        set_cache_size(
+                            core::ptr::null_mut::<UnwAddrSpace<1, UnwWord, UnwFpreg>>(),
+                            oversized,
+                            0
+                        ),
+                        UnwindError::Invalid.to_c_return()
+                    );
+                    assert_eq!(
+                        set_cache_size(space, oversized, 1),
+                        UnwindError::Unspecified.to_c_return()
+                    );
+                    assert_eq!(
+                        set_cache_size(space, oversized, 0),
+                        UnwindError::NoMem.to_c_return()
+                    );
+                    assert_eq!(space.rs_cache.epoch(), epoch);
+                    assert!(space.rs_cache.get(0x2000).is_some());
+                }
+                assert_eq!(set_cache_size(space, 0, 0), 0);
+                assert!(space.rs_cache.get(0x2000).is_none());
+                assert_eq!(set_cache_size(space, RS_CACHE_ENTRIES, 0), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn cache_entry_points_leave_a_foreign_address_space_untouched() {
+        // A libunwind address space shares only the accessor table at
+        // offset 0 (public unw_accessors_t); every later field is private to
+        // its owner. Model one as an opaque, sentinel-filled buffer at least
+        // as large as this library's space and require the cache entry
+        // points to neither read it as an RsCache nor write through it
+        // (foreign-addr-space). Another implementation need only align its
+        // space for the accessor table, so also place it four bytes past an
+        // eight-byte boundary.
+        const SIZE: usize = size_of::<UnwAddrSpace<1, UnwWord, UnwFpreg>>();
+        #[repr(C, align(16))]
+        struct Foreign([u8; SIZE + 4]);
+        for offset in [0, 4] {
+            let mut foreign = Foreign([0xa5; SIZE + 4]);
+            let before = foreign.0;
+            let as_ptr = foreign.0[offset..]
+                .as_mut_ptr()
+                .cast::<UnwAddrSpace<1, UnwWord, UnwFpreg>>();
+            // SAFETY: `foreign` outlives the calls and is writable storage
+            // covering a whole space at `as_ptr`. Ownership must be
+            // established, without assuming alignment, before any field
+            // beyond the (never invoked) accessor table is interpreted.
+            unsafe {
+                assert!(!UnwAddrSpace::is_own(as_ptr));
+                assert_eq!(UnwAddrSpace::locality(as_ptr), None);
+                flush_cache(as_ptr, 0, 0);
+                assert_eq!(
+                    set_caching_policy(as_ptr, 1),
+                    UnwindError::Invalid.to_c_return()
+                );
+                assert_eq!(
+                    set_cache_size(as_ptr, 16, 0),
+                    UnwindError::Invalid.to_c_return()
+                );
+                set_iterate_phdr_function(as_ptr, None);
+                assert!(iterate_phdr_function(as_ptr).is_none());
+                // Must neither read `is_local` nor unmap the owner's storage.
+                destroy_addr_space(as_ptr);
+                assert_eq!(
+                    AccessorMemory::from_addr_space(as_ptr, core::ptr::null_mut())
+                        .map(|_| ())
+                        .unwrap_err(),
+                    UnwindError::Invalid
+                );
+            }
+            assert_eq!(foreign.0, before, "foreign space bytes must be untouched");
+        }
+    }
+}

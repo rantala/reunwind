@@ -127,6 +127,45 @@ impl<const N: usize, W: CAbiWord, F: Copy> UnwAddrSpace<N, W, F> {
         }
     }
 
+    /// Construct a remote address space by value for crate-internal static
+    /// initialization and tests. Runtime creation uses
+    /// [`crate::addr_space::create_addr_space_ordered`], which initializes
+    /// the embedded cache in place and never puts it on the caller's stack.
+    #[cfg(test)]
+    pub(crate) const fn new_remote(
+        accessors: UnwAccessors<N, W, F>,
+        byte_order: ByteOrder,
+    ) -> Self {
+        let mut space = core::mem::MaybeUninit::uninit();
+        // SAFETY: The slot is exclusive and init_remote_at initializes every field.
+        unsafe {
+            Self::init_remote_at(space.as_mut_ptr(), accessors, byte_order);
+            space.assume_init()
+        }
+    }
+
+    // SAFETY: dst must be exclusive, aligned storage for one address space.
+    pub(crate) const unsafe fn init_remote_at(
+        dst: *mut Self,
+        accessors: UnwAccessors<N, W, F>,
+        byte_order: ByteOrder,
+    ) {
+        // SAFETY: Initialize every field of the unpublished address space through raw
+        // pointers. The cache gets its own disjoint, correctly aligned storage.
+        unsafe {
+            (&raw mut (*dst).accessors).write(accessors);
+            (&raw mut (*dst).owner_magic).write(ADDR_SPACE_MAGIC);
+            (&raw mut (*dst).caching_policy).write(AtomicI32::new(UnwCachingPolicy::None as c_int));
+            (&raw mut (*dst).byte_order).write(byte_order);
+            (&raw mut (*dst).is_local).write(false);
+            #[cfg(target_arch = "arm")]
+            (&raw mut (*dst).arm_unwind_method).write(None);
+            (&raw mut (*dst).iterate_phdr_func).write(AtomicPtr::new(core::ptr::null_mut()));
+            RsCache::init_at(&raw mut (*dst).rs_cache);
+            (&raw mut (*dst).dyn_list_key).write(AtomicU64::new(0));
+        }
+    }
+
     /// Whether `as_ptr` names a space this implementation created.
     ///
     /// # Safety

@@ -1,0 +1,48 @@
+--- libunwind-aarch64.h
++++ libunwind-aarch64.h
+@@ -249,3 +249,37 @@
++/* Linux arm64 uapi/asm/sigcontext.h: fpsimd_context occupies the compact
++   context reserved area. The base register points at sigcontext.regs. */
++#if defined(__linux__)
++#define UNW_AARCH64_CAPTURE_FPSIMD \
++     "mov w1, #0x8001\n" \
++     "movk w1, #0x4650, lsl #16\n" \
++     "str w1, [%[base], #280]\n" \
++     "mov w1, #528\n" \
++     "str w1, [%[base], #284]\n" \
++     "mrs x1, fpsr\n" \
++     "str w1, [%[base], #288]\n" \
++     "mrs x1, fpcr\n" \
++     "str w1, [%[base], #292]\n" \
++     "add x1, %[base], #296\n" \
++     "stp q0, q1, [x1, #0]\n" \
++     "stp q2, q3, [x1, #32]\n" \
++     "stp q4, q5, [x1, #64]\n" \
++     "stp q6, q7, [x1, #96]\n" \
++     "stp q8, q9, [x1, #128]\n" \
++     "stp q10, q11, [x1, #160]\n" \
++     "stp q12, q13, [x1, #192]\n" \
++     "stp q14, q15, [x1, #224]\n" \
++     "stp q16, q17, [x1, #256]\n" \
++     "stp q18, q19, [x1, #288]\n" \
++     "stp q20, q21, [x1, #320]\n" \
++     "stp q22, q23, [x1, #352]\n" \
++     "stp q24, q25, [x1, #384]\n" \
++     "stp q26, q27, [x1, #416]\n" \
++     "stp q28, q29, [x1, #448]\n" \
++     "stp q30, q31, [x1, #480]\n"
++#else
++#define UNW_AARCH64_CAPTURE_FPSIMD
++#endif
++
+ #define unw_tdep_getcontext(uc) ({					\
+   unw_tdep_context_t *unw_ctx = (uc);					\
+   UNW_BASE \
+@@ -265,6 +299,7 @@
+      "stp x24, x25, [%[base], #192]\n" \
+      "stp x26, x27, [%[base], #208]\n" \
+      "stp x28, x29, [%[base], #224]\n" \
++     UNW_AARCH64_CAPTURE_FPSIMD \
+      "mov x1, sp\n" \
+      "stp x30, x1, [%[base], #240]\n" \
+      "adr x1, ret%=\n" \

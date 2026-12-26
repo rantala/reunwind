@@ -14,6 +14,7 @@ members = [
     "crates/reunwind-os-linux",
     "crates/reunwind-common-x86_64",
     "crates/libunwind-cabi",
+    "crates/libunwind-cabi-x86_64",
 ]
 
 [workspace.dependencies]

@@ -77,6 +77,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "libunwind-cabi-x86_64"
+version = "0.1.0"
+dependencies = [
+ "reunwind-arch-x86_64",
+ "reunwind-cabi-build",
+ "reunwind-common-x86_64",
+ "reunwind-core",
+ "reunwind-os-linux",
+ "reunwind-panic",
+]
+
+[[package]]
 name = "num-traits"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"

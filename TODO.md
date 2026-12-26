@@ -42,7 +42,7 @@ differences](AGENTS.md#standards-precedence-and-deviation-tracking).
 | --- | --- |
 | [Cursor and architecture reviews](#cursor-and-architecture-reviews) | Remote resume and register writes |
 | [Linux ptrace and coredump](#register-and-core-coverage) | x86 extended registers and the remaining accessor contracts |
-| [C ABI](#shared-c-abi) and [linking](#reunwind-cabi-build) | Mixed libraries, remote metadata and symbol resolution |
+| [C ABI](#shared-c-abi) | Mixed libraries, remote metadata and symbol resolution |
 | [DWARF](#reunwind-dwarf) and [ELF](#reunwind-elf) | High register columns, symbol ranking and load bounds |
 | [Linux](#reunwind-os-linux) | Remote pathnames |
 
@@ -203,16 +203,6 @@ access, three recovered frames and a second stop after resume.
       binaries at overlapping addresses cannot collide, and add an
       end-to-end `strace -k` / `strace -f -k` check covering
       `unw_get_proc_name`'s `-UNW_ENOMEM` buffer-growth loop.
-
-## reunwind-cabi-build
-
-- [ ] **Low priority — compiler selection.** Recognize `ld.bfd` and
-      target-prefixed bare linkers in the [compiler check](crates/reunwind-cabi-build/src/lib.rs#L58).
-      With `RUSTC_LINKER=ld.bfd`, `CC=cc` and no target-specific compiler,
-      verify that `cc` builds the C link interface. Run a direct `ld.lld`
-      link as well. Keep compiler-driver `-Wl,` syntax out of bare linker
-      arguments. Test quoted compiler paths and arguments with spaces
-      without invoking a shell.
 
 ## reunwind-dwarf
 

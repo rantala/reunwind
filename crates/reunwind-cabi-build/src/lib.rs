@@ -66,14 +66,72 @@ fn is_supported(architecture: Architecture, os: &str, arch: &str, endian: &str) 
     os == "linux" && (arch == "x86_64" || (arch == native_arch && endian == native_endian))
 }
 
-/// Whether a `RUSTC_LINKER` value names a C compiler driver rather than a
-/// bare linker (`ld.lld`, `rust-lld`, ...), which cannot compile C.
+/// Whether a linker command names a C compiler driver rather than a bare
+/// linker (`ld.lld`, `aarch64-linux-gnu-ld.bfd`, ...), which cannot compile C.
 fn looks_like_compiler(cmd: &str) -> bool {
     let base = cmd.rsplit(['/', '\\']).next().unwrap_or(cmd);
+    // Drop a version (`ld.lld-18`), a target prefix, and the kind of linker or `.exe`.
+    let name = base
+        .trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')
+        .trim_end_matches('-');
+    let name = name.rsplit('-').next().unwrap_or(name);
+    let name = name.split('.').next().unwrap_or(name);
     !matches!(
-        base,
-        "ld" | "ld.lld" | "ld.gold" | "lld" | "rust-lld" | "link.exe" | "gcc-ld" | "gold"
+        name,
+        "ld" | "ld64" | "lld" | "gold" | "mold" | "wild" | "link"
     )
+}
+
+/// The last value of a `-C` option in Cargo's encoded `RUSTFLAGS`.
+fn codegen_option<'a>(flags: &'a str, name: &str) -> Option<&'a str> {
+    let mut found = None;
+    let mut flags = flags.split('\x1f');
+    while let Some(flag) = flags.next() {
+        let option = match flag {
+            "-C" | "--codegen" => flags.next(),
+            _ => flag
+                .strip_prefix("--codegen=")
+                .or_else(|| flag.strip_prefix("-C")),
+        };
+        if let Some((key, value)) = option.and_then(|option| option.split_once('='))
+            && key == name
+        {
+            found = Some(value);
+        }
+    }
+    found
+}
+
+/// Whether `rustc` runs a linker directly instead of through a compiler driver.
+fn uses_bare_linker(flags: &str, rustc_linker: Option<&str>) -> bool {
+    if let Some(flavor) = codegen_option(flags, "linker-flavor") {
+        // Drivers are `gcc`, `gnu-cc` and `gnu-lld-cc`; bare linkers are `ld`, `ld.lld`,
+        // `gnu` and `gnu-lld`.
+        return !flavor.ends_with("cc");
+    }
+    codegen_option(flags, "linker")
+        .or(rustc_linker)
+        .is_some_and(|linker| !looks_like_compiler(linker))
+}
+
+/// Pass arguments to the linker of a `cdylib`.
+///
+/// Prefix each one with `-Wl,` for a compiler driver, but not for a linker that `rustc`
+/// runs directly, such as `ld.lld`.
+pub fn linker_args(args: &[&str]) {
+    for name in ["CARGO_ENCODED_RUSTFLAGS", "RUSTC_LINKER"] {
+        println!("cargo::rerun-if-env-changed={name}");
+    }
+    let flags = env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
+    let linker = env::var("RUSTC_LINKER").ok();
+    let prefix = if uses_bare_linker(&flags, linker.as_deref()) {
+        ""
+    } else {
+        "-Wl,"
+    };
+    for arg in args {
+        println!("cargo::rustc-cdylib-link-arg={prefix}{arg}");
+    }
 }
 
 /// Pick the C compiler driving the link-interface compile: `CC_<target>`
@@ -101,7 +159,7 @@ fn split_compiler(cmd: OsString) -> (OsString, Vec<OsString>) {
         return (cmd, Vec::new());
     };
     if !text.is_empty()
-        && (!text.contains(char::is_whitespace)
+        && (!text.contains(|c: char| c.is_whitespace() || matches!(c, '\'' | '"'))
             || Path::new(&cmd).is_file()
             || (!text.contains(std::path::MAIN_SEPARATOR)
                 && env::var_os("PATH").is_some_and(|path| {
@@ -110,10 +168,43 @@ fn split_compiler(cmd: OsString) -> (OsString, Vec<OsString>) {
     {
         return (cmd, Vec::new());
     }
-    let mut words = text.split_whitespace();
-    let program = words.next().unwrap_or("cc").to_string().into();
-    let args = words.map(OsString::from).collect();
-    (program, args)
+    let mut words = split_words(text)
+        .unwrap_or_else(|| text.split_whitespace().map(str::to_string).collect())
+        .into_iter()
+        .map(OsString::from);
+    let program = words.next().unwrap_or_else(|| "cc".into());
+    (program, words.collect())
+}
+
+/// Split at white space outside single and double quotes, and remove the quotes.
+///
+/// A backslash escapes a quote, white space or another backslash, except in single quotes.
+/// Nothing is expanded. Return `None` if a quote is not closed.
+fn split_words(text: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word = None::<String>;
+    let mut quote = None;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(open), _) if c == open => quote = None,
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                word.get_or_insert_default();
+            }
+            (None, _) if c.is_whitespace() => words.extend(word.take()),
+            _ => {
+                let escaped = (c == '\\' && quote != Some('\''))
+                    .then(|| {
+                        chars.next_if(|&n| matches!(n, '\\' | '"' | '\'') || n.is_whitespace())
+                    })
+                    .flatten();
+                word.get_or_insert_default().push(escaped.unwrap_or(c));
+            }
+        }
+    }
+    words.extend(word);
+    quote.is_none().then_some(words)
 }
 
 #[expect(clippy::expect_used, reason = "Cargo must supply TARGET")]
@@ -302,9 +393,9 @@ pub fn link_arm_personality_routines() {
     // self-contained musl targets use LLD, which does not reject the
     // R_ARM_NONE personality references, and may not provide libgcc_s.
     if os == "linux" && arch == "arm" && env == "gnu" {
-        println!("cargo::rustc-cdylib-link-arg=-Wl,--push-state,--no-as-needed");
+        linker_args(&["--push-state", "--no-as-needed"]);
         println!("cargo::rustc-cdylib-link-arg=-lgcc_s");
-        println!("cargo::rustc-cdylib-link-arg=-Wl,--pop-state");
+        linker_args(&["--pop-state"]);
     }
 }
 
@@ -361,11 +452,12 @@ pub fn link_generic_library(architecture: Architecture) {
     }
 
     // SONAME `libunwind-<arch>.so.11` per the same ABI baseline directory.
-    println!("cargo::rustc-cdylib-link-arg=-Wl,-soname,libunwind-{abi_arch}.so.11");
-    println!("cargo::rustc-cdylib-link-arg=-Wl,--no-as-needed");
+    linker_args(&[
+        &format!("-soname=libunwind-{abi_arch}.so.11"),
+        "--no-as-needed",
+    ]);
     println!("cargo::rustc-cdylib-link-arg={}", interface.display());
-    println!("cargo::rustc-cdylib-link-arg=-Wl,--as-needed");
-    println!("cargo::rustc-cdylib-link-arg=-Wl,--no-undefined");
+    linker_args(&["--as-needed", "--no-undefined"]);
     println!("cargo::rustc-cdylib-link-arg=-lc");
     link_arm_personality_routines();
 }
@@ -397,7 +489,7 @@ pub fn link_companion_library(companion: &str) {
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
     let compiler = target_compiler();
     // The pinned companion ABI lists the generic and local SONAMEs in DT_NEEDED.
-    println!("cargo::rustc-cdylib-link-arg=-Wl,--push-state,--no-as-needed");
+    linker_args(&["--push-state", "--no-as-needed"]);
     for (soname, symbols) in [
         (
             format!("libunwind-{arch}.so.11"),
@@ -423,9 +515,11 @@ pub fn link_companion_library(companion: &str) {
         }
         println!("cargo::rustc-cdylib-link-arg={}", interface.display());
     }
-    println!("cargo::rustc-cdylib-link-arg=-Wl,--pop-state");
-    println!("cargo::rustc-cdylib-link-arg=-Wl,-soname,libunwind-{companion}.so.0");
-    println!("cargo::rustc-cdylib-link-arg=-Wl,--no-undefined");
+    linker_args(&[
+        "--pop-state",
+        &format!("-soname=libunwind-{companion}.so.0"),
+        "--no-undefined",
+    ]);
     link_arm_personality_routines();
 }
 
@@ -551,10 +645,79 @@ mod tests {
         // A bare linker from RUSTC_LINKER is skipped in favor of CC.
         assert_eq!(pick(None, Some("ld.lld"), Some("cc1")), "cc1");
         assert_eq!(pick(None, Some("/usr/bin/rust-lld"), None), "cc");
+        assert_eq!(pick(None, Some("ld.bfd"), Some("cc")), "cc");
         assert_eq!(
             pick(None, Some("/opt/clang/bin/clang"), None),
             "/opt/clang/bin/clang"
         );
+    }
+
+    #[test]
+    fn bare_linkers_are_not_compilers() {
+        for linker in [
+            "ld",
+            "ld.bfd",
+            "ld.lld-18",
+            "mold",
+            "gcc-ld",
+            "aarch64-linux-gnu-ld",
+            "/usr/bin/s390x-linux-gnu-ld.gold",
+            "link.exe",
+        ] {
+            assert!(!looks_like_compiler(linker), "{linker}");
+        }
+        for compiler in [
+            "cc",
+            "clang-18",
+            "gcc-14.2",
+            "aarch64-linux-gnu-gcc-14",
+            "clang.exe",
+        ] {
+            assert!(looks_like_compiler(compiler), "{compiler}");
+        }
+    }
+
+    #[test]
+    fn linker_flavor_and_flags_select_the_argument_syntax() {
+        assert!(!uses_bare_linker("", None));
+        assert!(!uses_bare_linker("", Some("clang")));
+        assert!(uses_bare_linker("", Some("ld.lld")));
+        assert!(uses_bare_linker("-Clinker=ld.lld", Some("clang")));
+        assert!(uses_bare_linker("-C\x1flinker=/usr/bin/ld.bfd", None));
+        assert!(!uses_bare_linker("-Clinker-flavor=gcc", Some("ld.lld")));
+        assert!(!uses_bare_linker(
+            "--codegen=linker-flavor=gnu-lld-cc",
+            None
+        ));
+        assert!(uses_bare_linker(
+            "-Clinker-flavor=gcc\x1f--codegen\x1flinker-flavor=gnu-lld",
+            Some("wrapper")
+        ));
+    }
+
+    #[test]
+    fn quoted_compiler_commands_split() {
+        let split = |cmd: &str| {
+            let (program, args) = split_compiler(cmd.into());
+            let mut words = vec![program];
+            words.extend(args);
+            words
+        };
+        assert_eq!(
+            split(r#""/no such/bin/gcc" -DA='b c' -DD=\"e\" --f="g h"i '' $HOME"#),
+            [
+                "/no such/bin/gcc",
+                "-DA=b c",
+                "-DD=\"e\"",
+                "--f=g hi",
+                "",
+                "$HOME"
+            ]
+        );
+        assert_eq!(split(r"/no\ such/gcc -m32"), ["/no such/gcc", "-m32"]);
+        assert_eq!(split(r"'/no such\gcc'"), [r"/no such\gcc"]);
+        // Without a closing quote, the characters have no special meaning.
+        assert_eq!(split("gcc -DA='b c"), ["gcc", "-DA='b", "c"]);
     }
 
     #[test]

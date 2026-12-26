@@ -1,0 +1,350 @@
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<!-- Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com> -->
+
+# Verify native Linux targets
+
+Choose the test that matches the code you changed. Run commands from the
+repository root after `git submodule update --init --recursive`.
+
+- **C ABI and frame stepping.** Use the target scripts below. They run
+  cross-compiled executables under QEMU user mode. For the host x86-64
+  libraries, see [x86-64 C ABI verification](building.md#verify-the-x86-64-c-abi).
+- **Live ptrace and core capture.** Use the [companion tests](#ptrace-and-coredump)
+  on the target kernel, on hardware or in a full-system VM.
+- **Recordings from another architecture.** Follow the
+  [perf replay guide](perf-replay.md) on x86-64.
+
+## Cross-builds
+
+Install the target C compiler, a GNU/Linux sysroot, QEMU user mode and the
+Rust targets for the checks you want. The native C ABI suite uses the GNU
+target. The separate header and cursor suite uses the target in the last
+column to run its Rust tests.
+
+| Architecture | Native C ABI target | Header and cursor test target |
+| --- | --- | --- |
+| [AArch64](#aarch64) | `aarch64-unknown-linux-gnu` | `aarch64-unknown-linux-musl` |
+| [Armv7 hard-float](#armv7-hard-float) | `armv7-unknown-linux-gnueabihf` | `armv7-unknown-linux-musleabihf` |
+| [i386](#i386) | `i686-unknown-linux-gnu` | `i686-unknown-linux-musl` |
+| [LoongArch64](#loongarch64) | `loongarch64-unknown-linux-gnu` | Same GNU target |
+| [RV64 LP64D](#rv64-lp64d) | `riscv64gc-unknown-linux-gnu` | `riscv64gc-unknown-linux-musl` |
+| [s390x](#s390x) | `s390x-unknown-linux-gnu` | No separate script |
+
+For example, with the AArch64 cross tools installed, run both suites.
+
+```sh
+rustup target add aarch64-unknown-linux-musl aarch64-unknown-linux-gnu
+./scripts/verify-aarch64.sh
+./scripts/verify-aarch64-native.sh
+```
+
+The native scripts stage headers, shared libraries and static archives
+under `${CARGO_TARGET_DIR:-target}/<arch>-native-stage`. For a differential
+run, set the target's `REF_<ARCH>_NATIVE_LIBDIR` to the directory containing
+both pinned shared libraries. See [reference comparisons](#reference-comparisons)
+for differences in fixture coverage.
+
+### AArch64
+
+With `aarch64-linux-gnu-gcc` and `qemu-aarch64`, `verify-aarch64.sh`
+checks the AArch64 GNU/Linux headers and runs the Rust frame-stepping tests
+under QEMU, including native local stepping from a captured context.
+
+For ordinary contexts, initialize the cursor on the capturing thread before
+changing its SVE vector length. The compact context lacks a VG slot, so the
+library reads the live length at initialization. Signal cursors use only
+the interrupted length in the signal records. The native suite checks CFA
+expressions at 16, 64 and 256 bytes and checks a CPU without SVE.
+
+Run `./scripts/verify-aarch64-native.sh` with the same cross tools and the
+Rust `aarch64-unknown-linux-gnu` target to build the native local and generic
+libraries. It stages both in `target/aarch64-native-stage/lib`
+and exercises local initialization, stepping, register access, frame metadata,
+backtraces, and ordinary and signal-frame resume under QEMU. It checks custom
+program-header iterators, all three caching policies, cache resizing, and
+invalidation. It compares procedure bounds and GP before and after unlinking
+a DSO with separate ELF header and code mappings. The verifier checks debug-frame discovery in separate debuginfo,
+the writable debug level, and the caller recovered after a registered DWARF
+table is replaced. Signal resume checks include inline and extended SVE
+records. Upstream fixtures exercise iterator reentry, failed lookups, signal
+frames, and LR fallback. The generic C fixtures unwind a remote stack through
+callbacks and compare local caller IPs and stack pointers with the local-only
+ABI.
+
+With `abidw`, the verifier checks both SONAMEs and all defined exports
+against the pinned baselines (44 local and 38 generic). For static linkage, pass
+`libunwind-aarch64.a` followed by `libunwind.a` to the linker.
+Set `REF_AARCH64_NATIVE_LIBDIR` to a pinned upstream GNU AArch64 build to
+compare backtrace frame addresses relative to their loaded ELF objects and
+run the same C fixtures against it. The setting also runs the
+[mixed cache fixture](../tests/c-abi/test_mixed_cache.c) with each Rust
+library beside the other libunwind library, in both link orders except the
+Rust generic library linked after libunwind's local library (see
+[TODO.md](../TODO.md#shared-c-abi)). The fixture checks remote range and
+host table searches with the Rust generic library. With the Rust local
+library it verifies that a foreign cache resize fails. Linking that
+library first still leaves libunwind's generic cache intact on flush.
+Link the generic library first for mixed installations.
+
+### Armv7 hard-float
+
+Run `./scripts/verify-arm.sh` for header and cursor tests with Clang,
+LLD, an armhf sysroot and `qemu-arm`.
+
+Run `./scripts/verify-arm-native.sh` with the Rust
+`armv7-unknown-linux-gnueabihf` target, an armhf GNU/Linux sysroot, and
+`qemu-arm`. The script uses an Arm cross-GCC or Clang with LLD. Set
+`ARM_CC` or `ARM_SYSROOT` to select a different compiler or sysroot.
+The native shared libraries and static archives are staged under
+`target/arm-native-stage/lib`.
+
+Set `ARM_COMPAT_RUNNER` to an executable that takes the staged library
+directory and the armhf test binary and runs them on an arm64 Linux
+kernel with `CONFIG_COMPAT`. The test uses kernel-provided signal
+restorers without `SA_RESTORER`. The script reports this test as skipped
+when no runner is configured. The hosted remote suite always exercises
+the matching and mismatched Arm and Thumb instruction pairs.
+
+With `REF_ARM_NATIVE_LIBDIR` set, the remote fixtures also run with
+the Rust generic library on libunwind's local library. They exercise
+EXIDX and DWARF searches on Rust-created remote address spaces.
+
+Both libraries unwind mixed Arm and Thumb frames through EHABI and DWARF.
+The C fixtures check saved integer and VFP registers, ELF32 procedure
+metadata, register-state iteration, cache invalidation, JIT registration,
+and ordinary and signal resume. Set `REF_ARM_NATIVE_LIBDIR` to the
+directory containing both pinned armhf shared libraries to compare walks
+and run the reference fixtures on the same binaries. On the tested QEMU
+setup, libunwind failed the dedicated resume fixture and upstream's
+`Ltest-sig-first-insn`. The verifier runs those cases against Rust. For
+`arm-resume-mask`, it adjusts only the expected mask in a staged copy of
+`Ltest-sig-first-insn.c` to match `unw_resume(3)`.
+
+### i386
+
+Run `./scripts/verify-x86.sh` for header and cursor tests under
+`qemu-i386`. The two suites use different Rust targets.
+
+Run `./scripts/verify-x86-native.sh` with the Rust `i686-unknown-linux-gnu`
+target, `i686-linux-gnu-gcc`, an i386 GNU/Linux sysroot, and `qemu-i386`.
+Set `X86_CC` and `X86_SYSROOT` for a different cross-toolchain. The script
+stages both shared libraries and static archives under
+`target/x86-native-stage/lib`. Set `REF_X86_NATIVE_LIBDIR` to the directory
+containing both pinned i386 shared libraries for the differential checks.
+This also runs the remote fixture with the Rust generic library on
+libunwind's local library, including the i386 DWARF table search.
+
+The C fixtures walk frames with and without a frame pointer, compare recovered
+EIP and ESP, and check x87 control-word restoration and signal resume.
+For the upstream signal tests under QEMU user-mode, the verifier compiles
+the C handlers with stack realignment. On the host kernel's IA32 ABI those
+same tests also passed with the default i386 stack alignment.
+
+Writes to a saved x87 register or an XMM half preserve the adjacent register
+in the Linux signal frame. See [the i386 floating-point compatibility note](deviations.md#x86-signal-fpreg-width-unw_set_fpreg-man-page).
+
+### LoongArch64
+
+Run `./scripts/verify-loongarch64.sh` for header layout and cursor tests, and
+`./scripts/verify-loongarch64-native.sh` for the LP64D local and generic
+libraries. Both use the Rust `loongarch64-unknown-linux-gnu` target, a GNU/Linux
+cross compiler and sysroot, and `qemu-loongarch64`. Override the tool paths with
+`LOONGARCH64_CC`, `LOONGARCH64_SYSROOT`, `LOONGARCH64_QEMU`, and
+`LOONGARCH64_OBJCOPY` as needed.
+
+The native suite checks all 44 local and 37 generic exports, static co-linking,
+DWARF and Linux signal walks, and resume. Set `REF_LOONGARCH64_NATIVE_LIBDIR`
+to run the C fixtures against libunwind as well. Build the reference
+with `-Ddebug_frame=enabled` to compare walks using file-only CFI, including
+an executable with a separate debug file.
+
+### RV64 LP64D
+
+Run `./scripts/verify-riscv.sh` with `riscv64-linux-gnu-gcc`,
+`qemu-riscv64`, and the Rust `riscv64gc-unknown-linux-musl` target installed.
+It checks the RV64 GNU/Linux headers and runs the Rust frame-stepping tests
+under QEMU.
+
+Run `./scripts/verify-riscv-native.sh` with the same cross tools and the Rust
+`riscv64gc-unknown-linux-gnu` target for the native libraries. It stages
+`libunwind.so.11`, `libunwind-riscv.so.11`, and both static archives in
+`target/riscv-native-stage/lib`. It checks the 45 local and 37 generic
+exports and runs local, callback-based and signal unwinding under QEMU.
+Set `REF_RISCV_NATIVE_LIBDIR` to a directory containing both pinned RV64
+shared libraries to run the C fixtures against upstream and compare caller
+addresses and stack changes with and without GCC save/restore helpers.
+
+The native ptrace verifier uses an interposed `PTRACE_GETREGSET` to test
+a vector-dependent CFA at two vector lengths. The coredump verifier
+selects threads with different or missing `NT_RISCV_VECTOR` notes.
+Both companions read DWARF column 7202 (`vlenb`) without changing the
+public register enum. Missing, short or invalid state returns
+`-UNW_EBADREG`. Ordinary RV64 perf samples lack this register.
+
+### s390x
+
+Run `./scripts/verify-s390x-native.sh` with the Rust `s390x-unknown-linux-gnu`
+target, `s390x-linux-gnu-gcc`, an s390x GNU/Linux sysroot, and `qemu-s390x`.
+Set `REF_S390X_NATIVE_LIBDIR` to a directory containing the pinned local and
+generic libraries to run the same C binaries against both implementations.
+The suite checks register and stack recovery, signal resume, dynamic DWARF
+registration, static co-linking, and the 45 local and 37 generic exports.
+It also resolves names in sectionless DSOs with SysV, GNU and both
+hash tables. The s390x SysV table uses 64-bit entries.
+
+## Cross-toolchain notes
+
+The December 2026 full verification used GCC 15.2 cross compilers with
+glibc sysroots, QEMU 10.2.1, libabigail 2.9.0, Rust 1.88.0 and stable
+Rust 1.100.1.
+See also the [open tooling items](../TODO.md#tooling-and-environment).
+
+- `check-native-abi.sh` strips debug info from a copy of each library
+  before running `abidw`, because Rust DWARF types never match the C
+  baselines' types. It uses `llvm-objcopy`, then the host `objcopy`, which
+  may lack support for the target ELF format. Set `ABI_OBJCOPY` to select
+  a specific tool and disable fallback.
+- On Ubuntu 26 with QEMU 10.2.1, `verify-riscv-native.sh` selects
+  `-cpu max,vlen=128` and `max,vlen=256` for the vector CFA fixture.
+  The older `rv64,v=true,vext_spec=v1.0` string faults on the current
+  cross glibc. A `v=false` probe skips the no-V path when the sysroot
+  libc itself requires the V extension.
+- Ubuntu's GCC 15 `arm-linux-gnueabihf-gcc` defaults to an architecture
+  without an FPU. `verify-arm-native.sh` adds `-mfpu=vfpv3-d16` to its
+  default GCC driver. Pass the same flag in `ARM_CC` or
+  `CC_armv7_unknown_linux_gnueabihf` for other armhf builds.
+- The armhf libraries list `libgcc_s.so.1` in `DT_NEEDED`, as the pinned
+  ones do. Rust's `core` unwind tables reference the EHABI personality
+  routines, and GNU ld rejects them as undefined without it. With Rust
+  1.100.1, a wrapper script as the Cargo linker received
+  `-fuse-ld=lld` and rustc's bundled `gcc-ld` directory, while
+  `arm-linux-gnueabihf-gcc` itself linked with GNU ld. The
+  `verify-arm-native.sh` wrapper therefore links with LLD. Set
+  `CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc`
+  to test GNU ld.
+- [cargo-test-qemu.sh](../scripts/cargo-test-qemu.sh) passes its musl link
+  flags to doctests through `RUSTDOCFLAGS`.
+- `verify-aarch64-asan.sh` takes `AARCH64_ASAN_RUNTIME` and rejects a GCC
+  14–16 cross `libasan.a` whose writable `real_strcat` object is in `.text`.
+  See [Native AArch64 ASan](building.md#native-aarch64-asan).
+
+## Reference comparisons
+
+Some C fixtures accept `--pinned` to skip assertions or check a different
+result for the upstream library. The verifiers select this mode per fixture.
+A passing reference run therefore covers only the comparisons that apply
+to the pin. Examples include the following.
+
+| Target | Pinned behavior | Deviation |
+| --- | --- | --- |
+| armhf | EXIDX-only `EXIDX_CANTUNWIND` does not stop | [arm-exidx-only-stop](deviations.md#arm-exidx-only-stop-ehabi32-6) |
+| i686 | Rejected `unw_set_reg(EIP)` updates the cache | [x86-rejected-ip-write](deviations.md#x86-rejected-ip-write-unw_set_reg-man-page) |
+| LoongArch64 | No caller from a step without CFI | [loongarch64-prologue-scan](deviations.md#loongarch64-prologue-scan-loongarch-pcs-the-stack) |
+| i386 | Cursor does not track DWARF saves of XMM and MXCSR | [x86-simd-cfi](deviations.md#x86-simd-cfi-sysv-intel386-psabi-v12-221) |
+| s390x | Resume can reinstall the original PSW address after stepping | [s390x-resume-ip](deviations.md#s390x-resume-ip-unw_resume-man-page) |
+| s390x | Floating-point register names return NULL | [s390x-fpreg-names](deviations.md#s390x-fpreg-names-unw_regname-man-page) |
+
+See the [i386](../tests/c-abi/test_x86_remote.c) and
+[s390x](../tests/c-abi/test_s390x_remote.c) remote fixtures for the
+assertions selected by `--pinned`.
+
+## Ptrace and coredump
+
+### Ptrace
+
+On ELF64, ptrace and core readers try a separate `.debug_frame` when
+the main tables miss. They derive the load bias from the main program
+headers. Ptrace retains the debug image until `put_unwind_info`, while
+a core handle keeps it until destruction. The standalone table discovery
+API has no separate release hook. It shares immutable copies of identical
+external sections for the life of the process.
+
+Run `./scripts/verify-ptrace-native.sh` on x86-64, AArch64, RV64 LP64D,
+Armv7 hard-float, i386, s390x or LoongArch64 Linux. It builds the Rust
+companion and runs a tracer against its own child. For a cross-build, set
+`PTRACE_TARGET`, the Cargo target linker and `CC`, then use `--build-only`
+to stage the binaries. To run them as part of the same verification, omit
+`--build-only` and set `PTRACE_RUNNER` to a program that accepts the staged
+library directory and fixture executable as its two arguments.
+Set `REF_PTRACE_LIBDIR` to the target's libunwind library directory to compare
+the same executable against each implementation. With that directory set, the
+verifier also runs [`check-ptrace-reg-offset.sh`](../scripts/check-ptrace-reg-offset.sh)
+on the exported `_UPT_reg_offset` table. A runner should forward the
+fixture's stdout and send its own diagnostics to stderr. AArch64 compares
+both plain and PAC-signed walks. The strict comparison exposes the pinned
+[LoongArch64 register mismatch](ptrace-baselines.md#loongarch64).
+
+See the [ptrace C API](../crates/libunwind-ptrace-cabi/README.md)
+and [Linux ptrace baselines](ptrace-baselines.md) for the stopped-child
+protocol, syscall traces and performance experiments.
+
+### x86-64 ptrace fixtures
+
+On x86-64 Linux, `./scripts/verify-phase0.sh` builds and stages the Rust
+`libunwind-ptrace.so.0`, static archive, public header and pkg-config file.
+Use the staged `libunwind-ptrace` pkg-config module to link a C tracer.
+The caller attaches and waits for a stop before passing its thread ID to
+`_UPT_create`. The library reads the stopped thread's registers and memory,
+looks up ELF metadata, and continues the thread on `_UPT_resume`.
+
+The verifier checks the SONAME, both libunwind dependencies and all 15
+exports. It runs shared, static and file-only DWARF walks and resolves
+procedure names from a stripped executable's separate debug file. Set
+`REF_PTRACE_LIBDIR` to the pinned build's library directory to compare the
+three-frame walk with the reference and with the Rust companion linked to
+the pinned architecture library. The x86-64 public register set covers
+the GPRs and RIP. Dynamic registration list lookup returns `-UNW_ENOINFO`,
+as in the pinned x86-64 backend.
+
+[Stopped-child fixture](../tests/c-abi/test_ptrace.c) · [Verified native ptrace ports](../TODO.md#verified-native-ports)
+
+### Coredump
+
+Run `./scripts/verify-coredump-native.sh` on the same seven targets. Set
+`REF_COREDUMP_LIBDIR` to compare against libunwind on identical
+core files. Shared and static readers check the initial PC and SP against
+the register note, saved registers against assembly labels, and interrupted
+frames against the signal context. [Cross-builds and kernel captures](../crates/libunwind-coredump-cabi/README.md#verification)
+
+On x86-64, `./scripts/verify-phase0.sh` stages `libunwind-coredump.so.0`,
+the static archive, public header and pkg-config module. When GDB is
+available, `./scripts/verify-coredump.sh` checks two-thread walks and saved
+registers with both the staged shared libraries and the static archives.
+With `REF_COREDUMP_LIBDIR` set, crash, signal, split-debuginfo and sparse
+GDB walks are compared frame by frame with the pin. The sparse fixture uses
+filter `0x37` and verifies that GDB omitted a known shared file mapping.
+For GDB's default filter (`0x33`), both readers compare initial thread
+states and the Rust walks must match the `0x37` walks from the same stop.
+Run `COREDUMP_CAPTURE_MODE=kernel ./scripts/verify-coredump-native.sh` for
+a pinned workload walk on a kernel-written `0x33` core. The GDB suite also
+exercises missing backing files, truncated loads and a dumped vDSO. [C API usage](../crates/libunwind-coredump-cabi/README.md)
+
+### Linux 7.4 sparse core records
+
+The x86-64 verifier also runs the synthetic record tests. They cover
+data and zero ranges, extended headers, malformed records and EOF before
+`COREDUMP_RECORD_END`. The collector is a test program limited to 64 MiB
+per dump. It passes an anonymous sparse ELF file to the core reader
+through `/proc/self/fd`. The parent removes the socket even if the
+collector aborts or times out.
+
+Use a disposable x86-64 guest for the live test. The kernel setting below
+affects every process in that guest. Copy the staged `bin/coredump-records`
+and `lib/` into the guest, keep the executable unstripped and run these
+commands from the staging directory as root with a writable `/tmp`.
+
+```sh
+(
+    old=$(cat /proc/sys/kernel/core_pattern)
+    trap 'printf "%s\n" "$old" > /proc/sys/kernel/core_pattern' EXIT
+    echo @@/tmp/reunwind-core.sock > /proc/sys/kernel/core_pattern
+    LD_LIBRARY_PATH="$PWD/lib" ./bin/coredump-records --live
+)
+```
+
+The collector requests `COREDUMP_KERNEL`, `COREDUMP_RECORDS`,
+`COREDUMP_SPARSE` and `COREDUMP_MEMORY_TYPES` from the
+[Linux core socket](https://github.com/torvalds/linux/blob/v7.4/include/uapi/linux/coredump.h).
+The first child dumps private anonymous memory, including the stack.
+The reader must find the caller. The second dump omits the stack.
+Reading SP's contents must fail and stepping must stop at the trap.

@@ -394,25 +394,9 @@ kernels and retain the existing paths where the interfaces are unavailable.
         on that path. Deferred capture returns before the repair.
         [DWARF sampling copies bytes at SP](https://github.com/torvalds/linux/blob/v7.4/kernel/events/core.c#L8122),
         including any trampoline address.
-- [ ] **s390x packed-stack frames without CFI.** The
-      `s390_packed` scenario uses the GCC `-mpacked-stack
-      -mbackchain` layout (back chain at offset 152 of the register
-      save area, r14 two words below it, instead of the standard
-      back-chain slot and save slots of the s390x ELF ABI
-      §§1.2.2.1–1.2.2.2), which is a compiler option contract, not
-      anything the binary advertises. The remote no-info step in
-      [lib.rs](crates/reunwind-arch-s390x/src/lib.rs) ends the walk
-      because §1.2.2.1 makes maintenance of the back chain
-      optional. `s390x-abi/lzsabi.tex` (v1.7) contains no
-      specification or mention of `-mpacked-stack`, makes back-chain
-      maintenance optional (§1.2.2.1), and permits callees to use the
-      register save area in any way (§1.2.2.2), so record
-      `s390_packed` in coverage as an expected bounded stop rather
-      than adding a heuristic that invents callers from arbitrary
-      stack words. The same fixture's legacy (`svc 119`) and RT
-      (`svc 173`) restorers are already distinguished in
-      [linux.rs](crates/reunwind-arch-s390x/src/linux.rs); they need
-      recording coverage only.
+- [ ] Record the `s390_packed` scenario, whose walk must
+      [end at the frame without CFI](docs/intended-behaviour.md#s390x-walks-end-at-a-frame-without-unwind-information),
+      and the fixture's legacy (`svc 119`) and RT (`svc 173`) restorers.
 
 ## Container support for perf
 

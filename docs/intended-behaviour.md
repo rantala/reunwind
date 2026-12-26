@@ -269,3 +269,13 @@ Lookups at the interrupted PC are not affected.
 
 Code: [`step_dwarf`](../crates/reunwind-arch-arm/src/lib.rs),
 [`step_signal_context`](../crates/reunwind-arch-arm/src/linux.rs)
+
+## s390x walks end at a frame without unwind information
+
+Without CFI or a signal frame, `unw_step` returns 0 on s390x. The ELF ABI
+(§1.2.2.1) makes the back chain optional and nothing in the binary says that a
+function maintains one. GCC's `-mpacked-stack -mbackchain` also keeps it at
+offset 152 of the register save area instead of the start. Following a stack
+word on either guess could report callers that do not exist.
+
+Code: [`step_without_info_remote`](../crates/reunwind-arch-s390x/src/lib.rs)

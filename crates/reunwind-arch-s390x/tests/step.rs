@@ -88,6 +88,20 @@ fn no_cfi_ends_walk_even_if_stack_starts_with_an_address() {
 }
 
 #[test]
+fn no_cfi_ends_walk_at_a_packed_stack_frame() {
+    // GCC -mpacked-stack -mbackchain ("S/390 and zSeries Options"). GCC 13 stores the back
+    // chain at 152 off the new SP and r14 two words below that slot in the caller's save area.
+    let mut stack = [0; 0x200];
+    let mut put = |at: usize, word: u64| stack[at..at + 8].copy_from_slice(&word.to_be_bytes());
+    put(152, 0x2030);
+    put(0x30 + 136, 0x5678);
+    let mem = SliceMemory::new(0x2000, &stack);
+    let mut frame = Cursor::new(&Registers).unwrap();
+    assert_eq!(frame.step_without_info_remote(&mem, &Registers), Ok(false));
+    assert_eq!(frame.pc(), 0);
+}
+
+#[test]
 fn ordinary_capture_metadata_ip_backs_up_to_call_site() {
     let mut frame = Cursor::new(&Registers).unwrap();
     frame.set_activation(false);

@@ -41,11 +41,11 @@ differences](AGENTS.md#standards-precedence-and-deviation-tracking).
 | Area | Start with |
 | --- | --- |
 | [Cursor and architecture reviews](#cursor-and-architecture-reviews) | Remote resume and register writes |
-| [Linux ptrace and coredump](#register-and-core-coverage) | i386 FP-bank validation, FXSAVE-only cores, Thumb offsets and x86 extended registers |
+| [Linux ptrace and coredump](#register-and-core-coverage) | x86 extended registers and the remaining accessor contracts |
 | [C ABI](#shared-c-abi) and [linking](#reunwind-cabi-build) | Mixed libraries, remote metadata and symbol resolution |
 | [DWARF](#reunwind-dwarf) and [ELF](#reunwind-elf) | High register columns, symbol ranking and load bounds |
 | [Linux](#reunwind-os-linux) | Remote pathnames |
-| [elf-unwind-audit](#elf-unwind-audit) | `.eh_frame_hdr` overflow, localized `readelf`, CFA-only rows and worker accounting |
+| [elf-unwind-audit](#elf-unwind-audit) | Record size limits, oracle normalization and discovery bounds |
 
 ## Cursor and architecture reviews
 
@@ -437,11 +437,6 @@ Row-retention and buffer-copy items remain under
 [Avoidable copies in the crates](#avoidable-copies-in-the-crates), and
 decoder crate upgrades under [Tooling and environment](#tooling-and-environment).
 
-- [ ] **Validate `PT_LOAD` file ranges before allocating and report skipped
-      segments.** [`build_image`](tools/elf-unwind-audit/src/analyze.rs)
-      allocates `vec![0u8; filesz]` (up to 2 GiB) before checking
-      `p.offset + p.filesz <= file_size`, and silently drops oversized or
-      unreadable segments without an anomaly record.
 - [ ] **Bound emitted record fields instead of killing workers at 1 MiB.**
       Unbounded producer strings (such as `.comment`) can exceed the 1 MiB
       supervisor line cap in [`main.rs`](tools/elf-unwind-audit/src/main.rs),

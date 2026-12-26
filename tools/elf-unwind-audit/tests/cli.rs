@@ -150,6 +150,40 @@ fn scan_accounts_for_files_without_a_worker() {
     }
 }
 
+/// Segments that cannot be loaded are reported, and do not hide the ones that can.
+#[test]
+fn skipped_load_segments_are_reported() {
+    let dir = TempDir::new("load");
+    for (name, offset, vaddr, size, why) in [
+        ("eof", 0, 0x9000, 1 << 30, "past the end of the file"),
+        ("wrap", u64::MAX, 0x9000, 2, "past the end of the file"),
+        ("overlap", 0, 0x1008, 16, "overlaps another segment"),
+        ("fits", 0, 0x9000, 16, ""),
+    ] {
+        let file = elf64(
+            |at| {
+                vec![
+                    (PT_LOAD, at, 0x1000, 16, 16),
+                    (PT_LOAD, offset, vaddr, size, size),
+                ]
+            },
+            2,
+            &[0; 16],
+        );
+        let text = records(&dir.write(name, &file));
+        let count = text.matches("anom:load-segment-skipped\t1").count();
+        assert_eq!(count, usize::from(!why.is_empty()), "{name}: {text}");
+        assert!(text.contains(why), "{name}: {text}");
+    }
+    // A sparse file larger than the limit of 2 GiB is not read.
+    let size = (1 << 31) + 1;
+    let file = elf64(|_| vec![(PT_LOAD, 0, 0x1000, size, size)], 1, &[]);
+    let path = dir.write("large", &file);
+    let sparse = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    sparse.set_len(size).unwrap();
+    assert!(records(&path).contains("too large"));
+}
+
 /// A header at the top of the address space, or with a size that reaches past it.
 #[test]
 fn eh_frame_hdr_bounds_do_not_overflow() {

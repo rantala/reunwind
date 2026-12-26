@@ -329,7 +329,7 @@ fn audit_elf(ctx: &mut Ctx, path: &Path, elf: &Elf, opts: &Opts) {
     let img = if debug_only {
         Image::new(elf.endian)
     } else {
-        build_image(elf)
+        build_image(ctx, elf)
     };
     let exec = exec_ranges(elf);
     let syms = symbols(elf);
@@ -471,14 +471,30 @@ fn producers(data: &[u8]) -> BTreeSet<String> {
 
 /// Build the loaded image: every `PT_LOAD` segment's file contents, except that executable
 /// sections are left as untouched zero pages (they are never read and would cost memory).
-fn build_image(elf: &Elf) -> Image {
+/// Segments that cannot be loaded are left out and reported.
+fn build_image(ctx: &mut Ctx, elf: &Elf) -> Image {
     let mut img = Image::new(elf.endian);
     for p in elf.phdrs.iter().filter(|p| p.p_type == elf::PT_LOAD) {
-        if p.filesz == 0 || p.filesz > (1 << 31) {
+        if p.filesz == 0 {
             continue;
         }
-        let Ok(len) = usize::try_from(p.filesz) else {
+        let mut skipped = |why: &str| {
+            let detail = format!("{why}: offset {:#x} filesz {:#x}", p.offset, p.filesz);
+            ctx.anom("load-segment-skipped", p.vaddr, detail, &[]);
+        };
+        if p.offset
+            .checked_add(p.filesz)
+            .is_none_or(|end| end > elf.file_size)
+        {
+            skipped("past the end of the file");
             continue;
+        }
+        let len = match usize::try_from(p.filesz) {
+            Ok(len) if len <= 1 << 31 => len,
+            _ => {
+                skipped("too large");
+                continue;
+            }
         };
         let mut buf = vec![0u8; len];
         // File ranges of the segment that hold executable sections.
@@ -522,8 +538,10 @@ fn build_image(elf: &Elf) -> Image {
             cur = cur.max(he);
         }
         ok &= read_range(cur, seg_end, &mut buf);
-        if ok {
-            img.add(p.vaddr, buf);
+        if !ok {
+            skipped("unreadable");
+        } else if !img.add(p.vaddr, buf) {
+            skipped("overlaps another segment or the end of the address space");
         }
     }
     if elf.phdrs.is_empty() {

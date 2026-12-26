@@ -330,11 +330,11 @@ Code: `crates/reunwind-arch-arm/src/lib.rs`, `crates/reunwind-arch-arm/src/vfp.r
 
 ## `null-call-recovery` (unw_step man page)
 
-Distinguish an initial or signal-interrupted PC of zero from a zero return address ending the walk. On armhf, RV64, LoongArch64, and s390x, recover the caller from the live link register instead of stopping (or crashing, as pinned local armhf does on a signal context at PC zero).
+Distinguish an initial or signal-interrupted PC of zero from a zero return address ending the walk. On armhf, RV64, LoongArch64, and s390x, recover the caller from the live link register instead of stopping (or crashing, as pinned local armhf does on a signal context at PC zero). On x86-64, recover it from the top of the stack also when the walk reaches the zero PC through a signal trampoline.
 
-**Why:** An indirect call to zero faults before the callee runs, leaving the return address in the link register; pinned libunwind already recovers callers on x86-64, AArch64, and frame-pointer i386 ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)).
+**Why:** An indirect call to zero faults before the callee runs, leaving the return address in the link register or on the stack; pinned libunwind already recovers callers on AArch64, on frame-pointer i386, and on x86-64 when the cursor starts at the zero PC ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)).
 
-Code: `crates/reunwind-arch-arm/src/lib.rs`, `crates/reunwind-arch-loongarch64/src/prologue.rs`, `crates/reunwind-arch-riscv/src/lib.rs`, `crates/reunwind-arch-s390x/src/lib.rs`, `crates/reunwind-common-arm/src/remote.rs`
+Code: `crates/reunwind-arch-arm/src/lib.rs`, `crates/reunwind-arch-loongarch64/src/prologue.rs`, `crates/reunwind-arch-riscv/src/lib.rs`, `crates/reunwind-arch-s390x/src/lib.rs`, `crates/reunwind-arch-x86_64/src/remote.rs`, `crates/reunwind-common-arm/src/remote.rs`
 
 ## `arm-cantunwind-same-frame` (unw_step man page)
 
@@ -573,14 +573,6 @@ Code: `crates/reunwind-arch-x86_64/src/remote.rs`
 Recognize both instruction boundaries of the Linux rt_sigreturn sequence.
 
 **Why:** At 9bec6eea, a sample at syscall loses the interrupted frame if the restorer has no CFI. Require the complete preceding MOV.
-
-Code: `crates/reunwind-arch-x86_64/src/remote.rs`
-
-## `x86-64-signal-zero-ip` (unw_step man page)
-
-End the walk when a signal trampoline without CFI restores a zero RIP. The pinned fallback returns 1, exposing an extra frame at address zero.
-
-**Why:** The trampoline fallback ([issue #1061](https://github.com/libunwind/libunwind/issues/1061), [commit 8eab953b](https://github.com/libunwind/libunwind/commit/8eab953b)) restores RIP from the ucontext. Treat zero as end of stack just as the DWARF path does.
 
 Code: `crates/reunwind-arch-x86_64/src/remote.rs`
 

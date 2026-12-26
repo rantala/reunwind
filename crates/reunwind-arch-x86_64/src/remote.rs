@@ -127,8 +127,9 @@ pub struct RemoteCursor {
     /// lists the augmentation string) or a Linux `rt_sigframe` recognized by its trampoline.
     /// The frame's IP is then the interrupted instruction, not a return address.
     after_sigframe: u8,
-    /// Only a fresh stopped PC can be the target of an indirect call to zero.
-    initial_null_call: bool,
+    /// The zero IP is an indirect call's target: that of a fresh stopped frame or one a
+    /// signal interrupted. Any other zero IP ends the walk.
+    null_call: bool,
     /// DWARF columns with actual saves, distinct from the initial register
     /// bindings that allow reading scratch registers in a fresh cursor.
     saved_regs: u32,
@@ -373,7 +374,7 @@ pub(crate) unsafe fn init_cursor(
         },
         use_prev_instr: u8::from(matches!(capture, Capture::Local)),
         after_sigframe: 0,
-        initial_null_call: false,
+        null_call: false,
         saved_regs: if matches!(capture, Capture::Signal { .. }) {
             u32::MAX
         } else {
@@ -391,7 +392,7 @@ pub(crate) unsafe fn init_cursor(
         Err(e) => return e.to_c_return(),
     };
     rc.ip = ip;
-    rc.initial_null_call = ip == 0 && !matches!(capture, Capture::Local);
+    rc.null_call = ip == 0 && !matches!(capture, Capture::Local);
     rc.cfa = rsp;
 
     // SAFETY: The caller provides exclusive writable storage. The size
@@ -471,7 +472,7 @@ pub unsafe fn set_reg(cursor: *mut UnwCursor, reg: c_int, val: UnwWord) -> c_int
             return error.to_c_return();
         }
         c.ip = val;
-        c.initial_null_call = false;
+        c.null_call = false;
         return UnwindError::Success.to_c_return();
     }
     if reg >= 0 && (reg as usize) < NUM_REGS {
@@ -989,7 +990,7 @@ pub unsafe fn apply_reg_state(cursor: *mut UnwCursor, reg_states_data: *mut c_vo
     unsafe {
         dwarf::apply_saved_state(reg_states_data, |_format, row, memory| {
             let advanced = apply_cfi_step(&mut c, row, Some(memory))?;
-            c.initial_null_call = false;
+            c.null_call &= advanced;
             Ok(advanced)
         })
     }
@@ -1046,14 +1047,14 @@ pub unsafe fn step(cursor: *mut UnwCursor) -> c_int {
 /// Replace the cursor's frame by its caller, or return false at the end of the stack.
 fn advance(c: &mut RemoteCursor) -> Result<bool, UnwindError> {
     if c.ip == 0 {
-        if c.initial_null_call {
+        if c.null_call {
             // AMD64 psABI §3.2.2: CALL already pushed a return address
             // before the instruction fetch at the null target faulted.
             // SAFETY: The initialized cursor retains its live accessor argument.
             let mem = unsafe { AccessorMemory::from_addr_space(c.as_ptr, c.as_arg) }?;
             // An error stays at the null target, so a stopped step can be retried.
             step_bad_call_target(c, &mem)?;
-            c.initial_null_call = false;
+            c.null_call = false;
         }
         return Ok(c.ip != 0);
     }
@@ -1149,7 +1150,13 @@ fn apply_cfi_step(
         loc => c.read_loc(loc)?,
     };
 
-    if new_ip == 0 {
+    // DEVIATION(null-call-recovery, unw_step man page): Distinguish an interrupted
+    // zero RIP from a zero return address ending the walk. Report the frame at address
+    // zero, and take its caller from the top of the stack in the next step.
+    // Why: The CALL to zero has pushed its return address (AMD64 psABI §3.2.2). The pinned
+    // libunwind (commit 9bec6eea) steps from a cursor that starts at a zero RIP, but ends a
+    // walk that reaches it through the signal trampoline, so a crash handler sees no callers.
+    if new_ip == 0 && !cfi.is_signal_frame {
         c.ip = 0;
         return Ok(false);
     }
@@ -1194,6 +1201,7 @@ fn apply_cfi_step(
     c.ip = new_ip;
     c.use_prev_instr = u8::from(!cfi.is_signal_frame);
     c.after_sigframe = u8::from(cfi.is_signal_frame);
+    c.null_call = new_ip == 0;
 
     Ok(true)
 }
@@ -1245,15 +1253,6 @@ fn step_linux_rt_sigframe(c: &mut RemoteCursor) -> Result<bool, UnwindError> {
 
     let new_ip = c.read_loc(new_locs[X86_64Regnum::Rip as usize])?;
     let new_rsp = c.read_loc(new_locs[X86_64Regnum::Rsp as usize])?;
-    // DEVIATION(x86-64-signal-zero-ip, unw_step man page): End the walk when a
-    // signal trampoline without CFI restores a zero RIP. The pinned fallback
-    // returns 1, exposing an extra frame at address zero.
-    // Why: The trampoline fallback (issue #1061, commit 8eab953b) restores RIP
-    // from the ucontext. Treat zero as end of stack just as the DWARF path does.
-    if new_ip == 0 {
-        c.ip = 0;
-        return Ok(false);
-    }
     // DEVIATION(x86-64-signal-no-progress, unw_step man page): Report a self-referential
     // signal context as UNW_EBADFRAME. The pinned fallback returns end of stack instead.
     // Why: The fallback for trampolines without CFI (issue #1061, commit 8eab953b)
@@ -1269,6 +1268,9 @@ fn step_linux_rt_sigframe(c: &mut RemoteCursor) -> Result<bool, UnwindError> {
     c.saved_regs = u32::MAX;
     c.use_prev_instr = 0; // Interrupted instruction, NOT a post-call return address.
     c.after_sigframe = 1;
+    // DEVIATION(null-call-recovery, unw_step man page): Recover the caller of a null call
+    // that the signal interrupted. The pinned fallback reports the zero IP and stops.
+    c.null_call = new_ip == 0;
     Ok(true)
 }
 

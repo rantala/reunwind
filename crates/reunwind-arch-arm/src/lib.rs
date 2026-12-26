@@ -300,10 +300,13 @@ impl Cursor {
         // initial or signal-interrupted PC of zero from a zero return address
         // ending the walk. On armhf, RV64, LoongArch64, and s390x, recover the
         // caller from the live link register instead of stopping (or crashing,
-        // as pinned local armhf does on a signal context at PC zero).
+        // as pinned local armhf does on a signal context at PC zero). On
+        // x86-64, recover it from the top of the stack also when the walk
+        // reaches the zero PC through a signal trampoline.
         // Why: An indirect call to zero faults before the callee runs, leaving
-        // the return address in the link register; pinned libunwind already
-        // recovers callers on x86-64, AArch64, and frame-pointer i386 (commit
+        // the return address in the link register or on the stack; pinned
+        // libunwind already recovers callers on AArch64, on frame-pointer
+        // i386, and on x86-64 when the cursor starts at the zero PC (commit
         // 9bec6eea).
         if (self.pc & !THUMB_BIT) == 0 && !self.activation {
             return Ok(false);

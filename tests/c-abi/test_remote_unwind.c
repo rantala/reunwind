@@ -50,9 +50,9 @@
  *  10. Signal frames without trampoline CFI. A copy of the trampoline cursor steps and checks
  *      all 17 register values and save addresses against the kernel's ucontext_t. A context
  *      repeating both RIP and RSP fails on the first step, while a changed RSP permits
- *      progress (`x86-64-signal-no-progress`). A fresh zero RIP is distinguished from a
- *      completed walk (`x86-64-signal-zero-ip`), and both rt_sigreturn restorer
- *      instructions are recognized (`x86-64-restorer-syscall`).
+ *      progress (`x86-64-signal-no-progress`). A fresh or interrupted zero RIP is a null call
+ *      with a caller, unlike a completed walk (`null-call-recovery`), and both rt_sigreturn
+ *      restorer instructions are recognized (`x86-64-restorer-syscall`).
  *  11. An S-augmented CIE uses RBP as its frame base while the RSP accessor fails. The
  *      recovered locations remain visible after unw_get_proc_info, and the next step retains
  *      a spill and drops a register marked undefined (`x86-64-scratch-saves`).
@@ -621,11 +621,23 @@ static void check_signal_progress(unw_word_t ip) {
     unw_word_t value;
     assert(unw_get_reg(&cursor, UNW_REG_SP, &value) == 0 && value == sp + sizeof(saved));
 
-    /* x86-64-signal-zero-ip: the pinned fallback reports one more frame. */
-    saved.uc_flags = ip; /* A plausible return address must not restart the walk. */
+    /* null-call-recovery: the caller is at the top of the interrupted stack. The pinned
+     * fallback stops at the zero RIP. */
+    saved.uc_flags = ip;
     saved.uc_mcontext.gregs[REG_RIP] = 0;
+    saved.uc_mcontext.gregs[REG_RSP] = sp;
     assert(unw_init_remote(&cursor, g_as, &ctx) == 0);
+    assert(unw_step(&cursor) == 1);
+    assert(unw_get_reg(&cursor, UNW_REG_IP, &value) == 0 && value == 0);
+    assert(unw_step(&cursor) == 1);
+    assert(unw_get_reg(&cursor, UNW_REG_IP, &value) == 0 && value == ip);
+
+    /* Without a return address the walk ends, and stays ended. */
+    saved.uc_flags = 0;
+    assert(unw_init_remote(&cursor, g_as, &ctx) == 0);
+    assert(unw_step(&cursor) == 1);
     assert(unw_step(&cursor) == 0);
+    saved.uc_flags = ip;
     assert(unw_step(&cursor) == 0);
 
     ctx.uc.uc_mcontext.gregs[REG_RIP] = 0;

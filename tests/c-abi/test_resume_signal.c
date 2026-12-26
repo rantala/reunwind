@@ -19,7 +19,8 @@
  * The fixture also checks:
  * - x87 control word and MXCSR restoration through both _Ux86_64_setcontext and unw_resume;
  * - a null indirect call under SIGSEGV, where a UNW_INIT_SIGNAL_FRAME cursor steps to the
- *   return address left at RSP;
+ *   return address left at RSP. A walk from inside the handler reaches it through the
+ *   trampoline and the zero RIP, and unw_resume continues there (`null-call-recovery`);
  * - a chain of DWARF saves from RBX to R12 to R13 to the stack, where unw_resume must
  *   restore the three distinct values the cursor reports;
  * - immediate resume from the SIGTRAP handler's context compared with walking through the
@@ -357,9 +358,28 @@ static void handle_zero(int sig, siginfo_t *si, void *arg) {
     CHECK(unw_get_reg(&cursor, UNW_REG_IP, &ip) == 0 && ip == (uintptr_t)after_zero);
     CHECK(unw_get_reg(&cursor, UNW_REG_SP, &sp) == 0);
     CHECK(sp == (uintptr_t)uc->uc_mcontext.gregs[REG_RSP] + sizeof(ip));
+
+    /* null-call-recovery: a walk from inside the handler crosses the trampoline. */
+    unw_context_t here;
+    int depth = 0;
+    CHECK(unw_getcontext(&here) == 0 && unw_init_local(&cursor, &here) == 0);
+    while (unw_is_signal_frame(&cursor) == 0)
+        CHECK(depth++ < 8 && unw_step(&cursor) == 1);
+    CHECK(unw_step(&cursor) == 1);
+    CHECK(unw_get_reg(&cursor, UNW_REG_IP, &ip) == 0 && ip == 0);
+    CHECK(unw_step(&cursor) == 1);
+    CHECK(unw_get_reg(&cursor, UNW_REG_IP, &ip) == 0 && ip == (uintptr_t)after_zero);
+    void *trace[16];
+    int n = unw_backtrace(trace, 16), zero = 0;
+    while (zero < n && trace[zero] != NULL)
+        zero++;
+    CHECK(zero + 2 < n && trace[zero + 1] == (void *)after_zero);
+    if (saw_zero++) {
+        unw_resume(&cursor);
+        CHECK(0);
+    }
     uc->uc_mcontext.gregs[REG_RIP] = ip;
     uc->uc_mcontext.gregs[REG_RSP] = sp;
-    saw_zero = 1;
 }
 
 static void check_null_call(void) {
@@ -367,8 +387,9 @@ static void check_null_call(void) {
     sigemptyset(&action.sa_mask);
     CHECK(sigaction(SIGSEGV, &action, &old) == 0);
     call_zero();
+    call_zero(); /* The second handler resumes at the caller through unw_resume. */
     CHECK(sigaction(SIGSEGV, &old, NULL) == 0);
-    CHECK(saw_zero);
+    CHECK(saw_zero == 2);
 }
 
 int main(void) {

@@ -206,9 +206,6 @@ access, three recovered frames and a second stop after resume.
 
 ## reunwind-cabi-build
 
-- [ ] Check the owner of `backtrace` with `dlopen`, `dlsym` and `dladdr`.
-      On all seven GNU/Linux targets the generic library resolved glibc's
-      symbol before libunwind's. Fix [dependency ordering](crates/reunwind-cabi-build/src/lib.rs#L220).
 - [ ] Reconcile the missing `_UIx86_64_debug_level` in local and generic
       libraries with [the filtered baseline](scripts/verify-phase0.sh#L610).
       The pin exports it with `debug_logs=true` and omits it by default.

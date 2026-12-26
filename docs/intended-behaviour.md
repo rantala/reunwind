@@ -224,6 +224,18 @@ same. Without an `access_mem` callback, x86-64 returns 0 and the other targets
 Code: [x86-64 `is_signal_frame`](../crates/reunwind-arch-x86_64/src/remote.rs),
 [i386 `is_signal_frame`](../crates/reunwind-common-x86/src/remote.rs)
 
+## `backtrace` through a `dlopen` handle of a generic library
+
+`dlsym(3)` on a handle searches the dependencies in `DT_NEEDED` order. With
+`dlopen("libunwind-x86_64.so.11")`, `backtrace` is glibc's function, since the
+generic libraries list `libc.so.6` before `libunwind.so.11`. libunwind lists
+them the other way round and yields its own. Stable `rustc` puts the libraries
+of dependencies before the linker arguments of a build script, so the order
+cannot be changed there. A handle of `libunwind.so.11` finds our `backtrace`. In
+a program linked with a generic library, glibc comes first in both cases.
+
+Code: [`link_generic_library`](../crates/reunwind-cabi-build/src/lib.rs)
+
 ## Remote `unw_resume` at an IP of zero
 
 On x86-64, i386, RV64 and s390x the `resume` callback receives a cursor at

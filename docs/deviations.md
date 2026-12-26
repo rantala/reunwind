@@ -138,7 +138,7 @@ Code: `crates/libunwind-coredump-cabi/src/lib.rs`, `crates/libunwind-ptrace-cabi
 
 ## `x86-core-xstate` (libunwind-coredump man page)
 
-Accept the XSAVE note for this thread when legacy banks are absent.
+Accept the thread's XSAVE note, or else its FXSAVE note, for registers missing from the legacy x87 note.
 
 **Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) loses FP data on GDB's XSTATE-only dumps.
 

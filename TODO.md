@@ -185,13 +185,6 @@ access, three recovered frames and a second stop after resume.
 
 ### Register and core coverage
 
-- [ ] **Recover x87 registers from i386 FXSAVE-only (`NT_PRXFPREG`) cores.**
-      [lib.rs](crates/libunwind-coredump-cabi/src/lib.rs) records
-      `thread.xfp`, but ST0–ST7 and x87 control/address registers consult
-      only `NT_PRFPREG` and `NT_X86_XSTATE`, returning `-UNW_EBADREG` on
-      GDB SSE-without-XSAVE cores while XMM reads succeed. Add a bounded
-      FXSAVE fallback with full tag-word reconstruction using
-      [x86.rs](crates/reunwind-ptrace/src/native/x86.rs).
 - [ ] **Verify split-debuginfo `.debug_frame` lookup on 32-bit companions
       and 64-bit misses.** `separate_frame_table` in
       [coredump](crates/libunwind-coredump-cabi/src/lib.rs) and

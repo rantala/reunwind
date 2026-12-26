@@ -110,7 +110,7 @@ pub fn read_xstate(bytes: &[u8], reg: i32) -> Option<[u8; 16]> {
     let legacy = bytes.get(..FXSAVE_SIZE)?;
     let header = bytes.get(FXSAVE_SIZE..FXSAVE_SIZE + 64)?;
     let present = header[0];
-    let slot = fxsave(reg)?;
+    fxsave(reg)?;
     let mut result = [0; 16];
     let live = match reg {
         // MXCSR is shared by SSE and AVX.
@@ -127,17 +127,29 @@ pub fn read_xstate(bytes: &[u8], reg: i32) -> Option<[u8; 16]> {
             _ => 0,
         };
         result[..4].copy_from_slice(&initial.to_le_bytes());
-    } else if reg == 21 {
-        result[..2].copy_from_slice(&full_tag(legacy)?.to_le_bytes());
     } else {
-        result[..slot.size].copy_from_slice(legacy.get(slot.offset..slot.offset + slot.size)?);
+        return read_fxsave(legacy, reg);
+    }
+    Some(result)
+}
+
+/// Intel SDM Vol. 2, FXSAVE. Returns the register's slot in the lowest bytes
+/// of the result, with the full tag word rebuilt from the abridged one. An
+/// image cut short still supplies the slots it contains.
+pub fn read_fxsave(bytes: &[u8], reg: i32) -> Option<[u8; 16]> {
+    let slot = fxsave(reg)?;
+    let mut result = [0; 16];
+    if reg == 21 {
+        result[..2].copy_from_slice(&full_tag(bytes.first_chunk()?)?.to_le_bytes());
+    } else {
+        result[..slot.size].copy_from_slice(bytes.get(slot.offset..slot.offset + slot.size)?);
     }
     Some(result)
 }
 
 // Intel SDM Vol. 2, FXSAVE (tag reconstruction table). FTW uses
 // physical register indices, while the eight ST slots start at TOP.
-fn full_tag(legacy: &[u8]) -> Option<u16> {
+fn full_tag(legacy: &[u8; 160]) -> Option<u16> {
     let top = usize::from((legacy[3] >> 3) & 7);
     let mut tags = 0;
     for i in 0..8 {

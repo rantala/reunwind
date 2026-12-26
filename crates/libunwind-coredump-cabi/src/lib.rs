@@ -319,7 +319,8 @@ fn collect_threads<'a>(
                 #[cfg(target_arch = "x86")]
                 (b"LINUX\0", native::NT_PRXFPREG) => thread.xfp = note.data,
                 // DEVIATION(x86-core-xstate, libunwind-coredump man page): Accept
-                // the XSAVE note for this thread when legacy banks are absent.
+                // the thread's XSAVE note, or else its FXSAVE note, for registers
+                // missing from the legacy x87 note.
                 // Why: The pin (commit 9bec6eea) loses FP data on GDB's XSTATE-only dumps.
                 #[cfg(target_arch = "x86")]
                 (b"LINUX\0", native::NT_X86_XSTATE) => thread.xstate = note.data,
@@ -616,7 +617,8 @@ pub unsafe extern "C" fn _UCD_access_reg(
             });
             #[cfg(target_arch = "x86")]
             let value = value.or_else(|| {
-                let field = native::read_xstate(thread.xstate, reg)?;
+                let field = native::read_xstate(thread.xstate, reg)
+                    .or_else(|| native::read_fxsave(thread.xfp, reg))?;
                 h.core.order.unsigned(&field[..slot.size])
             });
             value
@@ -676,6 +678,7 @@ pub unsafe extern "C" fn _UCD_access_fpreg(
     #[cfg(target_arch = "x86")]
     let extended = if field.is_none() {
         native::read_xstate(h.threads.selected.xstate, reg)
+            .or_else(|| native::read_fxsave(h.threads.selected.xfp, reg))
     } else {
         None
     };

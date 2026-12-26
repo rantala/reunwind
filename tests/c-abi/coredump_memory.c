@@ -19,7 +19,8 @@
      follow `x86-fp-controls`. XMM registers and halves come from
      NT_PRXFPREG, and each complete slot of a short note stays readable
      (`x86-companion-xmm`). XSAVE-only threads cover live, initial and
-     truncated components (`x86-core-xstate`).
+     truncated components (`x86-core-xstate`). FXSAVE-only threads cover the
+     x87 registers and the rebuilt tag word of a complete and a short image.
    - AArch64: absent, inactive (8 and 16 bytes) and malformed SVE and SSVE
      headers with distinct vector lengths. V0-V31
      and both control words come from the active scalable note without a
@@ -81,6 +82,19 @@ static void thread(FILE *f, unsigned char marker)
         memset((unsigned char *)xstate.fx.xmm_space + 8, marker + 1, 8);
         xstate.header[0] = marker == 81 ? 0 : marker == 82 ? 1 : 3;
         note(f, "LINUX", NT_X86_XSTATE, &xstate, sizeof(xstate) - (marker == 83));
+        return;
+    }
+    /* Intel SDM Vol. 2, FXSAVE (32-bit mode): no legacy or XSAVE note. TOP is
+       2, ST0 is 1.0, ST1 zero, physical register 0 empty and the rest are not
+       normal numbers. The second image ends inside ST4. */
+    if (marker == 78 || marker == 79) {
+        struct user_fpxregs_struct fx = {.cwd = 0x27f, .swd = 0x1000, .twd = 0xfe, .fop = 0x345,
+                                         .fip = 0x1234, .foo = 0x5678, .mxcsr = 0x1f80};
+        unsigned char *st = (unsigned char *)fx.st_space;
+        memcpy(st, "\0\0\0\0\0\0\0\x80\xff\x3f", 10);
+        for (int i = 2; i < 8; ++i)
+            memset(st + 16 * i, marker + i, 10);
+        note(f, "LINUX", NT_PRXFPREG, &fx, marker == 78 ? sizeof(fx) : 32 + 16 * 4 + 9);
         return;
     }
 #endif
@@ -254,6 +268,35 @@ static void check_threads(struct UCD_info *core)
 #elif defined(__s390x__)
         const int reg = UNW_S390X_F0, size = 8;
 #else
+        if (marker == 78 || marker == 79) {
+            const struct { int reg; unw_word_t want; } controls[] = {
+                {UNW_X86_FCW, 0x27f}, {UNW_X86_FSW, 0x1000}, {UNW_X86_FTW, 0xaa4b},
+                {UNW_X86_FOP, 0x345}, {UNW_X86_FIP, 0x1234}, {UNW_X86_FEA, 0x5678},
+                {UNW_X86_MXCSR, 0x1f80}};
+            for (int n = 0; n < 7; ++n) {
+                unw_word_t control;
+                int rc = _UCD_access_reg(NULL, controls[n].reg, &control, 0, core);
+                /* The full tag word needs every ST register. */
+                if (marker == 79 && controls[n].reg == UNW_X86_FTW)
+                    assert(rc == -UNW_EBADREG);
+                else
+                    assert(!rc && control == controls[n].want);
+            }
+            for (int n = 0; n < 8; ++n) {
+                int rc = _UCD_access_fpreg(NULL, UNW_X86_ST0 + n, &value, 0, core);
+                if (marker == 79 && n >= 4) {
+                    assert(rc == -UNW_EBADREG);
+                    continue;
+                }
+                unw_fpreg_t want = {0};
+                if (n == 0)
+                    memcpy(&want, "\0\0\0\0\0\0\0\x80\xff\x3f", 10);
+                else if (n > 1)
+                    memset(&want, marker + n, 10);
+                assert(!rc && !memcmp(&want, &value, sizeof(value)));
+            }
+            continue;
+        }
         if (marker >= 80) {
             const int regs[] = {UNW_X86_ST0, UNW_X86_XMM0, UNW_X86_XMM0_lo, UNW_X86_XMM0_hi};
             const int widths[] = {10, 16, 8, 8};

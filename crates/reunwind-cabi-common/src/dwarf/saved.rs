@@ -8,7 +8,7 @@
 use core::ffi::{c_int, c_void};
 use core::mem::offset_of;
 
-use reunwind_core::{ByteOrder, MemoryAccess, SliceMemory, UnwindError};
+use reunwind_core::{ByteOrder, MemoryAccess, UnwindError};
 use reunwind_dwarf::{CfiRegState, RaSignState};
 use reunwind_os_linux::mmap_pool;
 
@@ -27,6 +27,73 @@ struct Inline {
     bytes: [u8; 256],
 }
 
+/// The expression bytes appended to a saved row, at the addresses they were copied from.
+/// A PC-relative `DW_OP_GNU_encoded_addr` operand keeps its value this way.
+struct SavedExpressions<'a> {
+    row: &'a CfiRegState,
+    bytes: &'a [u8],
+    order: ByteOrder,
+}
+
+impl SavedExpressions<'_> {
+    fn unsigned<const N: usize>(&self, addr: u64) -> Result<u64, UnwindError> {
+        let mut bytes = [0; N];
+        self.read_bytes(addr, &mut bytes)?;
+        self.order.unsigned(&bytes).ok_or(UnwindError::Invalid)
+    }
+}
+
+impl MemoryAccess for SavedExpressions<'_> {
+    fn byte_order(&self) -> ByteOrder {
+        self.order
+    }
+
+    fn read_u8(&self, addr: u64) -> Result<u8, UnwindError> {
+        self.unsigned::<1>(addr).map(|value| value as u8)
+    }
+
+    fn read_u16(&self, addr: u64) -> Result<u16, UnwindError> {
+        self.unsigned::<2>(addr).map(|value| value as u16)
+    }
+
+    fn read_u32(&self, addr: u64) -> Result<u32, UnwindError> {
+        self.unsigned::<4>(addr).map(|value| value as u32)
+    }
+
+    fn read_u64(&self, addr: u64) -> Result<u64, UnwindError> {
+        self.unsigned::<8>(addr)
+    }
+
+    fn read_bytes(&self, addr: u64, buf: &mut [u8]) -> Result<(), UnwindError> {
+        let mut rest = self.bytes;
+        for (start, len) in self.row.expressions() {
+            let (expression, next) = usize::try_from(len)
+                .ok()
+                .and_then(|len| rest.split_at_checked(len))
+                .ok_or(UnwindError::Invalid)?;
+            rest = next;
+            if let Some(found) = addr
+                .checked_sub(start)
+                .and_then(|at| usize::try_from(at).ok())
+                .and_then(|at| expression.get(at..at.checked_add(buf.len())?))
+            {
+                buf.copy_from_slice(found);
+                return Ok(());
+            }
+        }
+        Err(UnwindError::Invalid)
+    }
+}
+
+/// Add up the expression lengths of a row.
+fn expression_bytes(row: &CfiRegState) -> Option<usize> {
+    row.expressions()
+        .try_fold(0usize, |size, (_, len)| {
+            size.checked_add(usize::try_from(len).ok()?)
+        })
+        .filter(|&size| size <= isize::MAX as usize - size_of::<Header>())
+}
+
 /// Pass a relocatable row to the callback, propagating its stop code unchanged.
 /// The callback may only use the pointer during the call.
 pub fn emit_saved_state(
@@ -43,32 +110,24 @@ pub fn emit_saved_state(
         },
         bytes: [0; 256],
     };
-    let mut size = size_of::<Header>();
-    let sized = inline.header.row.relocate_expressions(|addr, len| {
-        let len = usize::try_from(len).map_err(|_| UnwindError::NoMem)?;
-        size = size
-            .checked_add(len)
-            .filter(|&n| n <= isize::MAX as usize)
-            .ok_or(UnwindError::NoMem)?;
-        Ok(addr)
-    });
-    if let Err(e) = sized {
-        return e.to_c_return();
-    }
-    let copy = |row: &mut CfiRegState, bytes: &mut [u8]| {
-        let mut offset = 0usize;
-        row.relocate_expressions(|addr, len| {
-            let start = offset;
-            offset = start
-                .checked_add(usize::try_from(len).map_err(|_| UnwindError::NoMem)?)
-                .ok_or(UnwindError::NoMem)?;
-            let dst = bytes.get_mut(start..offset).ok_or(UnwindError::NoMem)?;
-            memory.read_bytes(addr, dst)?;
-            Ok(start as u64)
-        })
+    let Some(expressions) = expression_bytes(row) else {
+        return UnwindError::NoMem.to_c_return();
     };
-    if size - size_of::<Header>() <= inline.bytes.len() {
-        if let Err(e) = copy(&mut inline.header.row, &mut inline.bytes) {
+    let size = size_of::<Header>() + expressions;
+    let copy = |bytes: &mut [u8]| {
+        let mut rest = bytes;
+        for (addr, len) in row.expressions() {
+            let (dst, next) = usize::try_from(len)
+                .ok()
+                .and_then(|len| rest.split_at_mut_checked(len))
+                .ok_or(UnwindError::NoMem)?;
+            memory.read_bytes(addr, dst)?;
+            rest = next;
+        }
+        Ok::<(), UnwindError>(())
+    };
+    if let Some(bytes) = inline.bytes.get_mut(..expressions) {
+        if let Err(e) = copy(bytes) {
             return e.to_c_return();
         }
         return callback((&raw mut inline).cast(), size);
@@ -78,10 +137,9 @@ pub fn emit_saved_state(
     };
     // SAFETY: The fresh mapping has room for the header and exactly this
     // many initialized trailing bytes. The total size fits in isize.
-    let bytes = unsafe {
-        core::slice::from_raw_parts_mut(ptr.add(size_of::<Header>()), size - size_of::<Header>())
-    };
-    let result = match copy(&mut inline.header.row, bytes) {
+    let bytes =
+        unsafe { core::slice::from_raw_parts_mut(ptr.add(size_of::<Header>()), expressions) };
+    let result = match copy(bytes) {
         Ok(()) => {
             // SAFETY: The mapping starts at a page boundary and the header fits.
             unsafe { ptr.cast::<Header>().write(inline.header) };
@@ -122,32 +180,26 @@ pub unsafe fn apply_saved_state(
         return UnwindError::Invalid.to_c_return();
     }
     // SAFETY: The caller supplies a byte copy of the complete header. It may be unaligned.
-    let mut header = unsafe { data.cast::<Header>().read_unaligned() };
+    let header = unsafe { data.cast::<Header>().read_unaligned() };
     let order = match header.big_endian {
         0 => ByteOrder::Little,
         1 => ByteOrder::Big,
         _ => return UnwindError::Invalid.to_c_return(),
     };
-    // Native cursors use local memory directly. Rebase the same row for them
-    // and for remote cursors, whose target memory remains a separate reader.
     let bytes = data.cast::<u8>().wrapping_add(size_of::<Header>());
-    let base = bytes as usize as u64;
-    let mut size = 0u64;
-    let result = header.row.relocate_expressions(|offset, len| {
-        if offset != size {
-            return Err(UnwindError::Invalid);
-        }
-        size = offset.checked_add(len).ok_or(UnwindError::Invalid)?;
-        base.checked_add(offset).ok_or(UnwindError::Invalid)
-    });
-    if result.is_err() || size > (isize::MAX as usize - size_of::<Header>()) as u64 {
+    let Some(size) = expression_bytes(&header.row) else {
         return UnwindError::Invalid.to_c_return();
-    }
+    };
     // SAFETY: emit_saved_state appended exactly the sum of the expression lengths.
     // The full copy is live through apply, including its trailing bytecode.
     // Only the caller knows the copy's capacity. See docs/intended-behaviour.md.
-    let expressions = unsafe { core::slice::from_raw_parts(bytes, size as usize) };
-    let memory = SliceMemory::with_byte_order(base, expressions, order);
+    let expressions = unsafe { core::slice::from_raw_parts(bytes, size) };
+    // Native and remote cursors read target memory through a separate reader.
+    let memory = SavedExpressions {
+        row: &header.row,
+        bytes: expressions,
+        order,
+    };
     // Intended: success is unw_step's 1 (or 0 at the end), as in libunwind, although
     // unw_apply_reg_state(3) says 0. See docs/intended-behaviour.md.
     apply(header.format, &header.row, &memory).map_or_else(UnwindError::to_c_return, c_int::from)
@@ -157,7 +209,7 @@ pub unsafe fn apply_saved_state(
 mod tests {
     use super::*;
     use core::mem::MaybeUninit;
-    use reunwind_core::UnwDynInfoFormat;
+    use reunwind_core::{SliceMemory, UnwDynInfoFormat};
     use reunwind_dwarf::{CfaRule, RegRule};
 
     #[test]
@@ -191,6 +243,7 @@ mod tests {
                 let CfaRule::Expression { addr, .. } = row.cfa else {
                     panic!()
                 };
+                assert_eq!(addr, 4);
                 assert_eq!(memory.read_u16(addr), Ok(0x0506));
                 let RegRule::ValExpression { addr, .. } = row.reg_rule(16) else {
                     panic!()
@@ -200,6 +253,7 @@ mod tests {
                     panic!()
                 };
                 assert_eq!(memory.read_u16(addr), Ok(0x0102));
+                assert_eq!(memory.read_u16(1), Err(UnwindError::Invalid));
                 Ok(true)
             };
             // SAFETY: The full callback payload is still live in saved.

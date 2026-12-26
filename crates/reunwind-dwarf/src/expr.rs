@@ -6,6 +6,7 @@
 use reunwind_core::{MemoryAccess, UnwindError};
 
 use crate::leb128::{read_sleb128, read_uleb128};
+use crate::pe::{DW_EH_PE_INDIRECT, DW_EH_PE_PCREL, PointerBases, read_encoded_pointer};
 
 // DWARF expression opcodes (DWARF 5 §7.7.1, Table 7.9).
 const DW_OP_ADDR: u8 = 0x03;
@@ -60,6 +61,9 @@ const DW_OP_BREGX: u8 = 0x92;
 const DW_OP_DEREF_SIZE: u8 = 0x94;
 const DW_OP_NOP: u8 = 0x96;
 const DW_OP_STACK_VALUE: u8 = 0x9f;
+// A GNU extension in the vendor range. GNU as emits it for `.cfi_val_encoded_addr`
+// (GNU as manual, "CFI directives"): one LSB Core 5.0 §10.5.1 encoding byte and a pointer.
+const DW_OP_GNU_ENCODED_ADDR: u8 = 0xf1;
 
 // DEVIATION(dwarf-expression-stack, DWARF 5 §2.5.1): Allow 128 slots
 // on the expression stack. The pinned 64-slot stack rejects the 70-slot
@@ -543,6 +547,34 @@ where
                 let base = regs.read_dwarf_reg(reg)?;
                 push(&mut stack, &mut sp, base.wrapping_add(off))?;
             }
+            DW_OP_GNU_ENCODED_ADDR => {
+                check_avail(cur, 1)?;
+                let encoding = expr_mem.read_u8(cur)?;
+                cur += 1;
+                // A relocated expression is from .debug_frame, which is not loaded, so
+                // the operand has no run-time address.
+                if bias != 0 && encoding & 0x70 == DW_EH_PE_PCREL {
+                    return Err(UnwindError::BadFrame);
+                }
+                let bases = PointerBases {
+                    addr_size,
+                    ..PointerBases::default()
+                };
+                let direct = encoding & !DW_EH_PE_INDIRECT;
+                let v = read_encoded_pointer(expr_mem, &mut cur, Some(end), direct, &bases)?
+                    .ok_or(UnwindError::BadFrame)?;
+                let v = if encoding & 0x70 == 0 {
+                    v.wrapping_add(bias) & mask
+                } else {
+                    v
+                };
+                let v = if encoding & DW_EH_PE_INDIRECT != 0 {
+                    read_target_word(v)?
+                } else {
+                    v
+                };
+                push(&mut stack, &mut sp, v)?;
+            }
             DW_OP_NOP => {}
             _ => return Err(UnwindError::BadVersion),
         }
@@ -678,6 +710,34 @@ mod tests {
             eval_expression(&expr_mem, &target_mem, &DummyRegs([0; 17]), 8, 0, 3, None),
             Ok(ExprResult::Address(0x81_0203))
         );
+    }
+
+    #[test]
+    fn encoded_addresses_use_the_operand_address() {
+        let regs = DummyRegs([0; 17]);
+        let target = 0x1122u64.to_le_bytes();
+        let target_mem = SliceMemory::new(0x4ff2, &target);
+        let eval = |expr: &[u8], bias| {
+            let expr_mem = SliceMemory::new(0x5000, expr);
+            let len = expr.len() as u64;
+            eval_relocated(&expr_mem, &target_mem, &regs, 8, 0x5000, len, None, bias)
+        };
+        // LSB Core 5.0 §10.5.1: pcrel | sdata4, relative to the operand at 0x5002.
+        let mut expr = [DW_OP_GNU_ENCODED_ADDR, 0x1b, 0xf0, 0xff, 0xff, 0xff];
+        assert_eq!(eval(&expr, 0), Ok(ExprResult::Address(0x4ff2)));
+        assert_eq!(eval(&expr, 0x1000), Err(UnwindError::BadFrame));
+        // indirect | pcrel | sdata4
+        expr[1] = 0x9b;
+        assert_eq!(eval(&expr, 0), Ok(ExprResult::Address(0x1122)));
+        // udata4
+        assert_eq!(
+            eval(&[DW_OP_GNU_ENCODED_ADDR, 3, 0, 2, 0, 0], 0x1000),
+            Ok(ExprResult::Address(0x1200))
+        );
+        // datarel has no base here, and 0xff omits the value.
+        assert!(eval(&[DW_OP_GNU_ENCODED_ADDR, 0x3b, 0, 2, 0, 0], 0).is_err());
+        assert!(eval(&[DW_OP_GNU_ENCODED_ADDR, 0xff], 0).is_err());
+        assert!(eval(&[DW_OP_GNU_ENCODED_ADDR, 0x1b, 0, 2], 0).is_err());
     }
 
     /// Asserts deviation `dw-op-deref-size-width` for operands wider than a target address.

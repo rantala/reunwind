@@ -5,12 +5,15 @@
    caller SP for a 70-slot CFA expression and probes both limits at 128 and 129 slots
    (`dwarf-expression-stack`) and at 8,192 and 8,193 instructions
    (`dwarf-expression-steps`). Rust returns -UNW_EBADFRAME when either limit is
-   exceeded. scripts/diff-test.sh also runs it with --pinned against the pinned
+   exceeded. An encoded_frame gives its caller's PC with GNU as
+   `.cfi_val_encoded_addr`, for unw_step() and for a copied register state, which
+   libunwind does not support. scripts/diff-test.sh also runs it with --pinned against the pinned
    reference, which rejects all three deep stacks with -UNW_EINVAL and completes both
    long expressions. */
 
 #include <assert.h>
 #include <libunwind.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* AMD64 psABI §§3.2.2, 3.6.2 and DWARF 5 §§6.4.2, 7.7.1, 7.24.
@@ -22,6 +25,8 @@ extern int full_stack(void);
 extern int over_stack(void);
 extern int at_limit(void);
 extern int over_limit(void);
+extern int encoded_frame(void);
+extern const char encoded_caller[];
 __asm__(".text\n"
         ".macro expr_frame name, pushes, nops\n"
         ".type \\name,@function\n"
@@ -44,7 +49,22 @@ __asm__(".text\n"
         "expr_frame full_stack,127,0\n"
         "expr_frame over_stack,128,0\n"
         "expr_frame at_limit,0,8191\n"
-        "expr_frame over_limit,0,8192\n");
+        "expr_frame over_limit,0,8192\n"
+        /* DW_CFA_val_expression RIP, DW_OP_GNU_encoded_addr, pcrel | sdata4. */
+        ".type encoded_frame,@function\n"
+        "encoded_frame:\n"
+        ".cfi_startproc\n"
+        "sub $8,%rsp\n"
+        ".cfi_def_cfa_offset 16\n"
+        ".cfi_val_encoded_addr %rip,0x1b,encoded_caller\n"
+        "call inspect_encoded\n"
+        "add $8,%rsp\n"
+        ".cfi_def_cfa_offset 8\n"
+        ".cfi_restore %rip\n"
+        "ret\n"
+        ".cfi_endproc\n"
+        ".size encoded_frame,.-encoded_frame\n"
+        "encoded_caller: ud2\n");
 
 int inspect_frame(void)
 {
@@ -63,6 +83,46 @@ int inspect_frame(void)
     return rc;
 }
 
+struct state {
+    unw_word_t pc;
+    void *saved;
+};
+
+static int save_state(void *token, void *row, size_t size, unw_word_t start, unw_word_t end)
+{
+    struct state *state = token;
+    if (start <= state->pc && state->pc < end) {
+        state->saved = malloc(size);
+        assert(state->saved);
+        memcpy(state->saved, row, size);
+    }
+    return 0;
+}
+
+int inspect_encoded(void)
+{
+    unw_context_t ctx;
+    unw_cursor_t cursor, copy;
+    assert(unw_getcontext(&ctx) == 0);
+    assert(unw_init_local(&cursor, &ctx) == 0);
+    assert(unw_step(&cursor) == 1);
+    copy = cursor;
+    unw_word_t ip;
+    assert(unw_step(&cursor) == 1);
+    assert(unw_get_reg(&cursor, UNW_REG_IP, &ip) == 0);
+    assert(ip == (unw_word_t)encoded_caller);
+
+    struct state state = {0};
+    assert(unw_get_reg(&copy, UNW_REG_IP, &state.pc) == 0);
+    --state.pc;
+    assert(unw_reg_states_iterate(&copy, save_state, &state) == 0 && state.saved);
+    assert(unw_apply_reg_state(&copy, state.saved) == 1);
+    free(state.saved);
+    assert(unw_get_reg(&copy, UNW_REG_IP, &ip) == 0);
+    assert(ip == (unw_word_t)encoded_caller);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     /* dwarf-expression-stack: pinned libunwind exhausts its 64 slots. */
@@ -74,5 +134,7 @@ int main(int argc, char **argv)
        Pinned libunwind completes both expressions without a step limit. */
     assert(at_limit() == 1);
     assert(over_limit() == (pinned ? 1 : -UNW_EBADFRAME));
+    if (!pinned)
+        assert(encoded_frame() == 0);
     return 0;
 }

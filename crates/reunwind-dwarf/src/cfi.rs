@@ -321,27 +321,20 @@ impl CfiRegState {
             .map(|entry| (u64::from(entry.column), entry.rule()))
     }
 
-    /// Relocate each DWARF 5 §6.4.1 expression in CFA then register order.
-    /// The callback receives the original byte address and length. On error
-    /// the partially relocated copy must be discarded.
-    pub fn relocate_expressions(
-        &mut self,
-        mut relocate: impl FnMut(u64, u64) -> Result<u64, UnwindError>,
-    ) -> Result<(), UnwindError> {
-        if let CfaRule::Expression { addr, len } = &mut self.cfa {
-            *addr = relocate(*addr, *len)?;
-        }
-        for entry in &mut self.regs.entries {
-            match entry.kind {
-                RuleKind::Vacant => break,
-                RuleKind::Expression | RuleKind::ValExpression => {
-                    let [addr, len] = entry.operands;
-                    entry.operands[0] = relocate(addr, len)?;
+    /// The byte address and length of each DWARF 5 §6.4.1 expression, in CFA then
+    /// register order.
+    pub fn expressions(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        let cfa = match self.cfa {
+            CfaRule::Expression { addr, len } => Some((addr, len)),
+            _ => None,
+        };
+        cfa.into_iter()
+            .chain(self.reg_rules().filter_map(|(_, rule)| match rule {
+                RegRule::Expression { addr, len } | RegRule::ValExpression { addr, len } => {
+                    Some((addr, len))
                 }
-                _ => {}
-            }
-        }
-        Ok(())
+                _ => None,
+            }))
     }
 
     /// Set a rule, or remove it with `RegRule::Default`.

@@ -206,9 +206,6 @@ access, three recovered frames and a second stop after resume.
       the RISC-V ELF psABI assigns 64 (alternate frame return column),
       96–127 (`v0`–`v31`) and `4096 + csr` (`ssp` = 4113, `vlenb` = 7202);
       the LoongArch ABI v2.50 assigns only 0–31 (GPR) and 32–63 (FPR).
-- [ ] Test GNU as `.cfi_val_encoded_addr %rip,0x1b,caller`. Decode
-      `DW_OP_GNU_encoded_addr` with the original operand PC even for copied
-      states. The pin also fails this case.
 - [ ] **x86-64 APX registers in CFI.** Support the APX registers
       `%r16`–`%r31` (DWARF columns 130–145 in the x86-64 psABI
       register numbering, exercised by the `apx_ra` and `apx_cfa`

@@ -1,0 +1,1039 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+
+#![no_std]
+#![allow(clippy::useless_conversion, irrefutable_let_patterns)] // Native unw_word_t varies by target.
+#![doc = include_str!("../README.md")]
+#[cfg(not(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "arm",
+        target_arch = "x86",
+        target_arch = "s390x",
+        target_arch = "loongarch64"
+    )
+)))]
+compile_error!("unsupported native Linux coredump target");
+#[cfg(not(test))]
+extern crate reunwind_panic;
+mod list;
+mod target;
+
+use core::{
+    cell::{Cell, OnceCell},
+    ffi::{CStr, c_char, c_int, c_void},
+    ptr,
+};
+use list::List;
+use reunwind_cabi_common::companion::*;
+use reunwind_core::{ByteOrder, ElfImage, UnwindError};
+#[cfg(target_pointer_width = "32")]
+use reunwind_elf::Elf32File as NativeElf;
+#[cfg(target_pointer_width = "64")]
+use reunwind_elf::Elf64File as NativeElf;
+use reunwind_elf::{
+    PT_LOAD, PT_NOTE,
+    corefile::{CoreFile, FileMapping, FileMappings, NT_FILE, NT_PRSTATUS, Note},
+};
+#[cfg(target_pointer_width = "64")]
+use reunwind_os_linux::maps::open_separate_debuginfo as open_debug;
+#[cfg(target_pointer_width = "32")]
+use reunwind_os_linux::maps::open_separate_debuginfo32 as open_debug;
+use reunwind_os_linux::{
+    maps::{self, MappedElf, PATH_MAX},
+    mmap_pool,
+};
+#[cfg(target_arch = "riscv64")]
+use reunwind_ptrace_backend::riscv_vector;
+use reunwind_ptrace_backend::{Register, native};
+
+const INVALID: c_int = UnwindError::Invalid.to_c_return();
+const NO_INFO: c_int = UnwindError::NoInfo.to_c_return();
+const NO_MEM: c_int = UnwindError::NoMem.to_c_return();
+
+struct Image {
+    path: [u8; PATH_MAX],
+    len: usize,
+    file: MappedElf,
+    debug: OnceCell<Option<MappedElf>>,
+}
+struct Module<'a> {
+    elf: NativeElf<'a>,
+    start: Word,
+    offset: Word,
+    path: &'a CStr,
+    debug: Option<&'a OnceCell<Option<MappedElf>>>,
+}
+
+impl Module<'_> {
+    fn debug_file(&self) -> Option<&MappedElf> {
+        self.debug?
+            .get_or_init(|| open_debug(self.path.to_bytes(), &self.elf))
+            .as_ref()
+    }
+}
+struct Explicit {
+    start: u64,
+    end: u64,
+    offset: u64,
+    path: [u8; PATH_MAX],
+    len: usize,
+}
+struct Handle<'a> {
+    core: CoreFile<'a>,
+    threads: Threads<'a>,
+    files: List<FileMappings<'a>, 32>,
+    // The lower bound excludes any higher-priority interval preceding the lookup.
+    last_files: [Cell<Option<(u64, FileMapping<'a>)>>; 4],
+    next_file: Cell<usize>,
+    // Native Linux cores normally keep process and thread records in one PT_NOTE.
+    thread_area: Option<NoteAreas>,
+    file_area: Option<NoteAreas>,
+    images: List<Image, 4>,
+    explicit: List<Explicit, 4>,
+    _file: MappedElf,
+}
+
+#[derive(Clone, Copy)]
+struct Thread<'a> {
+    pid: i32,
+    signal: i32,
+    general: &'a [u8],
+    fp: &'a [u8],
+    #[cfg(target_arch = "riscv64")]
+    vlenb: Option<u64>,
+    /// i386 FXSAVE state, separate from the legacy x87 note.
+    #[cfg(target_arch = "x86")]
+    xfp: &'a [u8],
+    #[cfg(target_arch = "x86")]
+    xstate: &'a [u8],
+    #[cfg(target_arch = "aarch64")]
+    pac_mask: Word,
+    /// `NT_ARM_SVE` payload (`LINUX` note 0x405).
+    #[cfg(target_arch = "aarch64")]
+    sve: &'a [u8],
+    /// `NT_ARM_SSVE` payload (`LINUX` note 0x40b).
+    #[cfg(target_arch = "aarch64")]
+    ssve: &'a [u8],
+}
+
+struct Threads<'a> {
+    entries: List<Thread<'a>, 32>,
+    count: c_int,
+    selected: Thread<'a>,
+}
+
+impl Image {
+    fn open(path: &[u8]) -> Option<Self> {
+        if path.is_empty() || path.len() >= PATH_MAX || path.contains(&0) {
+            return None;
+        }
+        let mut name = [0u8; PATH_MAX];
+        name[..path.len()].copy_from_slice(path);
+        // SAFETY: name is terminated and lives through the open.
+        let file = unsafe { MappedElf::open_file(name.as_ptr().cast()) }?;
+        Some(Self {
+            path: name,
+            len: path.len(),
+            file,
+            debug: OnceCell::new(),
+        })
+    }
+}
+
+impl<'a> Handle<'a> {
+    fn image(&self, path: &[u8]) -> Option<&Image> {
+        if let Some(img) = self.images.iter().find(|img| img.path[..img.len] == *path) {
+            return Some(img);
+        }
+        self.images.push(Image::open(path)?)
+    }
+
+    fn mapping(&self, ip: u64) -> Option<FileMapping<'_>> {
+        for (lower, m) in self.last_files.iter().filter_map(Cell::get) {
+            if (lower..m.end).contains(&ip) {
+                return Some(m);
+            }
+        }
+        let mut lower = 0;
+        let mut next = u64::MAX;
+        for mut m in self.files.iter().flat_map(|maps| *maps) {
+            if (m.start..m.end).contains(&ip) {
+                m.end = m.end.min(next);
+                let slot = self.next_file.get();
+                self.last_files[slot].set(Some((lower.max(m.start), m)));
+                self.next_file.set((slot + 1) % self.last_files.len());
+                return Some(m);
+            }
+            if m.end <= ip {
+                lower = lower.max(m.end);
+            }
+            if m.start > ip {
+                next = next.min(m.start);
+            }
+        }
+        let m = self
+            .explicit
+            .iter()
+            .find(|m| (m.start..m.end).contains(&ip))?;
+        Some(FileMapping {
+            start: m.start,
+            end: m.end.min(next),
+            offset: m.offset,
+            path: &m.path[..m.len],
+        })
+    }
+
+    fn module(&self, ip: u64) -> Option<Module<'_>> {
+        if let Some(m) = self.mapping(ip)
+            && let Some(image) = self.image(m.path)
+            && let Some(elf) = NativeElf::parse(image.file.as_slice())
+        {
+            return Some(Module {
+                elf,
+                start: Word::try_from(m.start).ok()?,
+                offset: Word::try_from(m.offset).ok()?,
+                debug: Some(&image.debug),
+                path: CStr::from_bytes_until_nul(&image.path).ok()?,
+            });
+        }
+        let (seg, bytes) = self.core.dumped_segment(ip)?;
+        Some(Module {
+            elf: NativeElf::parse(bytes)?,
+            start: Word::try_from(seg.address).ok()?,
+            offset: 0,
+            path: c"",
+            debug: None,
+        })
+    }
+
+    fn read(&self, address: u64, out: &mut [u8]) -> Option<()> {
+        self.core.read_memory(address, out, |addr, out| {
+            let m = self.mapping(addr)?;
+            let pos = m.offset.checked_add(addr - m.start)?;
+            let bytes = self
+                .image(m.path)?
+                .file
+                .as_slice()
+                .get(usize::try_from(pos).ok()?..)?;
+            let len = out
+                .len()
+                .min(bytes.len())
+                .min(usize::try_from(m.end - addr).unwrap_or(usize::MAX));
+            out[..len].copy_from_slice(&bytes[..len]);
+            Some(len)
+        })
+    }
+}
+
+// Linux elfcore.h: pr_cursig follows elf_siginfo. The width of the signal
+// masks and four timeval fields determines the offsets of pr_pid and pr_reg.
+fn collect_threads<'a>(
+    notes: impl Iterator<Item = Option<Note<'a>>>,
+    order: ByteOrder,
+) -> Option<Threads<'a>> {
+    let list = List::new();
+    let mut first = None;
+    let mut count = 0i32;
+    let mut save = |thread| {
+        list.push(thread)?;
+        first.get_or_insert(thread);
+        count = count.checked_add(1)?;
+        Some(())
+    };
+    let mut current: Option<Thread<'_>> = None;
+    for record in notes {
+        let Some(note) = record else {
+            if let Some(thread) = current.take() {
+                save(thread)?;
+            }
+            continue;
+        };
+        if note.owner == b"CORE\0" && note.kind == NT_PRSTATUS {
+            if let Some(thread) = current.take() {
+                save(thread)?;
+            }
+            // DEVIATION(coredump-incomplete-prstatus, libunwind-coredump man page): Omit a
+            // thread whose native PRSTATUS record is incomplete. The pinned reader counts
+            // even an empty record. Later complete threads remain selectable.
+            // Why: The thread index introduced in commit b08ae72d represents saved
+            // Linux register state. A short elf_prstatus cannot supply that state.
+            let Some(status) = note.data.get(..target::STATUS_SIZE) else {
+                continue;
+            };
+            let (pid, regs) = if size_of::<Word>() == 8 {
+                (32, 112)
+            } else {
+                (24, 72)
+            };
+            current = Some(Thread {
+                pid: order.u32(status, pid)? as i32,
+                signal: i32::from(order.u16(status, 12)?),
+                general: status.get(regs..regs + target::REG_SIZE)?,
+                fp: &[],
+                #[cfg(target_arch = "riscv64")]
+                vlenb: None,
+                #[cfg(target_arch = "x86")]
+                xfp: &[],
+                #[cfg(target_arch = "x86")]
+                xstate: &[],
+                #[cfg(target_arch = "aarch64")]
+                pac_mask: 0,
+                #[cfg(target_arch = "aarch64")]
+                sve: &[],
+                #[cfg(target_arch = "aarch64")]
+                ssve: &[],
+            });
+        } else if let Some(thread) = current.as_mut() {
+            match (note.owner, note.kind) {
+                // Linux fs/binfmt_elf.c emits each regset after its PRSTATUS.
+                #[cfg(target_arch = "riscv64")]
+                (b"LINUX\0", riscv_vector::NT_RISCV_VECTOR) => {
+                    thread.vlenb = riscv_vector::core_vlenb(order, note.data);
+                }
+                // linux/elf.h: NT_PRFPREG is associated with the preceding PRSTATUS.
+                #[cfg(not(target_arch = "arm"))]
+                (b"CORE\0", 2) => thread.fp = note.data,
+                #[cfg(target_arch = "arm")]
+                (b"LINUX\0", 0x400) => thread.fp = note.data, // NT_ARM_VFP
+                // DEVIATION(x86-companion-xmm, unw_create_addr_space man page): Read i386
+                // XMM registers and their halves from the selected thread's NT_PRXFPREG.
+                // The pinned core reader rejects these reads. Its ptrace accessor can
+                // report success with bytes unrelated to the requested XMM register.
+                // Why: Upstream added x86 XMM access in commit f6546e27, but the
+                // i386 ptrace fix in commit a58eab74 concerned general registers.
+                // Linux exposes XMM state separately from the legacy x87 register set
+                // (linux/elf.h, NN_PRXFPREG and NT_PRXFPREG).
+                #[cfg(target_arch = "x86")]
+                (b"LINUX\0", native::NT_PRXFPREG) => thread.xfp = note.data,
+                // DEVIATION(x86-core-xstate, libunwind-coredump man page): Accept
+                // the XSAVE note for this thread when legacy banks are absent.
+                // Why: The pin (commit 9bec6eea) loses FP data on GDB's XSTATE-only dumps.
+                #[cfg(target_arch = "x86")]
+                (b"LINUX\0", native::NT_X86_XSTATE) => thread.xstate = note.data,
+                #[cfg(target_arch = "aarch64")]
+                (b"LINUX\0", 0x405) => thread.sve = note.data, // NT_ARM_SVE
+                #[cfg(target_arch = "aarch64")]
+                (b"LINUX\0", 0x406) => thread.pac_mask = order.u64(note.data, 8).unwrap_or(0), // NT_ARM_PAC_MASK.insn_mask
+                #[cfg(target_arch = "aarch64")]
+                (b"LINUX\0", 0x40b) => thread.ssve = note.data, // NT_ARM_SSVE
+                _ => {}
+            }
+        }
+    }
+    if let Some(thread) = current {
+        save(thread)?;
+    }
+    Some(Threads {
+        entries: list,
+        count,
+        selected: first?,
+    })
+}
+fn collect_files<'a>(
+    notes: impl Iterator<Item = Note<'a>>,
+    width: usize,
+    order: ByteOrder,
+) -> Option<List<FileMappings<'a>, 32>> {
+    let list = List::new();
+    for n in notes.filter(|n| n.owner == b"CORE\0" && n.kind == NT_FILE) {
+        if let Some(maps) = FileMappings::parse(n.data, width, order)
+            && !maps.is_empty()
+        {
+            list.push(maps)?;
+        }
+    }
+    Some(list)
+}
+
+/// # Safety
+/// SAFETY: filename is a NUL-terminated pathname as specified in libunwind-coredump.h.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _UCD_create(filename: *const c_char) -> *mut c_void {
+    // SAFETY: the caller provides a C filename. The handle owns the immutable mapping.
+    let Some(file) = (unsafe { MappedElf::open_cstr(filename) }) else {
+        return ptr::null_mut();
+    };
+    // SAFETY: moving MappedElf preserves its mapped address. All views are private,
+    // borrow the mapping, and are discarded with the handle before it is unmapped.
+    let bytes =
+        unsafe { core::slice::from_raw_parts(file.as_slice().as_ptr(), file.as_slice().len()) };
+    let Some(core) = CoreFile::parse(bytes) else {
+        return ptr::null_mut();
+    };
+    // ELF gABI chapters 4 and 5. These native accessors require a matching register ABI.
+    if core.machine != target::MACHINE
+        || core.word_size != size_of::<Word>()
+        || core.order != ByteOrder::NATIVE
+    {
+        return ptr::null_mut();
+    }
+    let Some(threads) = collect_threads(core.note_records(), core.order) else {
+        return ptr::null_mut();
+    };
+    let Some(files) = collect_files(core.notes(), core.word_size, core.order) else {
+        return ptr::null_mut();
+    };
+    let Some(h) = mmap_pool::alloc_zeroed::<Handle<'_>>() else {
+        return ptr::null_mut();
+    };
+    // SAFETY: h is fresh storage and owns all mappings after initialization.
+    unsafe {
+        h.write(Handle {
+            core,
+            threads,
+            files,
+            last_files: Default::default(),
+            next_file: Cell::new(0),
+            thread_area: None,
+            file_area: None,
+            images: List::new(),
+            explicit: List::new(),
+            _file: file,
+        })
+    };
+    h.cast()
+}
+
+/// # Safety
+/// SAFETY: arg is null or a unique handle returned by _UCD_create.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _UCD_destroy(arg: *mut c_void) {
+    let h = arg.cast::<Handle<'_>>();
+    if !h.is_null() {
+        // SAFETY: no callbacks or loans survive destruction.
+        unsafe {
+            ptr::drop_in_place(h);
+            mmap_pool::free_mapped(h);
+        }
+    }
+}
+
+/// # Safety
+/// SAFETY: arg identifies a live handle during this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _UCD_get_num_threads(arg: *mut c_void) -> c_int {
+    // SAFETY: the public API supplies an opaque core handle.
+    unsafe { arg.cast::<Handle<'_>>().as_ref() }.map_or(0, |h| h.threads.count)
+}
+
+/// # Safety
+/// SAFETY: arg is exclusively available to the calling thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _UCD_select_thread(arg: *mut c_void, index: c_int) {
+    // SAFETY: no concurrent accesses per libunwind-coredump(3).
+    if let Some(h) = unsafe { arg.cast::<Handle<'_>>().as_mut() }
+        && (0..h.threads.count).contains(&index)
+        && let Some(status) = h
+            .threads
+            .entries
+            .iter()
+            .nth((h.threads.count - 1 - index) as usize)
+    {
+        h.threads.selected = *status;
+    }
+}
+
+/// # Safety
+/// SAFETY: arg is a live core handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _UCD_get_pid(arg: *mut c_void) -> c_int {
+    // SAFETY: read the selected thread's validated elf_prstatus.
+    unsafe { arg.cast::<Handle<'_>>().as_ref() }.map_or(-1, |h| h.threads.selected.pid)
+}
+
+/// # Safety
+/// SAFETY: arg is a live core handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _UCD_get_cursig(arg: *mut c_void) -> c_int {
+    // SAFETY: read the selected thread's validated elf_prstatus.
+    unsafe { arg.cast::<Handle<'_>>().as_ref() }.map_or(-1, |h| h.threads.selected.signal)
+}
+
+/// # Safety
+/// SAFETY: path is a NUL-terminated C string, arg a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _UCD_add_backing_file_at_vaddr(
+    arg: *mut c_void,
+    addr: Word,
+    offset: Word,
+    path: *const c_char,
+) -> c_int {
+    // SAFETY: the caller owns this handle during setup.
+    let Some(h) = (unsafe { arg.cast::<Handle<'_>>().as_ref() }) else {
+        return INVALID;
+    };
+    let (addr, offset) = (u64::from(addr), u64::from(offset));
+    let Some(seg) = h
+        .core
+        .segments()
+        .find(|s| s.kind == PT_LOAD && s.contains(addr))
+    else {
+        return NO_INFO;
+    };
+    // libunwind-coredump ABI: the first backing name wins. Registration
+    // records the file offset of the segment start and opens the file on use.
+    if h.mapping(addr).is_some() {
+        return 0;
+    }
+    if path.is_null() || offset.checked_add(seg.mem_size).is_none() {
+        return INVALID;
+    }
+    // SAFETY: the C caller supplies a terminated pathname.
+    let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
+    if bytes.len() >= PATH_MAX {
+        return NO_MEM;
+    }
+    let mut name = [0; PATH_MAX];
+    name[..bytes.len()].copy_from_slice(bytes);
+    h.explicit
+        .push(Explicit {
+            start: seg.address,
+            end: seg.address + seg.mem_size,
+            offset,
+            path: name,
+            len: bytes.len(),
+        })
+        .map_or(NO_MEM, |_| 0)
+}
+
+/// # Safety
+/// SAFETY: out holds one writable word on read and arg is the cursor's core handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _UCD_access_mem(
+    _: UnwAddrSpacePtr,
+    addr: Word,
+    out: *mut Word,
+    write: c_int,
+    arg: *mut c_void,
+) -> c_int {
+    // SAFETY: caller provides a live handle.
+    let Some(h) = (unsafe { arg.cast::<Handle<'_>>().as_ref() }) else {
+        return INVALID;
+    };
+    if write != 0 || out.is_null() {
+        return INVALID;
+    }
+    // DEVIATION(coredump-partial-word, unw_create_addr_space man page): On a failed
+    // read spanning dumped and missing bytes, reunwind preserves the output
+    // word. The pinned accessor can leave the dumped prefix in the caller's word.
+    // Why: The API specifies a whole word on success. The backing-file bounds
+    // fix in commit cc19e068 protects the file extent. Staging the read also
+    // keeps an incomplete word from escaping when the backing file is missing.
+    let mut bytes = [0; size_of::<Word>()];
+    if h.read(u64::from(addr), &mut bytes).is_none() {
+        return INVALID;
+    }
+    // SAFETY: publish the word only after the whole native word was read.
+    unsafe { out.write(Word::from_ne_bytes(bytes)) };
+    0
+}
+
+/// # Safety
+/// SAFETY: out is a writable target word on read and arg is a core handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _UCD_access_reg(
+    _: UnwAddrSpacePtr,
+    reg: i32,
+    out: *mut Word,
+    write: c_int,
+    arg: *mut c_void,
+) -> c_int {
+    // SAFETY: caller provides a live handle.
+    let Some(h) = (unsafe { arg.cast::<Handle<'_>>().as_ref() }) else {
+        return INVALID;
+    };
+    if write != 0 || out.is_null() {
+        return INVALID;
+    }
+    let thread = &h.threads.selected;
+    // DEVIATION(riscv-companion-vlenb, RISC-V psABI §11): Resolve DWARF
+    // column 7202 from the selected thread's NT_RISCV_VECTOR note or
+    // ptrace regset. This lets vector-dependent CFA expressions reach
+    // the caller without extending the public libunwind register enum.
+    // Why: The pinned libunwind register set (commit 9bec6eea) ends at
+    // PC and has no offset for the read-only vector length CSR.
+    #[cfg(target_arch = "riscv64")]
+    if reg == riscv_vector::VLENB {
+        let Some(len) = thread.vlenb else {
+            return UnwindError::BadReg.to_c_return();
+        };
+        // SAFETY: out points to a writable RV64 word.
+        unsafe { out.write(len) };
+        return 0;
+    }
+    // libunwind-aarch64.h UNW_AARCH64_VG. The value is the active SVE
+    // vector length in bytes divided by eight (AAPCS64).
+    #[cfg(target_arch = "aarch64")]
+    if reg == 46 {
+        let Some(granules) = reunwind_ptrace_backend::sve::core_vector_granules(
+            h.core.order,
+            thread.sve,
+            thread.ssve,
+        ) else {
+            return UnwindError::BadReg.to_c_return();
+        };
+        // SAFETY: out points to a native output word.
+        unsafe { out.write(granules as Word) };
+        return 0;
+    }
+    let val = match native::register(reg, false) {
+        Some(Register::Slot(slot)) => {
+            // DEVIATION(x86-fp-controls, unw_create_addr_space man page): FOP
+            // and MXCSR require a separate extended bank even for integer reads.
+            // Why: The pin (commit 9bec6eea) does not expose these registers in core files.
+            let bank = match slot.note {
+                #[cfg(target_arch = "x86")]
+                n if n == native::NT_PRXFPREG as usize => thread.xfp,
+                n if n == NT_PRSTATUS as usize => thread.general,
+                _ => thread.fp,
+            };
+
+            let value = bank
+                .get(slot.offset..slot.offset + slot.size)
+                .and_then(|b| h.core.order.unsigned(b));
+            #[cfg(target_arch = "aarch64")]
+            let value = value.or_else(|| {
+                let field = reunwind_ptrace_backend::sve::core_fpsimd(
+                    h.core.order,
+                    thread.sve,
+                    thread.ssve,
+                    &slot,
+                )?;
+                h.core.order.unsigned(&field[..slot.size])
+            });
+            #[cfg(target_arch = "x86")]
+            let value = value.or_else(|| {
+                let field = native::read_xstate(thread.xstate, reg)?;
+                h.core.order.unsigned(&field[..slot.size])
+            });
+            value
+        }
+        #[cfg(any(target_arch = "loongarch64", target_arch = "riscv64"))]
+        Some(Register::Zero) => Some(0),
+        None => None,
+    };
+    let Some(val) = val else {
+        return UnwindError::BadReg.to_c_return();
+    };
+    // SAFETY: out points to a native output word.
+    unsafe { out.write(val as Word) };
+    0
+}
+
+/// # Safety
+/// SAFETY: out holds one native floating point value and arg is a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _UCD_access_fpreg(
+    _: UnwAddrSpacePtr,
+    reg: i32,
+    out: *mut UnwFpreg,
+    write: c_int,
+    arg: *mut c_void,
+) -> c_int {
+    // SAFETY: caller supplies a live handle.
+    let Some(h) = (unsafe { arg.cast::<Handle<'_>>().as_ref() }) else {
+        return INVALID;
+    };
+    if write != 0 || out.is_null() {
+        return INVALID;
+    }
+    let Some(Register::Slot(slot)) = native::register(reg, true) else {
+        return INVALID;
+    };
+    // DEVIATION(x86-companion-xmm, unw_create_addr_space man page): Keep
+    // the extended register bank separate from the packed x87 slots.
+    let bank = h.threads.selected.fp;
+    #[cfg(target_arch = "x86")]
+    let bank = if slot.note == native::NT_PRXFPREG as usize {
+        h.threads.selected.xfp
+    } else {
+        bank
+    };
+    let field = bank.get(slot.offset..slot.offset + slot.size);
+    // DEVIATION(aarch64-core-sve, libunwind-coredump man page): Accept V
+    // registers and FPSR/FPCR from the active scalable note.
+    // Why: The pin (commit 9bec6eea) cannot read the FP state of GDB SVE-only dumps.
+    #[cfg(target_arch = "aarch64")]
+    let extended = if field.is_none() {
+        let thread = &h.threads.selected;
+        reunwind_ptrace_backend::sve::core_fpsimd(h.core.order, thread.sve, thread.ssve, &slot)
+    } else {
+        None
+    };
+    #[cfg(target_arch = "x86")]
+    let extended = if field.is_none() {
+        native::read_xstate(h.threads.selected.xstate, reg)
+    } else {
+        None
+    };
+    #[cfg(any(target_arch = "x86", target_arch = "aarch64"))]
+    let field = field.or_else(|| extended.as_ref()?.get(..slot.size));
+    let Some(field) = field else {
+        return UnwindError::BadReg.to_c_return();
+    };
+    if field.len() > size_of::<UnwFpreg>() {
+        return INVALID;
+    }
+    // SAFETY: C output holds a full native FP value. Zero any padding after the payload.
+    unsafe {
+        ptr::write_bytes(out, 0, 1);
+        ptr::copy_nonoverlapping(field.as_ptr(), out.cast(), field.len());
+    }
+    0
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn _UCD_resume(_: UnwAddrSpacePtr, _: *mut UnwCursor, _: *mut c_void) -> c_int {
+    INVALID
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn _UCD_get_dyn_info_list_addr(
+    _: UnwAddrSpacePtr,
+    _: *mut Word,
+    _: *mut c_void,
+) -> c_int {
+    NO_INFO
+}
+
+// Additional exported loader helpers and coredump_phdr_t from the pinned
+// native linux-gnu libabigail baseline. Note offsets refer to the open core.
+#[repr(C)]
+struct CorePhdr {
+    kind: u32,
+    flags: u32,
+    offset: u64,
+    address: u64,
+    file_size: u64,
+    mem_size: u64,
+    align: u64,
+    backing_index: i32,
+    map_offset: u64,
+}
+
+// Keep the common single PT_NOTE inline. Loader inputs can be reused and
+// modified by C callers, so compare owned offsets and sizes in header order.
+enum NoteAreas {
+    One((u64, u64)),
+    Multiple(List<(u64, u64), 32>),
+}
+
+impl NoteAreas {
+    fn matches(&self, mut ranges: impl Iterator<Item = (u64, u64)>) -> bool {
+        match self {
+            Self::One(range) => ranges.next() == Some(*range) && ranges.next().is_none(),
+            Self::Multiple(list) => list.iter().copied().eq(ranges),
+        }
+    }
+
+    fn from_ranges(ranges: impl DoubleEndedIterator<Item = (u64, u64)> + Clone) -> Option<Self> {
+        let mut probe = ranges.clone();
+        if let (Some(range), None) = (probe.next(), probe.next()) {
+            return Some(Self::One(range));
+        }
+        let list = List::new();
+        // List iterates newest first. Insert the source ranges in reverse order.
+        for range in ranges.rev() {
+            list.push(range)?;
+        }
+        Some(Self::Multiple(list))
+    }
+}
+
+// SAFETY: headers points to count coredump_phdr_t records, arg to a live handle.
+unsafe fn reload(arg: *mut c_void, headers: *const CorePhdr, count: u32, threads: bool) -> c_int {
+    // SAFETY: loader calls require exclusive access to the core handle.
+    let Some(h) = (unsafe { arg.cast::<Handle<'_>>().as_mut() }) else {
+        return INVALID;
+    };
+    if count == 0 {
+        return if threads { NO_INFO } else { 0 };
+    }
+    if headers.is_null() || count as usize > isize::MAX as usize / size_of::<CorePhdr>() {
+        return INVALID;
+    }
+    // SAFETY: the C caller supplies count initialized records and the byte length fits isize.
+    let headers = unsafe { core::slice::from_raw_parts(headers, count as usize) };
+    let areas = headers.iter().filter(|p| p.kind == PT_NOTE);
+    if areas.clone().next().is_none() {
+        return if threads { NO_INFO } else { 0 };
+    }
+    let ranges = areas.clone().map(|p| (p.offset, p.file_size));
+    let previous = if threads {
+        &h.thread_area
+    } else {
+        &h.file_area
+    };
+    if previous.as_ref().is_some_and(|p| p.matches(ranges.clone())) {
+        if threads && let Some(first) = h.threads.entries.iter().last() {
+            h.threads.selected = *first;
+        }
+        return 0;
+    }
+    let Some(selection) = NoteAreas::from_ranges(ranges) else {
+        return NO_MEM;
+    };
+    let records = areas.flat_map(|p| h.core.note_records_in(p.offset, p.file_size));
+    if threads {
+        let Some(threads) = collect_threads(records, h.core.order) else {
+            return NO_INFO;
+        };
+        h.threads = threads;
+        h.thread_area = Some(selection);
+    } else {
+        let Some(list) = collect_files(records.flatten(), h.core.word_size, h.core.order) else {
+            return INVALID;
+        };
+        if list.iter().next().is_none() {
+            return NO_INFO;
+        }
+        h.files = list;
+        h.file_area = Some(selection);
+        h.last_files = Default::default();
+    }
+    0
+}
+
+// SAFETY: the caller supplies the ABI's program-header array and core handle.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn _UCD_get_mapinfo(arg: *mut c_void, ph: *const CorePhdr, n: u32) -> c_int {
+    // SAFETY: forward the validated caller contract.
+    unsafe { reload(arg, ph, n, false) }
+}
+// SAFETY: the caller supplies the ABI's program-header array and core handle.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn _UCD_get_threadinfo(arg: *mut c_void, ph: *const CorePhdr, n: u32) -> c_int {
+    // SAFETY: forward the validated caller contract.
+    unsafe { reload(arg, ph, n, true) }
+}
+
+#[link(name = "c")]
+unsafe extern "C" {
+    #[link_name = concat!("_U",env!("UNW_ARCH"),"_dwarf_find_unwind_table")]
+    fn dwarf_find_unwind_table(
+        edi: *mut UnwElfDynInfo,
+        space: *mut c_void,
+        path: *const c_char,
+        base: Word,
+        offset: Word,
+        ip: Word,
+    ) -> c_int;
+    #[cfg_attr(not(target_arch="arm"),link_name=concat!("_U",env!("UNW_ARCH"),"_dwarf_search_unwind_table"))]
+    #[cfg_attr(target_arch = "arm", link_name = "_Uarm_search_unwind_table")]
+    fn dwarf_search_unwind_table(
+        space: *mut c_void,
+        ip: Word,
+        di: *mut UnwDynInfo,
+        pi: *mut UnwProcInfo,
+        need: c_int,
+        arg: *mut c_void,
+    ) -> c_int;
+}
+
+/// # Safety
+/// SAFETY: pi points to writable procedure info, space and arg belong to the live cursor.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _UCD_find_proc_info(
+    space: UnwAddrSpacePtr,
+    ip: Word,
+    pi: *mut UnwProcInfo,
+    need: c_int,
+    arg: *mut c_void,
+) -> c_int {
+    // SAFETY: caller supplies the core handle associated with space.
+    let Some(h) = (unsafe { arg.cast::<Handle<'_>>().as_ref() }) else {
+        return INVALID;
+    };
+    if space.is_null() || pi.is_null() {
+        return INVALID;
+    }
+    let Some(module) = h.module(u64::from(ip)) else {
+        return NO_INFO;
+    };
+    // SAFETY: the descriptor holds only C integers, pointers and a C union.
+    let mut edi: UnwElfDynInfo = unsafe { core::mem::zeroed() };
+    edi.ei = ElfImage {
+        image: module.elf.bytes().as_ptr().cast_mut().cast(),
+        size: module.elf.bytes().len(),
+    };
+    edi.di_cache.format = -1;
+    edi.di_debug.format = -1;
+    #[cfg(target_arch = "arm")]
+    {
+        edi.di_arm.format = -1;
+    }
+    #[cfg(target_pointer_width = "64")]
+    let name = c"".as_ptr();
+    #[cfg(target_pointer_width = "32")]
+    let name = module.path.as_ptr();
+    // SAFETY: the mapped ELF, its terminated pathname and the core stay live throughout discovery.
+    if unsafe {
+        dwarf_find_unwind_table(
+            &mut edi,
+            space.cast(),
+            name,
+            module.start,
+            module.offset,
+            ip,
+        )
+    } < 0
+    {
+        return NO_INFO;
+    }
+    #[cfg(target_arch = "arm")]
+    {
+        // A sparse GDB core can describe a file mapping only in NT_FILE.
+        // Bound the final EXIDX entry by the mapping containing this instruction.
+        let address = u64::from(ip);
+        let bounds = h
+            .core
+            .segments()
+            .find(|s| s.kind == PT_LOAD && s.contains(address))
+            .map(|s| (s.address, s.address + s.mem_size))
+            .or_else(|| h.mapping(address).map(|m| (m.start, m.end)));
+        if let Some((start, end)) = bounds {
+            edi.di_arm.start_ip = edi.di_arm.start_ip.max(start as Word);
+            edi.di_arm.end_ip = edi.di_arm.end_ip.min(end.min(u64::from(Word::MAX)) as Word);
+        } else {
+            edi.di_arm.format = -1;
+        }
+    }
+    for table in [
+        &mut edi.di_cache,
+        #[cfg(target_arch = "arm")]
+        &mut edi.di_arm,
+        &mut edi.di_debug,
+    ] {
+        if table.format < 0 || table.start_ip >= table.end_ip {
+            continue;
+        }
+        // SAFETY: the architecture library populated this descriptor, pi is writable.
+        let rc = unsafe { dwarf_search_unwind_table(space.cast(), ip, table, pi, need, arg) };
+        if rc != NO_INFO {
+            return rc;
+        }
+    }
+    #[cfg(target_pointer_width = "64")]
+    if edi.di_debug.format < 0
+        && let Some(debug) = module.debug_file()
+        && let Some(mut table) = reunwind_cabi_common::dwarf::separate_frame_table(
+            &module.elf,
+            debug,
+            module.start,
+            module.offset,
+            ip,
+        )
+    {
+        // SAFETY: The core handle owns the debug image through _UCD_destroy.
+        return unsafe { dwarf_search_unwind_table(space.cast(), ip, &mut table, pi, need, arg) };
+    }
+    NO_INFO
+}
+
+// Core-owned ELF images remain valid for every cursor until _UCD_destroy.
+#[unsafe(no_mangle)]
+pub extern "C" fn _UCD_put_unwind_info(_: UnwAddrSpacePtr, _: *mut UnwProcInfo, _: *mut c_void) {}
+
+// SAFETY: buf and off are writable callback outputs when non-null.
+unsafe fn report(text: &[u8], offset: u64, buf: *mut c_char, len: usize, off: *mut Word) -> c_int {
+    if !off.is_null() {
+        let Ok(offset) = Word::try_from(offset) else {
+            return INVALID;
+        };
+        // SAFETY: The caller supplies writable native word storage for non-null off.
+        unsafe { off.write(offset) };
+    }
+    // SAFETY: buf has len writable bytes when non-null.
+    if unsafe { maps::write_cstr_buf(text, buf, len) } {
+        0
+    } else {
+        NO_MEM
+    }
+}
+
+/// # Safety
+/// SAFETY: arg, buf and off obey the libunwind-coredump.h callback contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _UCD_get_elf_filename(
+    _: UnwAddrSpacePtr,
+    ip: Word,
+    buf: *mut c_char,
+    len: usize,
+    off: *mut Word,
+    arg: *mut c_void,
+) -> c_int {
+    // SAFETY: caller supplies the cursor's live core handle.
+    let Some(h) = (unsafe { arg.cast::<Handle<'_>>().as_ref() }) else {
+        return INVALID;
+    };
+    let Some(m) = h.mapping(u64::from(ip)) else {
+        return NO_INFO;
+    };
+    // SAFETY: the mapping offset was validated, and outputs have the caller-supplied sizes.
+    unsafe { report(m.path, m.offset + (u64::from(ip) - m.start), buf, len, off) }
+}
+
+/// # Safety
+/// SAFETY: arg, buf and off obey the libunwind-coredump.h callback contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _UCD_get_proc_name(
+    _: UnwAddrSpacePtr,
+    ip: Word,
+    buf: *mut c_char,
+    len: usize,
+    off: *mut Word,
+    arg: *mut c_void,
+) -> c_int {
+    // SAFETY: caller supplies the cursor's live core handle.
+    let Some(h) = (unsafe { arg.cast::<Handle<'_>>().as_ref() }) else {
+        return INVALID;
+    };
+    let Some(module) = h.module(u64::from(ip)) else {
+        return NO_INFO;
+    };
+    let elf = module.elf;
+    let Some(bias) = elf.load_offset(module.start, module.offset, ip) else {
+        return NO_INFO;
+    };
+    let debug = module.debug_file();
+    let Some(sym) = debug
+        .and_then(|image| NativeElf::parse(image.as_slice()))
+        .and_then(|e| e.lookup_symbol(ip, bias))
+        .or_else(|| elf.lookup_symbol(ip, bias))
+    else {
+        return NO_INFO;
+    };
+    // SAFETY: the symbol is live during the copy, and both outputs are caller-provided.
+    unsafe { report(sym.name, sym.offset, buf, len, off) }
+}
+
+pub use reunwind_native_debug::DEBUG_LEVEL;
+// DEVIATION(coredump-aarch64-pac-mask, AADWARF64 §4.1): Use the selected
+// thread's NT_ARM_PAC_MASK to recover instruction addresses from signed frames.
+// Why: Issue #647 and PR #793 (commit 177deb5f) added mask lookup to ptrace.
+// The pinned coredump accessors leave that callback unset.
+#[cfg(target_arch = "aarch64")]
+unsafe extern "C" fn instruction_mask(_: UnwAddrSpacePtr, arg: *mut c_void) -> Word {
+    // SAFETY: the cursor supplies its live core handle.
+    unsafe { arg.cast::<Handle<'_>>().as_ref() }.map_or(0, |h| h.threads.selected.pac_mask)
+}
+
+#[unsafe(no_mangle)]
+pub static mut _UCD_accessors: UnwAccessors = UnwAccessors {
+    find_proc_info: Some(_UCD_find_proc_info),
+    put_unwind_info: Some(_UCD_put_unwind_info),
+    get_dyn_info_list_addr: Some(_UCD_get_dyn_info_list_addr),
+    access_mem: Some(_UCD_access_mem),
+    access_reg: Some(_UCD_access_reg),
+    access_fpreg: Some(_UCD_access_fpreg),
+    resume: Some(_UCD_resume),
+    get_proc_name: Some(_UCD_get_proc_name),
+    get_elf_filename: Some(_UCD_get_elf_filename),
+    get_proc_ip_range: None,
+    #[cfg(target_arch = "aarch64")]
+    ptrauth_insn_mask: Some(instruction_mask),
+    #[cfg(not(target_arch = "aarch64"))]
+    ptrauth_insn_mask: None,
+};

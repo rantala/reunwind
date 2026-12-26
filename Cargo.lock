@@ -178,6 +178,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "libunwind-coredump-cabi"
+version = "0.1.0"
+dependencies = [
+ "reunwind-cabi-build",
+ "reunwind-cabi-common",
+ "reunwind-core",
+ "reunwind-elf",
+ "reunwind-native-debug",
+ "reunwind-os-linux",
+ "reunwind-panic",
+ "reunwind-ptrace",
+]
+
+[[package]]
 name = "libunwind-ptrace-cabi"
 version = "0.1.0"
 dependencies = [

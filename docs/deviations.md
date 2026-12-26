@@ -600,6 +600,14 @@ Reject cache size requests above the fixed 128-slot pool with `-UNW_ENOMEM` with
 
 Code: `crates/reunwind-cabi-common/src/cache.rs`
 
+## `minidebuginfo-cfi` (GDB Manual §18.4)
+
+Search a .debug_frame in MiniDebugInfo, except in local steps.
+
+**Why:** The pinned lookup ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) takes only procedure names from it. A file stripped of .debug_frame can keep it there.
+
+Code: `crates/reunwind-cabi-common/src/debug_frame.rs`
+
 ## `compressed-debug-frame` (SysV gABI Ch. 4)
 
 Decompress a zlib .debug_frame in remote and explicit table discovery. Local steps skip it, as they must not take the time and memory in a signal handler.

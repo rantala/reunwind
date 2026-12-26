@@ -74,7 +74,10 @@ struct Module<'a> {
 impl Module<'_> {
     fn debug_file(&self) -> Option<&MappedElf> {
         self.debug?
-            .get_or_init(|| open_debug(self.path.to_bytes(), &self.elf))
+            .get_or_init(|| {
+                open_debug(self.path.to_bytes(), &self.elf)
+                    .or_else(|| maps::open_embedded_debuginfo(self.elf.gnu_debugdata()?).ok())
+            })
             .as_ref()
     }
 }
@@ -1037,11 +1040,15 @@ pub unsafe extern "C" fn _UCD_get_proc_name(
         return NO_INFO;
     };
     let debug = module.debug_file();
-    let Some(sym) = debug
+    let found = debug
         .and_then(|image| NativeElf::parse(image.as_slice()))
-        .and_then(|e| e.lookup_proc_name(ip, bias))
-        .or_else(|| elf.lookup_proc_name(ip, bias))
-    else {
+        .and_then(|e| e.lookup_proc_name(ip, bias));
+    let sym = if debug.is_some_and(MappedElf::is_embedded) {
+        maps::closer_symbol(elf.lookup_proc_name(ip, bias), found)
+    } else {
+        found.or_else(|| elf.lookup_proc_name(ip, bias))
+    };
+    let Some(sym) = sym else {
         return NO_INFO;
     };
     // SAFETY: the symbol is live during the copy, and both outputs are caller-provided.

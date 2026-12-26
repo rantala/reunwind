@@ -329,6 +329,13 @@ impl<'a> Elf32File<'a> {
             })
     }
 
+    /// Contents of the `.gnu_debugdata` section, an XZ stream with an ELF file (GDB Manual
+    /// §18.4, MiniDebugInfo).
+    pub fn gnu_debugdata(&self) -> Option<&'a [u8]> {
+        self.named_sections(b".gnu_debugdata")?
+            .find_map(|section| self.file_slice(section.file_offset, section.size))
+    }
+
     /// Return the GNU build ID from a `PT_NOTE` segment or, failing that, an `SHT_NOTE`
     /// section (GDB Manual §18.3).
     pub fn gnu_build_id(&self) -> Option<&'a [u8]> {

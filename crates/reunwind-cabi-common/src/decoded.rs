@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
 
-//! Process-lifetime storage for decompressed `.debug_frame` sections.
+//! Process-lifetime storage for decompressed `.debug_frame` sections, including that of
+//! MiniDebugInfo.
 //!
 //! The ELF discovery ABI has no release callback, and Linux perf discovers the tables again
 //! for every frame. Each distinct section is therefore decompressed once and kept. Only the
@@ -12,8 +13,9 @@ use core::{ptr, slice};
 
 use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};
+use reunwind_core::UnwindError;
 use reunwind_elf::ZlibSection;
-use reunwind_os_linux::mmap_pool;
+use reunwind_os_linux::{maps::open_embedded_debuginfo, mmap_pool};
 
 /// Followed in the same mapping by the compressed bytes and the contents. Damaged input has no
 /// contents, so that it is not decompressed again.
@@ -80,18 +82,57 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Option<bool> {
 /// Return the contents of a compressed section, or `None` if it is damaged.
 pub(crate) fn contents(section: &ZlibSection<'_>) -> Option<&'static [u8]> {
     let source = section.data;
+    cached(source, |head| {
+        let size = usize::try_from(section.size).ok()?;
+        if size > source.len().saturating_mul(MAX_RATIO) {
+            return None;
+        }
+        publish(source, size, head, |out| inflate(source, out))
+    })
+}
+
+/// Return the `.debug_frame` in the MiniDebugInfo `stream`, or `None` if there is none.
+pub(crate) fn embedded_debug_frame(stream: &[u8]) -> Option<&'static [u8]> {
+    cached(stream, |head| {
+        let file = match open_embedded_debuginfo(stream) {
+            Ok(file) => Some(file),
+            Err(UnwindError::NoMem) => return None,
+            Err(_) => None,
+        };
+        let frame = file
+            .as_ref()
+            .and_then(crate::debug_frame::section)
+            .unwrap_or(&[]);
+        publish(stream, frame.len(), head, |out| {
+            out.copy_from_slice(frame);
+            Some(true)
+        })
+    })
+}
+
+fn cached(
+    source: &[u8],
+    decode: impl FnOnce(*mut Node) -> Option<&'static [u8]>,
+) -> Option<&'static [u8]> {
+    if source.is_empty() {
+        return None;
+    }
     let head = HEAD.load(Ordering::Acquire);
     let data = match find(head, ptr::null_mut(), source) {
         Some(data) => data,
-        None => decode(source, usize::try_from(section.size).ok()?, head)?,
+        None => decode(head)?,
     };
     (!data.is_empty()).then_some(data)
 }
 
-fn decode(source: &[u8], size: usize, mut head: *mut Node) -> Option<&'static [u8]> {
-    if source.is_empty() || size > source.len().saturating_mul(MAX_RATIO) {
-        return None;
-    }
+/// Keep `size` bytes that `fill` writes under the key `source`, unless another thread has done
+/// so. `fill` returns whether the source is intact, or `None` if it had no memory to find out.
+fn publish(
+    source: &[u8],
+    size: usize,
+    mut head: *mut Node,
+    fill: impl FnOnce(&mut [u8]) -> Option<bool>,
+) -> Option<&'static [u8]> {
     let total = size_of::<Node>()
         .checked_add(source.len())?
         .checked_add(size)?;
@@ -102,17 +143,14 @@ fn decode(source: &[u8], size: usize, mut head: *mut Node) -> Option<&'static [u
     let node = mapping.cast::<Node>();
     // SAFETY: The new mapping holds the header, the key and the contents, in that order, and
     // is not shared yet.
-    let decoded = unsafe {
+    let filled = unsafe {
         let key = node.add(1).cast::<u8>();
         ptr::copy_nonoverlapping(source.as_ptr(), key, source.len());
-        inflate(
-            source,
-            slice::from_raw_parts_mut(key.add(source.len()), size),
-        )
+        fill(slice::from_raw_parts_mut(key.add(source.len()), size))
     };
     // SAFETY: Until publication, this call owns the mapping.
     let discard = || unsafe { mmap_pool::free_bytes(mapping, total) };
-    let Some(complete) = decoded else {
+    let Some(complete) = filled else {
         discard();
         return None;
     };

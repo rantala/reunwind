@@ -64,9 +64,22 @@ pub(in super::super) unsafe extern "C" fn local_get_proc_name(
     }
     local_elf(ip, |path, _, elf, bias| {
         let debug = maps::open_separate_debuginfo32(path, &elf);
+        let embedded;
         let sym = match &debug {
             Some(debug) => debug.elf32()?.lookup_proc_name(ip, bias)?,
-            None => elf.lookup_proc_name(ip, bias)?,
+            None => {
+                let main = elf.lookup_proc_name(ip, bias);
+                // Nothing can improve on a symbol that covers the address, and decompression
+                // of the MiniDebugInfo is slow.
+                embedded = match main {
+                    Some(symbol) if symbol.st_size != 0 => None,
+                    _ => maps::open_embedded_debuginfo(elf.gnu_debugdata().unwrap_or(&[])).ok(),
+                };
+                let found = embedded
+                    .as_ref()
+                    .and_then(|file| file.elf32()?.lookup_proc_name(ip, bias));
+                maps::closer_symbol(main, found)?
+            }
         };
         if !off.is_null() {
             // SAFETY: The caller provides a writable offset word when non-null.

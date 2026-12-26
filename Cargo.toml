@@ -68,6 +68,7 @@ reunwind-os-linux = { version = "=0.1.0", path = "crates/reunwind-os-linux" }
 reunwind-ptrace = { version = "=0.1.0", path = "crates/reunwind-ptrace" }
 reunwind-native-debug = { version = "=0.1.0", path = "crates/reunwind-native-debug" }
 reunwind-panic = { version = "=0.1.0", path = "crates/reunwind-panic" }
+xz4rust = { version = "0.2.3", default-features = false, features = ["bcj", "crc64"] }
 
 [workspace.package]
 version = "0.1.0"

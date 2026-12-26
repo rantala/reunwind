@@ -3,7 +3,7 @@
 
 //! Loaded ELF64 images and native DWARF procedure lookup on Linux.
 
-use crate::maps::open_separate_debuginfo;
+use crate::maps::{closer_symbol, open_embedded_debuginfo, open_separate_debuginfo};
 use crate::phdr::{RawIteratePhdrFunc, find_segment_for_ip_with};
 use reunwind_core::{MemoryAccess, SliceMemory, UnwindError};
 use reunwind_dwarf::eh_frame::parse_eh_frame_hdr_if_supported;
@@ -34,7 +34,8 @@ fn with_mapped_elf<R>(
     })
 }
 
-/// Visit the ELF symbol for a local address while its name bytes remain mapped.
+/// Visit the ELF symbol for a local address while its name bytes remain mapped. A local step
+/// uses this, so it does not decompress MiniDebugInfo. See [`with_proc_name`].
 pub fn with_proc_symbol<R>(
     ip: u64,
     visit: impl FnOnce(SymbolMatch<'_>) -> R,
@@ -46,6 +47,29 @@ pub fn with_proc_symbol<R>(
             None => elf.lookup_symbol(ip, bias),
         }?;
         Some(visit(sym))
+    })
+}
+
+/// Like [`with_proc_symbol`], for `unw_get_proc_name`: without a separate debug file, look for a
+/// closer symbol in the file's MiniDebugInfo.
+pub fn with_proc_name<R>(
+    ip: u64,
+    visit: impl FnOnce(SymbolMatch<'_>) -> R,
+) -> Result<R, UnwindError> {
+    with_mapped_elf(ip, |path, elf, bias| {
+        if let Some(debug) = open_separate_debuginfo(path, &elf) {
+            return Some(visit(debug.elf()?.lookup_symbol(ip, bias)?));
+        }
+        let main = elf.lookup_symbol(ip, bias);
+        // Nothing can improve on a symbol that covers the address, and decompression is slow.
+        let embedded = match main {
+            Some(symbol) if symbol.st_size != 0 => None,
+            _ => open_embedded_debuginfo(elf.gnu_debugdata().unwrap_or(&[])).ok(),
+        };
+        let found = embedded
+            .as_ref()
+            .and_then(|file| file.elf()?.lookup_symbol(ip, bias));
+        Some(visit(closer_symbol(main, found)?))
     })
 }
 

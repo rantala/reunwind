@@ -36,11 +36,15 @@
  *    the literal "\012" spelling shown by procfs. The image API keeps the procfs spelling.
  *    The first procedure lookup runs in a signal handler on a 32 KiB alternate stack with
  *    a guard page.
+ * 8. A local function is named from the XZ-compressed ELF file in .gnu_debugdata (GDB Manual
+ *    §18.4, MiniDebugInfo), also on the alternate stack of item 7. An exported one keeps
+ *    its .dynsym name.
  *
  * Usage: test-name-lookup <path of a shared object built with -DRU_LONGPATH_PROBE_LIB>
  *                         <path of a stripped copy with a .gnu_debuglink>
  *                         <path of the same object linked with -fuse-ld=lld>
  *                         <path containing a newline> <GNU sectionless> <SysV sectionless>
+ *                         <path of a stripped copy with .gnu_debugdata>
  */
 
 #ifdef RU_LONGPATH_PROBE_LIB
@@ -690,6 +694,7 @@ static void test_vdso(void) {
 
 struct signal_lookup {
     unw_word_t ip;
+    const char *want;
     stack_t stack;
     volatile sig_atomic_t found;
 };
@@ -706,18 +711,19 @@ static void lookup_on_stack(int sig) {
     unw_word_t off = 1;
     request->found = unw_get_proc_name_by_ip(unw_local_addr_space, request->ip,
                                               name, sizeof(name), &off, NULL) == 0 &&
-                     off == 0 && strcmp(name, "ru_longpath_probe") == 0;
+                     off == 0 && strcmp(name, request->want) == 0;
 }
 
 /* sigaltstack(2): exercise both path buffers on a bounded alternate
    stack with an inaccessible page below it. */
-static void test_signal_lookup(unw_word_t ip) {
+static void test_signal_lookup(unw_word_t ip, const char *want) {
     size_t page = (size_t)sysconf(_SC_PAGESIZE);
     size_t size = 32 * 1024;
     char *mapping = mmap(NULL, page + size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     CHECK(mapping != MAP_FAILED);
     CHECK(mprotect(mapping + page, size, PROT_READ | PROT_WRITE) == 0);
-    struct signal_lookup request = {.ip = ip, .stack = {.ss_sp = mapping + page, .ss_size = size}};
+    struct signal_lookup request = {
+        .ip = ip, .want = want, .stack = {.ss_sp = mapping + page, .ss_size = size}};
     struct sigaction action = {.sa_handler = lookup_on_stack, .sa_flags = SA_ONSTACK};
     struct sigaction previous;
     stack_t saved;
@@ -740,7 +746,7 @@ static void test_ambiguous_path(const char *so_path) {
     CHECK(handle != NULL);
     unw_word_t ip = (uintptr_t)dlsym(handle, "ru_longpath_probe");
     CHECK(ip != 0);
-    test_signal_lookup(ip);
+    test_signal_lookup(ip, "ru_longpath_probe");
     unw_word_t off = 1;
     char name[64];
     CHECK(unw_get_proc_name_by_ip(unw_local_addr_space, ip, name, sizeof(name), &off, NULL) == 0);
@@ -758,9 +764,30 @@ static void test_ambiguous_path(const char *so_path) {
     CHECK(dlclose(handle) == 0);
 }
 
+/* ---- 8. MiniDebugInfo ---- */
+
+static void test_minidebuginfo(const char *so_path) {
+    void *handle = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
+    CHECK(handle != NULL);
+    void *(*local_addr)(void) = (void *(*)(void))dlsym(handle, "ru_longpath_local_addr");
+    unw_word_t exported = (uintptr_t)dlsym(handle, "ru_longpath_probe");
+    CHECK(local_addr != NULL && exported != 0);
+    unw_word_t local = (uintptr_t)local_addr();
+    test_signal_lookup(local, "ru_longpath_local");
+    unw_word_t off = 0;
+    char name[64];
+    CHECK(unw_get_proc_name_by_ip(unw_local_addr_space, local + 1, name, sizeof(name), &off,
+                                  NULL) == 0);
+    CHECK(strcmp(name, "ru_longpath_local") == 0 && off == 1);
+    CHECK(unw_get_proc_name_by_ip(unw_local_addr_space, exported + 1, name, sizeof(name), &off,
+                                  NULL) == 0);
+    CHECK(strcmp(name, "ru_longpath_probe") == 0 && off == 1);
+    CHECK(dlclose(handle) == 0);
+}
+
 int main(int argc, char **argv) {
-    if (argc != 7) {
-        fprintf(stderr, "usage: %s <long-path shared object> <stripped copy> <lld-linked copy> <newline path> <GNU sectionless> <SysV sectionless>\n",
+    if (argc != 8) {
+        fprintf(stderr, "usage: %s <long-path shared object> <stripped copy> <lld-linked copy> <newline path> <GNU sectionless> <SysV sectionless> <MiniDebugInfo copy>\n",
                 argv[0]);
         return 2;
     }
@@ -774,6 +801,7 @@ int main(int argc, char **argv) {
     test_lld_image(argv[5], 1);
     test_lld_image(argv[6], 1);
     test_ambiguous_path(argv[4]);
+    test_minidebuginfo(argv[7]);
 #ifdef RU_TEST_MEMCHECK
     /* Valgrind can omit the vDSO from the guest auxiliary vector. */
     if (!getauxval(AT_SYSINFO_EHDR)) {

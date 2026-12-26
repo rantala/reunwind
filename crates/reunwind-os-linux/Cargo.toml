@@ -15,6 +15,7 @@ libc.workspace = true
 reunwind-core.workspace = true
 reunwind-dwarf.workspace = true
 reunwind-elf.workspace = true
+xz4rust.workspace = true
 
 [lints]
 workspace = true

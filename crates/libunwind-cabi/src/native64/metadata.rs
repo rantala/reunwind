@@ -13,7 +13,7 @@ use reunwind_core::UNW_PI_FLAG_DEBUG_FRAME;
 use reunwind_core::{MemoryAccess, UnwDynInfoFormat, UnwindError};
 use reunwind_dwarf::{FdeInfo, PointerBases};
 use reunwind_os_linux::local_dwarf::{
-    find_proc_fde_with_bases, proc_fde_in_eh_frame_header, with_proc_symbol,
+    find_proc_fde_with_bases, proc_fde_in_eh_frame_header, with_proc_name,
 };
 use reunwind_os_linux::maps::{find_mapping_for_ip_raw, write_cstr_buf};
 
@@ -42,7 +42,7 @@ pub(super) unsafe extern "C" fn local_get_proc_name(
         Err(e) => return e.to_c_return(),
         Ok(None) => {}
     }
-    match with_proc_symbol(ip, |symbol| {
+    match with_proc_name(ip, |symbol| {
         if !offp.is_null() {
             // SAFETY: A non-null offp is writable per the accessor contract.
             unsafe { offp.write(symbol.offset) };

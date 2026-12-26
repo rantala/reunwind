@@ -13,7 +13,7 @@ use reunwind_core::{
     UnwDynInfoFormat, UnwDynOperation, UnwDynRegionInfo, UnwInitLocal2Flags, UnwRegnum, UnwindError,
 };
 use reunwind_dwarf::{PointerBases, TableFormat, parse_fde, search_unwind_table_sized_with};
-use reunwind_os_linux::local_dwarf::with_proc_symbol;
+use reunwind_os_linux::local_dwarf::with_proc_name;
 use reunwind_os_linux::maps::write_cstr_buf;
 use reunwind_os_linux::{mem_validate, phdr};
 
@@ -941,7 +941,7 @@ pub unsafe extern "C" fn local_get_proc_name(
     }
 
     // Keep the verified image or separate debuginfo mapped through the copy.
-    with_proc_symbol(ip, |sym| {
+    with_proc_name(ip, |sym| {
         if !offp.is_null() {
             // SAFETY: The caller supplies writable offset storage when non-null.
             unsafe { *offp = sym.offset };

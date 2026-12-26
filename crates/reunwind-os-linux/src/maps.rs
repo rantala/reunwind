@@ -7,12 +7,14 @@
 //! `mmap`, `munmap`) and stack buffers — never `malloc` or `stdio`.
 
 mod deleted;
+mod embedded;
 mod open;
 
 use core::ffi::{CStr, c_char, c_int, c_void};
 use core::mem::MaybeUninit;
 use core::ptr::null_mut;
 
+pub use embedded::{closer_symbol, open_embedded_debuginfo};
 use open::{Fd, TaskFiles};
 use reunwind_elf::{ELF_MAGIC, ELFCLASS32, gnu_debuglink_crc32};
 pub use reunwind_elf::{Elf32File, Elf64File, GnuDebugLink};
@@ -98,6 +100,7 @@ pub fn memory_image_mapoff(m: &MapMatch, path: &[u8]) -> u64 {
 pub struct MappedElf {
     ptr: *mut c_void,
     size: usize,
+    embedded: bool,
 }
 
 /// Check the descriptor we will map, even if its pathname has been replaced.
@@ -169,7 +172,11 @@ impl MappedElf {
             return None;
         }
 
-        Some(Self { ptr, size })
+        Some(Self {
+            ptr,
+            size,
+            embedded: false,
+        })
     }
 
     /// Copy the `len`-byte ELF image at `addr`, such as the vDSO, which no file backs, into
@@ -230,7 +237,11 @@ impl MappedElf {
             return None;
         }
         // Unmapped on drop if the copy fails.
-        let mapped = Self { ptr, size };
+        let mapped = Self {
+            ptr,
+            size,
+            embedded: false,
+        };
         // SAFETY: The new mapping is writable, `size` bytes long, and not otherwise referenced
         // while `dst` lives.
         let dst = unsafe { core::slice::from_raw_parts_mut(ptr.cast::<u8>(), size) };

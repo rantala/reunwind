@@ -22,6 +22,13 @@ build_name_fixtures() {
     objcopy --only-keep-debug "$long_so" "$dir/.debug/libru-longpath-stripped.so.debug"
     objcopy --strip-all --add-gnu-debuglink="$dir/.debug/libru-longpath-stripped.so.debug" \
         "$long_so" "$stripped_so"
+    # A stripped copy with MiniDebugInfo (GDB Manual §18.4): only the symbol missing from .dynsym,
+    # compressed with xz.
+    local mini="$bin/libru-mini"
+    objcopy --strip-all --keep-symbol=ru_longpath_local \
+        "$dir/.debug/libru-longpath-stripped.so.debug" "$mini.debug"
+    xz -c "$mini.debug" >"$mini.xz"
+    objcopy --strip-all --add-section .gnu_debugdata="$mini.xz" "$long_so" "$mini.so"
     # lld starts the code segment in the file page of the read-only segment before it.
     lld_so="$bin/libru-longpath-lld.so"
     cc -std=c11 -g -Wall -Wextra -Werror -shared -fPIC -fuse-ld=lld -DRU_LONGPATH_PROBE_LIB \
@@ -43,4 +50,5 @@ build_name_fixtures() {
         printf '\0%.0s' {1..6} | dd of="$so" bs=1 seek=58 conv=notrunc status=none
         NAME_FIXTURES+=("$so")
     done
+    NAME_FIXTURES+=("$mini.so")
 }

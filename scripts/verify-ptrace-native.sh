@@ -131,6 +131,12 @@ if [[ $arch == x86 || $arch == x86_64 ]]; then
             echo "PASS: $arch ptrace walk with a compressed .debug_frame ($format)"
         fi
     done
+    xz -c "$split.debug" >"$split.xz"
+    objcopy --strip-all --add-section .gnu_debugdata="$split.xz" "$split.full" "$split-mini"
+    if [[ ${1:-} != --build-only ]]; then
+        run_walk "$out/lib" "$split-mini"
+        echo "PASS: $arch ptrace walk with .debug_frame in MiniDebugInfo"
+    fi
 fi
 # LSB Core 5.0 §10.6.2: byte 0 is the version, byte 3 the table encoding and bytes 8 to 11 the
 # udata4 entry count. The records stay intact, so the walk must find them without the index.

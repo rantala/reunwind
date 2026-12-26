@@ -482,6 +482,7 @@ dependencies = [
  "reunwind-core",
  "reunwind-dwarf",
  "reunwind-elf",
+ "xz4rust",
 ]
 
 [[package]]
@@ -515,3 +516,9 @@ name = "unarray"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eaea85b334db583fe3274d12b4cd1880032beab409c0d774be044d4480ab9a94"
+
+[[package]]
+name = "xz4rust"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "606930b71bad6379f366994e4e6252a3462fa28bfc3695c33b07bef8f967d6d6"

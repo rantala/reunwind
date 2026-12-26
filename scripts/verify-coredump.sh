@@ -29,15 +29,16 @@ else
         }
     done
 fi
-for mode in crash signal debuglink sparse debugframe zlib; do
+for mode in crash signal debuglink sparse debugframe zlib mini; do
     args=()
     [[ $mode == signal ]] && args=(signal)
     if [[ $mode == debuglink ]]; then
         objcopy --only-keep-debug "$out/frames" "$out/frames.debug"
         objcopy --strip-all --add-gnu-debuglink="$out/frames.debug" "$out/frames"
     fi
-    if [[ $mode == debugframe || $mode == zlib ]]; then
-        # The walk needs the .debug_frame of the separate file, in one case compressed.
+    if [[ $mode == debugframe || $mode == zlib || $mode == mini ]]; then
+        # The walk needs the .debug_frame of the separate file, which can be compressed or
+        # embedded as MiniDebugInfo (GDB Manual §18.4). So do its procedure names.
         cc -std=c11 -O1 -g -Wall -Wextra -Werror -fno-optimize-sibling-calls -pthread \
             -fno-asynchronous-unwind-tables tests/c-abi/coredump_frames.c -o "$out/frames"
         objcopy --only-keep-debug "$out/frames" "$out/frames.debug"
@@ -45,7 +46,12 @@ for mode in crash signal debuglink sparse debugframe zlib; do
             objcopy --compress-debug-sections=zlib "$out/frames.debug"
             readelf -SW "$out/frames.debug" 2>/dev/null | grep -Eq '\.debug_frame .* C '
         fi
-        objcopy --strip-all --add-gnu-debuglink="$out/frames.debug" "$out/frames"
+        link=(--add-gnu-debuglink="$out/frames.debug")
+        if [[ $mode == mini ]]; then
+            xz -c "$out/frames.debug" >"$out/frames.xz"
+            link=(--add-section ".gnu_debugdata=$out/frames.xz")
+        fi
+        objcopy --strip-all "${link[@]}" "$out/frames"
     fi
     filter=0x3f
     extra_core=()
@@ -78,7 +84,7 @@ for mode in crash signal debuglink sparse debugframe zlib; do
         diff -u "$out/rust" "$out/static"
     fi
     # The pinned reader does not find the .debug_frame of a separate file.
-    if [[ -n ${REF_COREDUMP_LIBDIR:-} && $mode != debugframe && $mode != zlib ]]; then
+    if [[ -n ${REF_COREDUMP_LIBDIR:-} && $mode =~ ^(crash|signal|debuglink|sparse)$ ]]; then
         ref_args=()
         if [[ $mode == sparse ]]; then
             ref_args=("${walk_args[@]}")

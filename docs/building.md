@@ -10,7 +10,8 @@ a single package, use its README or run `cargo doc -p <package> --open`.
 ## Build the workspace
 
 The minimum Rust version is 1.88. Use current stable Rust with rustfmt
-and Clippy for development. Install a C toolchain and GNU binutils.
+and Clippy for development. Install a C toolchain, GNU binutils
+and xz.
 The pinned submodule provides public C headers, tests and ABI baselines.
 
 ```sh

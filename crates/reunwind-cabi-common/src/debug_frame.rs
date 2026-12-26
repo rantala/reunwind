@@ -305,6 +305,19 @@ pub(crate) fn any_section(image: &MappedElf) -> Option<&[u8]> {
     })
 }
 
+/// The `.debug_frame` of the MiniDebugInfo in `image`, for a file without separate debuginfo.
+fn embedded_section(image: &MappedElf) -> Option<&'static [u8]> {
+    // DEVIATION(minidebuginfo-cfi, GDB Manual §18.4): Search a .debug_frame in MiniDebugInfo,
+    // except in local steps.
+    // Why: The pinned lookup (commit 9bec6eea) takes only procedure names from it. A file
+    // stripped of .debug_frame can keep it there.
+    #[cfg(target_pointer_width = "32")]
+    let stream = image.elf32()?.gnu_debugdata();
+    #[cfg(target_pointer_width = "64")]
+    let stream = image.elf()?.gnu_debugdata();
+    crate::decoded::embedded_debug_frame(stream?)
+}
+
 /// The contents of a compressed `.debug_frame`, kept for the process lifetime.
 pub fn zlib_contents(section: Option<ZlibSection<'_>>) -> Option<&'static [u8]> {
     // DEVIATION(compressed-debug-frame, SysV gABI Ch. 4): Decompress a zlib .debug_frame
@@ -339,7 +352,7 @@ pub unsafe fn find_debug_frame(
     // SAFETY: The path remains valid for this call.
     let path = unsafe { CStr::from_ptr(name) }.to_bytes();
     // SAFETY: The caller provides writable descriptor storage.
-    unsafe { fill_with(found, di, segbase, start, end, path, &image, any_section) }
+    unsafe { fill_with(found, di, segbase, start, end, path, &image, true) }
 }
 
 /// Populate a table from a mapped ELF image or its separate debug file, for a local step.
@@ -357,7 +370,7 @@ pub unsafe fn fill_from_image(
     image: &MappedElf,
 ) -> c_int {
     // SAFETY: The caller provides writable descriptor storage.
-    unsafe { fill_with(found, di, segbase, start, end, path, image, section) }
+    unsafe { fill_with(found, di, segbase, start, end, path, image, false) }
 }
 
 // SAFETY: `di` points to writable table storage throughout the lookup.
@@ -370,9 +383,9 @@ unsafe fn fill_with(
     end: UnwWord,
     path: &[u8],
     image: &MappedElf,
-    section: fn(&MappedElf) -> Option<&[u8]>,
+    decompress: bool,
 ) -> c_int {
-    with_section(path, image, section, |bytes| {
+    with_section(path, image, decompress, |bytes| {
         // SAFETY: The caller provides writable descriptor storage.
         unsafe { fill_from_section(found, di, segbase, start, end, bytes) }
     })
@@ -382,9 +395,10 @@ unsafe fn fill_with(
 fn with_section<R>(
     path: &[u8],
     image: &MappedElf,
-    section: fn(&MappedElf) -> Option<&[u8]>,
+    decompress: bool,
     visit: impl FnOnce(&[u8]) -> R,
 ) -> Option<R> {
+    let section = if decompress { any_section } else { section };
     let separate;
     let bytes = if let Some(bytes) = section(image) {
         bytes
@@ -398,7 +412,10 @@ fn with_section<R>(
             .elf32()
             .and_then(|elf| reunwind_os_linux::maps::open_separate_debuginfo32(path, &elf));
         separate = debug;
-        separate.as_ref().and_then(section)?
+        separate
+            .as_ref()
+            .and_then(section)
+            .or_else(|| decompress.then(|| embedded_section(image)).flatten())?
     };
     Some(visit(bytes))
 }
@@ -473,7 +490,7 @@ pub unsafe fn local_fde(
             .pltgot()
             .and_then(|got| got.checked_add_signed(bias as i64))
             .unwrap_or(0);
-        with_section(path, image, section, |bytes| {
+        with_section(path, image, false, |bytes| {
             let node =
                 retain(bytes, start, end, bias, Index::Optional).ok_or(UnwindError::NoInfo)?;
             // SAFETY: retain publishes immutable, process-lifetime descriptors.

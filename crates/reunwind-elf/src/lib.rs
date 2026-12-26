@@ -1222,6 +1222,13 @@ impl<'a> Elf64File<'a> {
             })
     }
 
+    /// Contents of the `.gnu_debugdata` section, an XZ stream with an ELF file (GDB Manual
+    /// §18.4, MiniDebugInfo).
+    pub fn gnu_debugdata(&self) -> Option<&'a [u8]> {
+        self.sections_named(b".gnu_debugdata")
+            .find_map(|sh| self.section_bytes(&sh))
+    }
+
     /// Return the GNU build ID: the descriptor of the first `"GNU"` note of type
     /// [`NT_GNU_BUILD_ID`] (GDB Manual §18.3). `PT_NOTE` segments are searched first, then
     /// `SHT_NOTE` sections, since separate debug files may keep only the latter.

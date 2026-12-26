@@ -206,23 +206,6 @@ access, three recovered frames and a second stop after resume.
       `DW_CFA_AARCH64_set_ra_state` `0x2b` are already handled). Track
       producer adoption; PAC signing sub-operations cannot execute on
       foreign-arch remote hosts because PAC keys are privileged.
-- [ ] Decode XZ-compressed MiniDebugInfo in `.gnu_debugdata`. The CFI audit
-      currently inventories the section. Treat `.gnu_debugdata` strictly as
-      an auxiliary symbol and CFI fallback when the main ELF only has
-      `.dynsym` (and no separate debuginfo matches). Do not trust program
-      headers inside the embedded mini-ELF; compute address synchronization
-      from section headers and the `e_entry` delta against the main ELF,
-      retaining the 2 GiB output cap and bounded XZ memory limits. From
-      `doc/xz-file-format.txt` (0BSD; neither `object` nor
-      `backtrace-rs` decodes `.gnu_debugdata` — `backtrace-rs` does
-      inflate `SHF_COMPRESSED` debug for symbolization only), a clean-room
-      decoder
-      must explicitly cap LZMA2 (`0x21`) dictionary sizes (the 1-byte
-      property encodes up to `4 GiB - 1`), support `CRC64` (`0x04`, `xz`'s
-      default) alongside `CRC32` (`0x01`) and `None` (`0x00`), and support
-      BCJ executable filters chained ahead of LZMA2 across supported
-      targets, including `ARM64` (`0x0A`) and `RISC-V` (`0x0B`) as well as
-      `x86` (`0x04`), `ARM` (`0x07`) and `ARM-Thumb` (`0x08`).
 - [ ] **Remaining compressed `.debug_frame` cases.** Remote and explicit
       table discovery inflates zlib sections
       ([compressed-debug-frame](docs/deviations.md#compressed-debug-frame-sysv-gabi-ch-4)).
@@ -458,9 +441,6 @@ and, under QEMU, on all six foreign targets with the workarounds in
       [building.md](docs/building.md) expects libabigail tools for ABI
       matrices. Build 3.x from source or document the skew
       when reading `abidiff` logs.
-- [ ] When exercising MiniDebugInfo decompression, compare behaviour against
-      `xz` `master` (5.8.5); the host `xz` utility may lag (for example
-      5.8.3).
 
 ## Rust and Clippy checks
 

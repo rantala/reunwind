@@ -483,6 +483,13 @@ for format in zlib zlib-gnu; do
     objcopy --add-gnu-debuglink="$fixture.$format.debug" "$fixture.stripped" "$fixture.$format.split"
     "$fixture.$format.split"
 done
+# GDB Manual §18.4: MiniDebugInfo, which holds the only CFI of this copy.
+embed_debuginfo() {
+    xz -c "$1" >"$1.xz"
+    objcopy --add-section .gnu_debugdata="$1.xz" "$2" "$3"
+}
+embed_debuginfo "$fixture.debug" "$fixture.stripped" "$fixture.mini"
+"$fixture.mini"
 python3 - "$fixture.zlib-gnu" "$fixture.damaged" <<'EOF'
 import sys
 data = bytearray(open(sys.argv[1], "rb").read())
@@ -537,6 +544,8 @@ for namespace in local generic; do
     "$fixture.split"
     compress_frames zlib "$fixture" "$fixture.zlib"
     "$fixture.zlib"
+    embed_debuginfo "$fixture.debug" "$fixture.stripped" "$fixture.mini"
+    "$fixture.mini"
 done
 
 echo "==> 6. Upstream libunwind test compile, link, and runtime checks"

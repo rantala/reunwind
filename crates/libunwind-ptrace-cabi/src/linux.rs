@@ -88,7 +88,10 @@ impl Module {
             let elf = self.file.elf();
             #[cfg(target_pointer_width = "32")]
             let elf = self.file.elf32();
-            self.debug = elf.and_then(|elf| separate(pid, path, &elf));
+            self.debug = elf.and_then(|elf| {
+                separate(pid, path, &elf)
+                    .or_else(|| maps::open_embedded_debuginfo(elf.gnu_debugdata()?).ok())
+            });
             self.missing = if self.debug.is_none() {
                 MissingDebugPath::new(path)
             } else {
@@ -977,13 +980,17 @@ unsafe fn name_in_image(
     else {
         return NO_INFO;
     };
-    let Some(sym) = module
+    let found = module
         .debug
         .as_ref()
         .and_then(parse)
-        .and_then(|d| d.lookup_proc_name(ip, bias))
-        .or_else(|| elf.lookup_proc_name(ip, bias))
-    else {
+        .and_then(|d| d.lookup_proc_name(ip, bias));
+    let sym = if module.debug.as_ref().is_some_and(MappedElf::is_embedded) {
+        maps::closer_symbol(elf.lookup_proc_name(ip, bias), found)
+    } else {
+        found.or_else(|| elf.lookup_proc_name(ip, bias))
+    };
+    let Some(sym) = sym else {
         return NO_INFO;
     };
     // SAFETY: Output buffers have the public callback's sizes.

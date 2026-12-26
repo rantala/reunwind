@@ -186,6 +186,44 @@ registers alike.
 
 Code: [`_UCD_access_reg`](../crates/libunwind-coredump-cabi/src/lib.rs)
 
+## `unw_get_save_loc` succeeds for an unknown register
+
+It returns 0 with the type `UNW_SLT_NONE` for a register number that the target
+does not define, as for a register without a save location. `unw_get_reg`
+returns `-UNW_EBADREG` for the same number. libunwind does the same on every
+target.
+
+Code: [x86-64 `get_save_loc`](../crates/reunwind-arch-x86_64/src/remote.rs),
+[i386 `get_save_loc`](../crates/reunwind-common-x86/src/remote.rs)
+
+## `unw_set_caching_policy` accepts unknown policies
+
+A value outside `unw_caching_policy_t` returns 0 and enables the shared cache.
+The man page lists only `-UNW_ENOMEM`. libunwind returns 0 as well.
+
+Code: [`set_caching_policy`](../crates/reunwind-cabi-common/src/addr_space.rs)
+
+## A failed `find_proc_info` callback does not always fail `unw_step`
+
+`-UNW_ESTOPUNWIND` always reaches the caller. After other errors, such as
+`-UNW_EBADVERSION`, RV64 continues with its fallback for frames without unwind
+information and LoongArch64 returns 0. The other targets return the error, and
+use a fallback only after `-UNW_ENOINFO`. libunwind behaves the same on each
+target.
+
+Code: [RV64 `try_step`](../crates/libunwind-cabi-riscv/src/remote.rs),
+[LoongArch64 `dwarf_step_result`](../crates/reunwind-arch-loongarch64/src/lib.rs)
+
+## `unw_is_signal_frame` when the instructions cannot be read
+
+x86-64 and i386 return 0, even if the `access_mem` callback returned
+`-UNW_ESTOPUNWIND`. The other targets return the error. libunwind behaves the
+same. Without an `access_mem` callback, x86-64 returns 0 and the other targets
+`-UNW_EINVAL`, where libunwind calls the null pointer except on RV64.
+
+Code: [x86-64 `is_signal_frame`](../crates/reunwind-arch-x86_64/src/remote.rs),
+[i386 `is_signal_frame`](../crates/reunwind-common-x86/src/remote.rs)
+
 ## Remote `unw_resume` at an IP of zero
 
 On x86-64, i386, RV64 and s390x the `resume` callback receives a cursor at

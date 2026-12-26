@@ -230,6 +230,8 @@ int main(void) {
     unw_word_t ip;
     assert(unw_get_reg(&cursor, UNW_REG_IP, &ip) == 0);
     assert(ip == (unw_word_t)ctx.uc_mcontext.gregs[REG_RIP]);
+    unw_save_loc_t none = {.type = UNW_SLT_REG};
+    assert(unw_get_save_loc(&cursor, 998, &none) == 0 && none.type == UNW_SLT_NONE);
 #ifndef UNW_LOCAL_ONLY
     unw_destroy_addr_space(remote);
 #endif

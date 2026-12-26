@@ -61,17 +61,6 @@ compatibility decisions.
       reuses the RA spill already consumed by the previous DWARF step.
       Pinned RV64 reproduces this; decide whether to reject stale-RA
       duplicate frames per `unw_step(3)` or document it.
-- [ ] Clean up C ABI wrapper edge cases and contract documentation:
-  - [ ] **Verify** pin-parity decisions and document or align: non-stop
-        `find_proc_info` errors (`-UNW_EBADVERSION`) falling back on RV64 or
-        ending with 0 on LoongArch64; x86-64 `unw_is_signal_frame` returning
-        0 on trampoline read stops; i386 `unw_is_signal_frame` returning
-        `-UNW_EINVAL` when `access_mem` is NULL (vs 0 in
-        [intended-behaviour.md](docs/intended-behaviour.md)); i386
-        `unw_get_save_loc` returning `0`/`UNW_SLT_NONE` for invalid register
-        numbers; and [`unw_set_caching_policy`](crates/reunwind-cabi-common/src/addr_space.rs)
-        accepting invalid enum integers as `UNW_CACHE_GLOBAL` (currently
-        expected by [test_layout_and_symbols.c](tests/c-abi/test_layout_and_symbols.c)).
 
 ### Arm and Thumb
 

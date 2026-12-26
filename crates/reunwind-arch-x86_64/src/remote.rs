@@ -698,9 +698,8 @@ pub unsafe fn get_save_loc_for_namespace(
         0..=16 if matches!(reg, 3 | 6 | 7 | 12..=16) || c.saved_regs & (1 << reg) != 0 => {
             c.locs[reg as usize]
         }
-        0..=16 => RegLoc::Null,
-        _ if reg == X86_64Regnum::Cfa as c_int => RegLoc::Null,
-        _ => return UnwindError::BadReg.to_c_return(),
+        // Intended: other numbers have no location either. See docs/intended-behaviour.md.
+        _ => RegLoc::Null,
     };
     // SAFETY: The initialized cursor keeps its address space live. Only
     // the local space takes a ucontext as the accessor argument.

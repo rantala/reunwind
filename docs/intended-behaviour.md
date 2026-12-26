@@ -236,6 +236,18 @@ a program linked with a generic library, glibc comes first in both cases.
 
 Code: [`link_generic_library`](../crates/reunwind-cabi-build/src/lib.rs)
 
+## `_UIx86_64_debug_level` is only in the companion libraries
+
+libunwind exports `_UI<arch>_debug_level` only when it is configured with
+`debug_logs=true`. The variable is internal, no public header declares it, and
+libunwind's own companion libraries are its only users. The x86-64 local and
+generic libraries follow libunwind's default and leave it out, as distribution
+builds do. The checked-in ABI baseline comes from a build with debug logs, so
+`scripts/verify-phase0.sh` filters the symbol. The libraries of the other six
+targets do define it, and their checks against libunwind filter it too.
+
+Code: [`DEBUG_LEVEL`](../crates/reunwind-native-debug/src/lib.rs)
+
 ## Remote `unw_resume` at an IP of zero
 
 On x86-64, i386, RV64 and s390x the `resume` callback receives a cursor at

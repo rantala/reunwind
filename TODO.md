@@ -206,12 +206,6 @@ access, three recovered frames and a second stop after resume.
 
 ## reunwind-cabi-build
 
-- [ ] Reconcile the missing `_UIx86_64_debug_level` in local and generic
-      libraries with [the filtered baseline](scripts/verify-phase0.sh#L610).
-      The pin exports it with `debug_logs=true` and omits it by default.
-      Test a C consumer with shared and static libraries without companion
-      archives. Use [the shared definition](crates/reunwind-native-debug/src/lib.rs#L7)
-      if required by the chosen ABI, or document the configuration difference.
 - [ ] Avoid host interfaces when Cargo uses `clang` with a Rust-only
       `--target` link argument. Check the ELF machine for AArch64 with
       generic and target-specific `CC`. Diagnose mismatches before linking.

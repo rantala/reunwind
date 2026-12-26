@@ -117,6 +117,15 @@ impl Cursor {
         }
     }
 
+    /// Where unw_resume(3) finds the value of physical r1. A signal context saves it
+    /// apart from the IP. After an ordinary step it holds the return address.
+    pub fn link_location(&self) -> RegisterLocation {
+        match self.locations[RA as usize] {
+            RegisterLocation::Null => self.ip_save.unwrap_or(RegisterLocation::Null),
+            saved => saved,
+        }
+    }
+
     /// unw_get_save_loc(3) reports a register or memory address for saved values.
     pub fn save_location(&self, reg: u64) -> RegisterLocation {
         match self.location(reg) {

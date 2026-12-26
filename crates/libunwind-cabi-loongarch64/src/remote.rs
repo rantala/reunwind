@@ -540,7 +540,7 @@ pub unsafe fn resume(cursor: *mut UnwCursor) -> c_int {
     // libunwind-loongarch64.h declares r0..r31 followed by the separate PC.
     let registers: [_; 32] = core::array::from_fn(|r| {
         if r == RA as usize {
-            c.read_location(c.frame.location(RA)).ok()
+            c.read_location(c.frame.link_location()).ok()
         } else {
             c.get_reg(r as u64).ok()
         }

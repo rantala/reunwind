@@ -40,7 +40,7 @@ differences](AGENTS.md#standards-precedence-and-deviation-tracking).
 
 | Area | Start with |
 | --- | --- |
-| [Cursor and architecture reviews](#cursor-and-architecture-reviews) | LoongArch64 signal IP/`$ra`, remaining accessor stops and remote resume |
+| [Cursor and architecture reviews](#cursor-and-architecture-reviews) | Remote resume and register writes |
 | [Linux ptrace and coredump](#register-and-core-coverage) | i386 FP-bank validation, FXSAVE-only cores, Thumb offsets and x86 extended registers |
 | [C ABI](#shared-c-abi), [linking](#reunwind-cabi-build) and [core types](#reunwind-core) | Mixed libraries, remote metadata and symbol resolution |
 | [DWARF](#reunwind-dwarf) and [ELF](#reunwind-elf) | High register columns, symbol ranking and load bounds |
@@ -57,14 +57,6 @@ compatibility decisions.
 
 ### Remote resume, register writes and accessor stops
 
-- [ ] **Separate LoongArch64 signal-frame IP from interrupted `$ra`.** After
-      stepping through a recognized [signal trampoline](crates/reunwind-arch-loongarch64/src/linux.rs),
-      `unw_get_reg(UNW_REG_IP)` returns the interrupted PC, but
-      `unw_get_save_loc(UNW_REG_IP)` points to `sc_regs[1]` and
-      `unw_set_reg(UNW_REG_IP)` overwrites `$ra` instead of `sc_pc`, causing
-      [remote resume](crates/libunwind-cabi-loongarch64/src/remote.rs) to
-      install the new IP into both PC and `$ra`. Keep the logical IP save
-      location (`sc_pc`) distinct from physical R1.
 - [ ] **Verify remote resume error handling on RV64, LoongArch64 and s390x.**
       [RV64](crates/libunwind-cabi-riscv/src/remote.rs) and
       [LoongArch64](crates/libunwind-cabi-loongarch64/src/remote.rs) discard

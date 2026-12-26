@@ -82,7 +82,7 @@ static void handler(int signal, siginfo_t *info, void *ucontext)
     assert(unw_get_reg(&cursor, UNW_REG_IP, &pc) == 0 && pc == (uintptr_t)interrupted);
 #endif
     assert(unw_set_reg(&cursor, UNW_LOONGARCH64_R4, 0xabcd) == 0);
-    assert(unw_set_reg(&cursor, UNW_LOONGARCH64_PC, (uintptr_t)resume_here) == 0);
+    assert(unw_set_reg(&cursor, UNW_REG_IP, (uintptr_t)resume_here) == 0);
     assert(sigaddset(&((ucontext_t *)ucontext)->uc_sigmask, SIGUSR2) == 0);
     unw_resume(&cursor);
     _exit(1);

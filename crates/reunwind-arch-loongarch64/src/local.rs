@@ -60,7 +60,7 @@ impl LocalCursor {
             return Ok(value);
         }
         if reg == RA {
-            return crate::read(self.frame.location(RA), &LocalMemory, &self.context);
+            return crate::read(self.frame.link_location(), &LocalMemory, &self.context);
         }
         self.frame.read_reg(reg, &LocalMemory, &self.context)
     }

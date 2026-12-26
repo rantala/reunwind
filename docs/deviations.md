@@ -328,6 +328,14 @@ Match a complete Arm or Thumb restorer at its syscall instruction as well as at 
 
 Code: `crates/reunwind-arch-arm/src/linux.rs`, `crates/reunwind-common-arm/src/remote.rs`
 
+## `loongarch64-signal-ip` (unw_set_reg man page)
+
+After a signal step UNW_REG_IP names the saved PC, so a write to it does not replace the interrupted `$ra`, which unw_resume restores separately.
+
+**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) reports and writes the saved r1.
+
+Code: `crates/reunwind-arch-loongarch64/src/linux.rs`
+
 ## `loongarch64-signal-retry` (unw_resume man page)
 
 A failed scan leaves the interrupted frame available for resume.

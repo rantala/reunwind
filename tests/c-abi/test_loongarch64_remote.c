@@ -8,12 +8,13 @@
      recovers the caller SP, PC and saved fp (`loongarch64-prologue-scan`). Without
      get_proc_name the walk ends at that frame, as in pinned libunwind.
    - A get_proc_name stop returns its error (`fallback-stop-unwind`).
-   - A signal trampoline whose saved PC is unreadable returns that error.
+   - A signal trampoline whose saved PC is unreadable returns that error. After the
+     step the IP is the saved PC, apart from `$ra` (`loongarch64-signal-ip`).
    - Leaf rows and an unreadable r1 spill end the walk with 0.
    - A registered DYNAMIC procedure is reported by IP and for a cursor
      (test_remote_dynamic.h, `remote-dyn-cursor-proc-info`).
-   `--pinned` skips the slot and signal checks, the recovered caller and the stop error, because
-   the pin ends every frame without CFI and returns 0 for that stop. */
+   `--pinned` skips the slot and signal checks, the recovered caller and the stop
+   error, because the pin ends every frame without CFI and returns 0 for that stop. */
 
 #include <assert.h>
 #include <libunwind-loongarch64.h>
@@ -234,7 +235,7 @@ struct signal_sample {
     unw_word_t regs[UNW_LOONGARCH64_PC + 1];
     unw_word_t frame[SC_WORD + 33];
     unw_word_t hidden; /* an address that access_mem does not have */
-    unsigned lookups;
+    unsigned lookups, resumes;
 };
 
 static int signal_mem(unw_addr_space_t as, unw_word_t addr, unw_word_t *v, int write, void *arg)
@@ -278,10 +279,17 @@ static int signal_find(unw_addr_space_t as, unw_word_t ip, unw_proc_info_t *pi, 
     return -UNW_ENOINFO;
 }
 
+static int signal_resume(unw_addr_space_t as, unw_cursor_t *cursor, void *arg)
+{
+    (void)as; (void)cursor;
+    ++((struct signal_sample *)arg)->resumes;
+    return 0;
+}
+
 static void check_signal(void)
 {
     unw_accessors_t accessors = {.access_reg = signal_reg, .access_mem = signal_mem,
-                                 .find_proc_info = signal_find, .put_unwind_info = put,
+                                 .find_proc_info = signal_find, .resume = signal_resume, .put_unwind_info = put,
                                  .get_dyn_info_list_addr = no_dyn_list};
     unw_addr_space_t as = unw_create_addr_space(&accessors, 0);
     assert(as);
@@ -299,6 +307,15 @@ static void check_signal(void)
     s.hidden = 0;
     assert(unw_step(&c) == 1 && get(&c, UNW_REG_IP) == INTERRUPTED);
     assert(get(&c, UNW_REG_SP) == 0x1030 && get(&c, 22) == 0x1000 + 22 * 16);
+    /* loongarch64-signal-ip: the IP is sc_pc, and the interrupted $ra survives. */
+    unw_save_loc_t loc;
+    assert(unw_get_save_loc(&c, UNW_REG_IP, &loc) == 0);
+    assert(loc.type == UNW_SLT_MEMORY && loc.u.addr == STACK + SC_WORD * 8);
+    assert(unw_set_reg(&c, UNW_REG_IP, INTERRUPTED + 4) == 0);
+    assert(get(&c, UNW_REG_IP) == INTERRUPTED + 4 && s.frame[SC_WORD] == INTERRUPTED + 4);
+    assert(s.frame[SC_WORD + 2] == 0x1010);
+    assert(unw_resume(&c) == 0 && s.resumes == 1);
+    assert(s.regs[UNW_LOONGARCH64_PC] == INTERRUPTED + 4 && s.regs[1] == 0x1010);
     unw_destroy_addr_space(as);
 }
 

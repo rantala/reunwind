@@ -76,8 +76,9 @@ unsafe extern "C" fn local_name(
         // SAFETY: The local ABI exports unw_get_proc_name_by_ip(3) with
         // this signature and a process-lifetime local address space.
         let lookup = unsafe { core::mem::transmute::<usize, Lookup>(lookup) };
-        // SAFETY: Forward the caller's writable outputs to the owning DSO.
-        return unsafe { lookup(*owner, ip, buf, len, offp, arg) };
+        // SAFETY: Forward the caller's writable outputs to the owning DSO. The
+        // argument is NULL for the local space (unw_get_proc_name_by_ip(3)).
+        return unsafe { lookup(*owner, ip, buf, len, offp, core::ptr::null_mut()) };
     }
     // SAFETY: The standalone accessor takes the original callback arguments.
     unsafe { local::local_get_proc_name(space, ip, buf, len, offp, arg) }

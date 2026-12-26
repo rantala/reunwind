@@ -406,6 +406,12 @@ static void check_name(unw_cursor_t *c, struct fixture *f, int exact, int pinned
         }
     }
     f->adjacent = 0;
+    if (exact)
+        return;
+    /* This truncation reports no offset. */
+    offset = 123;
+    assert(unw_get_proc_name(c, name, 2, &offset) == -UNW_ENOMEM && offset == 123);
+    assert(unw_get_elf_filename(c, name, 2, &offset) == -UNW_ENOMEM && offset == 123);
 }
 
 static int resume(unw_addr_space_t as, unw_cursor_t *cursor, void *arg)

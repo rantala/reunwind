@@ -68,17 +68,6 @@ compatibility decisions.
       member. Use an ABI-compatible `MaybeUninit`/union parameter at the FFI
       boundary and copy only the register's defined bytes.
 - [ ] Clean up C ABI wrapper edge cases and contract documentation:
-  - [ ] Pass `NULL` as the callback argument when [generic x86-64 local name
-        lookup](crates/libunwind-cabi-x86_64/src/lib.rs) forwards to
-        `_ULx86_64_get_proc_name_by_ip` (`unw_get_proc_name_by_ip(3)`).
-  - [ ] Preserve the caller's offset on early `-UNW_ENOMEM` failures before
-        a provider writes one in [x86-64](crates/reunwind-arch-x86_64/src/remote.rs)
-        and [i386](crates/reunwind-common-x86/src/remote.rs) name/filename
-        lookups (currently zero-initialized and published as 0 or 1).
-  - [ ] Add a `DEVIATION` marker for x86-64's truncated `unw_get_proc_name`
-        offset in [remote.rs](crates/reunwind-arch-x86_64/src/remote.rs)
-        (matches `unw_get_proc_name(3)` and `x86-64-truncated-filename-offset`
-        but differs from libunwind).
   - [ ] **Verify** pin-parity decisions and document or align: non-stop
         `find_proc_info` errors (`-UNW_EBADVERSION`) falling back on RV64 or
         ending with 0 on LoongArch64; x86-64 `unw_is_signal_frame` returning

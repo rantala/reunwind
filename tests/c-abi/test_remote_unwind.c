@@ -43,7 +43,8 @@
  *      (`remote-dyn-cursor-proc-info`). Covers both list versions at odd generations,
  *      cancellation with or without a generation change during a table, CFI or name read,
  *      one-byte and prefix truncation, and unreadable names. A table entry's name wins
- *      over a static callback, which still serves uncovered ranges.
+ *      over a static callback, which still serves uncovered ranges. A truncated name
+ *      keeps the caller's offset, or the IP's (`x86-64-truncated-proc-name-offset`).
  *  10. Signal frames without trampoline CFI. A copy of the trampoline cursor steps and checks
  *      all 17 register values and save addresses against the kernel's ucontext_t. A context
  *      repeating both RIP and RSP fails on the first step, while a changed RSP permits
@@ -1144,6 +1145,7 @@ static void test_remote_jit(void) {
 }
 
 static unsigned static_name_calls;
+static bool static_name_offset; /* with a truncated name too */
 
 static int static_get_proc_name(unw_addr_space_t as, unw_word_t ip, char *buf,
                                 size_t len, unw_word_t *offp, void *arg) {
@@ -1151,8 +1153,11 @@ static int static_get_proc_name(unw_addr_space_t as, unw_word_t ip, char *buf,
     (void)arg;
     ++static_name_calls;
     static const char name[] = "static_name";
-    if (len < sizeof(name))
+    if (len < sizeof(name)) {
+        if (static_name_offset)
+            *offp = ip;
         return -UNW_ENOMEM;
+    }
     memcpy(buf, name, sizeof(name));
     if (offp)
         *offp = ip;
@@ -1278,6 +1283,17 @@ static void test_remote_jit_names(void) {
     assert(strcmp(out, "static_name") == 0 && static_name_calls == 1);
     assert(unw_get_proc_info_by_ip(as, JIT_CODE, &pi, &t) == 0);
     assert(pi.start_ip == JIT_CODE && pi.end_ip == JIT_CODE + 0x50);
+
+    /* x86-64-truncated-proc-name-offset: the lookup of a return address uses the call. */
+    assert(unw_init_remote(&cursor, as, &t) == 0 && unw_step(&cursor) == 1);
+    assert(unw_get_proc_name(&cursor, out, sizeof(out), &off) == 0 && off == JIT_CALLER);
+    off = 99;
+    assert(unw_get_proc_name(&cursor, tiny, sizeof(tiny), &off) == -UNW_ENOMEM && off == 99);
+    static_name_offset = true;
+    assert(unw_get_proc_name(&cursor, tiny, sizeof(tiny), &off) == -UNW_ENOMEM);
+    assert(off == JIT_CALLER);
+    assert(unw_get_proc_name(&cursor, tiny, sizeof(tiny), NULL) == -UNW_ENOMEM);
+    static_name_offset = false;
     unw_destroy_addr_space(as);
 }
 

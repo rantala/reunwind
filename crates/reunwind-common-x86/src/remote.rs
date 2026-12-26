@@ -861,9 +861,8 @@ pub unsafe fn get_proc_info(cursor: *mut UnwCursor, pi: *mut UnwProcInfo) -> c_i
 // writable offset word when non-null. The lookup must honor that contract.
 unsafe fn cursor_name(
     cursor: *mut UnwCursor,
-    len: usize,
     offset: *mut UnwWord,
-    lookup: impl FnOnce(Target, UnwWord, &mut UnwWord) -> c_int,
+    lookup: impl FnOnce(Target, UnwWord, *mut UnwWord) -> c_int,
 ) -> c_int {
     // SAFETY: The caller supplies exclusive access to an initialized cursor.
     let c = match unsafe { RemoteCursor::load(cursor) } {
@@ -873,18 +872,15 @@ unsafe fn cursor_name(
     // DWARF 5 §6.4.4: resolve the caller at the call site. Both name
     // APIs report the offset of the saved PC, including a return at end.
     let ip = c.frame.lookup_ip() as UnwWord;
-    let mut off = 0;
-    let rc = lookup(c.target, ip, &mut off);
-    // The pinned i386 cursor adjusts only successful lookups. Preserve
-    // the provider's offset with a truncated name, but leave the output
-    // untouched when the zero-length guard prevented dispatch.
+    let mut dummy = 0;
+    let out = if offset.is_null() { &mut dummy } else { offset };
+    let rc = lookup(c.target, ip, out);
+    // The pinned i386 cursor adjusts only successful lookups. With a truncated
+    // name the output keeps the provider's offset, if it supplied one.
     // Intended: see docs/intended-behaviour.md.
-    if rc == 0 {
-        off = off.wrapping_add(c.frame.pc() as UnwWord - ip);
-    }
-    if !offset.is_null() && len != 0 && (rc == 0 || rc == UnwindError::NoMem.to_c_return()) {
-        // SAFETY: The caller supplied writable offset storage.
-        unsafe { offset.write(off) };
+    if rc == 0 && !offset.is_null() {
+        // SAFETY: The successful lookup wrote the caller's offset.
+        unsafe { *offset = (*offset).wrapping_add(c.frame.pc() as UnwWord - ip) };
     }
     rc
 }
@@ -903,7 +899,7 @@ pub unsafe fn get_proc_name(
     // SAFETY: The cursor retains the target and argument, and the
     // caller supplies len writable bytes and an optional offset word.
     unsafe {
-        cursor_name(cursor, len, offset, |target, ip, off| {
+        cursor_name(cursor, offset, |target, ip, off| {
             addr_space::get_proc_name_by_ip(target.as_ptr, ip, buf, len, off, target.arg)
         })
     }
@@ -923,7 +919,7 @@ pub unsafe fn get_elf_filename(
     // SAFETY: The cursor retains the target and argument, and the
     // caller supplies len writable bytes and an optional offset word.
     unsafe {
-        cursor_name(cursor, len, offset, |target, ip, off| {
+        cursor_name(cursor, offset, |target, ip, off| {
             addr_space::get_elf_filename_by_ip(target.as_ptr, ip, buf, len, off, target.arg)
         })
     }

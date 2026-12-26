@@ -75,6 +75,9 @@ pub use reunwind_cabi_common::dwarf::{
 #[cfg(target_arch = "x86_64")]
 pub use reunwind_cabi_common::x86_64_fpreg_trampoline;
 
+/// No provider reports this offset for a name lookup, so it marks one that wrote nothing.
+const UNSET_OFFSET: UnwWord = UnwWord::MAX;
+
 pub type AccessorMemory =
     reunwind_cabi_common::addr_space::AccessorMemory<{ crate::UNW_TDEP_CURSOR_LEN }>;
 
@@ -209,6 +212,19 @@ impl RemoteCursor {
             self.ip.saturating_sub(1)
         } else {
             self.ip
+        }
+    }
+
+    /// Report the offset of the cursor's IP from a lookup at [`Self::lookup_ip`]. A lookup
+    /// that fails before it finds an offset leaves the caller's word untouched.
+    ///
+    /// # Safety
+    /// A non-null `offp` must point to a writable word.
+    unsafe fn write_offset(&self, rc: c_int, off: UnwWord, offp: *mut UnwWord) {
+        let found = rc == 0 || (rc == UnwindError::NoMem.to_c_return() && off != UNSET_OFFSET);
+        if found && !offp.is_null() {
+            // SAFETY: Checked non-null, and the caller supplies a writable word.
+            unsafe { *offp = off.wrapping_add(self.ip.wrapping_sub(self.lookup_ip())) };
         }
     }
 
@@ -820,16 +836,15 @@ pub unsafe fn get_proc_name(
     if len == 0 {
         return UnwindError::NoMem.to_c_return();
     }
-    let lookup_ip = c.lookup_ip();
-    let mut off: UnwWord = 0;
+    let mut off = UNSET_OFFSET;
     // SAFETY: Validated `c.as_ptr`, `buf`, and `&mut off`.
-    let rc = unsafe { get_proc_name_by_ip(c.as_ptr, lookup_ip, buf, len, &mut off, c.as_arg) };
-    if (rc == 0 || rc == UnwindError::NoMem.to_c_return()) && !offp.is_null() {
-        // Restore exact offset relative to `c.ip` when `lookup_ip == c.ip - 1`.
-        let adjust = c.ip.wrapping_sub(lookup_ip);
-        // SAFETY: `offp` validated non-null above.
-        unsafe { *offp = off.wrapping_add(adjust) };
-    }
+    let rc = unsafe { get_proc_name_by_ip(c.as_ptr, c.lookup_ip(), buf, len, &mut off, c.as_arg) };
+    // DEVIATION(x86-64-truncated-proc-name-offset, unw_get_proc_name man page): Return the
+    // offset of the cursor's IP with a truncated procedure name too.
+    // Why: The pin (commit 9bec6eea) looks up a return address at the call, one byte
+    // lower, and leaves that offset uncorrected on `-UNW_ENOMEM`.
+    // SAFETY: The caller supplies a writable word at a non-null `offp`.
+    unsafe { c.write_offset(rc, off, offp) };
     rc
 }
 
@@ -855,17 +870,14 @@ pub unsafe fn get_elf_filename(
     if len == 0 {
         return UnwindError::NoMem.to_c_return();
     }
-    let lookup_ip = c.lookup_ip();
-    let mut off: UnwWord = 0;
+    let mut off = UNSET_OFFSET;
     // SAFETY: Validated `c.as_ptr`, `buf`, and `&mut off`.
-    let rc = unsafe { get_elf_filename_by_ip(c.as_ptr, lookup_ip, buf, len, &mut off, c.as_arg) };
+    let rc =
+        unsafe { get_elf_filename_by_ip(c.as_ptr, c.lookup_ip(), buf, len, &mut off, c.as_arg) };
     // DEVIATION(x86-64-truncated-filename-offset, unw_get_elf_filename_by_ip man page): Adjust the
     // returned offset for the cursor IP even on truncation.
-    if (rc == 0 || rc == UnwindError::NoMem.to_c_return()) && !offp.is_null() {
-        let adjust = c.ip.wrapping_sub(lookup_ip);
-        // SAFETY: `offp` validated non-null above.
-        unsafe { *offp = off.wrapping_add(adjust) };
-    }
+    // SAFETY: The caller supplies a writable word at a non-null `offp`.
+    unsafe { c.write_offset(rc, off, offp) };
     rc
 }
 

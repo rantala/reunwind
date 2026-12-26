@@ -536,6 +536,14 @@ Report scratch locations recovered from explicit register rules or a signal cont
 
 Code: `crates/reunwind-arch-x86_64/src/remote.rs`
 
+## `x86-64-truncated-proc-name-offset` (unw_get_proc_name man page)
+
+Return the offset of the cursor's IP with a truncated procedure name too.
+
+**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) looks up a return address at the call, one byte lower, and leaves that offset uncorrected on `-UNW_ENOMEM`. SAFETY: The caller supplies a writable word at a non-null `offp`.
+
+Code: `crates/reunwind-arch-x86_64/src/remote.rs`
+
 ## `x86-64-restorer-syscall` (sigreturn man page)
 
 Recognize both instruction boundaries of the Linux rt_sigreturn sequence.

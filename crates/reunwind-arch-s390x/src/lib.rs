@@ -235,6 +235,7 @@ impl Cursor {
         memory: &dyn MemoryAccess,
         registers: &dyn RegisterReader,
     ) -> Result<bool, UnwindError> {
+        reunwind_core::FrameSource::LinkRegister.note();
         // DEVIATION(null-call-recovery, unw_step man page): Distinguish an
         // initial or signal-interrupted PC of zero from a zero return address
         // ending the walk. Recover the caller from the live r14.

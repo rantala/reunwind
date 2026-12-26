@@ -204,6 +204,7 @@ impl Cursor {
         inherited: bool,
         read_saved_pc: impl FnOnce(u64) -> Result<u64, UnwindError>,
     ) -> Result<bool, UnwindError> {
+        reunwind_core::FrameSource::LinkRegister.note();
         // DEVIATION(null-call-recovery, unw_step man page): Distinguish an
         // initial or signal-interrupted PC of zero from a zero return address
         // ending the walk. Recover the caller from the live link register.

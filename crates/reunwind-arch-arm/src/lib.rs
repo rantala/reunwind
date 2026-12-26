@@ -294,6 +294,7 @@ impl Cursor {
         memory: &dyn MemoryAccess,
         registers: &dyn RegisterReader,
     ) -> Result<bool, UnwindError> {
+        reunwind_core::FrameSource::LinkRegister.note();
         let lr = self.locations[LR as usize];
         // DEVIATION(null-call-recovery, unw_step man page): Distinguish an
         // initial or signal-interrupted PC of zero from a zero return address

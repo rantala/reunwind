@@ -1036,45 +1036,38 @@ pub unsafe fn is_signal_frame(cursor: *mut UnwCursor) -> c_int {
 /// The caller has exclusive use of a cursor initialized by `unw_init_remote`.
 pub unsafe fn step(cursor: *mut UnwCursor) -> c_int {
     // SAFETY: The caller grants exclusive access to the initialized cursor.
-    let mut c = match unsafe { RemoteCursor::from_raw_mut(cursor) } {
-        Ok(c) => c,
-        Err(e) => return e.to_c_return(),
-    };
+    unsafe { RemoteCursor::from_raw_mut(cursor) }
+        .and_then(|mut c| {
+            reunwind_cabi_common::step_trace::traced("x86_64", &mut *c, |c| c.ip, advance)
+        })
+        .map_or_else(UnwindError::to_c_return, c_int::from)
+}
 
+/// Replace the cursor's frame by its caller, or return false at the end of the stack.
+fn advance(c: &mut RemoteCursor) -> Result<bool, UnwindError> {
     if c.ip == 0 {
         if c.initial_null_call {
             // AMD64 psABI §3.2.2: CALL already pushed a return address
             // before the instruction fetch at the null target faulted.
             // SAFETY: The initialized cursor retains its live accessor argument.
-            let step = unsafe { AccessorMemory::from_addr_space(c.as_ptr, c.as_arg) }
-                .and_then(|mem| step_bad_call_target(&mut c, &mem));
-            // Stay at the null target, so a stopped step can be retried.
-            if let Err(e) = step {
-                return e.to_c_return();
-            }
+            let mem = unsafe { AccessorMemory::from_addr_space(c.as_ptr, c.as_arg) }?;
+            // An error stays at the null target, so a stopped step can be retried.
+            step_bad_call_target(c, &mem)?;
             c.initial_null_call = false;
         }
-        return c_int::from(c.ip != 0);
+        return Ok(c.ip != 0);
     }
 
-    match with_frame_cfi(&mut c, |c, _, row, expr| apply_cfi_step(c, row, expr)) {
-        Ok(result) => match result {
-            Ok(stepped) => c_int::from(stepped),
-            Err(e) => e.to_c_return(),
-        },
-        Err(UnwindError::StopUnwind) => UnwindError::StopUnwind.to_c_return(),
+    match with_frame_cfi(c, |c, _, row, expr| apply_cfi_step(c, row, expr)) {
+        Ok(stepped) => stepped,
         Err(UnwindError::NoInfo) => {
             // Commit the frame only once its recovery has completed.
             let mut next = *c;
-            match step_without_unwind_info(&mut next) {
-                Ok(stepped) => {
-                    *c = next;
-                    c_int::from(stepped)
-                }
-                Err(e) => e.to_c_return(),
-            }
+            let stepped = step_without_unwind_info(&mut next)?;
+            *c = next;
+            Ok(stepped)
         }
-        Err(e) => e.to_c_return(),
+        Err(e) => Err(e),
     }
 }
 
@@ -1236,6 +1229,7 @@ fn is_linux_rt_sigreturn(mem: &dyn MemoryAccess, ip: u64) -> bool {
 
 /// Unwind through a Linux x86-64 `rt_sigframe` (`ucontext_t` at `rsp`) when `.eh_frame` lacks CFI.
 fn step_linux_rt_sigframe(c: &mut RemoteCursor) -> Result<bool, UnwindError> {
+    reunwind_core::FrameSource::Signal.note();
     let rsp = c.read_loc(c.locs[X86_64Regnum::Rsp as usize])?;
     let gregs_base = rsp
         .checked_add(LINUX_UCONTEXT_GREGS_OFFSET)
@@ -1343,7 +1337,9 @@ fn step_without_unwind_info(c: &mut RemoteCursor) -> Result<bool, UnwindError> {
         return step_stack_return(c, &mem);
     }
     let (prev_ip, prev_cfa) = (c.ip, c.cfa);
-    if !step_decoded_frame(c, &mem)? {
+    if step_decoded_frame(c, &mem)? {
+        reunwind_core::FrameSource::PrologueScan.note();
+    } else {
         // access_mem takes aligned word addresses (unw_create_addr_space(3)),
         // which an instruction address need not be.
         if probe(mem.read_u8(c.ip))?.is_some() {
@@ -1367,6 +1363,7 @@ const VSYSCALL_PAGE: core::ops::Range<u64> = 0xffff_ffff_ff60_0000..0xffff_ffff_
 /// Both a vsyscall leaf and a lazy PLT entry have the return address at the
 /// incoming stack pointer (AMD64 psABI v1.0 §3.2.2 and §5.3.1).
 fn step_stack_return(c: &mut RemoteCursor, mem: &dyn MemoryAccess) -> Result<bool, UnwindError> {
+    reunwind_core::FrameSource::StackTop.note();
     let ra_addr = c.cfa;
     let new_cfa = ra_addr.checked_add(8).ok_or(UnwindError::BadFrame)?;
     let ip = probe(mem.read_u64(ra_addr))?.unwrap_or(0);
@@ -1479,6 +1476,7 @@ fn decode_prologue_at_ip(
 /// With an unreadable IP, the last call most likely went through a bad function pointer and
 /// the callee never ran: take the return address from the top of the stack.
 fn step_bad_call_target(c: &mut RemoteCursor, mem: &dyn MemoryAccess) -> Result<(), UnwindError> {
+    reunwind_core::FrameSource::StackTop.note();
     let Some(rsp) = probe(c.read_loc(c.locs[X86_64Regnum::Rsp as usize]))? else {
         return Ok(());
     };
@@ -1508,6 +1506,7 @@ fn step_bad_call_target(c: &mut RemoteCursor, mem: &dyn MemoryAccess) -> Result<
 /// The bounds match libunwind's: the frame record must lie at or above the CFA, and the
 /// caller's `%rbp` within [`FRAME_POINTER_MAX_STRIDE`] above it, or the chain ends here.
 fn step_frame_pointer(c: &mut RemoteCursor, mem: &dyn MemoryAccess) -> Result<(), UnwindError> {
+    reunwind_core::FrameSource::FramePointer.note();
     let Some(rbp) = probe(c.read_loc(c.locs[X86_64Regnum::Rbp as usize]))? else {
         return Ok(());
     };

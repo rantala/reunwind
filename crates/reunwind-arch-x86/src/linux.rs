@@ -142,6 +142,7 @@ impl Cursor {
         memory: &dyn MemoryAccess,
         signal: SignalFrame,
     ) -> Result<bool, UnwindError> {
+        reunwind_core::FrameSource::Signal.note();
         let sc = signal.sigcontext;
         add32(sc, SIGCONTEXT_REGS_END as u64).ok_or(UnwindError::BadFrame)?;
         // Read every saved register at once, so a truncated frame fails here rather than when

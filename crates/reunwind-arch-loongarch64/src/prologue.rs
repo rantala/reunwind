@@ -107,6 +107,11 @@ impl Cursor {
         let Some(frame) = frame else {
             return Ok(false);
         };
+        if null_activation {
+            reunwind_core::FrameSource::LinkRegister.note();
+        } else {
+            reunwind_core::FrameSource::PrologueScan.note();
+        }
         let Some(cfa) = self.sp.checked_add(frame.depth) else {
             if null_activation {
                 self.activation = false;

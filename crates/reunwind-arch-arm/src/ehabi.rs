@@ -462,6 +462,7 @@ impl Cursor {
         memory: &dyn MemoryAccess,
         registers: &dyn RegisterReader,
     ) -> Result<Option<bool>, UnwindError> {
+        reunwind_core::FrameSource::Ehabi.note();
         if entry.content == EntryContent::CantUnwind {
             return Ok(None);
         }

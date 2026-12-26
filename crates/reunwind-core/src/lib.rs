@@ -6,10 +6,12 @@
 
 pub mod error;
 pub mod memory;
+pub mod source;
 pub mod types;
 
 pub use error::UnwindError;
 pub use memory::{ByteOrder, MemoryAccess, SliceMemory, StopWatch};
+pub use source::FrameSource;
 pub use types::{
     ElfDynInfo, ElfImage, UNW_PI_FLAG_DEBUG_FRAME, UNW_PI_FLAG_FIRST_TDEP_BIT, UnwCachingPolicy,
     UnwDynInfo, UnwDynInfoFormat, UnwDynInfoList, UnwDynInfoUnion, UnwDynOp, UnwDynOperation,

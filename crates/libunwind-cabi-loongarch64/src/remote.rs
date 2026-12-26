@@ -329,7 +329,14 @@ pub unsafe fn init_remote(
 pub unsafe fn step(cursor: *mut UnwCursor) -> c_int {
     // SAFETY: The C caller supplies exclusive access to its cursor.
     unsafe { RemoteCursor::from_raw(cursor) }
-        .and_then(|mut c| c.try_step())
+        .and_then(|mut c| {
+            reunwind_cabi_common::step_trace::traced(
+                "loongarch64",
+                &mut *c,
+                |c| c.frame.pc(),
+                RemoteCursor::try_step,
+            )
+        })
         .map_or_else(UnwindError::to_c_return, c_int::from)
 }
 

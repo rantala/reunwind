@@ -376,6 +376,7 @@ impl Cursor {
         strip_pac: impl FnOnce(u64) -> u64,
         caller_sp: Option<u64>,
     ) -> Result<bool, UnwindError> {
+        reunwind_core::FrameSource::FramePointer.note();
         if self.pc == 0 && !self.activation {
             return Ok(false);
         }

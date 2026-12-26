@@ -74,6 +74,7 @@ impl Cursor {
         kind: SignalReturn,
         memory: &dyn MemoryAccess,
     ) -> Result<bool, UnwindError> {
+        reunwind_core::FrameSource::Signal.note();
         let base = match kind {
             SignalReturn::Realtime => self
                 .sp

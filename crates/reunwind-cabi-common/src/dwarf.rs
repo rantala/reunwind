@@ -6,8 +6,9 @@
 use core::ffi::{CStr, c_char, c_int, c_void};
 
 use reunwind_core::{
-    ByteOrder, MemoryAccess, SliceMemory, UNW_PI_FLAG_DEBUG_FRAME, UNW_PI_FLAG_FIRST_TDEP_BIT,
-    UnwDynInfoFormat, UnwDynInfoUnion, UnwDynRemoteTableInfo, UnwDynTableInfo, UnwindError,
+    ByteOrder, FrameSource, MemoryAccess, SliceMemory, UNW_PI_FLAG_DEBUG_FRAME,
+    UNW_PI_FLAG_FIRST_TDEP_BIT, UnwDynInfoFormat, UnwDynInfoUnion, UnwDynRemoteTableInfo,
+    UnwDynTableInfo, UnwindError,
 };
 use reunwind_dwarf::pe::{DW_EH_PE_DATAREL, DW_EH_PE_SDATA4, DW_EH_PE_SDATA8};
 use reunwind_dwarf::{
@@ -980,6 +981,17 @@ pub unsafe fn with_frame_cfi<const N: usize, W: CAbiWord, F: Copy, R>(
     unsafe { with_located_cfi(as_ptr, arg, lookup_ip, skip_registered, &mut false, consume) }
 }
 
+/// The diagnostic name of the section that holds a DWARF row.
+pub fn frame_source(registered: bool, info: &UnwProcInfo) -> FrameSource {
+    if registered {
+        FrameSource::Dynamic
+    } else if info.flags & UNW_PI_FLAG_DEBUG_FRAME != 0 {
+        FrameSource::DebugFrame
+    } else {
+        FrameSource::EhFrame
+    }
+}
+
 /// Like [`with_frame_cfi`], and set `located` once an FDE for the address is known.
 ///
 /// An `Err(NoInfo)` with `located` set means that reading the FDE failed with that code, not
@@ -1067,6 +1079,7 @@ pub unsafe fn with_located_cfi<const N: usize, W: CAbiWord, F: Copy, R>(
         Ok((metadata, row, keep))
     };
     let consume = |metadata: UnwProcInfo, row: &CfiRegState| {
+        frame_source(registered.is_some(), &metadata).note();
         if metadata.format == UnwDynInfoFormat::Table as c_int
             || metadata.flags & UNW_PI_FLAG_DEBUG_FRAME != 0
         {

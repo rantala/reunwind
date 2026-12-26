@@ -156,6 +156,7 @@ impl Cursor {
         memory: &dyn MemoryAccess,
         fp: Option<u64>,
     ) -> Result<bool, UnwindError> {
+        reunwind_core::FrameSource::Signal.note();
         let base = self
             .sp
             .checked_add(RT_SIGFRAME_REGS)

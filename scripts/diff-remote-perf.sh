@@ -31,6 +31,7 @@ fi
 symfs=$(realpath "$1")
 shift
 
+root=$(cd "$(dirname "$0")/.." && pwd)
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 export LC_ALL=C PERF_CONFIG=/dev/null
@@ -48,7 +49,12 @@ replay() {
     local output=$1 data=$2
     shift 2
     "$@" script --unwind-style=libunwind --symfs "$symfs" --ns -i "$data" \
-        -F tid,time,ip,sym,symoff,dso >"$output.script"
+        -F tid,time,ip,sym,symoff,dso >"$output.script" 2>"$output.trace" || {
+            cat "$output.trace" >&2
+            return 1
+        }
+    # Libraries built with the step trace report each step (docs/building.md).
+    grep -v '^unwind-step: ' "$output.trace" >&2 || true
     # Exclude only the randomly selected usage tip that perf appends after the report.
     "$@" report --unwind-style=libunwind --symfs "$symfs" --stdio --no-children \
         -g graph,0.0,callee,function -i "$data" |
@@ -67,7 +73,8 @@ for data; do
         continue
     fi
     for output in script report; do
-        if diff -u "$scratch/reference.$output" "$scratch/rust.$output"; then
+        if diff -u "$scratch/reference.$output" "$scratch/rust.$output" |
+            "$root/scripts/annotate-unwind-steps.sh" "$scratch/rust.trace"; then
             printf '%s perf %s matches upstream\n' "$data" "$output"
         else
             status=1

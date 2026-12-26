@@ -188,6 +188,8 @@ Add the checks that match the change.
   outside the workspace and CI does not build it.
 - Local lookup, live ELF headers, private mappings or signal safety:
   `./scripts/verify-musl-signal.sh` and `./scripts/verify-extended-elf.sh`.
+- Step trace: `./scripts/verify-step-trace.sh`. Call `FrameSource::note()`
+  where a new unwind method is applied.
 - Setjmp library: `./scripts/verify-setjmp.sh` for the host and with
   `SETJMP_TARGET=x86_64-unknown-linux-musl`.
 - Stack use on the unwind path: the release smoke test with Rust 1.88, as in

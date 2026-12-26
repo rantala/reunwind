@@ -8,7 +8,7 @@ use core::sync::atomic::AtomicPtr;
 use super::abi::{
     UnwAccessors, UnwAddrSpace, UnwAddrSpacePtr, UnwCursor, UnwFpreg, UnwProcInfo, UnwWord,
 };
-use reunwind_core::UnwindError;
+use reunwind_core::{FrameSource, UNW_PI_FLAG_DEBUG_FRAME, UnwindError};
 use reunwind_os_linux::mem_validate;
 
 use super::LocalCursor;
@@ -96,27 +96,38 @@ pub(super) unsafe fn step(
     }
     // SAFETY: The cursor's address space supplies its iterator.
     let hook = unsafe { local_hook(space) };
-    cursor.step_with(|ip| {
-        cache.lookup_or_fetch(
-            policy,
-            ip,
-            || {
-                let (fde, bases, info) = if let Some(entry) = super::dynamic::lookup(ip, 0, hook)? {
-                    let (fde, bases) = entry.dwarf.ok_or(UnwindError::NoInfo)?;
-                    (fde, bases, entry.info)
-                } else {
-                    // SAFETY: The installed iterator follows the public setter contract.
-                    match unsafe { super::metadata::loaded_fde(ip, hook, 0) } {
-                        Err(UnwindError::BadVersion) => return Err(UnwindError::NoInfo),
-                        result => result?,
+    let step = |cursor: &mut LocalCursor| {
+        cursor.step_with(|ip| {
+            cache.lookup_or_fetch(
+                policy,
+                ip,
+                || {
+                    let (fde, bases, info) =
+                        if let Some(entry) = super::dynamic::lookup(ip, 0, hook)? {
+                            let (fde, bases) = entry.dwarf.ok_or(UnwindError::NoInfo)?;
+                            (fde, bases, entry.info)
+                        } else {
+                            // SAFETY: The installed iterator follows the public setter contract.
+                            match unsafe { super::metadata::loaded_fde(ip, hook, 0) } {
+                                Err(UnwindError::BadVersion) => return Err(UnwindError::NoInfo),
+                                result => result?,
+                            }
+                        };
+                    let row = reunwind_dwarf::evaluate_cfi(&LocalMemory, &fde, ip, &bases)?;
+                    Ok((info, row, true))
+                },
+                |info, row| {
+                    if info.flags & UNW_PI_FLAG_DEBUG_FRAME != 0 {
+                        FrameSource::DebugFrame.note();
+                    } else {
+                        FrameSource::EhFrame.note();
                     }
-                };
-                let row = reunwind_dwarf::evaluate_cfi(&LocalMemory, &fde, ip, &bases)?;
-                Ok((info, row, true))
-            },
-            |_, row| *row,
-        )
-    })
+                    *row
+                },
+            )
+        })
+    };
+    reunwind_cabi_common::step_trace::traced("local", cursor, LocalCursor::pc, step)
 }
 
 // SAFETY: A non-null handle refers to a live address space and the caller

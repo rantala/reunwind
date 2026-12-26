@@ -440,6 +440,7 @@ impl Cursor {
         memory: &dyn MemoryAccess,
         registers: &dyn RegisterReader,
     ) -> Result<bool, UnwindError> {
+        reunwind_core::FrameSource::FramePointer.note();
         if self.exhausted {
             return Ok(false);
         }

@@ -71,6 +71,7 @@ jobs:
         run: |
           ./scripts/verify-setjmp.sh
           SETJMP_TARGET=x86_64-unknown-linux-musl ./scripts/verify-setjmp.sh
+          ./scripts/verify-step-trace.sh
       - name: Verify the Cargo archives
         run: ./scripts/verify-packages.sh
       - name: Build workspace documentation

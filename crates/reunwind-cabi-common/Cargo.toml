@@ -18,5 +18,9 @@ reunwind-dwarf.workspace = true
 reunwind-elf.workspace = true
 reunwind-os-linux.workspace = true
 
+# docs/building.md, "Step trace"
+[target.'cfg(unwind_step_trace)'.dependencies]
+libc.workspace = true
+
 [lints]
 workspace = true

@@ -166,6 +166,7 @@ impl Cursor {
         memory: &dyn MemoryAccess,
         signal: SignalContext,
     ) -> Result<bool, UnwindError> {
+        reunwind_core::FrameSource::Signal.note();
         let base = signal.core_registers()?;
         let slot = |reg: u64| base + reg * REG_SIZE;
         let pc = u64::from(memory.read_u32(slot(PC))?);

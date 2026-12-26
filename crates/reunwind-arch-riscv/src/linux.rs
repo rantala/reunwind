@@ -95,6 +95,7 @@ impl Cursor {
             Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
             _ => return Err(UnwindError::NoInfo),
         }
+        reunwind_core::FrameSource::Signal.note();
 
         let word = u64::from(WORD_SIZE);
         let base = self

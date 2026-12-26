@@ -524,8 +524,9 @@ impl RemoteCursor {
         }
         let epoch = cache.epoch();
         let policy = policy.load(Ordering::Relaxed);
-        let registered = target.registered(ip, 1)?;
-        let cached = registered.is_none() && policy != UnwCachingPolicy::None as c_int;
+        let registration = target.registered(ip, 1)?;
+        let registered = registration.is_some();
+        let cached = !registered && policy != UnwCachingPolicy::None as c_int;
         let tag = if policy == UnwCachingPolicy::PerThread as c_int {
             current_thread_tag()
         } else {
@@ -533,8 +534,9 @@ impl RemoteCursor {
         };
         if method & METHOD_DWARF != 0
             && cached
-            && let Some((_, row)) = cache.get_for_thread(cache_key, tag)
+            && let Some((metadata, row)) = cache.get_for_thread(cache_key, tag)
         {
+            dwarf::frame_source(false, &metadata).note();
             return self.apply_dwarf(&row, None);
         }
 
@@ -548,7 +550,7 @@ impl RemoteCursor {
         // The outer result describes lookup and row selection. Keep the
         // actual step in an inner result, just like the cache-hit path:
         // NoInfo reading a saved register is not a missing unwind recipe.
-        let result = target.with_proc_info(ip, 1, registered, |pi| {
+        let result = target.with_proc_info(ip, 1, registration, |pi| {
             if pi.format == EXIDX_FORMAT && method & METHOD_EXIDX != 0 {
                 return Ok(self.apply_exidx(pi.unwind_info as usize as u64, &memory, method));
             }
@@ -570,19 +572,20 @@ impl RemoteCursor {
                         row_ip
                     };
                     let row = evaluate_cfi(mem, fde, lookup_ip, bases)?;
+                    let metadata = abi::UnwProcInfo {
+                        start_ip: u64::from(pi.start_ip),
+                        end_ip: u64::from(pi.end_ip),
+                        lsda: 0,
+                        handler: 0,
+                        gp: 0,
+                        flags: pi.flags.into(),
+                        format: pi.format,
+                        unwind_info_size: 0,
+                        unwind_info: ptr::null_mut(),
+                        extra: UnwTdepProcInfo::default(),
+                    };
+                    dwarf::frame_source(registered, &metadata).note();
                     if cached {
-                        let metadata = abi::UnwProcInfo {
-                            start_ip: u64::from(pi.start_ip),
-                            end_ip: u64::from(pi.end_ip),
-                            lsda: 0,
-                            handler: 0,
-                            gp: 0,
-                            flags: 0,
-                            format: pi.format,
-                            unwind_info_size: 0,
-                            unwind_info: ptr::null_mut(),
-                            extra: UnwTdepProcInfo::default(),
-                        };
                         cache.insert_for_thread(epoch, cache_key, tag, &metadata, &row);
                     }
                     Ok(self.apply_dwarf(&row, Some(mem)))
@@ -732,9 +735,13 @@ pub unsafe fn step(cursor: *mut UnwCursor, method: &AtomicI32) -> c_int {
     // SAFETY: The caller supplies exclusive access to the initialized cursor.
     unsafe {
         RemoteCursor::update(cursor, |state| {
-            state
-                .try_step(method)
-                .map_or_else(UnwindError::to_c_return, c_int::from)
+            reunwind_cabi_common::step_trace::traced(
+                "arm",
+                state,
+                |c| c.frame.pc(),
+                |c| c.try_step(method),
+            )
+            .map_or_else(UnwindError::to_c_return, c_int::from)
         })
     }
 }

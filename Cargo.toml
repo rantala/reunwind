@@ -84,6 +84,7 @@ rust-version = "1.88"
 unsafe_op_in_unsafe_fn = "warn"
 missing_debug_implementations = "warn"
 ffi_unwind_calls = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(unwind_step_trace)"] }
 unused_lifetimes = "warn"
 elided_lifetimes_in_paths = "warn"
 

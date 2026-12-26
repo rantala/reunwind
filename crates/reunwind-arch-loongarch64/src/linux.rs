@@ -76,6 +76,7 @@ impl Cursor {
             Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
             _ => return Ok(None),
         }
+        reunwind_core::FrameSource::Signal.note();
         let context = self
             .sp
             .checked_add(SIGINFO_BYTES + MCONTEXT)

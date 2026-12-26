@@ -342,7 +342,8 @@ compare_one() {
             -F tid,time,ip,sym,symoff,dso >"$cmp/$p.$name.txt" 2>"$cmp/$p.$name.err" || status=$?
         echo "$status" >"$cmp/$p.$name.status"
     done
-    diff "$cmp/$p.ref.txt" "$cmp/$p.rust.txt" >"$cmp/$p.diff" || true
+    diff "$cmp/$p.ref.txt" "$cmp/$p.rust.txt" |
+        "$ROOT/scripts/annotate-unwind-steps.sh" "$cmp/$p.rust.err" >"$cmp/$p.diff" || true
     python3 -I - "$rel" "$p" "$(program_set "$p")" "$cmp" "$OUT/$rel/rootfs" \
         "$(cat "$dir/data/$p.rec.status" 2>/dev/null || echo 0)" >"$cmp/$p.summary" <<'PY'
 import os

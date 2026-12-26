@@ -224,12 +224,6 @@ kernels and retain the existing paths where the interfaces are unavailable.
       `c-gcc-O2-debugframe-gz` of `perf-backtrace-test-progs` against
       `libdw`. Their zlib `.debug_frame` used to be skipped, so the chains
       stopped at `runtime.main`.
-- [ ] **Unwind-source attribution in differential harnesses.** Record which
-      mechanism produced each stepped frame (`eh_frame`, `debug_frame`,
-      `ehabi`, `signal`, `frame_pointer`, `prologue_scan`, analogous to
-      elfutils's `Dwfl_Unwound_Source`) in internal diagnostics and audit/diff
-      tooling so `libdw` vs `libunwind` divergences identify their exact
-      source immediately.
 - [ ] **Cross-sample ELF identity caching.** Key cached remote ELF images by
       `(dev, ino, mtime)` in addition to path/mapping metadata (analogous to
       elfutils's `dwflst_tracker_find_elf`) and precompute per-architecture

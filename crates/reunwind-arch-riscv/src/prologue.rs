@@ -935,6 +935,7 @@ impl Cursor {
             None => None,
         };
         let saved = self.clone();
+        let scanned = frame.is_some();
         if let Some(frame) = frame
             && let Some(cfa) = self.sp.checked_add(frame.depth)
         {
@@ -951,6 +952,9 @@ impl Cursor {
         }
         let inherited = self.locations[RA as usize] == saved.locations[RA as usize];
         let result = self.step_link_register(memory, registers, inherited, read_saved_pc);
+        if scanned {
+            reunwind_core::FrameSource::PrologueScan.note();
+        }
         if matches!(result, Err(UnwindError::StopUnwind)) {
             *self = saved;
         }

@@ -259,6 +259,35 @@ AARCH64_ASAN_RUNTIME=/path/to/extracted/usr/lib/gcc/aarch64-linux-gnu/15/libasan
     ./scripts/verify-aarch64-asan.sh
 ```
 
+## Step trace
+
+To see how each frame was recovered, build the libraries with
+
+```sh
+RUSTFLAGS="--cfg unwind_step_trace" cargo build --workspace --locked
+```
+
+`unw_step` then writes one line to standard error, with the architecture
+(`local` for a local AArch64, RISC-V, LoongArch64 or s390x cursor), the PC,
+the caller's PC, the return value and the method:
+
+```text
+unwind-step: riscv 0x7f8000105a4 0x7f800010622 1 prologue_scan
+```
+
+The methods are `eh_frame`, `debug_frame`, `dynamic` (a JIT registration),
+`ehabi`, `signal`, `frame_pointer`, `prologue_scan`, `link_register`,
+`stack_top` (a PLT entry, the vsyscall page or a call to a bad address) and
+`none`. A local cached row of a JIT registration counts as `eh_frame` on
+those four architectures. `unw_backtrace` can bypass `unw_step`.
+
+[diff-remote-perf.sh](../scripts/diff-remote-perf.sh) and
+[perf-ubuntu-matrix.sh](../scripts/perf-ubuntu-matrix.sh) add the methods to
+the frames of a difference when they get such libraries. To add them to
+another comparison, such as one with `libdw`, pipe it through
+[annotate-unwind-steps.sh](../scripts/annotate-unwind-steps.sh). Other builds
+contain none of this code. `./scripts/verify-step-trace.sh` checks the trace.
+
 ## Move the libunwind pin
 
 The pin decides the public headers, the ABI baselines and the behaviour that
@@ -325,7 +354,8 @@ Linux, CI builds the pinned reference and runs `verify-phase0.sh` and
 `verify-coredump-native.sh`, including ABI checks, stopped-child walks and
 GDB core comparisons. It runs `verify-musl-signal.sh` for signal cleanup
 and `verify-extended-elf.sh` for extended ELF numbering on glibc and musl.
-It also runs `verify-setjmp.sh` for both C libraries.
+It also runs `verify-setjmp.sh` for both C libraries and
+`verify-step-trace.sh`.
 See the [Cargo packages workflow](../.github/workflows/packages.yml).
 
 ### x86-64 musl signal cleanup

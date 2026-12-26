@@ -394,7 +394,12 @@ pub unsafe fn step(cursor: *mut UnwCursor) -> c_int {
         .and_then(|mut c| {
             // The final row can install a CFA and return false (PC zero).
             let had_frame = c.frame.pc() != 0;
-            let advanced = c.try_step()?;
+            let advanced = reunwind_cabi_common::step_trace::traced(
+                "aarch64",
+                &mut *c,
+                |c| c.frame.pc(),
+                RemoteCursor::try_step,
+            )?;
             c.stepped |= had_frame;
             Ok(advanced)
         })

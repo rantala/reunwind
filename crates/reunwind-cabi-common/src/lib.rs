@@ -55,3 +55,4 @@ macro_rules! cursor_entry {
     target_arch = "s390x"
 ))]
 pub mod companion;
+pub mod step_trace;

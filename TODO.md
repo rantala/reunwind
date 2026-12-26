@@ -310,9 +310,6 @@ kernels and retain the existing paths where the interfaces are unavailable.
       load bias on musl. Compare file-backed and live header lookups
       when the link-time address also falls inside the runtime mapping.
       Preserve the RV64 convention of returning the unadjusted value.
-- [ ] Compare remote pathnames containing newlines across the maps ioctl
-      and text fallback with different buffer sizes. Preserve file identity
-      checks when opening the path.
 - [ ] Verify local and remote vDSO lookup on an AArch64 kernel with 64 KiB pages.
 
 ## Perf compatibility

@@ -51,7 +51,7 @@ use reunwind_os_linux::maps::{
 };
 #[cfg(target_arch = "x86_64")]
 use std::{
-    ffi::CString,
+    ffi::{CString, OsStr},
     fs::File,
     os::unix::{ffi::OsStrExt, fs::FileExt, process::ExitStatusExt},
     process::{Command, ExitStatus},
@@ -130,6 +130,79 @@ fn rooted_miss_preserves_a_literal_escape_for_the_unrooted_retry() {
     assert!(open_mapping_file(i32::MAX, &mapping, &rooted).is_none());
     let file = open_mapping_file(i32::MAX, &mapping, &rooted[prefix.len()..]).unwrap();
     assert_eq!(file.as_slice(), original.as_slice());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn newline_names_from_the_ioctl_and_the_text_agree() {
+    let dir = image_dir();
+    let raw = dir.join("a\nb\n.so").into_os_string().into_encoded_bytes();
+    let escaped = dir
+        .join(r"a\012b\012.so")
+        .into_os_string()
+        .into_encoded_bytes();
+    let name = std::path::Path::new(OsStr::from_bytes(&raw));
+    fs::copy("/bin/sh", name).unwrap();
+    // A different file at the displayed spelling must never be opened.
+    fs::copy("/bin/ls", OsStr::from_bytes(&escaped)).unwrap();
+    let path = CString::new(raw.as_slice()).unwrap();
+    // SAFETY: path is a NUL-terminated filename.
+    let original = unsafe { MappedElf::open_cstr(path.as_ptr()) }.unwrap();
+    let ip = original.as_slice().as_ptr() as u64;
+    let pid = i32::try_from(std::process::id()).unwrap();
+    let expected = find_mapping_for_ip(pid, ip, &mut []).unwrap();
+    let mut raw_names = 0;
+    // Cover no buffer, a prefix, the raw name and the escaped name, each with and without
+    // room for the terminator. proc_pid_maps(5) escapes a newline, PROCMAP_QUERY
+    // (Linux UAPI linux/fs.h) does not and fails with ENAMETOOLONG.
+    let sizes = [raw.len(), escaped.len()].map(|len| [len, len + 1]);
+    for size in [0, 1, 8]
+        .into_iter()
+        .chain(sizes.into_iter().flatten())
+        .chain([PATH_MAX])
+    {
+        let mut buffers = [vec![0xff; size], vec![0xff; size]];
+        let [query, text] = &mut buffers;
+        let maps = [
+            remote_mapping(pid, ip, query).unwrap(),
+            find_mapping_for_ip(pid, ip, text).unwrap(),
+        ];
+        for (i, (m, path)) in maps.iter().zip(&buffers).enumerate() {
+            assert_eq!(
+                (m.file, m.segbase, m.end, m.mapoff, m.executable),
+                (
+                    expected.file,
+                    expected.segbase,
+                    expected.end,
+                    expected.mapoff,
+                    expected.executable
+                )
+            );
+            if m.path_truncated {
+                assert!(size <= escaped.len());
+                assert_eq!(path[..m.path_len], escaped[..m.path_len]);
+                assert!(open_remote_file(pid, m, &path[..m.path_len]).is_none());
+                continue;
+            }
+            let spelling = &path[..m.path_len];
+            if spelling == raw {
+                assert_eq!(i, 0);
+                raw_names += 1;
+            } else {
+                assert_eq!(spelling, escaped);
+            }
+            assert_eq!(path[m.path_len], 0);
+            for file in [
+                open_mapping_file(pid, m, path),
+                open_remote_file(pid, m, spelling),
+            ] {
+                assert_eq!(file.unwrap().as_slice(), original.as_slice());
+            }
+        }
+    }
+    // Without the ioctl both lookups read the text.
+    assert!(matches!(raw_names, 0 | 4), "{raw_names}");
     fs::remove_dir_all(dir).unwrap();
 }
 

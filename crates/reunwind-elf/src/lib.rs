@@ -3,6 +3,9 @@
 
 #![no_std]
 
+mod elf32;
+
+pub use elf32::{Elf32File, Elf32Phdr, Elf32Shdr};
 pub use reunwind_core::ByteOrder;
 
 /// ELF identification magic bytes `\x7fELF` (System V gABI, ELF Ch. 4, `EI_MAG0..EI_MAG3`).

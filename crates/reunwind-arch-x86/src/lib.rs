@@ -216,6 +216,7 @@ impl Cursor {
             EIP => self.pc_location,
             ESP => self.sp_location,
             0..EIP => self.location(column),
+            39 => self.simd_location(column),
             9 | 37 | 38 | 40..=45 => self.other_location(column),
             _ => RegisterLocation::Null,
         }
@@ -393,12 +394,10 @@ impl Cursor {
             let location = rules.register_with(
                 column,
                 default,
-                |source| {
-                    if (column == 39) == (source == 39) {
-                        self.simd_location(source)
-                    } else {
-                        RegisterLocation::Null
-                    }
+                |source| match (column, source) {
+                    (39, _) => self.word_location(source),
+                    (_, 21..=28) => self.simd_location(source),
+                    _ => RegisterLocation::Null,
                 },
                 core::convert::identity,
             )?;

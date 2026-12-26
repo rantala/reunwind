@@ -120,9 +120,6 @@ compatibility decisions.
       and after an FP spill on a remote step. Initial FP locations are
       absent and remote steps track only integer rules. The public header
       assigns no FP register numbers.
-- [ ] Track i386 MXCSR saved in EDX by `DW_CFA_register` or
-      `DW_CFA_expression`. Check the value and `UNW_SLT_REG` location
-      alongside `x86-simd-cfi`.
 - [ ] **Verify** [i386 EBP fallback](crates/reunwind-common-x86/src/remote.rs)
       after `-UNW_ENOINFO` while decoding an already located FDE. Losing
       the rule saving EIP in ESI selects an unrelated EBP caller in both

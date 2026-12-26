@@ -42,7 +42,7 @@
    - `x86-simd-cfi`: saved XMM0, half-width writes and MXCSR are restored
      through the resume callback. A rejected MXCSR write leaves XMM0
      uninstalled, a provider exposing only the two halves restores the full
-     register, and a DW_CFA_expression at 0xfffffff8 holds one half but not
+     register, MXCSR can be in EDX, and a DW_CFA_expression at 0xfffffff8 holds one half but not
      the complete XMM save.
    - CFI rules: EFLAGS, GS and ST1 spilled by a frame are read, written
      and resumed at their own widths, undefined ones are unavailable, and
@@ -842,6 +842,24 @@ static void check_simd_cfi(unw_addr_space_t as)
     assert(unw_resume(&c) == -UNW_ESTOPUNWIND && f.resumed);
     assert(!memcmp(&f.xmm0_lo, f.stack, 8) && !memcmp(&f.xmm0_hi, f.stack + 2, 8));
     unw_flush_cache(as, 0, 0);
+
+    /* DWARF 5 §§2.6.1.1.2 and 6.4.2.3: MXCSR in EDX by DW_CFA_register, then by
+       DW_CFA_expression with DW_OP_reg2. */
+    for (int i = 0; i < 2; ++i) {
+        extend_frame(frame, i ? (unsigned char[]){0x10,39,1,0x52} : (unsigned char[]){9,39,2,0}, 4);
+        f = (struct fixture){
+            .regs = {[UNW_REG_IP] = CODE + 8, [UNW_REG_SP] = STACK, [UNW_X86_EDX] = 0x3f80,
+                     [UNW_X86_MXCSR] = 0x1f80},
+            .stack = {END}, .padded_frame = frame,
+        };
+        assert(!unw_init_remote(&c, as, &f) && unw_step(&c) == 1);
+        saved_in(&c, UNW_X86_MXCSR, UNW_X86_EDX);
+        assert(value(&c, UNW_X86_MXCSR) == 0x3f80);
+        assert(!unw_set_reg(&c, UNW_X86_MXCSR, 0x5f80) && f.regs[UNW_X86_EDX] == 0x5f80);
+        assert(unw_resume(&c) == -UNW_ESTOPUNWIND && f.resumed);
+        assert(f.regs[UNW_X86_MXCSR] == 0x5f80);
+        unw_flush_cache(as, 0, 0);
+    }
 
     /* DWARF 5 §§2.5.1.1 and 6.4.2.3. A DW_CFA_expression at
        0xfffffff8 can hold one half, but not the complete XMM save. */

@@ -556,6 +556,7 @@ fn flags_x87_and_selectors_follow_their_rules() {
     first.set_reg_rule(9, RegRule::Offset(-8)).unwrap();
     first.set_reg_rule(12, RegRule::Register(13)).unwrap();
     first.set_reg_rule(37, RegRule::Register(9)).unwrap();
+    first.set_reg_rule(39, RegRule::Register(EDX)).unwrap();
     first.set_reg_rule(45, RegRule::Undefined).unwrap();
     assert!(cursor.step_dwarf(&first, &memory, &memory, &regs).unwrap());
     let mut second = row(ESP, 4);
@@ -574,6 +575,7 @@ fn flags_x87_and_selectors_follow_their_rules() {
     ] {
         assert_eq!(cursor.other_location(column), expected, "column {column}");
     }
+    assert_eq!(cursor.simd_location(39), RegisterLocation::Reg(EDX as i32));
 }
 
 // Intel386 psABI §2.4.2 Table 2.14 and DWARF 5 §6.4.2.3.

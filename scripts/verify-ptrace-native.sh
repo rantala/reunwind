@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+host=$(rustc -vV | sed -n 's/^host: //p')
+target=${PTRACE_TARGET:-$host}
+case "$target" in
+    x86_64-*) arch=x86_64 ;;
+    i686-*) arch=x86 ;;
+    aarch64-*) arch=aarch64 ;;
+    armv7-*) arch=arm ;;
+    riscv64gc-*) arch=riscv ;;
+    s390x-*) arch=s390x ;;
+    loongarch64-*) arch=loongarch64 ;;
+    *) echo "Unsupported native Linux target $target" >&2; exit 1 ;;
+esac
+cargo build --locked --target "$target" -p libunwind-ptrace-cabi -p libunwind-cabi -p "libunwind-cabi-$arch"
+out=$(realpath "${CARGO_TARGET_DIR:-target}")/ptrace-native/"$arch"
+build=$(realpath "${CARGO_TARGET_DIR:-target}")/"$target"/debug
+mkdir -p "$out/lib"
+scripts/stage-headers.sh "$out/include"
+for name in unwind "unwind-$arch" unwind-ptrace; do
+    abi=11
+    [[ $name == unwind-ptrace ]] && abi=0
+    cp "$build/lib${name//-/_}.so" "$out/lib/lib$name.so.$abi"
+    ln -sfn "lib$name.so.$abi" "$out/lib/lib$name.so"
+done
+so="$out/lib/libunwind-ptrace.so.0"
+scripts/check-symbols.sh "--ptrace-$arch" "$so"
+deps=$(readelf -d "$so")
+expected=(libunwind.so.11 "libunwind-$arch.so.11")
+# The pinned armhf companions resolve the EHABI personality routines from libgcc_s.
+[[ $arch == arm ]] && expected+=(libgcc_s.so.1)
+for lib in "${expected[@]}"; do
+    grep -Fq "Shared library: [$lib]" <<< "$deps"
+done
+abi_dir="vendor/libunwind/src/abi/$arch/linux-gnu"
+[[ $arch == riscv ]] && abi_dir="$abi_dir/64"
+baseline="$abi_dir/libunwind-ptrace.abi"
+if command -v abidw >/dev/null; then
+    scripts/check-native-abi.sh "$baseline" "$so" "$out/ptrace.abi"
+else
+    echo "SKIP: $arch ptrace ABI comparison (abidw unavailable)"
+fi
+fixture_arch=$arch
+[[ $arch == riscv ]] && fixture_arch=riscv64
+modes=(plain)
+[[ $arch == aarch64 ]] && modes+=(signed)
+ref=${REF_PTRACE_LIBDIR:-}
+if [[ ${1:-} != --build-only ]]; then
+    if [[ -n $ref ]]; then
+        ref=$(realpath "$ref")
+        for so in libunwind-ptrace.so.0 "libunwind-$arch.so.11" libunwind.so.11; do
+            test -f "$ref/$so" || { echo "Missing pinned library $ref/$so" >&2; exit 1; }
+        done
+        scripts/check-ptrace-reg-offset.sh "$out/lib/libunwind-ptrace.so.0" \
+            "$ref/libunwind-ptrace.so.0"
+    else
+        echo "SKIP: pinned $arch ptrace comparison (REF_PTRACE_LIBDIR unset)"
+    fi
+fi
+run_walk() {
+    local lib=$1 fixture=$2
+    if [[ -n ${PTRACE_RUNNER:-} ]]; then
+        timeout "${PTRACE_TIMEOUT:-120}" "$PTRACE_RUNNER" "$lib" "$fixture"
+    else
+        LD_LIBRARY_PATH="$lib" timeout "${PTRACE_TIMEOUT:-120}" "$fixture"
+    fi
+}
+for mode in "${modes[@]}"; do
+    flags=()
+    [[ $mode == signed ]] && flags+=(-DPTRACE_SIGNED_RA)
+    if [[ $arch == x86_64 && $target == "$host" && -z ${PTRACE_RUNNER:-} ]]; then
+        # The exec trap precedes the first instruction. No multilib libc needed.
+        if printf '.globl _start\n_start: int3\n' | "${CC:-cc}" -m32 -nostdlib -static -x assembler - -o "$out/compat"; then
+            flags+=("-DCOMPAT_EXEC=\"$out/compat\"")
+        else
+            echo "SKIP: i386 exec test (no 32-bit assembler/linker)"
+        fi
+    fi
+    fixture="$out/walk-$mode"
+    compile=("${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -fasynchronous-unwind-tables
+        -I"$out/include" "${flags[@]}" tests/c-abi/test_ptrace.c "tests/c-abi/${fixture_arch}_ptrace_frames.S"
+        -L"$out/lib" "-Wl,-rpath-link,$out/lib" -lunwind-ptrace "-lunwind-$arch" -lunwind)
+    "${compile[@]}" -DPTRACE_NATIVE_COMPANION -o "$fixture"
+    if [[ -n $ref || ${1:-} == --build-only ]]; then
+        "${compile[@]}" -o "$out/compare-$mode"
+    fi
+    if [[ ${1:-} == --build-only ]]; then continue; fi
+    run_walk "$out/lib" "$fixture"
+    if [[ -n $ref ]]; then
+        # Both libraries unwind the same binary. Native-only register write
+        # checks run separately above. Keep strict failures visible on the pin.
+        run_walk "$out/lib" "$out/compare-$mode" > "$out/$mode.rust"
+        run_walk "$ref" "$out/compare-$mode" > "$out/$mode.reference"
+        diff -u "$out/$mode.reference" "$out/$mode.rust"
+        echo "PASS: $arch $mode ptrace walk matches pinned libunwind"
+    fi
+done
+if [[ $arch == x86 ]]; then
+    fixture="$out/short-regset"
+    "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -I"$out/include" \
+        tests/c-abi/test_x86_short_regset.c -L"$out/lib" "-Wl,-rpath-link,$out/lib" \
+        -lunwind-ptrace -o "$fixture"
+    if [[ ${1:-} != --build-only ]]; then run_walk "$out/lib" "$fixture"; fi
+fi
+if [[ $arch == riscv ]]; then
+    fixture="$out/ptrace-vector"
+    "${CC:-cc}" -std=gnu11 -O2 -Wall -Wextra -Werror -DPTRACE_VECTOR -I"$out/include" \
+        tests/c-abi/test_riscv_remote.c -L"$out/lib" "-Wl,-rpath-link,$out/lib" \
+        -lunwind-ptrace -lunwind-riscv -o "$fixture"
+    if [[ ${1:-} != --build-only ]]; then run_walk "$out/lib" "$fixture"; fi
+fi
+if [[ $arch == aarch64 ]]; then
+    fixture="$out/ptrace-headers"
+    "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -I"$out/include" \
+        tests/c-abi/test_aarch64_ptrace_headers.c -L"$out/lib" "-Wl,-rpath-link,$out/lib" \
+        -lunwind-ptrace -o "$fixture"
+    if [[ ${1:-} != --build-only ]]; then run_walk "$out/lib" "$fixture"; fi
+    fixture="$out/ptrace-sve"
+    "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -I"$out/include" \
+        tests/c-abi/test_aarch64_ptrace_sve.c -L"$out/lib" "-Wl,-rpath-link,$out/lib" \
+        -lunwind-ptrace -lunwind-aarch64 -lunwind -o "$fixture"
+    if [[ ${1:-} != --build-only ]]; then
+        run_walk "$out/lib" "$fixture"
+    fi
+fi
+if [[ $arch == x86_64 && $target == "$host" && -z ${PTRACE_RUNNER:-} && ${1:-} != --build-only ]]; then
+    # Distinct inodes keep dlopen from sharing a single image.
+    fixture="$out/walk-dsos"
+    cc_dso=("${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror tests/c-abi/test_ptrace_dsos.c)
+    "${cc_dso[@]}" -fPIC -shared -DSHARED -fasynchronous-unwind-tables \
+        -fomit-frame-pointer -fno-optimize-sibling-calls -o "$out/frame.so"
+    "${cc_dso[@]}" -I"$out/include" -L"$out/lib" "-Wl,-rpath-link,$out/lib" \
+        -lunwind-ptrace -lunwind-x86_64 -lunwind -ldl -pthread -o "$fixture"
+    frames=()
+    for i in {1..16}; do
+        cp "$out/frame.so" "$out/frame-$i.so"
+        frames+=("$out/frame-$i.so")
+    done
+    LD_LIBRARY_PATH="$out/lib" timeout 30 "$fixture" "${frames[@]}"
+    if [[ -n $ref ]]; then
+        LD_LIBRARY_PATH="$ref" timeout 30 "$fixture" "${frames[@]}"
+    fi
+fi

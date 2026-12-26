@@ -1,0 +1,96 @@
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
+/* Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com> */
+
+#include <assert.h>
+#include <libunwind-ptrace.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+
+#include "test_alloc.h"
+
+extern const char ptrace_first_stop[], ptrace_middle_return[], ptrace_leaf[];
+
+/* Exercise the public callback table on the stopped child from test_ptrace.c. */
+void check_ptrace_accessors(unw_addr_space_t as, void *ui, pid_t child)
+{
+    (void)child; /* Used by the split-debuginfo variant. */
+    unw_word_t sp, value, off;
+    const size_t filename_len = 256;
+    char *filename = test_alloc(filename_len);
+    void *invalid_pid = _UPT_create(-1);
+    assert(invalid_pid);
+    assert(_UPT_get_elf_filename(as, (uintptr_t)ptrace_first_stop, filename,
+                                 filename_len, &off, invalid_pid) < 0);
+    _UPT_destroy(invalid_pid);
+    free(filename);
+    assert(_UPT_access_reg(as, UNW_X86_64_RSP, &sp, 0, ui) == 0);
+    assert(_UPT_access_mem(as, sp, &value, 0, ui) == 0 && value == 0x2222);
+    unw_word_t changed = ~value;
+    assert(_UPT_access_mem(as, sp, &changed, 1, ui) == 0);
+    assert(_UPT_access_mem(as, sp, &off, 0, ui) == 0 && off == changed);
+    assert(_UPT_access_mem(as, sp, &value, 1, ui) == 0);
+
+    assert(_UPT_access_reg(as, UNW_X86_64_R12, &value, 0, ui) == 0 && value == 0x3333);
+    assert(_UPT_access_reg(as, UNW_X86_64_R12, &changed, 1, ui) == 0);
+    assert(_UPT_access_reg(as, UNW_X86_64_R12, &off, 0, ui) == 0 && off == changed);
+    assert(_UPT_access_reg(as, UNW_X86_64_R12, &value, 1, ui) == 0);
+    assert(_UPT_access_reg(as, -1, &value, 0, ui) == -UNW_EBADREG);
+    assert(_UPT_access_mem(as, 0, &value, 0, ui) < 0);
+    unw_word_t ip = (uintptr_t)ptrace_first_stop;
+    const size_t name_len = 256;
+    char *name = test_alloc(name_len);
+    assert(_UPT_get_proc_name(as, ip, name, name_len, &off, ui) == 0);
+    assert(strcmp(name, "ptrace_leaf") == 0 && off == ip - (uintptr_t)ptrace_leaf);
+#ifdef PTRACE_TEST_DEBUGLINK
+    {
+        const char *debug = getenv("PTRACE_TEST_DEBUG_FILE");
+        assert(debug && *debug);
+        char hidden[4096];
+        int n = snprintf(hidden, sizeof(hidden), "%s.hidden", debug);
+        assert(n > 0 && (size_t)n < sizeof(hidden) && rename(debug, hidden) == 0);
+        name[0] = 0;
+        assert(_UPT_get_proc_name(as, ip, name, name_len, &off, ui) == 0);
+        assert(strcmp(name, "ptrace_leaf") == 0);
+        void *cold = _UPT_create(child);
+        assert(cold);
+        int missing = _UPT_get_proc_name(as, ip, name, name_len, &off, cold);
+        assert(missing < 0);
+        assert(rename(hidden, debug) == 0);
+        assert(_UPT_get_proc_name(as, ip, name, name_len, &off, cold) == missing);
+        _UPT_destroy(cold);
+        cold = _UPT_create(child);
+        assert(cold && _UPT_get_proc_name(as, ip, name, name_len, &off, cold) == 0);
+        assert(strcmp(name, "ptrace_leaf") == 0);
+        _UPT_destroy(cold);
+    }
+#endif
+    assert(_UPT_get_elf_filename(as, ip, name, name_len, &off, ui) == 0);
+    assert(name[0] == '/' && off > 0);
+    free(name);
+    char *one = test_alloc(1);
+    assert(_UPT_get_elf_filename(as, ip, one, 1, &off, ui) == -UNW_ENOMEM && one[0] == 0);
+    free(one);
+    unw_proc_info_t leaf, middle;
+    assert(_UPT_find_proc_info(as, ip, &leaf, 1, ui) == 0);
+    assert(leaf.start_ip <= ip && ip < leaf.end_ip && leaf.unwind_info);
+    assert(_UPT_find_proc_info(as, (uintptr_t)ptrace_middle_return, &middle, 1, ui) == 0);
+#ifdef PTRACE_DEBUG_FRAME
+    /* Both loans are live. Reopening the same ELF maps its FDE at a
+       different host address. A copied proc-info cannot release the original. */
+    unw_proc_info_t again;
+    assert(_UPT_find_proc_info(as, ip, &again, 1, ui) == 0);
+    assert(again.unwind_info && again.unwind_info != leaf.unwind_info);
+    unw_proc_info_t copy = leaf;
+    _UPT_put_unwind_info(as, &copy, ui);
+    unw_proc_info_t third;
+    assert(_UPT_find_proc_info(as, ip, &third, 1, ui) == 0);
+    assert(third.unwind_info != leaf.unwind_info && third.unwind_info != again.unwind_info);
+    _UPT_put_unwind_info(as, &third, ui);
+    _UPT_put_unwind_info(as, &again, ui);
+#endif
+    _UPT_put_unwind_info(as, &leaf, ui);
+    _UPT_put_unwind_info(as, &middle, ui);
+}

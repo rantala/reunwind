@@ -1,0 +1,609 @@
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
+/* Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com> */
+
+/* Stopped-child walk for the libunwind-ptrace.so.0 companion on x86-64,
+   i386, AArch64, Armv7, RV64, LoongArch64 and s390x. A PTRACE_TRACEME
+   child runs the three frames from <arch>_ptrace_frames.S and traps in the
+   leaf. The tracer walks it with _UPT_accessors and UNW_CACHE_NONE.
+
+   - Each frame reports the exact return PC, SP offset and callee-saved
+     marker (0x3333, 0x2222, 0x1111). access_mem reads the caller's marker
+     from the leaf's stack slot.
+   - _UPT_resume continues the child to its second SIGTRAP stop. After
+     detach and reap, _UPT_resume fails with -1.
+   - PTRACE_NATIVE_COMPANION builds (Rust companion only) write and restore
+     the saved integer register and the first FP register and reject
+     register -1. x86-64 and LoongArch64 reject FP access. Armv7 repeats
+     the walk with UNW_CACHE_GLOBAL before and after unw_flush_cache.
+   - AArch64 companion: unw_resume continues the stopped child in its
+     caller. The next stop must report the caller's PC, SP and X19, with
+     both ordinary and signed (PTRACE_SIGNED_RA) return addresses.
+   - i386 companion: the six selector offsets match Linux NT_PRSTATUS.
+     XMM0-XMM7 and both halves match NT_PRXFPREG (`x86-companion-xmm`).
+     After each half write, the entire XMM bank, the x87 slots and MXCSR
+     are checked. FOP is seeded and all 512 FXSAVE bytes are compared after
+     each unchanged ST0-ST7 write. The x87 environment and MXCSR follow
+     `x86-fp-controls`, including the abridged tag word, read-only FCS and
+     FDS, and kernel rejection of reserved MXCSR bits.
+   - i386 on SSE2 hosts: a second child stops inside a SIGTRAP handler. Its
+     XMM0 holds 0x55 bytes while the interrupted frame holds 0x88. A saved
+     register write leaves the handler unchanged and installs 0xaa bytes on
+     resume, verified at the next trap. Setting the interrupted carry flag
+     leaves the handler's EFLAGS unchanged until resume
+     (`x86-signal-eflags`).
+   - x86-64 with COMPAT_EXEC: a handle opened before the child execs an
+     i386 binary rejects every general register read and write, and each
+     rejection preserves the entire NT_PRSTATUS bank. Skips without IA32.
+   - LoongArch64 compares accessor SP and PC with NT_PRSTATUS. On a
+     mismatch, PTRACE_LOONGARCH_ASSISTED walks with kernel registers.
+
+   Optional hooks: PTRACE_BACKEND_TEST (x86_64_ptrace_accessors.c),
+   PTRACE_BATCH_EXPERIMENT (ptrace_batch.c), PTRACE_PROCMAP_EXPERIMENT
+   (ptrace_procmap.c) and PTRACE_REGSET_EXPERIMENT (aarch64_ptrace_cache.c). */
+
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <errno.h>
+#include <libunwind-ptrace.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/ptrace.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+/* The public register numbers come from the target libunwind header.
+   On AArch64 the cursor IP aliases X30, but the live kernel PC is separate. */
+#if defined(__aarch64__)
+#define SAVED_REG UNW_AARCH64_X19
+#define SAVED_REG_NAME "x19"
+#define LIVE_PC UNW_AARCH64_PC
+#elif defined(__arm__)
+#define SAVED_REG UNW_ARM_R4
+#define SAVED_REG_NAME "r4"
+#define LIVE_PC UNW_ARM_R15
+#define FRAME_BYTES 16 /* AAPCS32: the fixture pushes r4, r5, r7, and lr. */
+#elif defined(__riscv) && __riscv_xlen == 64
+#define SAVED_REG UNW_RISCV_X18
+#define SAVED_REG_NAME "s2"
+#define LIVE_PC UNW_RISCV_PC
+#elif defined(__loongarch64)
+#define SAVED_REG UNW_LOONGARCH64_R23
+#define SAVED_REG_NAME "s0"
+#define LIVE_PC UNW_LOONGARCH64_PC
+#elif defined(__s390x__)
+#define SAVED_REG UNW_S390X_R6
+#define SAVED_REG_NAME "r6"
+#define LIVE_PC UNW_S390X_IP
+#define FRAME_BYTES 160
+#define SAVED_WORD_OFFSET (160 + 48) /* Caller save area, s390x ELF ABI. */
+#elif defined(__i386__)
+#define SAVED_REG UNW_X86_ESI
+#define SAVED_REG_NAME "esi"
+#define LIVE_PC UNW_REG_IP
+#define FRAME_BYTES 16 /* i386 psABI §2.2.2: align the stack before CALL. */
+#elif defined(__x86_64__)
+#define SAVED_REG UNW_X86_64_R12
+#define SAVED_REG_NAME "r12"
+#define LIVE_PC UNW_REG_IP
+#endif
+
+#ifndef SAVED_WORD_OFFSET
+#define SAVED_WORD_OFFSET 0
+#endif
+
+#ifndef FRAME_BYTES
+#define FRAME_BYTES (2 * sizeof(unw_word_t))
+#endif
+
+extern void ptrace_outer(void);
+extern const char ptrace_first_stop[], ptrace_second_stop[];
+extern const char ptrace_middle_return[], ptrace_outer_return[];
+
+static volatile sig_atomic_t waiting_for;
+
+static void wait_expired(int sig)
+{
+    (void)sig;
+    /* Also clean up a child that has yet to reach its first ptrace stop. */
+    if (waiting_for > 0)
+        kill((pid_t)waiting_for, SIGKILL);
+    static const char message[] = "Timed out waiting for the traced child\n";
+    ssize_t written = write(STDERR_FILENO, message, sizeof(message) - 1);
+    (void)written;
+    _exit(124);
+}
+
+static int wait_for_child(pid_t child)
+{
+    pid_t pid;
+    int status;
+    waiting_for = child;
+    alarm(30);
+    do {
+        pid = waitpid(child, &status, 0);
+    } while (pid < 0 && errno == EINTR);
+    alarm(0);
+    waiting_for = 0;
+    assert(pid == child);
+    return status;
+}
+
+static void wait_for_trap(pid_t child)
+{
+    int status = wait_for_child(child);
+    assert(WIFSTOPPED(status) && WSTOPSIG(status) == SIGTRAP);
+}
+
+static unw_word_t read_reg(unw_cursor_t *cursor, int reg)
+{
+    unw_word_t value;
+    assert(unw_get_reg(cursor, reg, &value) == 0);
+    return value;
+}
+
+#if defined(__loongarch64)
+#include <asm/ptrace.h>
+#include <elf.h>
+#include <sys/uio.h>
+
+static pid_t regset_child;
+
+/* Linux LoongArch UAPI asm/ptrace.h: NT_PRSTATUS contains user_pt_regs.
+   Keep the _UPT handle for the remaining callbacks. */
+static int kernel_reg(unw_addr_space_t as, unw_regnum_t reg, unw_word_t *value,
+                      int write, void *arg)
+{
+    struct user_pt_regs regs;
+    struct iovec io = {&regs, sizeof(regs)};
+    if (write || (reg != UNW_LOONGARCH64_PC && (reg < 0 || reg >= GPR_NUM)))
+        return -UNW_EBADREG;
+    (void)as;
+    (void)arg;
+    if (ptrace(PTRACE_GETREGSET, regset_child, (void *)NT_PRSTATUS, &io) < 0 ||
+        io.iov_len != sizeof(regs))
+        return -UNW_EUNSPEC;
+    *value = reg == UNW_LOONGARCH64_PC ? regs.csr_era : regs.regs[reg];
+    return 0;
+}
+#endif
+
+#ifdef PTRACE_BATCH_EXPERIMENT
+#include "ptrace_batch.h"
+#endif
+
+void check_ptrace_walk(unw_addr_space_t as, void *ui, unw_cursor_t *stopped, int report)
+{
+    assert(unw_init_remote(stopped, as, ui) == 0);
+    unw_word_t sp = read_reg(stopped, UNW_REG_SP);
+    unw_word_t word;
+    assert(unw_get_accessors(as)->access_mem(as, sp + SAVED_WORD_OFFSET, &word, 0, ui) == 0);
+    assert(word == 0x2222);
+
+    const struct {
+        const char *name, *pc;
+        unw_word_t saved;
+    } frames[] = {
+        {"leaf", ptrace_first_stop, 0x3333},
+        {"middle", ptrace_middle_return, 0x2222},
+        {"outer", ptrace_outer_return, 0x1111},
+    };
+    unw_cursor_t walk = *stopped;
+    for (size_t i = 0; i < sizeof(frames) / sizeof(frames[0]); ++i) {
+        if (i)
+            assert(unw_step(&walk) > 0);
+        unw_word_t delta = read_reg(&walk, UNW_REG_SP) - sp;
+        unw_word_t saved = read_reg(&walk, SAVED_REG);
+        assert(read_reg(&walk, UNW_REG_IP) == (uintptr_t)frames[i].pc);
+        assert(delta == i * FRAME_BYTES && saved == frames[i].saved);
+        if (report)
+            printf("%s sp=+%lu %s=%#lx\n", frames[i].name, (unsigned long)delta,
+                   SAVED_REG_NAME, (unsigned long)saved);
+    }
+}
+
+#ifdef PTRACE_NATIVE_COMPANION
+#ifdef __i386__
+#include <elf.h>
+#include <sys/uio.h>
+#include <sys/user.h>
+
+/* Intel SDM Vol. 2, MOVDQU, CLC and INT3. Stop inside the signal handler
+   with a different XMM0 from the interrupted instruction and CF clear. */
+__attribute__((target("sse2")))
+static void stop_in_handler(int signo, siginfo_t *info, void *ctx)
+{
+    (void)signo;
+    (void)info;
+    (void)ctx;
+    unw_fpreg_t live;
+    memset(&live, 0x55, sizeof(live));
+    __asm__ volatile ("movdqu %0, %%xmm0; clc; int3" :: "m"(live) : "cc", "xmm0", "memory");
+    _exit(1); /* Resume should skip the handler. */
+}
+
+__attribute__((target("sse2")))
+static void check_interrupted_xmm(unw_addr_space_t as)
+{
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        struct sigaction action = {.sa_sigaction = stop_in_handler, .sa_flags = SA_SIGINFO};
+        sigemptyset(&action.sa_mask);
+        assert(sigaction(SIGTRAP, &action, NULL) == 0);
+        unw_fpreg_t saved;
+        memset(&saved, 0x88, sizeof(saved));
+        assert(ptrace(PTRACE_TRACEME, 0, NULL, NULL) == 0);
+        __asm__ volatile ("movdqu %0, %%xmm0; clc; int3; nop; int3"
+                          :: "m"(saved) : "cc", "xmm0", "memory");
+        _exit(0);
+    }
+    wait_for_trap(child);
+    assert(ptrace(PTRACE_SETOPTIONS, child, NULL, (void *)(uintptr_t)PTRACE_O_EXITKILL) == 0);
+    assert(ptrace(PTRACE_CONT, child, NULL, (void *)(uintptr_t)SIGTRAP) == 0);
+    wait_for_trap(child);
+    void *ui = _UPT_create(child);
+    assert(ui);
+    unw_cursor_t c;
+    assert(unw_init_remote(&c, as, ui) == 0);
+    assert(unw_step(&c) == 1 && unw_is_signal_frame(&c) > 0);
+    assert(unw_step(&c) == 1);
+    /* x86-signal-eflags: Intel SDM Vol. 1 §3.4.3, bit zero is CF.
+       The resumed NOP preserves it up to the next stop. */
+    unw_word_t flags;
+    assert(unw_get_reg(&c, UNW_X86_EFLAGS, &flags) == 0 && !(flags & 1));
+    assert(unw_set_reg(&c, UNW_X86_EFLAGS, flags | 1) == 0);
+    assert(_UPT_access_reg(as, UNW_X86_EFLAGS, &flags, 0, ui) == 0 && !(flags & 1));
+    unw_fpreg_t value, expected;
+    memset(&expected, 0x88, sizeof(expected));
+    assert(unw_get_fpreg(&c, UNW_X86_XMM0, &value) == 0);
+    assert(!memcmp(&value, &expected, sizeof(value)));
+    memset(&expected, 0xaa, sizeof(expected));
+    assert(unw_set_fpreg(&c, UNW_X86_XMM0, expected) == 0);
+    assert(_UPT_access_fpreg(as, UNW_X86_XMM0, &value, 0, ui) == 0);
+    unw_fpreg_t live;
+    memset(&live, 0x55, sizeof(live));
+    assert(!memcmp(&value, &live, sizeof(value)));
+    assert(unw_resume(&c) == 0);
+    wait_for_trap(child);
+    assert(_UPT_access_reg(as, UNW_X86_EFLAGS, &flags, 0, ui) == 0 && (flags & 1));
+    assert(_UPT_access_fpreg(as, UNW_X86_XMM0, &value, 0, ui) == 0);
+    assert(!memcmp(&value, &expected, sizeof(value)));
+    assert(ptrace(PTRACE_DETACH, child, NULL, NULL) == 0);
+    int status = wait_for_child(child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    _UPT_destroy(ui);
+}
+
+/* x86-companion-xmm: the pin reports success without reading the XMM
+   value. Compare against Linux NT_PRXFPREG independently of the accessor. */
+static void check_xmm(pid_t child, unw_addr_space_t as, void *ui)
+{
+    /* Linux i386 user_regs_struct, NT_PRSTATUS and libunwind-x86.h. */
+    struct user_regs_struct gpr;
+    struct iovec gpr_io = {&gpr, sizeof(gpr)};
+    assert(ptrace(PTRACE_GETREGSET, child, (void *)NT_PRSTATUS, &gpr_io) == 0);
+    const unw_word_t segments[] = {gpr.xgs, gpr.xfs, gpr.xes, gpr.xds, gpr.xss, gpr.xcs};
+    for (int i = 0; i < 6; ++i) {
+        unw_word_t val;
+        assert(_UPT_access_reg(as, UNW_X86_GS + i, &val, 0, ui) == 0 && val == segments[i]);
+        assert(_UPT_access_reg(as, UNW_X86_GS + i, &val, 1, ui) == 0);
+    }
+
+    struct user_fpxregs_struct saved, actual;
+    struct iovec io = {&saved, sizeof(saved)};
+    assert(ptrace(PTRACE_GETREGSET, child, (void *)NT_PRXFPREG, &io) == 0);
+    assert(io.iov_len == sizeof(saved));
+
+    /* Linux struct user_fpxregs_struct. The legacy i386 view can
+       discard FOP even when writing an unchanged x87 payload. */
+    struct user_fpxregs_struct baseline = saved;
+    baseline.fop = 0x345;
+    io.iov_base = &baseline;
+    assert(ptrace(PTRACE_SETREGSET, child, (void *)NT_PRXFPREG, &io) == 0);
+    assert(ptrace(PTRACE_GETREGSET, child, (void *)NT_PRXFPREG, &io) == 0);
+    assert(baseline.fop == 0x345);
+    for (int i = 0; i < 8; ++i) {
+        unw_fpreg_t st;
+        assert(_UPT_access_fpreg(as, UNW_X86_ST0 + i, &st, 0, ui) == 0);
+        assert(_UPT_access_fpreg(as, UNW_X86_ST0 + i, &st, 1, ui) == 0);
+        io.iov_base = &actual;
+        assert(ptrace(PTRACE_GETREGSET, child, (void *)NT_PRXFPREG, &io) == 0);
+        assert(io.iov_len == sizeof(actual) && !memcmp(&actual, &baseline, sizeof(actual)));
+    }
+
+    /* x86-fp-controls: full legacy tags, separate extended FOP. */
+    struct user_fpregs_struct legacy;
+    struct iovec legacy_io = {&legacy, sizeof(legacy)};
+    assert(!ptrace(PTRACE_GETREGSET, child, (void *)NT_PRFPREG, &legacy_io));
+    const unw_word_t controls[] = {
+        legacy.cwd & 0xffff, legacy.swd & 0xffff, legacy.twd & 0xffff,
+        0x345, legacy.fcs & 0xffff, legacy.fip, legacy.foo, legacy.fos & 0xffff
+    };
+    for (int i = 0; i < 8; ++i) {
+        unw_word_t field;
+        assert(!_UPT_access_reg(as, UNW_X86_FCW + i, &field, 0, ui));
+        assert(field == controls[i]);
+        assert(!_UPT_access_reg(as, UNW_X86_FCW + i, &field, 1, ui));
+    }
+    for (int i = 0; i < 2; ++i) {
+        const int reg = i ? UNW_X86_FDS : UNW_X86_FCS;
+        unw_word_t changed = controls[reg - UNW_X86_FCW] ^ 1;
+        assert(_UPT_access_reg(as, reg, &changed, 1, ui) == -UNW_EREADONLYREG);
+    }
+    /* Intel SDM Vol. 2, FXSAVE. Make only physical registers 0 and
+       7 nonempty and verify the resulting abridged tag. */
+    unw_word_t tag = 0x3ffc;
+    assert(!_UPT_access_reg(as, UNW_X86_FTW, &tag, 1, ui));
+    assert(!ptrace(PTRACE_GETREGSET, child, (void *)NT_PRXFPREG, &io));
+    assert((actual.twd & 0xff) == 0x81 && actual.fop == 0x345);
+    tag = controls[UNW_X86_FTW - UNW_X86_FCW];
+    assert(!_UPT_access_reg(as, UNW_X86_FTW, &tag, 1, ui));
+    unw_word_t csr;
+    assert(!_UPT_access_reg(as, UNW_X86_MXCSR, &csr, 0, ui) && csr == (unsigned)baseline.mxcsr);
+    csr |= 1U << 31; /* Intel SDM Vol. 1 §10.2.3, reserved. */
+    assert(_UPT_access_reg(as, UNW_X86_MXCSR, &csr, 1, ui) == -UNW_EBADREG);
+    assert(!ptrace(PTRACE_GETREGSET, child, (void *)NT_PRXFPREG, &io));
+    assert(!memcmp(&actual, &baseline, sizeof(actual)));
+    csr = baseline.mxcsr ^ (1U << 13);
+    assert(!_UPT_access_reg(as, UNW_X86_MXCSR, &csr, 1, ui));
+    assert(!ptrace(PTRACE_GETREGSET, child, (void *)NT_PRXFPREG, &io));
+    assert((unsigned)actual.mxcsr == csr);
+    csr = baseline.mxcsr;
+    assert(!_UPT_access_reg(as, UNW_X86_MXCSR, &csr, 1, ui));
+
+    unw_fpreg_t expected[8], value;
+    for (int i = 0; i < 8; ++i) {
+        for (int j = 0; j < 16; ++j)
+            expected[i].val128.b[j] = 16 * i + j;
+        assert(_UPT_access_fpreg(as, UNW_X86_XMM0 + i, &expected[i], 1, ui) == 0);
+    }
+    io.iov_base = &actual;
+    assert(ptrace(PTRACE_GETREGSET, child, (void *)NT_PRXFPREG, &io) == 0);
+    assert(io.iov_len == sizeof(actual));
+    assert(memcmp(actual.xmm_space, expected, sizeof(expected)) == 0);
+
+    for (int i = 0; i < 8; ++i) {
+        assert(_UPT_access_fpreg(as, UNW_X86_XMM0 + i, &value, 0, ui) == 0);
+        assert(memcmp(&value, &expected[i], sizeof(value)) == 0);
+        for (int half = 0; half < 2; ++half) {
+            int reg = UNW_X86_XMM0_lo + 2 * i + half;
+            unsigned char *bytes = expected[i].val128.b + 8 * half;
+            unw_fpreg_t part = {.val128 = {{0}}};
+            memcpy(&part, bytes, 8);
+            memset(&value, 0xff, sizeof(value));
+            assert(_UPT_access_fpreg(as, reg, &value, 0, ui) == 0);
+            assert(memcmp(&value, &part, sizeof(value)) == 0);
+
+            /* Poison the unused input bytes to expose over-wide writes. */
+            memset(&value, 0xff, sizeof(value));
+            memset(&value, 0x80 + 2 * i + half, 8);
+            assert(_UPT_access_fpreg(as, reg, &value, 1, ui) == 0);
+            memcpy(bytes, &value, 8);
+            assert(ptrace(PTRACE_GETREGSET, child, (void *)NT_PRXFPREG, &io) == 0);
+            assert(io.iov_len == sizeof(actual));
+            assert(memcmp(actual.xmm_space, expected, sizeof(expected)) == 0);
+            assert(memcmp(actual.st_space, saved.st_space, sizeof(saved.st_space)) == 0);
+            assert(actual.mxcsr == saved.mxcsr);
+        }
+    }
+    io.iov_base = &saved;
+    assert(ptrace(PTRACE_SETREGSET, child, (void *)NT_PRXFPREG, &io) == 0);
+}
+#endif
+
+static void check_native_registers(unw_addr_space_t as, void *ui)
+{
+    unw_word_t original, written, actual;
+    assert(_UPT_access_reg(as, SAVED_REG, &original, 0, ui) == 0);
+    written = original ^ 1;
+    assert(_UPT_access_reg(as, SAVED_REG, &written, 1, ui) == 0);
+    assert(_UPT_access_reg(as, SAVED_REG, &actual, 0, ui) == 0 && actual == written);
+    assert(_UPT_access_reg(as, SAVED_REG, &original, 1, ui) == 0);
+    assert(_UPT_access_reg(as, -1, &actual, 0, ui) == -UNW_EBADREG);
+#if defined(__aarch64__)
+    const int fp = UNW_AARCH64_V0;
+#elif defined(__arm__)
+    const int fp = UNW_ARM_D0;
+#elif defined(__riscv)
+    const int fp = UNW_RISCV_F0;
+#elif defined(__s390x__)
+    const int fp = UNW_S390X_F0;
+#elif defined(__i386__)
+    const int fp = UNW_X86_ST0;
+#endif
+#if defined(__aarch64__) || defined(__arm__) || defined(__riscv) || defined(__s390x__) || defined(__i386__)
+    unw_fpreg_t saved, changed, result;
+    assert(_UPT_access_fpreg(as, fp, &saved, 0, ui) == 0);
+    memcpy(&changed, &saved, sizeof(saved));
+    ((unsigned char *)&changed)[0] ^= 1;
+    assert(_UPT_access_fpreg(as, fp, &changed, 1, ui) == 0);
+    assert(_UPT_access_fpreg(as, fp, &result, 0, ui) == 0);
+    assert(memcmp(&changed, &result, sizeof(result)) == 0);
+    assert(_UPT_access_fpreg(as, fp, &saved, 1, ui) == 0);
+#else
+    /* The staged x86-64 and LoongArch64 headers expose only integer slots. */
+    unw_fpreg_t value = 0;
+    assert(_UPT_access_fpreg(as, SAVED_REG, &value, 0, ui) == -UNW_EBADREG);
+    assert(_UPT_access_fpreg(as, SAVED_REG, &value, 1, ui) == -UNW_EBADREG);
+#endif
+}
+#endif
+
+#if defined(COMPAT_EXEC) && defined(PTRACE_NATIVE_COMPANION)
+#include <elf.h>
+#include <sys/uio.h>
+
+/* PTRACE_GETREGSET reports the current tracee ABI, even on a handle
+   that was opened before the process executed a different ELF class. */
+static void check_compat_exec(unw_addr_space_t as)
+{
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        assert(ptrace(PTRACE_TRACEME, 0, NULL, NULL) == 0);
+        raise(SIGTRAP);
+        execl(COMPAT_EXEC, COMPAT_EXEC, (char *)NULL);
+        _exit(errno == ENOEXEC ? 77 : 1);
+    }
+    wait_for_trap(pid);
+    void *ui = _UPT_create(pid);
+    unw_word_t word;
+    assert(ui && !_UPT_access_reg(as, UNW_X86_64_R15, &word, 0, ui));
+    assert(!ptrace(PTRACE_CONT, pid, NULL, NULL));
+    int status = wait_for_child(pid);
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 77) {
+        puts("SKIP: kernel does not execute i386 binaries");
+        _UPT_destroy(ui);
+        return;
+    }
+    assert(WIFSTOPPED(status) && WSTOPSIG(status) == SIGTRAP);
+    /* Linux asm/ptrace-abi.h, i386 user_regs_struct. */
+    unsigned char before[216], after[216];
+    struct iovec io = {before, sizeof(before)};
+    assert(!ptrace(PTRACE_GETREGSET, pid, (void *)NT_PRSTATUS, &io));
+    assert(io.iov_len == 68);
+    for (int reg = UNW_X86_64_RAX; reg <= UNW_X86_64_RIP; ++reg) {
+        word = ~0UL;
+        assert(_UPT_access_reg(as, reg, &word, 0, ui) == -UNW_EBADREG);
+        assert(_UPT_access_reg(as, reg, &word, 1, ui) == -UNW_EBADREG);
+        io = (struct iovec){after, sizeof(after)};
+        assert(!ptrace(PTRACE_GETREGSET, pid, (void *)NT_PRSTATUS, &io));
+        assert(io.iov_len == 68 && !memcmp(before, after, io.iov_len));
+    }
+    _UPT_destroy(ui);
+    assert(!kill(pid, SIGKILL));
+    assert(WIFSIGNALED(wait_for_child(pid)));
+    puts("PASS: rejected incompatible i386 register access after exec");
+}
+#endif
+
+int main(void)
+{
+#ifdef PTRACE_BATCH_EXPERIMENT
+    prepare_ptrace_pages();
+#endif
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+#ifdef PTRACE_BATCH_EXPERIMENT
+        unmap_ptrace_guard();
+#endif
+        if (ptrace(PTRACE_TRACEME, 0, NULL, NULL) < 0) {
+            perror("PTRACE_TRACEME");
+            _exit(1);
+        }
+        ptrace_outer();
+        _exit(0);
+    }
+
+    struct sigaction action = {.sa_handler = wait_expired};
+    sigemptyset(&action.sa_mask);
+    assert(sigaction(SIGALRM, &action, NULL) == 0);
+    wait_for_trap(child);
+    assert(ptrace(PTRACE_SETOPTIONS, child, NULL, (void *)(uintptr_t)PTRACE_O_EXITKILL) == 0);
+    unw_accessors_t accessors = _UPT_accessors;
+    unw_addr_space_t as = unw_create_addr_space(&accessors, 0);
+    assert(as);
+    assert(unw_set_caching_policy(as, UNW_CACHE_NONE) == 0);
+    void *ui = _UPT_create(child);
+    assert(ui);
+
+#if defined(__loongarch64)
+    regset_child = child;
+    unw_word_t kernel_sp, pinned_sp;
+    assert(kernel_reg(as, UNW_REG_SP, &kernel_sp, 0, ui) == 0);
+    assert(_UPT_access_reg(as, UNW_REG_SP, &pinned_sp, 0, ui) == 0);
+    unw_word_t kernel_pc, live_pc;
+    assert(kernel_reg(as, LIVE_PC, &kernel_pc, 0, ui) == 0 && kernel_pc == (uintptr_t)ptrace_first_stop);
+    int pc_rc = _UPT_access_reg(as, LIVE_PC, &live_pc, 0, ui);
+    if (pinned_sp != kernel_sp || pc_rc < 0 || live_pc != kernel_pc) {
+        fprintf(stderr, "LoongArch SP: accessor=%#lx kernel=%#lx; PC: rc=%d accessor=%#lx kernel=%#lx\n",
+                (unsigned long)pinned_sp, (unsigned long)kernel_sp, pc_rc,
+                pc_rc < 0 ? 0UL : (unsigned long)live_pc, (unsigned long)kernel_pc);
+#ifndef PTRACE_LOONGARCH_ASSISTED
+        return 1;
+#else
+        unw_word_t probe;
+        int rc = _UPT_access_mem(as, pinned_sp, &probe, 0, ui);
+        printf("pinned SP=%#lx, kernel SP=%#lx, pinned stack read=%d\n",
+               (unsigned long)pinned_sp, (unsigned long)kernel_sp, rc);
+        unw_destroy_addr_space(as);
+        accessors.access_reg = kernel_reg;
+        as = unw_create_addr_space(&accessors, 0);
+        assert(as && unw_set_caching_policy(as, UNW_CACHE_NONE) == 0);
+        puts("ASSISTED: walking with Linux NT_PRSTATUS register access");
+#endif
+    }
+#endif
+    unw_cursor_t stopped;
+    check_ptrace_walk(as, ui, &stopped, 1);
+#ifdef PTRACE_NATIVE_COMPANION
+    check_native_registers(as, ui);
+#ifdef __i386__
+    check_xmm(child, as, ui);
+#endif
+#ifdef __arm__
+    assert(unw_set_caching_policy(as, UNW_CACHE_GLOBAL) == 0);
+    check_ptrace_walk(as, ui, &stopped, 0);
+    unw_flush_cache(as, 0, 0);
+    check_ptrace_walk(as, ui, &stopped, 0);
+#endif
+#endif
+#ifdef PTRACE_BATCH_EXPERIMENT
+    compare_ptrace_reads(child);
+#endif
+#ifdef PTRACE_BACKEND_TEST
+    extern void check_ptrace_accessors(unw_addr_space_t, void *, pid_t);
+    check_ptrace_accessors(as, ui, child);
+#endif
+#ifdef PTRACE_PROCMAP_EXPERIMENT
+    extern int compare_procmaps(pid_t);
+    int comparison_status = compare_procmaps(child);
+#endif
+#ifdef PTRACE_REGSET_EXPERIMENT
+    extern void compare_regsets(pid_t);
+    compare_regsets(child);
+#endif
+    unw_word_t word;
+#if defined(PTRACE_NATIVE_COMPANION) && defined(__aarch64__)
+    /* Skip the second trap in the leaf. The middle frame traps before
+       its epilogue so the kernel can report the installed registers. */
+    extern const char ptrace_resumed_stop[];
+    unw_word_t sp = read_reg(&stopped, UNW_REG_SP);
+    assert(unw_step(&stopped) == 1);
+    assert(unw_resume(&stopped) == 0);
+    wait_for_trap(child);
+    assert(accessors.access_reg(as, LIVE_PC, &word, 0, ui) == 0);
+    assert(word == (uintptr_t)ptrace_resumed_stop);
+    assert(accessors.access_reg(as, UNW_REG_SP, &word, 0, ui) == 0);
+    assert(word == sp + FRAME_BYTES);
+    assert(accessors.access_reg(as, SAVED_REG, &word, 0, ui) == 0 && word == 0x2222);
+#else
+    /* libunwind-ptrace(3): the resume accessor continues the stopped thread. */
+    assert(_UPT_resume(as, &stopped, ui) == 0);
+    wait_for_trap(child);
+    assert(accessors.access_reg(as, LIVE_PC, &word, 0, ui) == 0);
+    assert(word == (uintptr_t)ptrace_second_stop);
+#endif
+    assert(ptrace(PTRACE_DETACH, child, NULL, NULL) == 0);
+    int status = wait_for_child(child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    assert(_UPT_resume(as, &stopped, ui) == -1);
+    _UPT_destroy(ui);
+#if defined(PTRACE_NATIVE_COMPANION) && defined(__i386__)
+    if (__builtin_cpu_supports("sse2"))
+        check_interrupted_xmm(as);
+#endif
+#if defined(COMPAT_EXEC) && defined(PTRACE_NATIVE_COMPANION)
+    check_compat_exec(as);
+#endif
+    unw_destroy_addr_space(as);
+    puts("PASS: resumed to the second SIGTRAP stop, detached, and reaped child");
+#ifdef PTRACE_PROCMAP_EXPERIMENT
+    return comparison_status;
+#else
+    return 0;
+#endif
+}

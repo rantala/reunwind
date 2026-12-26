@@ -59,13 +59,15 @@ fn procedure_gp(pltgot: u64, bias: u64, relocated: bool) -> Option<u64> {
     }
 }
 
-fn find_frame_header(
+// SAFETY: A supplied iterator must honor dl_iterate_phdr(3)'s callback and lifetime contract.
+unsafe fn find_frame_header(
     ip: u64,
     hook: Option<RawIteratePhdrFunc>,
 ) -> Result<ObjectFrameHeader, UnwindError> {
     if hook.is_some() {
-        let segment =
-            find_segment_for_ip_with(ip, PT_GNU_EH_FRAME, hook).ok_or(UnwindError::NoInfo)?;
+        // SAFETY: Forwards the caller's iterator.
+        let segment = unsafe { find_segment_for_ip_with(ip, PT_GNU_EH_FRAME, hook) }
+            .ok_or(UnwindError::NoInfo)?;
         return live_frame_header(segment);
     }
     with_mapped_elf(ip, |_, elf, bias| {
@@ -201,7 +203,8 @@ unsafe fn find_local_fde(
     ip: u64,
     hook: Option<RawIteratePhdrFunc>,
 ) -> Result<(FdeInfo, ObjectFrameHeader), UnwindError> {
-    let header = find_frame_header(ip, hook)?;
+    // SAFETY: Forwards the caller's iterator.
+    let header = unsafe { find_frame_header(ip, hook) }?;
     let bases = PointerBases::new_64(Some(header.start));
     let fde = match parse_eh_frame_hdr_if_supported(&LocalMemory, header.start, header.end, &bases)?
     {

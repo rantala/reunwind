@@ -132,7 +132,8 @@ pub(super) struct ImageTables {
     pub(super) exidx: Option<(u32, u32)>,
 }
 
-pub(super) fn with_tables(
+// SAFETY: A supplied hook must honor dl_iterate_phdr(3)'s callback and lifetime contract.
+pub(super) unsafe fn with_tables(
     ip: u32,
     need: c_int,
     hook: Option<phdr::RawIteratePhdrFunc>,
@@ -144,8 +145,10 @@ pub(super) fn with_tables(
     if hook.is_some() {
         // A single iterator visit supplies the loaded tables. A PT_LOAD alone
         // also identifies an image with only file-backed DWARF debug information.
-        let object = phdr::find_segment_for_ip_with(ip.into(), reunwind_elf::PT_LOAD, hook)
-            .ok_or(UnwindError::NoInfo)?;
+        // SAFETY: Forwards the caller's hook.
+        let object =
+            unsafe { phdr::find_segment_for_ip_with(ip.into(), reunwind_elf::PT_LOAD, hook) }
+                .ok_or(UnwindError::NoInfo)?;
         let checked = |(addr, len): (u64, u64)| {
             (addr >= object.start_ip && addr.checked_add(len)? <= object.end_ip)
                 .then_some((u32::try_from(addr).ok()?, u32::try_from(len).ok()?))

@@ -150,7 +150,9 @@ pub(super) unsafe fn loaded_fde(
         Ok((fde, gp, bases)) => Ok((fde, bases, proc_info(fde, gp, need)?)),
         #[cfg(target_arch = "loongarch64")]
         Err(UnwindError::NoInfo) => {
-            let (fde, base, size, gp) = reunwind_cabi_common::debug_frame::local_fde(ip, hook)?;
+            // SAFETY: Forwards the caller's iterator.
+            let (fde, base, size, gp) =
+                unsafe { reunwind_cabi_common::debug_frame::local_fde(ip, hook) }?;
             let mut info = proc_info(fde, gp, need)?;
             info.flags |= UNW_PI_FLAG_DEBUG_FRAME;
             if need != 0 {

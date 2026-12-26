@@ -164,7 +164,8 @@ mod tests {
         let before = crate::local_dwarf::find_proc_fde(ip).unwrap();
         fs::remove_file(&path).unwrap();
         assert_eq!(crate::local_dwarf::find_proc_fde(ip).unwrap(), before);
-        let expected = find_eh_frame_hdr_for_ip_with(ip, Some(custom)).unwrap();
+        // SAFETY: custom forwards to dl_iterate_phdr.
+        let expected = unsafe { find_eh_frame_hdr_for_ip_with(ip, Some(custom)) }.unwrap();
         assert_eq!(expected.fde_count, u64::from(count));
         assert_eq!(
             live::find(ip).and_then(parse_eh_frame_segment),

@@ -60,12 +60,13 @@ fn dwarf_info(fde: FdeInfo, gp: u32, need: c_int) -> Result<UnwProcInfo, UnwindE
     })
 }
 
-pub(super) fn loaded_info(
+// SAFETY: A supplied hook must honor dl_iterate_phdr(3)'s callback and lifetime contract.
+pub(super) unsafe fn loaded_info(
     ip: u32,
     need: c_int,
     hook: Option<phdr::RawIteratePhdrFunc>,
 ) -> Result<UnwProcInfo, UnwindError> {
-    elf32::with_tables(ip, need, hook, |tables, debug| {
+    let lookup = |tables: elf32::ImageTables, debug: &mut dyn FnMut() -> Option<UnwProcInfo>| {
         let result = tables
             .eh
             .ok_or(UnwindError::NoInfo)
@@ -92,7 +93,9 @@ pub(super) fn loaded_info(
             info.format = UnwDynInfoFormat::Table as c_int;
         }
         Ok(info)
-    })
+    };
+    // SAFETY: Forwards the caller's hook.
+    unsafe { elf32::with_tables(ip, need, hook, lookup) }
 }
 
 // SAFETY: A successful lookup may write one record to pi.
@@ -159,8 +162,11 @@ pub(super) unsafe extern "C" fn local_find_proc_info(
     }
     // SAFETY: The caller keeps the registered iterator and address space live.
     let hook = unsafe { addr_space::iterate_phdr_function(space) };
-    let result = dynamic::lookup(ip, need, hook)
-        .and_then(|entry| entry.map_or_else(|| loaded_info(ip, need, hook), Ok));
+    // SAFETY: The caller keeps the registered iterator live.
+    let result = unsafe {
+        dynamic::lookup(ip, need, hook)
+            .and_then(|entry| entry.map_or_else(|| loaded_info(ip, need, hook), Ok))
+    };
     // SAFETY: The caller provides a writable procedure record.
     unsafe { write_info(pi, result) }
 }

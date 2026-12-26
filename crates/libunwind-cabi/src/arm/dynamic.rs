@@ -11,7 +11,8 @@ use reunwind_os_linux::{mem_validate::LocalMemory, phdr::RawIteratePhdrFunc};
 mod registration;
 pub(super) use registration::list_address;
 
-pub(super) fn lookup(
+// SAFETY: A supplied hook must honor dl_iterate_phdr(3)'s callback and lifetime contract.
+pub(super) unsafe fn lookup(
     ip: u32,
     need: c_int,
     methods: c_int,
@@ -38,6 +39,7 @@ pub(super) fn lookup(
                 unsafe { metadata::table_info(di, ip, need, || Ok(LocalMemory)) }
             }
         },
-        |template| metadata::loaded_info(template, need, methods, hook),
+        // SAFETY: Forwards the caller's hook.
+        |template| unsafe { metadata::loaded_info(template, need, methods, hook) },
     )
 }

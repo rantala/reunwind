@@ -555,7 +555,8 @@ unsafe fn find_phdr_proc_info(
     // SAFETY: The accessor receives a live address space or null.
     let custom_iter = unsafe { reunwind_cabi_common::addr_space::iterate_phdr_function(as_ptr) };
 
-    let Some(hdr) = phdr::find_eh_frame_hdr_for_ip_with(ip, custom_iter) else {
+    // SAFETY: unw_set_iterate_phdr_function(3) requires a dl_iterate_phdr replacement.
+    let Some(hdr) = (unsafe { phdr::find_eh_frame_hdr_for_ip_with(ip, custom_iter) }) else {
         return UnwindError::NoInfo.to_c_return();
     };
 

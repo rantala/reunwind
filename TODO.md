@@ -431,10 +431,6 @@ Confirm the runtime effects on glibc and musl. The December 2026 x86-64
 probes ran on Linux `7.0.0-48-generic`. Test newer interfaces on supporting
 kernels and retain the existing paths where the interfaces are unavailable.
 
-- [ ] Require callers of [raw iterator APIs](crates/reunwind-os-linux/src/phdr.rs#L199)
-      to uphold the synchronous callback and record lifetime contract.
-      Use an unsafe API or a validated wrapper. Keep calls without a
-      custom hook safe and test the distinction with compile-fail cases.
 - [ ] Check the `DT_PLTGOT` relocation heuristic with a small nonzero
       load bias on musl. Compare file-backed and live header lookups
       when the link-time address also falls inside the runtime mapping.

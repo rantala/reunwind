@@ -103,16 +103,20 @@ impl ImageTables {
     }
 }
 
-pub(super) fn loaded_info(
+// SAFETY: A supplied hook must honor dl_iterate_phdr(3)'s callback and lifetime contract.
+pub(super) unsafe fn loaded_info(
     ip: u32,
     need: c_int,
     methods: c_int,
     hook: Option<phdr::RawIteratePhdrFunc>,
 ) -> Result<UnwProcInfo, UnwindError> {
     let ip = ip & !1; // AAELF32 §5.5.3: Thumb function pointers carry the state in bit zero.
-    elf32::with_tables(ip, need, hook, |tables, debug| {
-        tables.lookup(ip, need, methods, debug)
-    })
+    // SAFETY: Forwards the caller's hook.
+    unsafe {
+        elf32::with_tables(ip, need, hook, |tables, debug| {
+            tables.lookup(ip, need, methods, debug)
+        })
+    }
 }
 
 // SAFETY: space is live and pi points to writable procedure information.
@@ -142,8 +146,11 @@ pub(super) unsafe extern "C" fn local_find_proc_info(
     } else {
         (method, need)
     };
-    let result = dynamic::lookup(ip, need, method, hook)
-        .and_then(|entry| entry.map_or_else(|| loaded_info(ip, need, method, hook), Ok));
+    // SAFETY: The caller keeps the registered iterator live.
+    let result = unsafe {
+        dynamic::lookup(ip, need, method, hook)
+            .and_then(|entry| entry.map_or_else(|| loaded_info(ip, need, method, hook), Ok))
+    };
     // SAFETY: The caller supplies writable procedure info.
     unsafe { tables::write_info(pi, result) }
 }

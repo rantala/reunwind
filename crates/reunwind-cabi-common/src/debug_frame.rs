@@ -406,13 +406,17 @@ pub fn lookup<W: CAbiWord>(
 
 /// Local native fallback for GCC objects containing only file-backed DWARF CFI.
 /// The section copy outlives cached CFI expressions and accessor callbacks.
+///
+/// # Safety
+/// SAFETY: A supplied hook must honor dl_iterate_phdr(3)'s callback and lifetime contract.
 #[cfg(target_arch = "loongarch64")]
-pub fn local_fde(
+pub unsafe fn local_fde(
     ip: u64,
     hook: Option<reunwind_os_linux::phdr::RawIteratePhdrFunc>,
 ) -> Result<(FdeInfo, u64, c_int, u64), UnwindError> {
     if hook.is_some()
-        && reunwind_os_linux::phdr::find_segment_for_ip_with(ip, reunwind_elf::PT_LOAD, hook)
+        // SAFETY: Forwards the caller's hook.
+        && unsafe { reunwind_os_linux::phdr::find_segment_for_ip_with(ip, reunwind_elf::PT_LOAD, hook) }
             .is_none()
     {
         return Err(UnwindError::NoInfo);

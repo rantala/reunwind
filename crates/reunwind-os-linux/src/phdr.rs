@@ -171,7 +171,8 @@ unsafe extern "C" fn raw_segment_search_cb<T>(
     unsafe { segment_search_cb::<T>(info.cast(), size, data) }
 }
 
-fn search_segment<T>(
+// SAFETY: A supplied iterator must meet the contract of RawIteratePhdrFunc.
+unsafe fn search_segment<T>(
     ip: u64,
     p_type: u32,
     custom_iter: Option<RawIteratePhdrFunc>,
@@ -184,7 +185,7 @@ fn search_segment<T>(
         result: None,
     };
     if let Some(iter_fn) = custom_iter {
-        // SAFETY: The installed hook runs synchronously. Its typed adapter
+        // SAFETY: The caller guarantees a synchronous hook. Its typed adapter
         // receives the live stack context for this exact T.
         unsafe {
             iter_fn(Some(raw_segment_search_cb::<T>), (&raw mut ctx).cast());
@@ -204,18 +205,27 @@ fn search_segment<T>(
 
 /// Locate the segment of type `p_type` (for example `PT_GNU_EH_FRAME`) in the object that
 /// contains `ip` in the current process, optionally using a caller-supplied `dl_iterate_phdr`
-/// hook (`unw_set_iterate_phdr_function`).
-pub fn find_segment_for_ip_with(
+/// hook (`unw_set_iterate_phdr_function`). [`find_segment_for_ip`] needs no hook.
+///
+/// ```compile_fail,E0133
+/// reunwind_os_linux::phdr::find_segment_for_ip_with(0, 1, None);
+/// ```
+///
+/// # Safety
+/// SAFETY: A supplied iterator must meet the contract of [`RawIteratePhdrFunc`].
+pub unsafe fn find_segment_for_ip_with(
     ip: u64,
     p_type: u32,
     custom_iter: Option<RawIteratePhdrFunc>,
 ) -> Option<ObjectSegment> {
-    search_segment(ip, p_type, custom_iter, Some)
+    // SAFETY: Forwards the caller's iterator.
+    unsafe { search_segment(ip, p_type, custom_iter, Some) }
 }
 
 /// Locate the segment of type `p_type` in the object that contains `ip` in the current process.
 pub fn find_segment_for_ip(ip: u64, p_type: u32) -> Option<ObjectSegment> {
-    find_segment_for_ip_with(ip, p_type, None)
+    // SAFETY: There is no custom iterator.
+    unsafe { find_segment_for_ip_with(ip, p_type, None) }
 }
 
 /// `.eh_frame_hdr` binary search table located for an instruction pointer in the current process.
@@ -337,6 +347,11 @@ fn parse_table(start_ip: u64, end_ip: u64, eh_hdr_addr: u64, size: u64) -> Optio
 
 /// Custom `dl_iterate_phdr`-compatible iterator callback function pointer type
 /// matching `unw_iterate_phdr_func_t` (`libunwind-common.h`).
+///
+/// As with `dl_iterate_phdr(3)`, the function must call `cb` only before it returns, on the
+/// calling thread and with the `data` it received. Each record must be valid for the size passed
+/// with it. The headers it names, and the segments they describe, must stay mapped during that
+/// call.
 pub type RawIteratePhdrFunc = unsafe extern "C" fn(
     cb: Option<unsafe extern "C" fn(*mut c_void, usize, *mut c_void) -> c_int>,
     data: *mut c_void,
@@ -344,7 +359,15 @@ pub type RawIteratePhdrFunc = unsafe extern "C" fn(
 
 /// Locate the `.eh_frame_hdr` binary search table covering `ip` in the current process,
 /// optionally using a caller-supplied `dl_iterate_phdr` hook (`unw_set_iterate_phdr_function`).
-pub fn find_eh_frame_hdr_for_ip_with(
+/// [`find_eh_frame_hdr_for_ip`] needs no hook.
+///
+/// ```compile_fail,E0133
+/// reunwind_os_linux::phdr::find_eh_frame_hdr_for_ip_with(0, None);
+/// ```
+///
+/// # Safety
+/// SAFETY: A supplied iterator must meet the contract of [`RawIteratePhdrFunc`].
+pub unsafe fn find_eh_frame_hdr_for_ip_with(
     ip: u64,
     custom_iter: Option<RawIteratePhdrFunc>,
 ) -> Option<EhFrameHdrMatch> {
@@ -354,12 +377,14 @@ pub fn find_eh_frame_hdr_for_ip_with(
     if custom_iter.is_none() {
         return x86_64::find(ip);
     }
-    search_segment(ip, PT_GNU_EH_FRAME, custom_iter, parse_eh_frame_segment)
+    // SAFETY: Forwards the caller's iterator.
+    unsafe { search_segment(ip, PT_GNU_EH_FRAME, custom_iter, parse_eh_frame_segment) }
 }
 
 /// Locate the `.eh_frame_hdr` binary search table covering `ip` in the current process.
 pub fn find_eh_frame_hdr_for_ip(ip: u64) -> Option<EhFrameHdrMatch> {
-    find_eh_frame_hdr_for_ip_with(ip, None)
+    // SAFETY: There is no custom iterator.
+    unsafe { find_eh_frame_hdr_for_ip_with(ip, None) }
 }
 
 #[cfg(test)]

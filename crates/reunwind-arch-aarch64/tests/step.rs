@@ -758,6 +758,50 @@ fn integer_rules_follow_an_earlier_simd_spill() {
 }
 
 #[test]
+fn unsaved_vectors_keep_only_what_a_call_preserves() {
+    // AAPCS64 §6.1.2: the low 64 bits of V8-V15. libunwind cursors keep every register.
+    let registers = captured(0x1000, 0x8000, 0x2004);
+    let stack = SliceMemory::new(0x8000, &[]);
+    let mut leaf = row(SP, 16);
+    leaf.set_reg_rule(64 + 17, RegRule::Offset(-16)).unwrap();
+    let step = |mut cursor: Cursor, row: &CfiRegState| {
+        assert_eq!(
+            cursor.step_dwarf(row, &stack, &stack, &registers, None),
+            Ok(true)
+        );
+        [0, 8, 15, 16, 17].map(|v| cursor.fpreg_location(64 + v).unwrap())
+    };
+    let captured_at = |v, width| (RegisterLocation::Reg(64 + v), width);
+    let unknown = (RegisterLocation::Null, 8);
+    let saved = (RegisterLocation::Mem(0x8000), 8);
+    assert_eq!(
+        step(Cursor::new(&registers).unwrap(), &leaf),
+        [
+            unknown,
+            captured_at(8, 8),
+            captured_at(15, 8),
+            unknown,
+            saved
+        ]
+    );
+    assert_eq!(
+        step(Cursor::new_remote(&registers).unwrap(), &leaf),
+        [
+            captured_at(0, 16),
+            captured_at(8, 16),
+            captured_at(15, 16),
+            captured_at(16, 16),
+            saved
+        ]
+    );
+    leaf.is_signal_frame = true;
+    assert_eq!(
+        step(Cursor::new(&registers).unwrap(), &leaf),
+        [unknown, unknown, unknown, unknown, saved]
+    );
+}
+
+#[test]
 fn z_spills_cover_the_overlapping_v_registers() {
     // aarch64-z-alias, AADWARF64 §4.1 Note 7. A V alias follows a
     // redirected Z save across a second row.

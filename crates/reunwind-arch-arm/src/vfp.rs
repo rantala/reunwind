@@ -186,6 +186,13 @@ impl VfpRegisters {
         }
     }
 
+    /// The registers that a subroutine preserves, with the others unavailable.
+    pub(crate) fn preserved(&self) -> Self {
+        let mut caller = Self::EMPTY;
+        caller.0[PRESERVED_D].copy_from_slice(&self.0[PRESERVED_D]);
+        caller
+    }
+
     pub(crate) fn caller(
         &self,
         row: &CfiRegState,
@@ -193,14 +200,13 @@ impl VfpRegisters {
         core_regs: &[RegisterLocation; NUM_REGS],
         remote: bool,
     ) -> Self {
-        let mut caller = Self::EMPTY;
-        if !row.is_signal_frame {
-            if remote {
-                caller = *self;
-            } else {
-                caller.0[PRESERVED_D].copy_from_slice(&self.0[PRESERVED_D]);
-            }
-        }
+        let mut caller = if row.is_signal_frame {
+            Self::EMPTY
+        } else if remote {
+            *self
+        } else {
+            self.preserved()
+        };
 
         for (reg, _) in row.reg_rules() {
             // Integer unwinding remains available if a VFP expression depends on unavailable data.

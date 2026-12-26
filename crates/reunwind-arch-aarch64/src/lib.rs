@@ -253,6 +253,16 @@ impl Cursor {
 
         let mut fp = self.fp;
         let mut wide_fp = self.wide_fp;
+        if !self.libunwind_remote {
+            // AAPCS64 §6.1.2: a subroutine preserves only the low 64 bits of V8–V15. A
+            // signal frame row describes every register of the interrupted code that it saves.
+            for (i, location) in fp.iter_mut().enumerate() {
+                if row.is_signal_frame || !(8..=15).contains(&i) {
+                    *location = RegisterLocation::Null;
+                }
+            }
+            wide_fp = 0;
+        }
         // DEVIATION(aarch64-fpreg-width, AADWARF64 §4.1): Keep DWARF
         // memory saves at D-register width on both local and remote walks.
         // Why: libunwind (commit 9bec6eea) transfers more than the
@@ -267,9 +277,10 @@ impl Cursor {
             if v != reg && row.reg_rule(v) != RegRule::Default {
                 continue;
             }
+            let default = Ok((fp[i], if wide_fp & (1 << i) != 0 { 16 } else { 8 }));
             let (location, width) = rules.register_with(
                 reg,
-                self.fpreg_location(v),
+                default,
                 |source| match self.fpreg_location(vector_column(source)) {
                     Ok(slot) => Ok(slot),
                     Err(_) => self.dwarf_location(source).map(|loc| (loc, 8)),

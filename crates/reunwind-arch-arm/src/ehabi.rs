@@ -475,7 +475,13 @@ impl Cursor {
             vsp: self.sp,
             restored: 0,
         };
-        let mut vfp = self.vfp;
+        // AAPCS32 §6.1.2.1: the caller cannot rely on D0-D7 and D16-D31. A libunwind cursor
+        // keeps reporting them.
+        let mut vfp = if self.remote {
+            self.vfp
+        } else {
+            self.vfp.preserved()
+        };
         let mut reader = Reader::new(&entry.instructions, unwind_data);
         // The reader yields at most 3 + 4 * 255 bytes, which bounds the loop.
         while let Some(op) = reader.next()? {

@@ -516,6 +516,15 @@ fn restores_vfp_stack_saves_and_skips_fstmfdx_padding() {
     assert_eq!(reg(&cursor, &stack, 256 + 8), Ok(1 | 2 << 32));
     assert_eq!(reg(&cursor, &stack, 256 + 19), Ok(3 | 4 << 32));
     assert_eq!(cursor.sp(), STACK + 20);
+    // AAPCS32 §6.1.2.1: only D8-D15 survive the call without a save.
+    for (d, location) in [
+        (0, RegisterLocation::Null),
+        (7, RegisterLocation::Null),
+        (9, RegisterLocation::Reg(256 + 9)),
+        (16, RegisterLocation::Null),
+    ] {
+        assert_eq!(cursor.vfp_location(256 + d), Some(location), "D{d}");
+    }
 }
 
 #[test]

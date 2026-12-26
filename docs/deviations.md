@@ -128,6 +128,14 @@ Discard cached rows when a registration changes so the next step sees the curren
 
 Code: `crates/libunwind-cabi/src/native32/dynamic.rs`, `crates/libunwind-cabi/src/native64/address_space.rs`, `crates/reunwind-arch-x86_64/src/remote.rs`, `crates/reunwind-common-arm/src/remote.rs`, `crates/reunwind-common-x86/src/remote.rs`
 
+## `x86-unindexed-eh-frame` (LSB 5.0 §10.6.2)
+
+Read the .eh_frame section of an i386 file that has no .eh_frame_hdr. libunwind finds no CFI for it and follows EBP instead.
+
+**Why:** .eh_frame_hdr is only an index, and GNU ld writes it only for --eh-frame-hdr. In a -O2 program without it, the pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) reported one PC in libc over and over. It reads the section on 64-bit targets.
+
+Code: `crates/libunwind-cabi/src/native32/elf.rs`
+
 ## `coredump-incomplete-prstatus` (libunwind-coredump man page)
 
 Omit a thread whose native PRSTATUS record is incomplete. The pinned reader counts even an empty record. Later complete threads remain selectable.

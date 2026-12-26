@@ -3,16 +3,18 @@
 
 //! Native ELF32 mapping and symbol lookup for the local i386 and Arm accessors.
 
-use super::debug_tables::file_debug_info;
+use super::{debug_tables::file_debug_info, dwarf_info};
 use core::ffi::{c_char, c_int, c_void};
 use reunwind_cabi_common::registry;
 #[cfg(target_arch = "arm")]
 use reunwind_common_arm::{UnwAddrSpacePtr, UnwProcInfo, UnwWord};
 #[cfg(target_arch = "x86")]
 use reunwind_common_x86::{UnwAddrSpacePtr, UnwProcInfo, UnwWord};
-use reunwind_core::{MemoryAccess, UnwindError};
+use reunwind_core::{MemoryAccess, SliceMemory, UnwindError};
+use reunwind_dwarf::{PointerBases, scan_section_for_fde};
 use reunwind_elf::{Elf32File, ElfRange};
-use reunwind_os_linux::{maps, mem_validate::LocalMemory, phdr};
+use reunwind_os_linux::mem_validate::{LocalMemory, LocalSection};
+use reunwind_os_linux::{maps, phdr};
 
 fn local_elf<R>(
     ip: u32,
@@ -135,6 +137,42 @@ pub(in super::super) unsafe extern "C" fn local_get_elf_filename(
     0
 }
 
+/// Search the `.eh_frame` section of an i386 file without `.eh_frame_hdr`, which the linker
+/// writes only on request (`--eh-frame-hdr`).
+// DEVIATION(x86-unindexed-eh-frame, LSB 5.0 §10.6.2): Read the .eh_frame section
+// of an i386 file that has no .eh_frame_hdr. libunwind finds no CFI for it and
+// follows EBP instead.
+// Why: .eh_frame_hdr is only an index, and GNU ld writes it only for
+// --eh-frame-hdr. In a -O2 program without it, the pin (commit 7980a47f)
+// reported one PC in libc over and over. It reads the section on 64-bit
+// targets.
+fn unindexed_info(elf: &Elf32File<'_>, bias: u32, ip: u32, need: c_int) -> Option<UnwProcInfo> {
+    if cfg!(target_arch = "arm") || elf.eh_frame_hdr_range().is_some() {
+        return None;
+    }
+    let range = elf.eh_frame_range()?;
+    let (start, _) = image_range(Some(range), bias, 0, u32::MAX)?;
+    let offset = usize::try_from(range.file_offset).ok()?;
+    let size = usize::try_from(range.size).ok()?;
+    let bytes = elf.bytes().get(offset..offset.checked_add(size)?)?;
+    let gp = elf.pltgot().map_or(0, |got| bias.wrapping_add(got));
+    let section = LocalSection(SliceMemory::new(start.into(), bytes));
+    let bases = PointerBases {
+        addr_size: size_of::<u32>() as u8,
+        ..PointerBases::new_64(Some(gp.into()))
+    };
+    let fde = scan_section_for_fde(
+        &section,
+        start.into(),
+        range.size,
+        false,
+        0,
+        &bases,
+        ip.into(),
+    );
+    dwarf_info(fde.ok()?, gp, need).ok()
+}
+
 pub(super) struct ImageTables {
     pub(super) gp: u32,
     pub(super) start: u32,
@@ -193,11 +231,12 @@ pub(super) unsafe fn with_tables(
         };
         let (start, end) = (tables.start, tables.end);
         return lookup(tables, &mut || {
-            local_elf(ip, |path, image, _, bias| {
+            local_elf(ip, |path, image, elf, bias| {
                 if u64::from(bias) != object.load_bias {
                     return None;
                 }
-                file_debug_info(image, path, bias, (start, end), ip, need)
+                unindexed_info(&elf, bias, ip, need)
+                    .or_else(|| file_debug_info(image, path, bias, (start, end), ip, need))
             })
             .ok()
         });
@@ -214,7 +253,8 @@ pub(super) unsafe fn with_tables(
             exidx: image_range(elf.arm_exidx_range(), bias, start, end),
         };
         Some(lookup(tables, &mut || {
-            file_debug_info(image, path, bias, (start, end), ip, need)
+            unindexed_info(&elf, bias, ip, need)
+                .or_else(|| file_debug_info(image, path, bias, (start, end), ip, need))
         }))
     })
     .map_err(|error| {

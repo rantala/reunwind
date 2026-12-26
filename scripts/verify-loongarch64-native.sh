@@ -78,6 +78,10 @@ for variant in local generic; do
         fi
         echo "PASS: $variant $name"
     done
+    fixture="$stage/bin/$variant-no-frame-header"
+    build_fixture "$fixture" "$variant" -Wl,--no-eh-frame-hdr tests/c-abi/test_no_frame_header.c
+    run_guest "$libdir" "$fixture"
+    if [[ -n "$ref" ]]; then run_guest "$ref" "$fixture"; fi
     fixture="$stage/bin/$variant-signal-failed-scan"
     build_fixture "$fixture" "$variant" -DFAILED_SCAN tests/c-abi/test_loongarch64_signal.c
     run_guest "$libdir" "$fixture"

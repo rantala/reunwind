@@ -68,6 +68,10 @@ for variant in local generic; do
         fi
         echo "PASS: $variant $name"
     done
+    fixture="$stage/bin/$variant-no-frame-header"
+    build_fixture "$fixture" "$variant" -Wl,--no-eh-frame-hdr tests/c-abi/test_no_frame_header.c
+    run_guest "$libdir" "$fixture"
+    if [[ -n "$ref" ]]; then run_guest "$ref" "$fixture"; fi
 done
 # System V gABI Ch. 4. Remove the ELF64 section table fields to force
 # PT_DYNAMIC lookup. The s390x psABI §3.2.5 gives DT_HASH 64-bit entries.

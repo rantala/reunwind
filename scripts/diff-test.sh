@@ -136,8 +136,9 @@ check_loaded "$TMPDIR/oracle-ref" "$REF_SONAME" "$REF_DIR"
 
 # Run the same x86-64 C probes against both implementations. The probes
 # check the documented differences directly, outside the text comparison.
-for fixture in test_eh_frame_hdr test_expression_stack test_native_cache test_plt_entry test_overlapping_fdes; do
+for fixture in test_eh_frame_hdr test_expression_stack test_native_cache test_plt_entry test_overlapping_fdes test_no_frame_header; do
     extra=()
+    if [[ $fixture == test_no_frame_header ]]; then extra=(-Wl,--no-eh-frame-hdr); fi
     # The address of an IFUNC is its .iplt stub only in a non-PIE.
     if [[ $fixture == test_plt_entry ]]; then extra=(-fuse-ld=lld -no-pie); fi
     # GNU ld 2.42 does not adjust a PC-relative operand in a CFI expression when it merges

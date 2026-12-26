@@ -12,9 +12,9 @@ use reunwind_dwarf::{
     evaluate_cfi, evaluate_cfi_ranges, find_fde_in_eh_frame_hdr, scan_section_for_fde,
 };
 pub use reunwind_elf::SymbolMatch;
-use reunwind_elf::{Elf64File, PT_GNU_EH_FRAME, dynamic_pltgot};
+use reunwind_elf::{Elf64File, PT_GNU_EH_FRAME, PT_LOAD, dynamic_pltgot};
 
-pub use crate::mem_validate::LocalMemory;
+pub use crate::mem_validate::{LocalMemory, LocalSection};
 
 struct ObjectFrameHeader {
     start: u64,
@@ -145,14 +145,9 @@ pub unsafe fn dwarf_row(
     hook: Option<RawIteratePhdrFunc>,
 ) -> Result<(FdeInfo, u64, CfiRegState), UnwindError> {
     // SAFETY: Forward the iterator contract.
-    let (fde, header) = unsafe { find_local_fde(ip, hook) }?;
-    let row = evaluate_cfi(
-        &LocalMemory,
-        &fde,
-        ip,
-        &PointerBases::new_64(Some(header.start)),
-    )?;
-    Ok((fde, header.gp, row))
+    let (fde, gp, bases) = unsafe { find_proc_fde_with_bases(ip, hook) }?;
+    let row = evaluate_cfi(&LocalMemory, &fde, ip, &bases)?;
+    Ok((fde, gp, row))
 }
 
 /// Visit all DWARF rows of a native procedure (DWARF 5 §6.4).
@@ -165,13 +160,8 @@ pub unsafe fn visit_dwarf_rows(
     visit: impl FnMut(u64, u64, &CfiRegState) -> i32,
 ) -> Result<i32, UnwindError> {
     // SAFETY: Forward the iterator contract.
-    let (fde, header) = unsafe { find_local_fde(ip, hook) }?;
-    evaluate_cfi_ranges(
-        &LocalMemory,
-        &fde,
-        &PointerBases::new_64(Some(header.start)),
-        visit,
-    )
+    let (fde, _, bases) = unsafe { find_proc_fde_with_bases(ip, hook) }?;
+    evaluate_cfi_ranges(&LocalMemory, &fde, &bases, visit)
 }
 
 /// Find the loaded FDE and the image's GOT address for local procedure metadata.
@@ -201,8 +191,18 @@ pub unsafe fn find_proc_fde_with_bases(
     hook: Option<RawIteratePhdrFunc>,
 ) -> Result<(FdeInfo, u64, PointerBases), UnwindError> {
     // SAFETY: Forward the iterator contract.
-    let (fde, header) = unsafe { find_local_fde(ip, hook) }?;
-    Ok((fde, header.gp, PointerBases::new_64(Some(header.start))))
+    match unsafe { find_frame_header(ip, hook) } {
+        Ok(header) => {
+            let bases = PointerBases::new_64(Some(header.start));
+            Ok((find_local_fde(ip, &header, &bases)?, header.gp, bases))
+        }
+        Err(UnwindError::NoInfo) => {
+            // SAFETY: Forward the iterator contract.
+            let (fde, gp) = unsafe { find_unindexed_fde(ip, hook) }?;
+            Ok((fde, gp, PointerBases::new_64(None)))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Find the local FDE for `ip`, falling back to a bounded scan of the
@@ -216,21 +216,43 @@ pub unsafe fn find_proc_fde_with_bases(
 // Why: LSB Core 5.0 §10.6.2 defines version 1 only, and pinned
 // libunwind rejects any other version. Scanning the mapped section
 // recovers frames from objects whose in-memory header is not conforming.
+fn find_local_fde(
+    ip: u64,
+    header: &ObjectFrameHeader,
+    bases: &PointerBases,
+) -> Result<FdeInfo, UnwindError> {
+    match parse_eh_frame_hdr_if_supported(&LocalMemory, header.start, header.end, bases)? {
+        Some(parsed) => parsed.find_fde(&LocalMemory, Some(header.object), bases, ip),
+        None => scan_mapped_eh_frame(ip, header.start, None),
+    }
+}
+
+/// Find the FDE and GOT address for an object whose program headers name no `.eh_frame_hdr`.
+///
+/// The linker writes the header only on request (`--eh-frame-hdr`), which `musl-gcc`, for one,
+/// does not make. The file's section headers still give the bounds of `.eh_frame`.
+///
 /// # Safety
 /// SAFETY: A supplied iterator must honor dl_iterate_phdr(3)'s callback and lifetime contract.
-unsafe fn find_local_fde(
+pub unsafe fn find_unindexed_fde(
     ip: u64,
     hook: Option<RawIteratePhdrFunc>,
-) -> Result<(FdeInfo, ObjectFrameHeader), UnwindError> {
-    // SAFETY: Forwards the caller's iterator.
-    let header = unsafe { find_frame_header(ip, hook) }?;
-    let bases = PointerBases::new_64(Some(header.start));
-    let fde = match parse_eh_frame_hdr_if_supported(&LocalMemory, header.start, header.end, &bases)?
+) -> Result<(FdeInfo, u64), UnwindError> {
+    if hook.is_some()
+        // SAFETY: Forwards the caller's iterator.
+        && unsafe { find_segment_for_ip_with(ip, PT_LOAD, hook) }.is_none()
     {
-        Some(parsed) => parsed.find_fde(&LocalMemory, Some(header.object), &bases, ip)?,
-        None => scan_mapped_eh_frame(ip, header.start, None)?,
-    };
-    Ok((fde, header))
+        return Err(UnwindError::NoInfo);
+    }
+    with_mapped_elf(ip, |_, elf, bias| {
+        let fde = scan_eh_frame(&elf, bias, ip, &PointerBases::new_64(None), None)?;
+        let gp = elf
+            .pltgot()
+            .and_then(|got| procedure_gp(got, bias, false))
+            .unwrap_or(0);
+        Some((fde, gp))
+    })
+    .map_err(|_| UnwindError::NoInfo)
 }
 
 /// Scan the `.eh_frame` section of the ELF file backing `ip`, bounded by
@@ -246,32 +268,35 @@ pub fn scan_mapped_eh_frame(
     enclosing: Option<&FdeInfo>,
 ) -> Result<FdeInfo, UnwindError> {
     with_mapped_elf(ip, |_, elf, bias| {
-        let (shdr, bytes) = elf
-            .sections_named(b".eh_frame")
-            .find_map(|shdr| Some((shdr, elf.loaded_section_bytes(&shdr)?)))?;
-        let start = shdr.sh_addr.checked_add_signed(bias as i64)?;
-        let end = start.checked_add(shdr.sh_size)?;
-        if let Some(fde) = enclosing {
+        if enclosing.is_some() {
             let header = elf.eh_frame_hdr_range()?;
-            if header.vaddr.checked_add_signed(bias as i64)? != hdr_addr
-                || !(start..end).contains(&fde.fde_addr)
-                || fde.insns_end > end
-            {
+            if header.vaddr.checked_add_signed(bias as i64)? != hdr_addr {
                 return None;
             }
         }
-        let mem = SliceMemory::with_byte_order(start, bytes, elf.byte_order());
-        scan_section_for_fde(
-            &mem,
-            start,
-            bytes.len() as u64,
-            false,
-            0,
-            &PointerBases::new_64(Some(hdr_addr)),
-            ip,
-        )
-        .ok()
+        let bases = PointerBases::new_64(Some(hdr_addr));
+        scan_eh_frame(&elf, bias, ip, &bases, enclosing)
     })
+}
+
+/// Scan the file's `.eh_frame` section, which must contain a supplied `enclosing` candidate.
+fn scan_eh_frame(
+    elf: &Elf64File<'_>,
+    bias: u64,
+    ip: u64,
+    bases: &PointerBases,
+    enclosing: Option<&FdeInfo>,
+) -> Option<FdeInfo> {
+    let (shdr, bytes) = elf
+        .sections_named(b".eh_frame")
+        .find_map(|shdr| Some((shdr, elf.loaded_section_bytes(&shdr)?)))?;
+    let start = shdr.sh_addr.checked_add_signed(bias as i64)?;
+    let end = start.checked_add(shdr.sh_size)?;
+    if enclosing.is_some_and(|fde| !(start..end).contains(&fde.fde_addr) || fde.insns_end > end) {
+        return None;
+    }
+    let section = LocalSection(SliceMemory::with_byte_order(start, bytes, elf.byte_order()));
+    scan_section_for_fde(&section, start, bytes.len() as u64, false, 0, bases, ip).ok()
 }
 
 /// Find an FDE using the caller-supplied `.eh_frame_hdr` table.

@@ -99,6 +99,10 @@ for variant in local generic; do
         fi
         echo "PASS: $variant $name"
     done
+    fixture="$stage/bin/$variant-no-frame-header"
+    build_fixture "$fixture" "$variant" -Wl,--no-eh-frame-hdr tests/c-abi/test_no_frame_header.c
+    # x86-unindexed-eh-frame: the pinned library finds no CFI here.
+    run_guest "$libdir" "$fixture"
     fixture="$stage/bin/$variant-resume"
     build_fixture "$fixture" "$variant" tests/c-abi/test_x86_resume.c
     for mode in ordinary direct walk; do

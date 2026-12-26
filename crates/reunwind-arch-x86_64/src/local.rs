@@ -557,7 +557,14 @@ unsafe fn find_phdr_proc_info(
 
     // SAFETY: unw_set_iterate_phdr_function(3) requires a dl_iterate_phdr replacement.
     let Some(hdr) = (unsafe { phdr::find_eh_frame_hdr_for_ip_with(ip, custom_iter) }) else {
-        return UnwindError::NoInfo.to_c_return();
+        // SAFETY: As above.
+        let found = unsafe { reunwind_os_linux::local_dwarf::find_unindexed_fde(ip, custom_iter) };
+        let result = found.map(|(fde, _)| (fde, 0, 0));
+        let format = UnwDynInfoFormat::RemoteTable as c_int;
+        // SAFETY: The caller supplied writable output, and the FDE is in the live image.
+        return unsafe {
+            reunwind_cabi_common::dwarf::write_table_proc_info(pi, format, need_unwind_info, result)
+        };
     };
 
     let (format, table) = if hdr.is_64bit_table {

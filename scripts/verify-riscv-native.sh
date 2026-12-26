@@ -111,6 +111,8 @@ for variant in local generic; do
     for test in cache reg_state dynamic; do
         run_fixture "tests/c-abi/test_native_$test.c" "rv64-$variant-$test" "$variant"
     done
+    run_fixture tests/c-abi/test_no_frame_header.c "rv64-$variant-no-frame-header" "$variant" \
+        -Wl,--no-eh-frame-hdr
 done
 run_fixture tests/c-abi/test_riscv_generic.c rv64-generic-space generic
 run_fixture tests/c-abi/test_riscv_layout.c rv64-c-layout generic

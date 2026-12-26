@@ -70,6 +70,10 @@ run_fixture() {
         if [[ ! -f "$ref/libunwind-aarch64.so.11" ]]; then ref=""; fi
     fi
     if [[ "$name" == phdr ]]; then extra=(-ldl); fi
+    if [[ "$name" == no_frame_header ]]; then
+        source=tests/c-abi/test_no_frame_header.c
+        extra=(-Wl,--no-eh-frame-hdr)
+    fi
     if [[ "$name" == debug_frame ]]; then
         source=tests/c-abi/test_find_debug_frame.c
         extra=(tests/c-abi/find_debug_frame.S -ldl)
@@ -83,14 +87,14 @@ run_fixture() {
     fi
 }
 
-for name in native metadata fpreg signal_fpreg phdr cache reg_state local_only tables plt pac debug_frame dynamic; do
+for name in native metadata fpreg signal_fpreg phdr cache reg_state local_only tables plt pac debug_frame dynamic no_frame_header; do
     run_fixture "$name" local
 done
 "$cc" -O2 -shared -fPIC -fomit-frame-pointer -fasynchronous-unwind-tables \
     -fno-optimize-sibling-calls -Wl,--eh-frame-hdr,-z,separate-code \
     tests/c-abi/unlinked.c -o "$stage/lib/unlinked.so"
 "$qemu" -L "$sysroot" -E LD_LIBRARY_PATH="$stage/lib" "$stage/bin/test-aarch64-phdr" "$stage/lib/unlinked.so"
-for name in generic native metadata fpreg cache reg_state dynamic tables pac debug_frame; do
+for name in generic native metadata fpreg cache reg_state dynamic tables pac debug_frame no_frame_header; do
     run_fixture "$name" generic
 done
 

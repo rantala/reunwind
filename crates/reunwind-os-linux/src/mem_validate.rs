@@ -27,7 +27,7 @@ use core::ffi::{c_int, c_void};
 
 use crate::errno::{ErrnoGuard, errno};
 use crate::sys;
-use reunwind_core::{MemoryAccess, UnwindError};
+use reunwind_core::{MemoryAccess, SliceMemory, UnwindError};
 
 /// Fault-checked access to the calling process for native DWARF tables and stack data.
 #[derive(Debug)]
@@ -58,6 +58,41 @@ impl MemoryAccess for LocalMemory {
 
     fn read_bytes(&self, addr: u64, bytes: &mut [u8]) -> Result<(), UnwindError> {
         read(addr, bytes).then_some(()).ok_or(UnwindError::Invalid)
+    }
+}
+
+/// A section's file bytes at its runtime address, with the calling process around it.
+///
+/// LSB Core 5.0 §10.5.1: an indirect pointer in a record, such as a personality slot, is outside
+/// the section.
+#[derive(Debug)]
+pub struct LocalSection<'a>(pub SliceMemory<'a>);
+
+impl MemoryAccess for LocalSection<'_> {
+    fn byte_order(&self) -> reunwind_core::ByteOrder {
+        self.0.byte_order()
+    }
+
+    fn read_u8(&self, addr: u64) -> Result<u8, UnwindError> {
+        self.0.read_u8(addr).or_else(|_| LocalMemory.read_u8(addr))
+    }
+
+    fn read_u16(&self, addr: u64) -> Result<u16, UnwindError> {
+        self.0
+            .read_u16(addr)
+            .or_else(|_| LocalMemory.read_u16(addr))
+    }
+
+    fn read_u32(&self, addr: u64) -> Result<u32, UnwindError> {
+        self.0
+            .read_u32(addr)
+            .or_else(|_| LocalMemory.read_u32(addr))
+    }
+
+    fn read_u64(&self, addr: u64) -> Result<u64, UnwindError> {
+        self.0
+            .read_u64(addr)
+            .or_else(|_| LocalMemory.read_u64(addr))
     }
 }
 

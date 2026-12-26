@@ -41,7 +41,7 @@ const CPSR_T: u32 = 1 << 5;
 const CPSR_IT: u32 = 0x0600_fc00;
 
 /// Writes to the PC since the tracee last resumed.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct PcWrite {
     /// The PC before the first write.
     pub original: u32,

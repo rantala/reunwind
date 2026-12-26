@@ -949,7 +949,8 @@ impl Cursor {
             self.locations[SP as usize] = RegisterLocation::Val(cfa);
             self.sp = cfa;
         }
-        let result = self.step_without_info_remote_with(memory, registers, read_saved_pc);
+        let inherited = self.locations[RA as usize] == saved.locations[RA as usize];
+        let result = self.step_link_register(memory, registers, inherited, read_saved_pc);
         if matches!(result, Err(UnwindError::StopUnwind)) {
             *self = saved;
         }

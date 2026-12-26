@@ -192,6 +192,18 @@ impl Cursor {
         registers: &dyn RegisterReader,
         read_saved_pc: impl FnOnce(u64) -> Result<u64, UnwindError>,
     ) -> Result<bool, UnwindError> {
+        self.step_link_register(memory, registers, true, read_saved_pc)
+    }
+
+    /// Consume the link register's location. `inherited` tells that the callee left it there,
+    /// and that no save by this frame itself is known.
+    fn step_link_register(
+        &mut self,
+        memory: &dyn MemoryAccess,
+        registers: &dyn RegisterReader,
+        inherited: bool,
+        read_saved_pc: impl FnOnce(u64) -> Result<u64, UnwindError>,
+    ) -> Result<bool, UnwindError> {
         // DEVIATION(null-call-recovery, unw_step man page): Distinguish an
         // initial or signal-interrupted PC of zero from a zero return address
         // ending the walk. Recover the caller from the live link register.
@@ -219,6 +231,17 @@ impl Cursor {
                 return Err(UnwindError::StopUnwind);
             }
             Err(error) => return Err(error),
+        };
+        // DEVIATION(riscv-consumed-ra, unw_step man page): End the walk when a frame without CFI
+        // inherits the link register that already supplied its own PC. A call sets ra to the
+        // address after it (RISC-V psABI v1.0 §1.1), so ra holds no other caller here.
+        // libunwind reports the same frame a second time and then ends the walk.
+        // Why: The pin (commit 9bec6eea) keeps the RA location after a CFI step. A save
+        // found in this frame's own prologue still allows recursion from one call site.
+        let pc = if inherited && !self.activation && pc == self.pc {
+            0
+        } else {
+            pc
         };
         check_return_address(pc)?;
         self.pc = pc;

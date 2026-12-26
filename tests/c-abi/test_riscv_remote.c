@@ -17,6 +17,8 @@
      are rejected. A short instruction fetch aborts the prologue scan.
    - A stop from get_proc_name or the signal-trampoline probe ends the walk
      (`fallback-stop-unwind`).
+   - A caller without CFI does not reuse the RA slot that supplied its own PC
+     (`riscv-consumed-ra`). The pin reports that frame twice.
    - Also covers the zRS return column, register-state replay, resume and name lookups.
    - A registered DYNAMIC procedure is reported by IP and for a cursor
      (test_remote_dynamic.h, `remote-dyn-cursor-proc-info`).
@@ -431,6 +433,20 @@ static void check_unwind(unw_addr_space_t as, int pinned)
     assert(unw_get_proc_info(&cursor, &pi) == 0);
     assert(pi.start_ip == CODE_START && pi.end_ip == CODE_END);
     assert(unw_step(&cursor) == 0);
+
+    /* riscv-consumed-ra: the caller has no CFI and no symbol, so the RA slot
+       that supplied its PC describes no further caller. The pin repeats the
+       frame once. */
+    f = normal_frame();
+    f.stack[1] = INCOMING_RA;
+    assert(unw_init_remote(&cursor, as, &f) == 0);
+    assert(unw_step(&cursor) == 1 && reg_value(&cursor, UNW_REG_IP) == INCOMING_RA);
+    if (pinned) {
+        assert(unw_step(&cursor) == 1 && reg_value(&cursor, UNW_REG_IP) == INCOMING_RA);
+        assert(reg_value(&cursor, UNW_REG_SP) == STACK_ADDR + 32);
+    }
+    assert(unw_step(&cursor) == 0);
+    assert(reg_value(&cursor, UNW_REG_IP) == 0);
 
     /* A short perf stack sample ends just before the saved RA. The FDE
        still describes the frame. Falling back to x1 would invent a caller. */

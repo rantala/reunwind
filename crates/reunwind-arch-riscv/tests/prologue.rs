@@ -345,6 +345,67 @@ fn step_without_info_with_uses_saved_pc_reader_without_procedure_start() {
     assert_eq!(cursor.location(RA), RegisterLocation::Null);
 }
 
+#[expect(clippy::unwrap_used, reason = "test setup")]
+/// A frame that a CFI row returned to, with RA spilled at `STACK + 8` and SP at `STACK + 16`.
+fn after_cfi_step(memory: &SliceMemory<'_>, regs: &[u64; PC as usize + 1]) -> Cursor {
+    use reunwind_arch_riscv::{CfaRule, CfiRegState, RegRule};
+
+    let mut row = CfiRegState::new(RA, 8, false);
+    row.cfa = CfaRule::RegisterOffset {
+        reg: SP,
+        offset: 16,
+    };
+    row.set_reg_rule(RA, RegRule::Offset(-8)).unwrap();
+    let mut cursor = Cursor::new(regs).unwrap();
+    assert_eq!(
+        cursor.step_dwarf_remote(&row, memory, memory, regs),
+        Ok(true)
+    );
+    cursor
+}
+
+#[test]
+fn consumed_return_address_ends_the_walk() {
+    // riscv-consumed-ra
+    let mut regs = [0; PC as usize + 1];
+    regs[PC as usize] = START;
+    regs[SP as usize] = STACK;
+    let mut image = vec![0u8; (STACK + 64) as usize];
+    image[STACK as usize + 8..][..8].copy_from_slice(&0x4444u64.to_le_bytes());
+    let memory = SliceMemory::new(0, &image);
+    let mut cursor = after_cfi_step(&memory, &regs);
+    assert_eq!((cursor.pc(), cursor.sp()), (0x4444, STACK + 16));
+    assert_eq!(cursor.step_without_info(None, &memory, &regs), Ok(false));
+    assert_eq!((cursor.pc(), cursor.sp()), (0, STACK + 16));
+    assert_eq!(cursor.location(RA), RegisterLocation::Null);
+}
+
+#[test]
+fn own_return_address_save_allows_recursion() {
+    // 0x4440: addi sp, sp, -16; 0x4444: sd ra, 8(sp); 0x4448: jal; the frame returns to 0x444c.
+    let mut regs = [0; PC as usize + 1];
+    regs[PC as usize] = START;
+    regs[SP as usize] = STACK;
+    let mut image = vec![0u8; 0x4450];
+    for (address, insn) in [
+        (0x4440, 0xff01_0113u32),
+        (0x4444, 0x0011_3423),
+        (0x4448, 0x0000_00ef),
+    ] {
+        image[address..][..4].copy_from_slice(&insn.to_le_bytes());
+    }
+    for slot in [8, 24] {
+        image[STACK as usize + slot..][..8].copy_from_slice(&0x444cu64.to_le_bytes());
+    }
+    let memory = SliceMemory::new(0, &image);
+    let mut cursor = after_cfi_step(&memory, &regs);
+    assert_eq!(
+        cursor.step_without_info(Some(0x4440), &memory, &regs),
+        Ok(true)
+    );
+    assert_eq!((cursor.pc(), cursor.sp()), (0x444c, STACK + 32));
+}
+
 // Saves through t0-linked millicode (riscv-prologue-save-routine, RISC-V
 // Unprivileged ISA §§2.5.1 and 29.13.2). The caller's return address and
 // saved registers lie in the frame the routine allocates.

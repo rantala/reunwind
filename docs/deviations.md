@@ -384,6 +384,14 @@ Without CFI, scan up to 4 KiB of straight-line LA64 code from the procedure star
 
 Code: `crates/reunwind-arch-loongarch64/src/prologue.rs`
 
+## `riscv-consumed-ra` (unw_step man page)
+
+End the walk when a frame without CFI inherits the link register that already supplied its own PC. A call sets ra to the address after it (RISC-V psABI v1.0 §1.1), so ra holds no other caller here. libunwind reports the same frame a second time and then ends the walk.
+
+**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) keeps the RA location after a CFI step. A save found in this frame's own prologue still allows recursion from one call site.
+
+Code: `crates/reunwind-arch-riscv/src/lib.rs`
+
 ## `riscv-fp-register-source` (DWARF 5 §6.4.1)
 
 Use captured f0–f31 for explicit rules in the initial frame.

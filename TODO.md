@@ -56,12 +56,6 @@ compatibility decisions.
 
 ### Remote resume, register writes and accessor stops
 
-- [ ] **Verify** [RV64 fallback](crates/reunwind-arch-riscv/src/lib.rs)
-      reporting the same frame twice when a frame without CFI or prologue
-      reuses the RA spill already consumed by the previous DWARF step.
-      Pinned RV64 reproduces this; decide whether to reject stale-RA
-      duplicate frames per `unw_step(3)` or document it.
-
 ### Arm and Thumb
 
 - [ ] **Verify ptrace resume on a live Arm kernel.** With a simulated

@@ -15,11 +15,12 @@
         target_arch = "arm",
         target_arch = "loongarch64",
         target_arch = "riscv64",
+        target_arch = "s390x",
         target_arch = "x86"
     )
 )))]
 compile_error!(
-    "libunwind-cabi supports Linux x86_64, aarch64, arm, loongarch64, riscv64, and x86 only"
+    "libunwind-cabi supports Linux x86_64, aarch64, arm, loongarch64, riscv64, s390x, and x86 only"
 );
 
 #[cfg(not(test))]
@@ -47,6 +48,11 @@ pub use arm::*;
 mod x86;
 #[cfg(all(target_os = "linux", target_arch = "x86"))]
 pub use x86::*;
+
+#[cfg(all(target_os = "linux", target_arch = "s390x"))]
+mod s390x;
+#[cfg(all(target_os = "linux", target_arch = "s390x"))]
+pub use s390x::*;
 
 #[cfg(all(target_os = "linux", target_arch = "loongarch64"))]
 mod loongarch64;

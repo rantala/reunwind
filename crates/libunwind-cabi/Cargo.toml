@@ -60,5 +60,11 @@ reunwind-common-loongarch64.workspace = true
 reunwind-cabi-common.workspace = true
 reunwind-dwarf.workspace = true
 
+[target.'cfg(target_arch = "s390x")'.dependencies]
+reunwind-arch-s390x.workspace = true
+reunwind-common-s390x.workspace = true
+reunwind-cabi-common.workspace = true
+reunwind-dwarf.workspace = true
+
 [lints]
 workspace = true

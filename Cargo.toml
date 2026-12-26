@@ -6,6 +6,7 @@ resolver = "3"
 members = [
     "crates/reunwind-core",
     "crates/reunwind-cabi-common",
+    "crates/reunwind-panic",
     "crates/reunwind-dwarf",
     "crates/reunwind-elf",
     "crates/reunwind-os-linux",
@@ -19,6 +20,7 @@ reunwind-core = { version = "=0.1.0", path = "crates/reunwind-core" }
 reunwind-dwarf = { version = "=0.1.0", path = "crates/reunwind-dwarf" }
 reunwind-elf = { version = "=0.1.0", path = "crates/reunwind-elf" }
 reunwind-os-linux = { version = "=0.1.0", path = "crates/reunwind-os-linux" }
+reunwind-panic = { version = "=0.1.0", path = "crates/reunwind-panic" }
 
 [workspace.package]
 version = "0.1.0"

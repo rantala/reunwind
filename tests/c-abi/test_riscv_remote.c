@@ -15,7 +15,8 @@
    - A short read that returns positive 1 and clears the saved PC ends the walk as in
      Linux perf. Nonzero or untouched words (-UNW_EUNSPEC) and status 2 (-UNW_ENOMEM)
      are rejected. A short instruction fetch aborts the prologue scan.
-   - A get_proc_name stop ends the walk (`fallback-stop-unwind`).
+   - A stop from get_proc_name or the signal-trampoline probe ends the walk
+     (`fallback-stop-unwind`).
    - Also covers the zRS return column, register-state replay, resume and name lookups.
    - A registered DYNAMIC procedure is reported by IP and for a cursor
      (test_remote_dynamic.h, `remote-dyn-cursor-proc-info`).
@@ -166,6 +167,7 @@ struct fixture {
     unw_word_t last_lookup_ip;
     int refuse_lookup;
     int resume_calls;
+    unw_word_t stop_at; /* access_mem refuses this word */
 };
 
 static int access_mem(unw_addr_space_t as, unw_word_t addr, unw_word_t *value,
@@ -173,6 +175,8 @@ static int access_mem(unw_addr_space_t as, unw_word_t addr, unw_word_t *value,
 {
     struct fixture *f = arg;
     (void)as;
+    if (f->stop_at && addr == f->stop_at)
+        return -UNW_ESTOPUNWIND;
     if (addr >= STACK_ADDR && addr <= STACK_ADDR + sizeof(f->stack) - sizeof(*value)) {
         char *slot = (char *)f->stack + (addr - STACK_ADDR);
         if (write)
@@ -554,6 +558,18 @@ static void check_prologue(unw_addr_space_t as, int pinned)
         assert(unw_step(&cursor) == -UNW_ESTOPUNWIND);
         assert(reg_value(&cursor, UNW_REG_IP) == CODE_START + 4);
         unw_destroy_addr_space(stopping);
+    }
+
+    /* The same stop from the signal-trampoline probe, before any CFI lookup. */
+    if (!pinned) {
+        f = normal_frame();
+        f.stop_at = STOPPED_PC;
+        assert(unw_init_remote(&cursor, as, &f) == 0);
+        assert(unw_step(&cursor) == -UNW_ESTOPUNWIND);
+        assert(unw_is_signal_frame(&cursor) == -UNW_ESTOPUNWIND);
+        assert(!f.last_lookup_ip && reg_value(&cursor, UNW_REG_IP) == STOPPED_PC);
+        f.stop_at = 0;
+        assert(unw_step(&cursor) == 1 && reg_value(&cursor, UNW_REG_IP) == CODE_END);
     }
 
     /* A short perf stack sample ending at a prologue-saved RA slot must match

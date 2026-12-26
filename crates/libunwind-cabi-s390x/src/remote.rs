@@ -153,8 +153,12 @@ impl RemoteCursor {
             }
             return self.frame.step_null_activation(&memory, &target);
         }
-        if self.frame.is_linux_signal_trampoline(&memory) {
-            return self.frame.step_linux_signal(&memory);
+        // DEVIATION(fallback-stop-unwind, unw_create_addr_space man page): Return
+        // a stop from the trampoline probe. Other failures leave the row to decide.
+        match self.frame.signal_trampoline(&memory) {
+            Ok(true) => return self.frame.step_linux_signal(&memory),
+            Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+            _ => {}
         }
         // SAFETY: The cursor keeps the target and its accessor argument live through apply.
         let result = unsafe {

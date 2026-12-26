@@ -18,11 +18,11 @@ Code: `crates/libunwind-cabi-aarch64/src/lib.rs`
 
 ## `fallback-stop-unwind` (unw_create_addr_space man page)
 
-When a frame has no CFI, -UNW_ESTOPUNWIND from get_proc_name, from access_mem while scanning an AArch64 leaf or RISC-V/LoongArch prologue, from AArch64 signal vector-record reads, from i386 signal probes or EBP-chain reads, from any accessor probed by the x86-64 heuristics, or from remote dynamic-list reads and searches is returned by unw_step(3), like the same signal from find_proc_info. Interop impact: an accessor that ends the walk this way stops unw_step with -UNW_ESTOPUNWIND without advancing the cursor.
+When a frame has no CFI, -UNW_ESTOPUNWIND from get_proc_name, from access_mem while scanning an AArch64 leaf or RISC-V/LoongArch prologue, from AArch64 signal vector-record reads, from i386 signal probes or EBP-chain reads, from any accessor probed by the x86-64 heuristics, from RISC-V and s390x signal probes, or from remote dynamic-list reads and searches is returned by unw_step(3), like the same signal from find_proc_info. Interop impact: an accessor that ends the walk this way stops unw_step with -UNW_ESTOPUNWIND without advancing the cursor.
 
 **Why:** libunwind drops these stops in fallback and dynamic-list paths (commits 85558977, c5f1d12c, and 9bec6eea); only find_proc_info's stop is documented. unw_create_addr_space(3): the optional get_proc_name accessor reports the distance from the procedure start on success. unw_create_addr_space(3): on success offp gives the distance from the procedure start. A missing or truncated name is optional.
 
-Code: `crates/libunwind-cabi-aarch64/src/remote.rs`, `crates/libunwind-cabi-loongarch64/src/remote.rs`, `crates/libunwind-cabi-riscv/src/remote.rs`, `crates/reunwind-arch-aarch64/src/leaf.rs`, `crates/reunwind-arch-aarch64/src/linux.rs`, `crates/reunwind-arch-loongarch64/src/prologue.rs`, `crates/reunwind-arch-riscv/src/prologue.rs`, `crates/reunwind-arch-x86/src/lib.rs`, `crates/reunwind-arch-x86/src/linux.rs`, `crates/reunwind-arch-x86_64/src/remote.rs`, `crates/reunwind-cabi-common/src/dwarf/registration.rs`
+Code: `crates/libunwind-cabi-aarch64/src/remote.rs`, `crates/libunwind-cabi-loongarch64/src/remote.rs`, `crates/libunwind-cabi-riscv/src/remote.rs`, `crates/libunwind-cabi-s390x/src/remote.rs`, `crates/reunwind-arch-aarch64/src/leaf.rs`, `crates/reunwind-arch-aarch64/src/linux.rs`, `crates/reunwind-arch-loongarch64/src/prologue.rs`, `crates/reunwind-arch-riscv/src/prologue.rs`, `crates/reunwind-arch-s390x/src/lib.rs`, `crates/reunwind-arch-x86/src/lib.rs`, `crates/reunwind-arch-x86/src/linux.rs`, `crates/reunwind-arch-x86_64/src/remote.rs`, `crates/reunwind-cabi-common/src/dwarf/registration.rs`
 
 ## `aarch64-resume-write-error` (unw_resume man page)
 

@@ -75,21 +75,6 @@ compatibility decisions.
       Pinned RV64 and LoongArch64 also ignore write errors; decide whether
       to abort before continuation per `unw_resume(3)` with a deviation
       marker or document pin parity.
-- [ ] **Propagate remaining `-UNW_ESTOPUNWIND` stops without advancing the
-      cursor.** Shared dynamic-list lookups and AArch64/Arm/i386 fallbacks
-      now propagate stops, but these paths still swallow or partially commit
-      them:
-  - [ ] Signal-trampoline probes in
-        [RV64](crates/libunwind-cabi-riscv/src/remote.rs) (`try_step` and
-        `is_signal_frame`, via bool
-        [`is_linux_signal_trampoline`](crates/reunwind-arch-riscv/src/linux.rs))
-        and [s390x](crates/libunwind-cabi-s390x/src/remote.rs) (`try_step`).
-  - [ ] Partial cursor advancement on stops: [RV64 prologue scan](crates/reunwind-arch-riscv/src/prologue.rs)
-        mutates `locations` and `sp` before reading the saved PC, leaving SP
-        advanced when `read_saved_pc` returns `-UNW_ESTOPUNWIND`;
-        [s390x](crates/reunwind-arch-s390x/src/lib.rs) swallows a saved-SP
-        stop when the recovered PC is zero and commits a terminal frame.
-        Stage candidate frames before committing.
 - [ ] **Verify** [RV64 fallback](crates/reunwind-arch-riscv/src/lib.rs)
       reporting the same frame twice when a frame without CFI or prologue
       reuses the RA spill already consumed by the previous DWARF step.

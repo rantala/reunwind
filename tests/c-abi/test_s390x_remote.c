@@ -14,7 +14,9 @@
    - All FPR names and invalid register numbers (`s390x-fpreg-names`).
    - Lookup failures match the by-IP API, including the last address (`s390x-proc-info`).
    - Legacy and realtime Linux signal frames.
-   `--pinned` skips the resume without an IP write, the register names and the cursor's
+   - Stops from the trampoline probe and a final frame's saved SP
+     (`fallback-stop-unwind`).
+   `--pinned` skips the stops, the resume without an IP write, the register names and the cursor's
    lookup failures. */
 
 #define _GNU_SOURCE
@@ -78,6 +80,7 @@ struct fixture {
     unw_word_t expected_ip;
     int resume_calls;
     unw_word_t list;
+    unw_word_t stop_at; /* access_mem refuses this word */
 };
 
 static void store_word(unsigned char *dst, unw_word_t value)
@@ -92,6 +95,8 @@ static int access_mem(unw_addr_space_t as, unw_word_t addr, unw_word_t *value, i
     struct fixture *f = arg;
     const unsigned char *p;
     unw_word_t base = f->stack_base ? f->stack_base : STACK;
+    if (f->stop_at && addr == f->stop_at)
+        return -UNW_ESTOPUNWIND;
     if (addr >= base && addr <= base + sizeof(f->stack) - 8) {
         p = f->stack + (addr - base);
         if (write) {
@@ -381,6 +386,28 @@ static void check_lookup_errors(unw_addr_space_t as, int pinned)
     assert(unw_step(&c) == 0 && get(&c, UNW_REG_IP) == 0);
 }
 
+/* fallback-stop-unwind: a stop from the signal-trampoline probe, or from the saved
+   SP of a frame whose return address is zero, leaves the cursor for a retry. */
+static void check_stops(unw_addr_space_t as)
+{
+    struct fixture f = {.regs = {[UNW_REG_SP] = STACK, [UNW_REG_IP] = STOP}};
+    store_word(f.stack + 320 - 40, STACK + 160);
+    const unw_word_t stops[] = {STOP, STACK + 320 - 40};
+    for (size_t i = 0; i < sizeof(stops) / sizeof(*stops); ++i) {
+        unw_cursor_t c;
+        f.stop_at = stops[i];
+        f.last_ip = 0;
+        unw_flush_cache(as, 0, 0);
+        assert(unw_init_remote(&c, as, &f) == 0);
+        assert(unw_step(&c) == -UNW_ESTOPUNWIND);
+        assert((f.last_ip != 0) == (i != 0));
+        assert(get(&c, UNW_REG_IP) == STOP && get(&c, UNW_REG_SP) == STACK);
+        f.stop_at = 0;
+        assert(unw_step(&c) == 0);
+        assert(get(&c, UNW_REG_IP) == 0 && get(&c, UNW_REG_SP) == STACK + 160);
+    }
+}
+
 static void check_signal(unw_addr_space_t as)
 {
     /* Linux s390 UAPI sigcontext.h and ucontext.h: the handler frame starts
@@ -444,6 +471,7 @@ int main(int argc, char **argv)
         check_lookup_errors(as, pinned);
         check_signal(as);
         if (!pinned) {
+            check_stops(as);
             /* null-call-recovery: initial PC 0 recovers r14 once and stops at 0. */
             struct fixture nf = {
                 .regs = {[UNW_REG_IP] = 0, [UNW_REG_SP] = STACK, [UNW_S390X_R14] = CALLER},

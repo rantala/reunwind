@@ -210,12 +210,11 @@ impl Cursor {
         };
         // A Null return address ends the walk; an unreadable SP rule then keeps
         // the current SP instead of turning end-of-walk into an error.
+        // DEVIATION(fallback-stop-unwind, unw_create_addr_space man page): An
+        // explicit stop is still returned, with the cursor unchanged.
         let sp = match read(next[SP as usize], memory, registers) {
             Ok(sp) => sp,
-            Err(e) if pc == 0 => {
-                let _ = e;
-                self.sp
-            }
+            Err(e) if pc == 0 && e != UnwindError::StopUnwind => self.sp,
             Err(e) => return Err(e),
         };
         // unw_set_reg(IP) updates the capture's PSW slot. An ordinary

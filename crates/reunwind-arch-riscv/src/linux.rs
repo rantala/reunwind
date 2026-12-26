@@ -90,8 +90,10 @@ impl Cursor {
     /// Step through a Linux signal trampoline using the rt_sigframe on its stack. The
     /// interrupted PC is an activation address and is used as-is for the next CFI lookup.
     pub fn step_linux_signal(&mut self, memory: &dyn MemoryAccess) -> Result<bool, UnwindError> {
-        if !self.is_linux_signal_trampoline(memory) {
-            return Err(UnwindError::NoInfo);
+        match self.try_is_linux_signal_trampoline(memory) {
+            Ok(true) => {}
+            Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+            _ => return Err(UnwindError::NoInfo),
         }
 
         let word = u64::from(WORD_SIZE);

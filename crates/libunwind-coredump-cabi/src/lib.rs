@@ -29,6 +29,7 @@ use core::{
 };
 use list::List;
 use reunwind_cabi_common::companion::*;
+use reunwind_cabi_common::frame_scan::FrameIndexCheck;
 use reunwind_core::{ByteOrder, ElfImage, UnwindError};
 #[cfg(target_pointer_width = "32")]
 use reunwind_elf::Elf32File as NativeElf;
@@ -59,6 +60,7 @@ struct Image {
     len: usize,
     file: MappedElf,
     debug: OnceCell<Option<MappedElf>>,
+    index: FrameIndexCheck,
 }
 struct Module<'a> {
     elf: NativeElf<'a>,
@@ -66,6 +68,7 @@ struct Module<'a> {
     offset: Word,
     path: &'a CStr,
     debug: Option<&'a OnceCell<Option<MappedElf>>>,
+    index: Option<&'a FrameIndexCheck>,
 }
 
 impl Module<'_> {
@@ -140,6 +143,7 @@ impl Image {
             len: path.len(),
             file,
             debug: OnceCell::new(),
+            index: FrameIndexCheck::default(),
         })
     }
 }
@@ -206,6 +210,7 @@ impl<'a> Handle<'a> {
                 start: Word::try_from(m.start).ok()?,
                 offset: Word::try_from(m.offset).ok()?,
                 debug: Some(&image.debug),
+                index: Some(&image.index),
                 path: CStr::from_bytes_until_nul(&image.path).ok()?,
             });
         }
@@ -216,6 +221,7 @@ impl<'a> Handle<'a> {
             offset: 0,
             path: c"",
             debug: None,
+            index: None,
         })
     }
 
@@ -930,6 +936,23 @@ pub unsafe extern "C" fn _UCD_find_proc_info(
         let rc = unsafe { dwarf_search_unwind_table(space.cast(), ip, table, pi, need, arg) };
         if rc != NO_INFO {
             return rc;
+        }
+    }
+    if let Some(index) = module.index {
+        let read_word = |addr| {
+            let mut word = 0;
+            // SAFETY: arg is the live core handle and word is writable.
+            (unsafe { _UCD_access_mem(space, addr, &mut word, 0, arg) } == 0).then_some(word)
+        };
+        let (start, offset) = (module.start, module.offset);
+        match index.find_unindexed(&module.elf, start, offset, ip, need != 0, &read_word) {
+            Ok(info) => {
+                // SAFETY: The caller supplied writable output.
+                unsafe { pi.write(info) };
+                return 0;
+            }
+            Err(UnwindError::NoInfo) => {}
+            Err(error) => return error.to_c_return(),
         }
     }
     // A separate file can describe procedures that the .debug_frame of the image leaves out.

@@ -616,6 +616,14 @@ Return `-UNW_ENOMEM` for a short `get_elf_image` path and leave empty buffers un
 
 Code: `crates/reunwind-cabi-common/src/elf.rs`
 
+## `eh-frame-hdr-section-scan` (LSB 5.0 §10.6.2)
+
+After a miss, scan the file's .eh_frame when its index is absent, has another version or encoding, is unsorted or has fewer entries than the section has records.
+
+**Why:** The records are complete without the index (§10.6.1). The pinned companions ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) search only the index. LLD also drops one of two FDEs with the same start. One check per file keeps an ordinary miss from scanning again.
+
+Code: `crates/reunwind-cabi-common/src/frame_scan.rs`
+
 ## `regname-negative` (unw_regname man page)
 
 Return "???" for a negative register number, on every target.

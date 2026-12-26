@@ -10,6 +10,7 @@ use core::cell::Cell;
 use core::ffi::{c_char, c_int, c_void};
 use core::ptr;
 use reunwind_cabi_common::companion::*;
+use reunwind_cabi_common::frame_scan::FrameIndexCheck;
 use reunwind_core::{ElfImage, UnwindError};
 use reunwind_os_linux::{
     maps::{self, MapFileId, MapMatch, MappedElf, PATH_MAX},
@@ -73,6 +74,7 @@ struct Module {
     file: MappedElf,
     debug: Option<MappedElf>,
     missing: Option<MissingDebugPath>,
+    index: FrameIndexCheck,
 }
 
 impl Module {
@@ -102,6 +104,7 @@ impl From<MappedElf> for Module {
             file,
             debug: None,
             missing: None,
+            index: FrameIndexCheck::default(),
         }
     }
 }
@@ -818,6 +821,29 @@ unsafe fn find_in_image(
         let borrowed =
             rc == 0 && need != 0 && table.format == reunwind_core::UnwDynInfoFormat::Table as c_int;
         return (rc, borrowed.then_some(pi.cast_const()));
+    }
+    #[cfg(target_pointer_width = "64")]
+    let main = module.file.elf();
+    #[cfg(target_pointer_width = "32")]
+    let main = module.file.elf32();
+    if let Some(main) = main {
+        let read_word = |addr| {
+            let mut word = 0;
+            // SAFETY: arg is the live handle and word is writable.
+            (unsafe { _UPT_access_mem(space, addr, &mut word, 0, arg) } == 0).then_some(word)
+        };
+        match module
+            .index
+            .find_unindexed(&main, base, offset, ip, need != 0, &read_word)
+        {
+            Ok(info) => {
+                // SAFETY: The callback's output is writable.
+                unsafe { pi.write(info) };
+                return (0, None);
+            }
+            Err(UnwindError::NoInfo) => {}
+            Err(error) => return (error.to_c_return(), None),
+        }
     }
     // Resolve separate files only after the normal table misses. The
     // existing loan moves the entire module, including its debug mapping.

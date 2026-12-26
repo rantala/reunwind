@@ -124,6 +124,29 @@ if [[ $arch == x86 || $arch == x86_64 ]]; then
         echo "PASS: $arch ptrace walk with .debug_frame in a separate file"
     fi
 fi
+# LSB Core 5.0 §10.6.2: byte 0 is the version, byte 3 the table encoding and bytes 8 to 11 the
+# udata4 entry count. The records stay intact, so the walk must find them without the index.
+# Arm uses .ARM.exidx instead.
+damages=(version short missing)
+[[ $arch == arm ]] && damages=()
+objcopy=${OBJCOPY:-$("${CC:-cc}" -print-prog-name=objcopy)}
+# A count of 1 leaves out the frames of the walk.
+one='\1\0\0\0'
+[[ $arch == s390x ]] && one='\0\0\0\1'
+for damage in "${damages[@]}"; do
+    fixture="$out/walk-hdr-$damage"
+    "$objcopy" --dump-section .eh_frame_hdr="$out/hdr.bin" "$out/walk-plain" "$fixture"
+    case "$damage" in
+        version) printf '\2' | dd of="$out/hdr.bin" bs=1 conv=notrunc status=none ;;
+        short) printf '%b' "$one" | dd of="$out/hdr.bin" bs=1 seek=8 conv=notrunc status=none ;;
+        missing) printf '\377' | dd of="$out/hdr.bin" bs=1 seek=3 conv=notrunc status=none ;;
+    esac
+    "$objcopy" --update-section .eh_frame_hdr="$out/hdr.bin" "$fixture"
+    if [[ ${1:-} != --build-only ]]; then
+        run_walk "$out/lib" "$fixture"
+        echo "PASS: $arch ptrace walk with a damaged .eh_frame_hdr ($damage)"
+    fi
+done
 if [[ $arch == x86 ]]; then
     fixture="$out/short-regset"
     "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -I"$out/include" \

@@ -45,6 +45,7 @@ ulimit -S -c 0
 LD_LIBRARY_PATH="$stage/lib" "$stage/check-memory"
 if [ -n "$ref" ]; then LD_LIBRARY_PATH="$ref" "$stage/check-memory" --reference; fi
 modes="plain signal sparse"
+[ "$arch" = arm ] || modes="$modes hdr"
 [ "$arch" != aarch64 ] || modes="$modes signed"
 [ "$arch" != x86 ] || modes="$modes vdso"
 for mode in $modes; do
@@ -52,6 +53,7 @@ for mode in $modes; do
     [ "$mode" != sparse ] || filter=0x33
     prog="$stage/capture"
     [ "$mode" != signed ] || prog="$stage/capture-signed"
+    [ "$mode" != hdr ] || prog="$stage/capture-hdr"
     rm -f core core-default oracle
     if [ "$backend" = kernel ]; then
         # The capture terminates with SIGTRAP. Only its subshell enables dumps.
@@ -94,7 +96,8 @@ for mode in $modes; do
             echo "PASS: $arch sparse GDB (0x33) initial register state matches pinned libunwind"
         fi
     fi
-    if [ -n "$ref" ]; then
+    # The pinned library searches only the index, which this file does not have.
+    if [ -n "$ref" ] && [ "$mode" != hdr ]; then
         set --
         [ "$mode" != signed ] || set -- --reference-signed
         if [ "$mode" = vdso ]; then

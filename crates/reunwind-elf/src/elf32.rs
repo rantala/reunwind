@@ -290,6 +290,11 @@ impl<'a> Elf32File<'a> {
             .or_else(|| self.named_section_range(b".eh_frame_hdr"))
     }
 
+    /// Locate the `.eh_frame` section.
+    pub fn eh_frame_range(&self) -> Option<ElfRange> {
+        self.named_section_range(b".eh_frame")
+    }
+
     /// Locate the Arm exception index via `PT_ARM_EXIDX` or an `SHT_ARM_EXIDX` section.
     pub fn arm_exidx_range(&self) -> Option<ElfRange> {
         self.segment_range(PT_ARM_EXIDX).or_else(|| {

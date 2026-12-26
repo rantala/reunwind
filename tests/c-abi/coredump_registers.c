@@ -2,7 +2,9 @@
 /* Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com> */
 
 /* Build either the crashing program or its reader. The executable writes
-   its own return labels and the kernel's interrupted PC/SP to an oracle. */
+   its own return labels and the kernel's interrupted PC/SP to an oracle.
+   run-coredump-native.sh also reads a core of a copy whose .eh_frame_hdr
+   has an unknown version. */
 #define _GNU_SOURCE
 #include "coredump_sparse.h"
 #include <fcntl.h>

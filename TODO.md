@@ -260,33 +260,26 @@ access, three recovered frames and a second stop after resume.
       The header decoder can detect a short count when another complete
       pair fits in the supplied extent. With record bounds it can then
       scan intact `.eh_frame` records.
-  - [ ] Recover entries displaced beyond the probe window without
-        making every miss linear. Select ranges as in
-        [overlapping-fdes](docs/deviations.md#overlapping-fdes-dwarf-5-641).
-        LLD drops the later of two FDEs with one start from the index, so
-        a wider dropped range (Edge 159 has 298) is reachable only by a scan.
-        Keep both `eh-hdr-unsorted` and `eh-hdr-short` as full-chain
-        tests. Corrupt records must never cause reads into adjacent
-        sections. Prefer exact section bounds over a whole object when
-        available.
-  - [ ] Recover from unsupported header versions on remote ELF paths
-        ([dwarf.rs](crates/reunwind-cabi-common/src/dwarf.rs) and
-        [dwarf32.rs](crates/reunwind-cabi-common/src/dwarf32.rs)).
-        LSB Core 5.0 §10.6.2 defines version 1. The shared decoder
-        rejects other versions. The
-        [local ELF64 lookup](crates/reunwind-os-linux/src/local_dwarf.rs)
-        can scan the file's `.eh_frame` section. The dyn-info ABI has
-        no section-scan format. Investigate indexing during ELF
-        discovery and caching hits and misses per image with explicit
-        invalidation. Count reads across repeated lookups and flushes.
-        Never cache transient accessor errors as missing FDEs. Address-
-        indexed rule/fallback caches must likewise never cache
-        walk-dependent evaluation failures (short sampled stack reads,
-        unknown register values, or arithmetic overflow on corrupt stack
-        values, as noted), and any future
-        x86-64 epilogue analysis must not treat an intra-function `jmp`
-        (`0xeb`/`0xe9`) after a `0x58`–`0x5f` byte as a tail call
-       .
+      The ptrace and coredump libraries own the mapped file and scan
+      its section after a miss, but only for a file whose index lacks
+      records or is unreadable.
+  - [ ] Recover entries displaced beyond the probe window through the
+        generic and local dyn-info lookups, such as perf's, without
+        making every miss linear. A table descriptor has no section
+        bounds. Keep both `eh-hdr-unsorted` and `eh-hdr-short` as
+        full-chain tests. Corrupt records must never cause reads into
+        adjacent sections.
+  - [ ] Bound repeated scans in the ptrace and coredump libraries. LLD
+        drops the later of two FDEs with one start from the index (Edge
+        159 has 298), so each miss in such a file still walks the whole
+        section. Cache the unindexed ranges per image. Never cache
+        transient accessor errors as missing FDEs. Count reads across
+        repeated lookups and flushes. Address-indexed rule caches must
+        likewise never cache walk-dependent evaluation failures (short
+        sampled stack reads, unknown register values, or arithmetic
+        overflow on corrupt stack values). Any future x86-64 epilogue analysis must not treat
+        an intra-function `jmp` (`0xeb`/`0xe9`) after a `0x58`–`0x5f`
+        byte as a tail call.
 
 ## reunwind-os-linux
 

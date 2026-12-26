@@ -607,13 +607,13 @@ fn frame_bytes<'a>(elf: &Elf64File<'a>) -> Option<&'a [u8]> {
 
 /// The ELF class of the native companion libraries.
 #[cfg(target_pointer_width = "64")]
-type NativeElf<'a> = Elf64File<'a>;
+pub(crate) type NativeElf<'a> = Elf64File<'a>;
 #[cfg(target_pointer_width = "32")]
-type NativeElf<'a> = reunwind_elf::Elf32File<'a>;
+pub(crate) type NativeElf<'a> = reunwind_elf::Elf32File<'a>;
 #[cfg(target_pointer_width = "64")]
-type NativeWord = u64;
+pub(crate) type NativeWord = u64;
 #[cfg(target_pointer_width = "32")]
-type NativeWord = u32;
+pub(crate) type NativeWord = u32;
 
 /// Build a borrowed table for companion lookups. The module must keep
 /// `debug` mapped through consumption of any returned FDE. Use the original

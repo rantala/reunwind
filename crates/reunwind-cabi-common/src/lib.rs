@@ -12,6 +12,7 @@ pub mod debug_frame;
 pub mod dwarf;
 pub mod dwarf32;
 pub mod elf;
+pub mod frame_scan;
 pub mod native_generic;
 pub mod registry;
 

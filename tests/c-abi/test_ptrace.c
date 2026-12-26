@@ -15,6 +15,8 @@
      the saved integer register and the first FP register and reject
      register -1. x86-64 and LoongArch64 reject FP access. Armv7 repeats
      the walk with UNW_CACHE_GLOBAL before and after unw_flush_cache.
+   - verify-ptrace-native.sh also runs the walk in copies of the program
+     whose .eh_frame_hdr has an unknown version, a short count or no table.
    - AArch64 companion: unw_resume continues the stopped child in its
      caller. The next stop must report the caller's PC, SP and X19, with
      both ordinary and signed (PTRACE_SIGNED_RA) return addresses.

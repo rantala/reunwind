@@ -16,7 +16,10 @@ use crate::abi::{CAbiWord, UnwAddrSpacePtr};
 /// Copy the executable image pathname expected by the native C ABI.
 ///
 /// # Safety
-/// SAFETY: A non-null buffer must hold the OS-provided path and its NUL terminator.
+/// SAFETY: A non-null `path` must be writable for the 15 bytes of [`SELF_EXE_PATH`] and its
+/// terminator, whatever the length of the executable's own pathname.
+///
+/// [`SELF_EXE_PATH`]: reunwind_os_linux::maps::SELF_EXE_PATH
 pub unsafe fn get_exe_image_path(path: *mut c_char) {
     if !path.is_null() {
         let source = reunwind_os_linux::maps::SELF_EXE_PATH;
@@ -197,6 +200,18 @@ mod tests {
     use crate::abi::{UnwAccessors, UnwAddrSpace};
     use crate::addr_space::AccessorMemory;
     use reunwind_core::{ByteOrder, MemoryAccess};
+
+    /// The buffer is exactly as large as documented, so Miri catches an overrun.
+    #[test]
+    fn exe_image_path_needs_fifteen_bytes() {
+        let mut path = [0xffu8; 15];
+        // SAFETY: The buffer has the documented size. A null path is ignored.
+        unsafe {
+            get_exe_image_path(path.as_mut_ptr().cast());
+            get_exe_image_path(core::ptr::null_mut());
+        }
+        assert_eq!(&path, b"/proc/self/exe\0");
+    }
 
     #[test]
     fn short_reads_neither_copy_nor_cache_the_zero_word() {

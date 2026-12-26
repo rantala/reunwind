@@ -243,10 +243,6 @@ access, three recovered frames and a second stop after resume.
       and s390x. The pin returns `-UNW_EUNSPEC` for negative PIDs and for
       unmapped IPs with valid PIDs. Rust returns `-UNW_ENOINFO` for the
       latter. Track this separately from `elf-image-short-path`.
-- [ ] Test the 15-byte NUL-terminated `/proc/self/exe` result with an
-      exact-size buffer. Correct the `PATH_MAX` preconditions on the native
-      wrappers and document the 64 KiB vDSO exception in the
-      [x86-64 ELF helper](crates/reunwind-common-x86_64/src/lib.rs#L52).
 - [ ] **Multi-process `UNW_CACHE_GLOBAL` isolation for `strace -f -k`.**
       strace's `src/unwind-libunwind.c` creates one global
       `unw_addr_space_t` with `UNW_CACHE_GLOBAL` and passes per-tracee

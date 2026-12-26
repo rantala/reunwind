@@ -7,7 +7,8 @@ use core::ffi::c_char;
 pub use reunwind_native_debug::DEBUG_LEVEL as _UIx86_debug_level;
 
 /// # Safety
-/// SAFETY: A non-null buffer holds the executable image path and its terminator.
+/// SAFETY: A non-null `path` must be writable for the 15 bytes of `"/proc/self/exe"` and
+/// its terminator. The link itself is not resolved.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _Ux86_get_exe_image_path(path: *mut c_char) {
     // SAFETY: The caller supplies the path buffer.

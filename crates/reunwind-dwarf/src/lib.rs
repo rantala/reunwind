@@ -3,8 +3,10 @@
 
 #![no_std]
 
+pub mod expr;
 pub mod leb128;
 
 pub use reunwind_core::{ByteOrder, MemoryAccess, SliceMemory, UnwindError};
 
+pub use expr::{ExprResult, RegisterReader, address_mask, eval_expression};
 pub use leb128::{read_sleb128, read_uleb128};

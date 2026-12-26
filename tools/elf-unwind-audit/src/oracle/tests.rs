@@ -34,6 +34,35 @@ fn readelf_rows_and_register_column() {
     assert_eq!(r.regs.get(&10), Some(&NRule::Off(16)));
 }
 
+/// DWARF 5 §6.4.1: a row always has a CFA rule, but need not name a register.
+#[test]
+fn readelf_rows_with_only_a_cfa() {
+    let mut p = ReadelfParser::new(EM_X86_64);
+    let mut out = Vec::new();
+    for line in [
+        "Contents of the .eh_frame section:",
+        "00000000 0000000000000010 00000000 CIE \"zR\" cf=1 df=-8 ra=16",
+        "   LOC           CFA      ",
+        "0000000000000000 rsp+8    ",
+        "",
+        "00000014 0000000000000010 00000018 FDE cie=00000000 pc=0000000000001000..0000000000001010",
+        "",
+        "00000028 0000000000000014 0000002c FDE cie=00000000 pc=0000000000002000..0000000000002010",
+        "   LOC           CFA      ",
+        "0000000000002000 rsp+8    ",
+        "0000000000002004 rsp+16   ",
+    ] {
+        out.extend(p.line(line));
+    }
+    out.extend(p.flush());
+    let row = |off| NRow {
+        cfa: NCfa::RegOff(7, off),
+        regs: BTreeMap::new(),
+    };
+    assert_eq!(out[0].rows, [(0x1000, row(8))]);
+    assert_eq!(out[1].rows, [(0x2000, row(8)), (0x2004, row(16))]);
+}
+
 #[test]
 fn llvm_rows_with_expressions() {
     let mut p = LlvmParser::new(EM_X86_64);

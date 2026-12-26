@@ -119,6 +119,8 @@ pub struct ReadelfParser {
     cies: HashMap<(Kind, u64), OCie>,
     cur: Option<OFde>,
     cur_cie: Option<(Kind, u64)>,
+    /// A table header was printed. It names no columns when only the CFA has a rule.
+    in_table: bool,
     columns: Vec<(String, Option<u64>)>,
 }
 
@@ -130,6 +132,7 @@ impl ReadelfParser {
             cies: HashMap::new(),
             cur: None,
             cur_cie: None,
+            in_table: false,
             columns: Vec::new(),
         }
     }
@@ -150,7 +153,7 @@ impl ReadelfParser {
         }
         let f: Vec<&str> = t.split_whitespace().collect();
         if f.get(1) == Some(&"ZERO") && f.get(2) == Some(&"terminator") {
-            self.columns.clear();
+            self.in_table = false;
             self.cur_cie = None;
             return self.flush();
         }
@@ -158,7 +161,7 @@ impl ReadelfParser {
             let done = self.flush();
             let kind = self.kind?;
             let off = hex(f[0])?;
-            self.columns.clear();
+            self.in_table = false;
             if f[3] == "CIE" {
                 let ra = f
                     .iter()
@@ -202,6 +205,7 @@ impl ReadelfParser {
             let ra = cie.and_then(|key| self.cies.get(&key)).and_then(|c| c.ra);
             let (regs, readelf_alt_ra) = readelf_column_numbers(self.machine, ra, &f[2..]);
             self.columns = f[2..].iter().map(|s| s.to_string()).zip(regs).collect();
+            self.in_table = true;
             if let Some(fde) = &mut self.cur {
                 fde.readelf_alt_ra = readelf_alt_ra;
             } else if let Some(c) = cie.and_then(|key| self.cies.get_mut(&key)) {
@@ -209,7 +213,7 @@ impl ReadelfParser {
             }
             return None;
         }
-        if f.len() >= 2 && !self.columns.is_empty() && hex(f[0]).is_some() && f[0].len() >= 8 {
+        if f.len() >= 2 && self.in_table && hex(f[0]).is_some() && f[0].len() >= 8 {
             self.row(&f);
         }
         None

@@ -443,11 +443,6 @@ decoder crate upgrades under [Tooling and environment](#tooling-and-environment)
       `kinds_printed` empty and silently disabling all differential
       comparisons. Report when a populated section produces zero recognized
       FDEs.
-- [ ] **Compare valid CFA-only `readelf` rows.**
-      [`ReadelfParser`](tools/elf-unwind-audit/src/oracle.rs) suppresses rows
-      whenever `columns.is_empty()`, discarding legal `LOC CFA`-only tables
-      (DWARF 5 §§6.4.1–6.4.2) while counting `fdes-compared=1`. Track table
-      header presence separately from register columns.
 - [ ] **Account for queued files on worker startup failure.**
       [`worker_thread`](tools/elf-unwind-audit/src/main.rs) returns on a
       failed `spawn_worker`, abandoning remaining queued files while `scan`

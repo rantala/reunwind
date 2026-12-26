@@ -80,6 +80,7 @@
 
 #include "test_alloc.h"
 #include "test_remote_dynamic.h"
+#include "test_resume_zero_ip.h"
 
 /* libunwind-aarch64.h and the GNU/Linux AArch64 ABI baseline also describe
    the layouts used by an x86-64 process with the AArch64 backend. */
@@ -1066,6 +1067,7 @@ int main(int argc, char **argv)
     assert(unw_set_caching_policy(as, UNW_CACHE_GLOBAL) == 0);
 
     bool pinned = argc == 2 && !strcmp(argv[1], "--pinned");
+    check_resume_zero_ip(pinned);
     if (!pinned) {
         check_bad_returns(as);
         check_signed_fallback(accessors, true);

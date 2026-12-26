@@ -261,6 +261,9 @@ impl Cursor {
             return Ok(false);
         }
         let pc = read_location(ra, memory, registers)?;
+        if !row.is_signal_frame {
+            check_return_address(pc)?;
+        }
         let sp = read_location(locations[SP as usize], memory, registers)?;
 
         // During an ordinary return, the value recovered from LR is the caller's PC.
@@ -311,6 +314,7 @@ impl Cursor {
             return Ok(false);
         }
         let pc = read_location(lr, memory, registers)?;
+        check_return_address(pc)?;
         // DEVIATION(arm-cantunwind-same-frame, unw_step man page): End the walk when
         // LR points to the current instruction. The EHABI fallback leaves SP unchanged.
         // The Thumb state bit in LR does not change the address (AAPCS32 §6.3).
@@ -378,6 +382,17 @@ struct FrameRegisters<'a> {
 impl RegisterReader for FrameRegisters<'_> {
     fn read_dwarf_reg(&self, reg: u64) -> Result<u64, UnwindError> {
         self.cursor.read_reg(reg, self.memory, self.registers)
+    }
+}
+
+// DEVIATION(misaligned-ip, unw_step man page): Arm ARM (DDI 0406C) §A2.3.1 leaves a branch to
+// an address ending in 0b10 unpredictable: bit 0 selects Thumb state, and an Arm instruction is
+// word aligned. An interrupted Thumb PC has no such tag, so check only return addresses.
+fn check_return_address(pc: u64) -> Result<(), UnwindError> {
+    if pc & 3 == 2 {
+        Err(UnwindError::InvalidIp)
+    } else {
+        Ok(())
     }
 }
 

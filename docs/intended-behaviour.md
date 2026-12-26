@@ -163,3 +163,14 @@ libunwind's core accessors return `-UNW_EINVAL` for valid and invalid
 registers alike.
 
 Code: [`_UCD_access_reg`](../crates/libunwind-coredump-cabi/src/lib.rs)
+
+## Remote `unw_resume` at an IP of zero
+
+On x86-64, i386, RV64 and s390x the `resume` callback receives a cursor at
+address zero, after its registers have been installed. The callback decides
+whether to continue there. AArch64, Arm and LoongArch64 return an error before
+installing anything ([`resume-zero-ip`](deviations.md)). libunwind has the same
+split. A local `unw_resume` never jumps to zero.
+
+Code: [AArch64 `restore`](../crates/libunwind-cabi-aarch64/src/remote.rs),
+[RV64 `restore`](../crates/libunwind-cabi-riscv/src/remote.rs)

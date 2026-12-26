@@ -254,6 +254,13 @@ impl RemoteCursor {
     }
 
     fn restore(&self) -> Result<(), UnwindError> {
+        // DEVIATION(resume-zero-ip, unw_resume man page): Report an instruction pointer of zero
+        // as -UNW_EINVALIDIP.
+        // Why: The AArch64, Arm and LoongArch64 pins (commit 9bec6eea) refuse to resume there
+        // too, but return -UNW_EINVAL, which the man page does not list.
+        if self.frame.pc() == 0 {
+            return Err(UnwindError::InvalidIp);
+        }
         // Snapshot all changed sources before installing any of them. A CFI
         // rule can redirect one register to another about to be overwritten.
         let mut words = [None; PSTATE as usize + 1];

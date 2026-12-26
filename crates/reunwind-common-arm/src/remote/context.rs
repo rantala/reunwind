@@ -148,8 +148,11 @@ pub unsafe extern "C" fn resume(
             Err(e) => return e.to_c_return(),
         }
     }
-    if regs.core[PC as usize] == 0 || regs.core[SP as usize] == 0 {
-        return UnwindError::Invalid.to_c_return();
+    if regs.core[PC as usize] == 0 {
+        return UnwindError::InvalidIp.to_c_return();
+    }
+    if regs.core[SP as usize] == 0 {
+        return UnwindError::BadFrame.to_c_return();
     }
     for (i, slot) in regs.doubles.iter_mut().enumerate() {
         if let Some(bits) = state.saved_double(D0 + i as i32) {

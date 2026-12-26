@@ -442,3 +442,31 @@ fn remote_lr_needs_a_fresh_source_even_when_sp_advances() {
         assert_eq!(c.location(LR), RegisterLocation::Mem(sp - 4));
     }
 }
+
+#[test]
+fn return_addresses_in_no_instruction_set_are_rejected() {
+    // misaligned-ip: 0x2002 has neither the Thumb tag nor word alignment.
+    let empty = SliceMemory::new(0, &[]);
+    for (lr, signal, expected) in [
+        (0x2000, false, Ok(true)),
+        (0x2003, false, Ok(true)),
+        (0x2002, false, Err(UnwindError::InvalidIp)),
+        (0x2002, true, Ok(true)),
+    ] {
+        let registers = captured(0x1000, 0x8000, lr);
+        let mut row = row(SP, 8);
+        row.is_signal_frame = signal;
+        let mut cursor = Cursor::new(&registers).unwrap();
+        assert_eq!(
+            cursor.step_dwarf(&row, &empty, &empty, &registers),
+            expected
+        );
+        if expected.is_err() {
+            assert_eq!((cursor.pc(), cursor.sp()), (0x1000, 0x8000));
+        }
+        if !signal {
+            let mut cursor = Cursor::new(&registers).unwrap();
+            assert_eq!(cursor.step_link_register(&empty, &registers), expected);
+        }
+    }
+}

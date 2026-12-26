@@ -24,6 +24,14 @@ When a frame has no CFI, -UNW_ESTOPUNWIND from get_proc_name, from access_mem wh
 
 Code: `crates/libunwind-cabi-aarch64/src/remote.rs`, `crates/libunwind-cabi-loongarch64/src/remote.rs`, `crates/libunwind-cabi-riscv/src/remote.rs`, `crates/libunwind-cabi-s390x/src/remote.rs`, `crates/reunwind-arch-aarch64/src/leaf.rs`, `crates/reunwind-arch-aarch64/src/linux.rs`, `crates/reunwind-arch-loongarch64/src/prologue.rs`, `crates/reunwind-arch-riscv/src/prologue.rs`, `crates/reunwind-arch-s390x/src/lib.rs`, `crates/reunwind-arch-x86/src/lib.rs`, `crates/reunwind-arch-x86/src/linux.rs`, `crates/reunwind-arch-x86_64/src/remote.rs`, `crates/reunwind-cabi-common/src/dwarf/registration.rs`
 
+## `resume-zero-ip` (unw_resume man page)
+
+Report an instruction pointer of zero as -UNW_EINVALIDIP.
+
+**Why:** The AArch64, Arm and LoongArch64 pins ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) refuse to resume there too, but return -UNW_EINVAL, which the man page does not list.
+
+Code: `crates/libunwind-cabi-aarch64/src/remote.rs`, `crates/libunwind-cabi-loongarch64/src/remote.rs`, `crates/reunwind-common-arm/src/remote.rs`
+
 ## `aarch64-resume-write-error` (unw_resume man page)
 
 Reject failed register installations before invoking the resume callback.
@@ -60,9 +68,9 @@ Code: `crates/libunwind-cabi-aarch64/src/remote/vector.rs`, `crates/reunwind-arc
 
 Report an ordinary caller at a misaligned address as -UNW_EINVALIDIP, and refuse to resume at one.
 
-**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) steps to and resumes at odd return addresses on RISC-V and LoongArch64, and resumes at them on s390x. Vol. 1 §1.2: instructions are word aligned.
+**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) steps to and resumes at odd return addresses on RISC-V, LoongArch64 and Arm, and resumes at them on s390x. Vol. 1 §1.2: instructions are word aligned.
 
-Code: `crates/libunwind-cabi-loongarch64/src/remote.rs`, `crates/libunwind-cabi-riscv/src/remote.rs`, `crates/libunwind-cabi-s390x/src/remote.rs`, `crates/reunwind-arch-loongarch64/src/lib.rs`, `crates/reunwind-arch-riscv/src/lib.rs`
+Code: `crates/libunwind-cabi-loongarch64/src/remote.rs`, `crates/libunwind-cabi-riscv/src/remote.rs`, `crates/libunwind-cabi-s390x/src/remote.rs`, `crates/reunwind-arch-arm/src/lib.rs`, `crates/reunwind-arch-loongarch64/src/lib.rs`, `crates/reunwind-arch-riscv/src/lib.rs`
 
 ## `remote-resume-errors` (unw_resume man page)
 

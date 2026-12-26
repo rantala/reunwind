@@ -27,6 +27,7 @@
 
 #include "test_remote_access.h"
 #include "test_remote_dynamic.h"
+#include "test_resume_zero_ip.h"
 
 /* Exercise the same callback path as perf with 64-bit target addresses. */
 #define BASE UINT64_C(0x100000000)
@@ -351,6 +352,7 @@ int main(int argc, char **argv)
                                  .put_unwind_info = put, .get_dyn_info_list_addr = no_dyn_list};
     accessors.resume = resume;
     check_remote_dynamic(pinned, 0, 4, 0); /* remote-dyn-cursor-proc-info */
+    check_resume_zero_ip(pinned);
     if (!pinned) {
         check_remote_access(UNW_LOONGARCH64_R22);
         check_remote_resume(UNW_LOONGARCH64_PC);

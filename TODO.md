@@ -80,10 +80,6 @@ compatibility decisions.
       retained the old CPSR.T on both Arm-to-Thumb and Thumb-to-Arm
       returns. The pin also retains it. Install the untagged PC and
       matching T bit together and check the instruction set at the next stop.
-- [ ] **Verify** invalid continuations. Remote resume accepts IP 0 while
-      local resume returns `-UNW_EINVAL`. EXIDX stepping accepts an
-      Arm-state LR of `0x2002`. Check `-UNW_EINVALIDIP` against the
-      `unw_resume(3)` and `unw_step(3)` contracts.
 - [ ] **Verify** Thumb state recovery for DWARF-only signal frames.
       The recovered PC lacks the Thumb bit. Recognized Linux trampolines
       already recover it from CPSR.T. Check what the CFI alone can supply.

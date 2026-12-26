@@ -644,8 +644,10 @@ impl Cursor {
 
         // Finish (remark c): the return address is r14 unless the instructions set r15. It is
         // then the caller's PC, and the caller's own r14 is unknown.
+        // An explicit r15 can be a signal restorer's interrupted PC.
         let mut locations = vrs.locations;
-        if vrs.restored & (1 << PC) == 0 {
+        let from_lr = vrs.restored & (1 << PC) == 0;
+        if from_lr {
             // DEVIATION(arm-consumed-lr, EHABI32 §10.3): A second Finish
             // requires a fresh LR source, even if the VSP changed.
             // Why: The pin (commit 9bec6eea) can repeatedly reuse the same
@@ -666,6 +668,9 @@ impl Cursor {
             }
         }
         let pc = read_location(locations[PC as usize], memory, registers)?;
+        if from_lr {
+            crate::check_return_address(pc)?;
+        }
         let stepped = self.finish_step(locations, pc, vrs.vsp, false)?;
         self.vfp = vfp;
         Ok(Some(stepped))

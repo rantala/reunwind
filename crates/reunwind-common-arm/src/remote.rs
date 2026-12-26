@@ -319,6 +319,10 @@ impl RemoteCursor {
     }
 
     fn install_registers(&self) -> Result<(), UnwindError> {
+        // DEVIATION(resume-zero-ip, unw_resume man page): As on AArch64.
+        if self.frame.pc() & !1 == 0 {
+            return Err(UnwindError::InvalidIp);
+        }
         // unw_resume(3): snapshot all sources before overwriting any target
         // register. DW_CFA_register can make one register depend on another.
         let mut core = [None; PC as usize + 1];

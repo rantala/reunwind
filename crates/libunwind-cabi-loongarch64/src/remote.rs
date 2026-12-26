@@ -215,9 +215,10 @@ impl RemoteCursor {
         // DEVIATION(misaligned-ip, unw_step man page): Report an ordinary caller at a
         // misaligned address as -UNW_EINVALIDIP, and refuse to resume at one.
         // Why: The pin (commit 9bec6eea) steps to and resumes at odd return addresses on
-        // RISC-V and LoongArch64, and resumes at them on s390x.
+        // RISC-V, LoongArch64 and Arm, and resumes at them on s390x.
         // Vol. 1 §1.2: instructions are word aligned.
-        if !self.frame.pc().is_multiple_of(4) {
+        // DEVIATION(resume-zero-ip, unw_resume man page): Refuse a zero IP likewise.
+        if self.frame.pc() == 0 || !self.frame.pc().is_multiple_of(4) {
             return Err(UnwindError::InvalidIp);
         }
         let mut values = [None; 32];

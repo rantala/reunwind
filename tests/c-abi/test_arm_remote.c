@@ -75,6 +75,7 @@
 #include <string.h>
 
 #include "test_alloc.h"
+#include "test_resume_zero_ip.h"
 
 /* libunwind-arm.h defines 32-bit target data, with pointers and long double
    laid out according to the host ABI (AMD64 psABI v1.0 §3.1.2). */
@@ -668,6 +669,8 @@ static int noop_reg_state_cb(void *token, void *row, size_t size,
 int main(int argc, char **argv)
 {
     const int pinned = argc == 2 && strcmp(argv[1], "--pinned") == 0;
+    if (argc < 3) /* --method also runs on the pin */
+        check_resume_zero_ip(pinned);
     unw_accessors_t accessors = {
         .find_proc_info = find_proc_info,
         .get_dyn_info_list_addr = get_dyn_info_list_addr,

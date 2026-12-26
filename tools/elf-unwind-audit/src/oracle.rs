@@ -600,6 +600,12 @@ pub fn compare_all(
                 continue;
             }
         }
+        // Without this, output in an unknown form would look like a clean comparison.
+        for kind in [Kind::Eh, Kind::Debug] {
+            if !kinds_printed.contains(&kind) && by_off.keys().any(|key| key.0 == kind) {
+                ctx.error(format!("{name}: no FDE recognized for {}", kind.name()));
+            }
+        }
         for ((kind, off), (f, _, _)) in &by_off {
             if kinds_printed.contains(kind) && !seen.contains(&(*kind, *off)) {
                 ctx.diff(
@@ -822,6 +828,8 @@ fn run_streaming(
         .arg(timeout.to_string())
         .arg(bin)
         .args(args)
+        // The parsers match English headings (POSIX.1-2017 XBD §8.2).
+        .env("LC_ALL", "C")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .stdin(Stdio::null())

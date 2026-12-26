@@ -6,6 +6,7 @@
 #![cfg(test)]
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -85,6 +86,40 @@ fn records(path: &Path) -> String {
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8(out.stdout).unwrap()
+}
+
+/// `readelf` translates its headings, so the oracles must run in the C locale. Output that the
+/// parser does not recognize is an error and not a clean comparison.
+#[test]
+fn oracles_use_the_c_locale_and_must_print_known_headings() {
+    let dir = TempDir::new("oracle");
+    // This test binary has its own unwind tables and section headers.
+    let exe = std::env::current_exe().unwrap();
+    for (name, script, error) in [
+        ("readelf-c", "test \"$LC_ALL\" = C || exit 9", true),
+        (
+            "readelf-real",
+            "test \"$LC_ALL\" = C && exec readelf \"$@\"",
+            false,
+        ),
+    ] {
+        let tool = dir.write(name, format!("#!/bin/sh\n{script}\n").as_bytes());
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_elf-unwind-audit"))
+            .env("LC_ALL", "fi_FI.UTF-8")
+            .args(["file", "--no-llvm", "--readelf"])
+            .arg(&tool)
+            .arg(&exe)
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(!text.contains("nonzero-exit"), "{text}");
+        assert_eq!(
+            text.contains("no FDE recognized for eh_frame"),
+            error,
+            "{text}"
+        );
+    }
 }
 
 /// A header at the top of the address space, or with a size that reaches past it.

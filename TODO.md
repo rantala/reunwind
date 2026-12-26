@@ -437,12 +437,6 @@ Row-retention and buffer-copy items remain under
 [Avoidable copies in the crates](#avoidable-copies-in-the-crates), and
 decoder crate upgrades under [Tooling and environment](#tooling-and-environment).
 
-- [ ] **Force `LC_ALL=C` for oracle subprocesses.**
-      [`oracle.rs`](tools/elf-unwind-audit/src/oracle.rs) inherits the host
-      locale; localized `readelf` section headings go unrecognized, leaving
-      `kinds_printed` empty and silently disabling all differential
-      comparisons. Report when a populated section produces zero recognized
-      FDEs.
 - [ ] **Account for queued files on worker startup failure.**
       [`worker_thread`](tools/elf-unwind-audit/src/main.rs) returns on a
       failed `spawn_worker`, abandoning remaining queued files while `scan`

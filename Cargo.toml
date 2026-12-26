@@ -24,6 +24,8 @@ members = [
     "crates/libunwind-cabi-loongarch64",
     "crates/reunwind-arch-riscv",
     "crates/reunwind-arch-s390x",
+    "crates/reunwind-common-s390x",
+    "crates/libunwind-cabi-s390x",
     "crates/reunwind-arch-x86",
     "crates/reunwind-common-x86",
     "crates/libunwind-cabi-x86",
@@ -50,6 +52,7 @@ reunwind-common-aarch64 = { version = "=0.1.0", path = "crates/reunwind-common-a
 reunwind-common-arm = { version = "=0.1.0", path = "crates/reunwind-common-arm" }
 reunwind-common-loongarch64 = { version = "=0.1.0", path = "crates/reunwind-common-loongarch64" }
 reunwind-common-riscv = { version = "=0.1.0", path = "crates/reunwind-common-riscv" }
+reunwind-common-s390x = { version = "=0.1.0", path = "crates/reunwind-common-s390x" }
 reunwind-common-x86 = { version = "=0.1.0", path = "crates/reunwind-common-x86" }
 reunwind-common-x86_64 = { version = "=0.1.0", path = "crates/reunwind-common-x86_64" }
 reunwind-core = { version = "=0.1.0", path = "crates/reunwind-core" }

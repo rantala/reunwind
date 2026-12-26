@@ -140,6 +140,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "libunwind-cabi-s390x"
+version = "0.1.0"
+dependencies = [
+ "reunwind-arch-s390x",
+ "reunwind-cabi-build",
+ "reunwind-cabi-common",
+ "reunwind-common-s390x",
+ "reunwind-core",
+ "reunwind-dwarf",
+ "reunwind-panic",
+]
+
+[[package]]
 name = "libunwind-cabi-x86"
 version = "0.1.0"
 dependencies = [
@@ -342,6 +355,15 @@ name = "reunwind-common-riscv"
 version = "0.1.0"
 dependencies = [
  "reunwind-arch-riscv",
+ "reunwind-cabi-common",
+ "reunwind-core",
+ "reunwind-native-debug",
+]
+
+[[package]]
+name = "reunwind-common-s390x"
+version = "0.1.0"
+dependencies = [
  "reunwind-cabi-common",
  "reunwind-core",
  "reunwind-native-debug",

@@ -54,14 +54,6 @@ AArch64, Arm and LoongArch64 backends, and the five remaining
 `x86_64`). See [intended behaviour](docs/intended-behaviour.md) for settled
 compatibility decisions.
 
-### Arm and Thumb
-
-- [ ] **Verify ptrace resume on a live Arm kernel.** With a simulated
-      register set, [resume](crates/reunwind-common-arm/src/remote.rs)
-      retained the old CPSR.T on both Arm-to-Thumb and Thumb-to-Arm
-      returns. The pin also retains it. Install the untagged PC and
-      matching T bit together and check the instruction set at the next stop.
-
 ## FreeBSD support
 
 - [ ] Add FreeBSD support after the Linux milestones. Keep the shared

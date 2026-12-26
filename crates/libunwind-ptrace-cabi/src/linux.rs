@@ -127,6 +127,8 @@ struct Handle {
     pid: c_int,
     loans: *mut Loan,
     cache: maps::RemoteImageCache<Module>,
+    #[cfg(target_arch = "arm")]
+    pc_write: Option<native::PcWrite>,
 }
 
 const INVALID: c_int = UnwindError::Invalid.to_c_return();
@@ -148,6 +150,8 @@ pub extern "C" fn _UPT_create(pid: c_int) -> *mut c_void {
             pid,
             loans: ptr::null_mut(),
             cache: maps::RemoteImageCache::default(),
+            #[cfg(target_arch = "arm")]
+            pc_write: None,
         })
     };
     h.cast()
@@ -491,9 +495,22 @@ unsafe fn transfer(
         }
         _ => input,
     };
+    #[cfg(target_arch = "arm")]
+    let old_pc = (!fp && reg == native::PC).then(|| [field[0], field[1], field[2], field[3]]);
     field.copy_from_slice(input);
     // SAFETY: io retains the length reported by GETREGSET.
     if unsafe { libc::ptrace(libc::PTRACE_SETREGSET as _, pid, slot.note, &raw mut io) } == 0 {
+        #[cfg(target_arch = "arm")]
+        if let Some(old) = old_pc {
+            // SAFETY: value holds the word that was just written, and arg is live.
+            unsafe {
+                let write = &mut (*arg.cast::<Handle>()).pc_write;
+                *write = Some(native::PcWrite {
+                    original: write.map_or(u32::from_ne_bytes(old), |write| write.original),
+                    written: value.cast::<u32>().read_unaligned(),
+                });
+            }
+        }
         0
     } else {
         bad
@@ -592,6 +609,33 @@ pub unsafe extern "C" fn _UPT_ptrauth_insn_mask(_: UnwAddrSpacePtr, _arg: *mut c
     0
 }
 
+// DEVIATION(arm-ptrace-instruction-set, AAPCS32 §6.3): Continue in the instruction set that bit 0
+// of the written PC selects, as an interworking return does.
+// Why: The pin leaves CPSR.T alone, so Thumb code runs as Arm code or the reverse
+// (commit 9bec6eea).
+#[cfg(target_arch = "arm")]
+fn select_instruction_set(handle: &mut Handle) -> bool {
+    let Some(write) = handle.pc_write.take() else {
+        return true;
+    };
+    let mut registers = [0u32; native::GREG_SIZE / 4];
+    let mut io = libc::iovec {
+        iov_base: registers.as_mut_ptr().cast(),
+        iov_len: native::GREG_SIZE,
+    };
+    let note = reunwind_ptrace_backend::NT_PRSTATUS;
+    // SAFETY: io describes the writable registers.
+    let rc = unsafe { libc::ptrace(libc::PTRACE_GETREGSET as _, handle.pid, note, &raw mut io) };
+    if rc != 0 || io.iov_len != native::GREG_SIZE {
+        return false;
+    }
+    if !write.select_instruction_set(&mut registers) {
+        return true;
+    }
+    // SAFETY: io describes the initialized registers.
+    unsafe { libc::ptrace(libc::PTRACE_SETREGSET as _, handle.pid, note, &raw mut io) == 0 }
+}
+
 // SAFETY: arg points to the tracee's handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _UPT_resume(
@@ -601,6 +645,11 @@ pub unsafe extern "C" fn _UPT_resume(
 ) -> c_int {
     if arg.is_null() {
         return INVALID;
+    }
+    #[cfg(target_arch = "arm")]
+    // SAFETY: arg is a live handle that no other call uses.
+    if !unsafe { select_instruction_set(&mut *arg.cast::<Handle>()) } {
+        return UnwindError::BadReg.to_c_return();
     }
     // SAFETY: ptrace(2) PTRACE_CONT uses no buffer and delivers no signal here.
     unsafe {

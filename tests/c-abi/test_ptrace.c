@@ -20,6 +20,9 @@
    - AArch64 companion: unw_resume continues the stopped child in its
      caller. The next stop must report the caller's PC, SP and X19, with
      both ordinary and signed (PTRACE_SIGNED_RA) return addresses.
+   - Armv7 companion: unw_resume returns from the Arm leaf to the Thumb
+     caller, then from there to the Arm outer frame. Each stop reports the
+     right PC, SP and R4 (`arm-ptrace-instruction-set`).
    - i386 companion: the six selector offsets match Linux NT_PRSTATUS.
      XMM0-XMM7 and both halves match NT_PRXFPREG (`x86-companion-xmm`).
      After each half write, the entire XMM bank, the x87 slots and MXCSR
@@ -433,6 +436,25 @@ static void check_native_registers(unw_addr_space_t as, void *ui)
 }
 #endif
 
+#if defined(PTRACE_NATIVE_COMPANION) && defined(__arm__)
+/* The caller uses the other instruction set. It stops at this address only if
+   resume also switches CPSR.T. Else the child dies or runs into another trap. */
+static void check_resume_to_caller(unw_addr_space_t as, void *ui, pid_t child, const char *stop, unw_word_t saved)
+{
+    unw_accessors_t *access = unw_get_accessors(as);
+    unw_cursor_t cursor;
+    unw_word_t word;
+    assert(unw_init_remote(&cursor, as, ui) == 0);
+    unw_word_t sp = read_reg(&cursor, UNW_REG_SP);
+    assert(unw_step(&cursor) == 1);
+    assert(unw_resume(&cursor) == 0);
+    wait_for_trap(child);
+    assert(access->access_reg(as, LIVE_PC, &word, 0, ui) == 0 && word == (uintptr_t)stop);
+    assert(access->access_reg(as, UNW_REG_SP, &word, 0, ui) == 0 && word == sp + FRAME_BYTES);
+    assert(access->access_reg(as, SAVED_REG, &word, 0, ui) == 0 && word == saved);
+}
+#endif
+
 #if defined(COMPAT_EXEC) && defined(PTRACE_NATIVE_COMPANION)
 #include <elf.h>
 #include <sys/uio.h>
@@ -588,6 +610,11 @@ int main(void)
     wait_for_trap(child);
     assert(accessors.access_reg(as, LIVE_PC, &word, 0, ui) == 0);
     assert(word == (uintptr_t)ptrace_second_stop);
+#endif
+#if defined(PTRACE_NATIVE_COMPANION) && defined(__arm__)
+    extern const char ptrace_resumed_stop[], ptrace_outer_resumed_stop[];
+    check_resume_to_caller(as, ui, child, ptrace_resumed_stop, 0x2222);
+    check_resume_to_caller(as, ui, child, ptrace_outer_resumed_stop, 0x1111);
 #endif
     assert(ptrace(PTRACE_DETACH, child, NULL, NULL) == 0);
     int status = wait_for_child(child);

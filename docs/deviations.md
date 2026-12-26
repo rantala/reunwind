@@ -200,6 +200,14 @@ Update V registers, FPSR and FPCR in the active SVE or streaming SVE state. The 
 
 Code: `crates/libunwind-ptrace-cabi/src/linux.rs`, `crates/reunwind-ptrace/src/native/aarch64.rs`, `crates/reunwind-ptrace/src/sve.rs`
 
+## `arm-ptrace-instruction-set` (AAPCS32 §6.3)
+
+Continue in the instruction set that bit 0 of the written PC selects, as an interworking return does.
+
+**Why:** The pin leaves CPSR.T alone, so Thumb code runs as Arm code or the reverse ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)).
+
+Code: `crates/libunwind-ptrace-cabi/src/linux.rs`
+
 ## `setjmp-extended-frame` (libunwind-setjmp man page)
 
 libunwind accepts only a frame whose stack pointer still equals the saved one, and aborts otherwise. Accept a frame that has grown since setjmp, so a jump past alloca works as with musl's longjmp.

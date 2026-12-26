@@ -219,25 +219,6 @@ fn target_compiler() -> (OsString, Vec<OsString>) {
     let target_value = env::var_os(&target_cc);
     let linker_value = env::var_os("RUSTC_LINKER");
     let cc_value = env::var_os("CC");
-    // A cross build with no target compiler configured would silently fall
-    // back to the host `cc` and produce a host-arch stub; name the fix.
-    let host = env::var("HOST").unwrap_or_default();
-    let target_triple = env::var("TARGET").unwrap_or_default();
-    if !host.is_empty()
-        && !target_triple.is_empty()
-        && host != target_triple
-        && target_value.is_none()
-        && cc_value.is_none()
-        && linker_value
-            .as_ref()
-            .is_none_or(|v| !looks_like_compiler(&v.to_string_lossy()))
-    {
-        println!(
-            "cargo::warning={target_cc} is not set for this cross build; \
-             falling back to the host compiler, which may produce a \
-             wrong-architecture link interface"
-        );
-    }
     let cc = select_compiler(target_value, linker_value, cc_value);
     split_compiler(cc)
 }
@@ -317,25 +298,24 @@ impl ElfTarget {
     }
 }
 
-/// Fail the build if the compiler made an interface for another target.
+/// Warn if the compiler made an interface for another target.
 ///
-/// This happens when only `rustc` is told the target of a multi-target compiler, for
-/// example with `-Clink-arg=--target=...`. The linker would report just an incompatible file.
-fn check_interface_target(compiler: &(OsString, Vec<OsString>), interface: &Path) -> bool {
+/// This happens in a cross build without a target compiler, or when only `rustc` is told the
+/// target of a multi-target compiler, for example with `-Clink-arg=--target=...`. The linker
+/// reports just an incompatible file. This is no error, because `cargo check` does not link.
+fn check_interface_target(compiler: &(OsString, Vec<OsString>), interface: &Path) {
     let cfg = |name: &str| env::var(format!("CARGO_CFG_TARGET_{name}")).unwrap_or_default();
     let arch = cfg("ARCH");
     let expected = ElfTarget::for_cargo_target(&arch, &cfg("POINTER_WIDTH"), &cfg("ENDIAN"));
     let built = fs::read(interface).ok().and_then(|f| ElfTarget::read(&f));
-    let matches = expected.is_none() || built == expected;
-    if !matches {
+    if expected.is_some() && built != expected {
         let target = env::var("TARGET").unwrap_or_default().replace('-', "_");
         println!(
-            "cargo::error=the C compiler {:?} does not build for {arch}. Set CC_{target} to a \
-             compiler for the target, such as `clang --target=<triple>`",
+            "cargo::warning=the C compiler {:?} does not build for {arch}, so linking will fail. \
+             Set CC_{target} to a compiler for the target, such as `clang --target=<triple>`",
             compiler.0
         );
     }
-    matches
 }
 
 /// Build `interface`, a shared library named `soname` with the functions of `source`.
@@ -447,9 +427,7 @@ pub fn link_generic_library(architecture: Architecture) {
     };
     // SONAME `libunwind.so.11` per `vendor/libunwind/src/abi/<arch>/linux-gnu/`.
     build_interface(&compiler, "libunwind.so.11", &contents, &interface);
-    if !check_interface_target(&compiler, &interface) {
-        return;
-    }
+    check_interface_target(&compiler, &interface);
 
     // SONAME `libunwind-<arch>.so.11` per the same ABI baseline directory.
     linker_args(&[
@@ -510,8 +488,8 @@ pub fn link_companion_library(companion: &str) {
             .map(|name| format!("void _U{arch}_{name}(void);\nvoid _U{arch}_{name}(void) {{}}\n"))
             .collect();
         build_interface(&compiler, &soname, &source, &interface);
-        if !check_interface_target(&compiler, &interface) {
-            return;
+        if soname == "libunwind.so.11" {
+            check_interface_target(&compiler, &interface);
         }
         println!("cargo::rustc-cdylib-link-arg={}", interface.display());
     }

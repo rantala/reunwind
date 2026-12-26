@@ -1,0 +1,563 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+
+//! Loaded ELF64 images and native DWARF procedure lookup on Linux.
+
+use crate::maps::open_separate_debuginfo;
+use crate::phdr::{RawIteratePhdrFunc, find_segment_for_ip_with};
+use reunwind_core::{MemoryAccess, SliceMemory, UnwindError};
+use reunwind_dwarf::eh_frame::parse_eh_frame_hdr_if_supported;
+pub use reunwind_dwarf::{CfiRegState, FdeInfo, PointerBases};
+use reunwind_dwarf::{
+    evaluate_cfi, evaluate_cfi_ranges, find_fde_in_eh_frame_hdr, scan_section_for_fde,
+};
+pub use reunwind_elf::SymbolMatch;
+use reunwind_elf::{Elf64File, PT_GNU_EH_FRAME, dynamic_pltgot};
+
+pub use crate::mem_validate::LocalMemory;
+
+struct ObjectFrameHeader {
+    start: u64,
+    end: u64,
+    object: (u64, u64),
+    gp: u64,
+}
+
+fn with_mapped_elf<R>(
+    ip: u64,
+    visit: impl FnOnce(&[u8], Elf64File<'_>, u64) -> Option<R>,
+) -> Result<R, UnwindError> {
+    crate::maps::with_local_image(ip, |path, image, mapping, mapoff| {
+        let elf = image.elf()?;
+        let bias = elf.load_offset(mapping.segbase, mapoff, ip)?;
+        visit(path, elf, bias)
+    })
+}
+
+/// Visit the ELF symbol for a local address while its name bytes remain mapped.
+pub fn with_proc_symbol<R>(
+    ip: u64,
+    visit: impl FnOnce(SymbolMatch<'_>) -> R,
+) -> Result<R, UnwindError> {
+    with_mapped_elf(ip, |path, elf, bias| {
+        let debug = open_separate_debuginfo(path, &elf);
+        let sym = match &debug {
+            Some(debug) => debug.elf()?.lookup_symbol(ip, bias),
+            None => elf.lookup_symbol(ip, bias),
+        }?;
+        Some(visit(sym))
+    })
+}
+
+fn procedure_gp(pltgot: u64, bias: u64, relocated: bool) -> Option<u64> {
+    // The pinned Linux RV64 unw_get_proc_info ABI returns DT_PLTGOT verbatim.
+    // Other native targets report the runtime GOT address (System V gABI, Dynamic Section).
+    if cfg!(target_arch = "riscv64") || relocated {
+        Some(pltgot)
+    } else {
+        pltgot.checked_add_signed(bias as i64)
+    }
+}
+
+fn find_frame_header(
+    ip: u64,
+    hook: Option<RawIteratePhdrFunc>,
+) -> Result<ObjectFrameHeader, UnwindError> {
+    if hook.is_some() {
+        let segment =
+            find_segment_for_ip_with(ip, PT_GNU_EH_FRAME, hook).ok_or(UnwindError::NoInfo)?;
+        return live_frame_header(segment);
+    }
+    with_mapped_elf(ip, |_, elf, bias| {
+        let (object_start, object_end) = elf.runtime_load_bounds(bias)?;
+        let header = elf.eh_frame_hdr_range()?;
+        let start = header.vaddr.checked_add_signed(bias as i64)?;
+        let end = start.checked_add(header.size)?;
+        (object_start <= start && end <= object_end).then(|| ObjectFrameHeader {
+            start,
+            end,
+            object: (object_start, object_end),
+            gp: elf
+                .pltgot()
+                .and_then(|got| procedure_gp(got, bias, false))
+                .unwrap_or(0),
+        })
+    })
+    .or_else(|_| live_frame_header(crate::phdr::live::find(ip).ok_or(UnwindError::NoInfo)?))
+}
+
+fn live_frame_header(
+    segment: crate::phdr::ObjectSegment,
+) -> Result<ObjectFrameHeader, UnwindError> {
+    let end = segment
+        .vaddr
+        .checked_add(segment.memsz)
+        .ok_or(UnwindError::BadFrame)?;
+    if segment.vaddr < segment.start_ip || end > segment.end_ip {
+        return Err(UnwindError::BadFrame);
+    }
+    let gp = segment.dynamic.and_then(|(start, size)| {
+        let ptr = dynamic_pltgot(size, |off| {
+            LocalMemory.read_u64(start.checked_add(off)?).ok()
+        })?;
+        // ELF loaders may already have relocated DT_PLTGOT in memory.
+        procedure_gp(
+            ptr,
+            segment.load_bias,
+            (segment.start_ip..segment.end_ip).contains(&ptr),
+        )
+    });
+    Ok(ObjectFrameHeader {
+        start: segment.vaddr,
+        end,
+        object: (segment.start_ip, segment.end_ip),
+        gp: gp.unwrap_or(0),
+    })
+}
+
+/// Evaluate the local DWARF row for an IP using the optional program-header iterator.
+///
+/// # Safety
+/// SAFETY: A supplied iterator must honor dl_iterate_phdr(3)'s callback and lifetime contract.
+pub unsafe fn dwarf_row(
+    ip: u64,
+    hook: Option<RawIteratePhdrFunc>,
+) -> Result<(FdeInfo, u64, CfiRegState), UnwindError> {
+    // SAFETY: Forward the iterator contract.
+    let (fde, header) = unsafe { find_local_fde(ip, hook) }?;
+    let row = evaluate_cfi(
+        &LocalMemory,
+        &fde,
+        ip,
+        &PointerBases::new_64(Some(header.start)),
+    )?;
+    Ok((fde, header.gp, row))
+}
+
+/// Visit all DWARF rows of a native procedure (DWARF 5 §6.4).
+///
+/// # Safety
+/// SAFETY: A supplied iterator must honor dl_iterate_phdr(3)'s callback and lifetime contract.
+pub unsafe fn visit_dwarf_rows(
+    ip: u64,
+    hook: Option<RawIteratePhdrFunc>,
+    visit: impl FnMut(u64, u64, &CfiRegState) -> i32,
+) -> Result<i32, UnwindError> {
+    // SAFETY: Forward the iterator contract.
+    let (fde, header) = unsafe { find_local_fde(ip, hook) }?;
+    evaluate_cfi_ranges(
+        &LocalMemory,
+        &fde,
+        &PointerBases::new_64(Some(header.start)),
+        visit,
+    )
+}
+
+/// Find the loaded FDE and the image's GOT address for local procedure metadata.
+pub fn find_proc_fde(ip: u64) -> Result<(FdeInfo, u64), UnwindError> {
+    // SAFETY: No foreign iterator is used.
+    unsafe { find_proc_fde_with(ip, None) }
+}
+
+/// Find local procedure metadata using the address space's program-header iterator.
+///
+/// # Safety
+/// SAFETY: A supplied iterator must honor dl_iterate_phdr(3)'s callback and lifetime contract.
+pub unsafe fn find_proc_fde_with(
+    ip: u64,
+    hook: Option<RawIteratePhdrFunc>,
+) -> Result<(FdeInfo, u64), UnwindError> {
+    // SAFETY: Forward the iterator contract.
+    unsafe { find_proc_fde_with_bases(ip, hook) }.map(|(fde, gp, _)| (fde, gp))
+}
+
+/// Find an FDE and the pointer bases to evaluate its CFI at a relocated IP.
+///
+/// # Safety
+/// SAFETY: A supplied iterator must honor dl_iterate_phdr(3)'s callback and lifetime contract.
+pub unsafe fn find_proc_fde_with_bases(
+    ip: u64,
+    hook: Option<RawIteratePhdrFunc>,
+) -> Result<(FdeInfo, u64, PointerBases), UnwindError> {
+    // SAFETY: Forward the iterator contract.
+    let (fde, header) = unsafe { find_local_fde(ip, hook) }?;
+    Ok((fde, header.gp, PointerBases::new_64(Some(header.start))))
+}
+
+/// Find the local FDE for `ip`, falling back to a bounded scan of the
+/// on-disk `.eh_frame` section when the loaded header's version is not
+/// the one LSB Core 5.0 §10.6.2 defines and so must not be interpreted.
+/// The mapped-file fallback runs only on that error, never on the
+/// conforming fast path.
+// DEVIATION(eh-frame-hdr-version-fallback, LSB 5.0 §10.6.2): Fall back
+// to scanning the mapped `.eh_frame` section when the loaded header's
+// version is not 1. Pinned libunwind rejects such a header outright.
+// Why: LSB Core 5.0 §10.6.2 defines version 1 only, and pinned
+// libunwind rejects any other version. Scanning the mapped section
+// recovers frames from objects whose in-memory header is not conforming.
+/// # Safety
+/// SAFETY: A supplied iterator must honor dl_iterate_phdr(3)'s callback and lifetime contract.
+unsafe fn find_local_fde(
+    ip: u64,
+    hook: Option<RawIteratePhdrFunc>,
+) -> Result<(FdeInfo, ObjectFrameHeader), UnwindError> {
+    let header = find_frame_header(ip, hook)?;
+    let bases = PointerBases::new_64(Some(header.start));
+    let fde = match parse_eh_frame_hdr_if_supported(&LocalMemory, header.start, header.end, &bases)?
+    {
+        Some(parsed) => parsed.find_fde(&LocalMemory, Some(header.object), &bases, ip)?,
+        None => scan_mapped_eh_frame(ip, header.start, None)?,
+    };
+    Ok((fde, header))
+}
+
+/// Scan the `.eh_frame` section of the ELF file backing `ip`, bounded by
+/// the section's file bytes, for the FDE covering `ip`.
+/// When verifying an enclosing match, require the file to describe the
+/// live index and contain its candidate. An unsupported header supplied
+/// by an iterator can be a replacement at a different address. In that
+/// case there is no index match to verify.
+#[inline(never)]
+pub fn scan_mapped_eh_frame(
+    ip: u64,
+    hdr_addr: u64,
+    enclosing: Option<&FdeInfo>,
+) -> Result<FdeInfo, UnwindError> {
+    with_mapped_elf(ip, |_, elf, bias| {
+        let (shdr, bytes) = elf
+            .sections_named(b".eh_frame")
+            .find_map(|shdr| Some((shdr, elf.loaded_section_bytes(&shdr)?)))?;
+        let start = shdr.sh_addr.checked_add_signed(bias as i64)?;
+        let end = start.checked_add(shdr.sh_size)?;
+        if let Some(fde) = enclosing {
+            let header = elf.eh_frame_hdr_range()?;
+            if header.vaddr.checked_add_signed(bias as i64)? != hdr_addr
+                || !(start..end).contains(&fde.fde_addr)
+                || fde.insns_end > end
+            {
+                return None;
+            }
+        }
+        let mem = SliceMemory::with_byte_order(start, bytes, elf.byte_order());
+        scan_section_for_fde(
+            &mem,
+            start,
+            bytes.len() as u64,
+            false,
+            0,
+            &PointerBases::new_64(Some(hdr_addr)),
+            ip,
+        )
+        .ok()
+    })
+}
+
+/// Find an FDE using the caller-supplied `.eh_frame_hdr` table.
+pub fn proc_fde_in_eh_frame_header(
+    memory: &dyn MemoryAccess,
+    start: u64,
+    size: u64,
+    ip: u64,
+) -> Result<FdeInfo, UnwindError> {
+    let end = start.checked_add(size).ok_or(UnwindError::BadFrame)?;
+    find_fde_in_eh_frame_hdr(
+        memory,
+        start,
+        end,
+        None,
+        &PointerBases::new_64(Some(start)),
+        ip,
+    )
+}
+
+/// AADWARF64 §4.1. The compact unw_getcontext layout has no VG slot.
+/// Sample VL in the initializing thread before it starts walking.
+#[cfg(target_arch = "aarch64")]
+pub fn live_vector_granule() -> Option<u64> {
+    // SAFETY: Linux arm64 elf_hwcaps.rst specifies HWCAP_SVE in AT_HWCAP.
+    // getauxval reads the process auxiliary vector.
+    if unsafe { libc::getauxval(libc::AT_HWCAP) } & libc::HWCAP_SVE == 0 {
+        return None;
+    }
+    let bytes: u64;
+    // SAFETY: HWCAP_SVE permits RDVL. Arm ARM, RDVL (Read vector length):
+    // the multiplier 1 returns the current vector length in bytes in a GPR.
+    unsafe {
+        core::arch::asm!(".arch_extension sve", "rdvl {bytes}, #1",
+            bytes = out(reg) bytes, options(nomem, nostack, preserves_flags));
+    }
+    Some(bytes / 8)
+}
+
+#[cfg(test)]
+mod eh_hdr_tests {
+    use super::*;
+    use reunwind_core::SliceMemory;
+    use reunwind_dwarf::parse_eh_frame_hdr;
+
+    // Layout (LSB Core 5.0 §10.6): .eh_frame_hdr at 0x40000, .eh_frame at
+    // 0x40100 holding one CIE and two FDEs covering 0x41000..0x41040 and
+    // 0x41100..0x41140, then the zero terminator. `table_enc` and
+    // `eh_frame_ptr_enc` select the sdata4 variants under test.
+    const HDR: u64 = 0x40000;
+    const FRAME: u64 = 0x40100;
+    const PCREL_SDATA4: u8 = 0x1b;
+    const DATAREL_SDATA4: u8 = 0x3b;
+    const UDATA4: u8 = 0x03;
+
+    fn image(hdr: (u8, u8, u8), fde_count: u32, entries: [(u64, u64); 2]) -> [u8; 0x200] {
+        image_at(HDR, HDR, FRAME, hdr, fde_count, entries)
+    }
+
+    fn image_at(
+        base: u64,
+        hdr_addr: u64,
+        frame_addr: u64,
+        hdr: (u8, u8, u8),
+        fde_count: u32,
+        entries: [(u64, u64); 2],
+    ) -> [u8; 0x200] {
+        let (version, eh_frame_ptr_enc, table_enc) = hdr;
+        let mut buf = [0u8; 0x200];
+        let frame = (frame_addr - base) as usize;
+        let header = (hdr_addr - base) as usize;
+        // CIE: version 1, "zR", code align 1, data align -8, RA column 16,
+        // aug len 1, FDE encoding pcrel|sdata4, two dummy insn bytes.
+        buf[frame..frame + 4].copy_from_slice(&16u32.to_le_bytes());
+        buf[frame + 8] = 1;
+        buf[frame + 9..frame + 12].copy_from_slice(b"zR\0");
+        buf[frame + 12] = 1;
+        buf[frame + 13] = 0x78;
+        buf[frame + 14] = 16;
+        buf[frame + 15] = 1;
+        buf[frame + 16] = PCREL_SDATA4;
+        buf[frame + 17] = 0x0c;
+        buf[frame + 18] = 0x07;
+        buf[frame + 19] = 0x08;
+        for (i, start) in [0x41000u64, 0x41100].into_iter().enumerate() {
+            let fde = frame_addr + 20 + 20 * i as u64;
+            let at = (fde - base) as usize;
+            buf[at..at + 4].copy_from_slice(&16u32.to_le_bytes());
+            buf[at + 4..at + 8]
+                .copy_from_slice(&u32::try_from(fde + 4 - frame_addr).unwrap().to_le_bytes());
+            let loc = i64::try_from(start).unwrap() - i64::try_from(fde + 8).unwrap();
+            buf[at + 8..at + 12].copy_from_slice(&i32::try_from(loc).unwrap().to_le_bytes());
+            buf[at + 12..at + 16].copy_from_slice(&0x40i32.to_le_bytes());
+        }
+        // Header: version, the three encodings, eh_frame_ptr, fde_count, table.
+        buf[header] = version;
+        buf[header + 1] = eh_frame_ptr_enc;
+        buf[header + 2] = UDATA4;
+        buf[header + 3] = table_enc;
+        let rel = |enc: u8, at: u64, target: u64| -> i32 {
+            let base = if enc == DATAREL_SDATA4 { hdr_addr } else { at };
+            i32::try_from(i64::try_from(target).unwrap() - i64::try_from(base).unwrap()).unwrap()
+        };
+        buf[header + 4..header + 8]
+            .copy_from_slice(&rel(eh_frame_ptr_enc, hdr_addr + 4, frame_addr).to_le_bytes());
+        buf[header + 8..header + 12].copy_from_slice(&fde_count.to_le_bytes());
+        for (i, (start, fde)) in entries.into_iter().enumerate() {
+            let at = hdr_addr + 12 + 8 * i as u64;
+            let off = (at - base) as usize;
+            buf[off..off + 4].copy_from_slice(&rel(table_enc, at, start).to_le_bytes());
+            buf[off + 4..off + 8].copy_from_slice(&rel(table_enc, at + 4, fde).to_le_bytes());
+        }
+        buf
+    }
+
+    const SORTED: [(u64, u64); 2] = [(0x41000, FRAME + 20), (0x41100, FRAME + 40)];
+    // Header size: 4 encodings + ptr + count + two 8-byte entries.
+    const HDR_SIZE: u64 = 28;
+
+    /// Covers deviation `eh-frame-hdr-encodings` for a datarel table and pointer.
+    #[test]
+    fn datarel_table_and_pointer_find_fde() {
+        let buf = image((1, DATAREL_SDATA4, DATAREL_SDATA4), 2, SORTED);
+        let mem = SliceMemory::new(HDR, &buf);
+        let fde = proc_fde_in_eh_frame_header(&mem, HDR, HDR_SIZE, 0x41120).unwrap();
+        assert_eq!((fde.start_ip, fde.end_ip), (0x41100, 0x41140));
+    }
+
+    /// Covers deviation `eh-frame-hdr-encodings` for a pcrel search table.
+    #[test]
+    fn pcrel_table_finds_fde() {
+        let buf = image((1, PCREL_SDATA4, PCREL_SDATA4), 2, SORTED);
+        let mem = SliceMemory::new(HDR, &buf);
+        let fde = proc_fde_in_eh_frame_header(&mem, HDR, HDR_SIZE, 0x41020).unwrap();
+        assert_eq!((fde.start_ip, fde.end_ip), (0x41000, 0x41040));
+    }
+
+    #[test]
+    fn fde_count_past_the_header_is_rejected() {
+        let buf = image((1, DATAREL_SDATA4, DATAREL_SDATA4), 999, SORTED);
+        let mem = SliceMemory::new(HDR, &buf);
+        assert_eq!(
+            proc_fde_in_eh_frame_header(&mem, HDR, HDR_SIZE, 0x41120),
+            Err(UnwindError::BadFrame)
+        );
+    }
+
+    #[test]
+    fn indexed_fde_must_fit_the_object_even_when_adjacent_bytes_are_readable() {
+        let buf = image((1, PCREL_SDATA4, DATAREL_SDATA4), 2, SORTED);
+        let bases = PointerBases::new_64(Some(HDR));
+        let fde = SORTED[1].1;
+        let lookup = |bytes: &[u8], end| {
+            find_fde_in_eh_frame_hdr(
+                &SliceMemory::new(HDR, bytes),
+                HDR,
+                HDR + HDR_SIZE,
+                Some((HDR, end)),
+                &bases,
+                0x41120,
+            )
+        };
+        // DWARF 5 §7.4. Cover truncation inside the length field, CIE
+        // pointer, encoded addresses, and trailing instructions. A read
+        // past the shorter slice would return Invalid instead of BadFrame.
+        for end in fde..fde + 20 {
+            assert_eq!(lookup(&buf, end), Err(UnwindError::BadFrame));
+            let truncated = &buf[..(end - HDR) as usize];
+            assert_eq!(lookup(truncated, end), Err(UnwindError::BadFrame));
+        }
+        assert_eq!(lookup(&buf, fde + 20).unwrap().insns_end, fde + 20);
+    }
+
+    #[test]
+    fn short_index_miss_preserves_a_truncated_record_error() {
+        // eh-frame-hdr-scan-fallback. Only a record scan can reach the
+        // missing second pair's FDE. Its last byte is outside the object.
+        let buf = image((1, PCREL_SDATA4, DATAREL_SDATA4), 1, SORTED);
+        assert_eq!(
+            find_fde_in_eh_frame_hdr(
+                &SliceMemory::new(HDR, &buf),
+                HDR,
+                HDR + HDR_SIZE,
+                Some((FRAME, SORTED[1].1 + 19)),
+                &PointerBases::new_64(Some(HDR)),
+                0x41120,
+            ),
+            Err(UnwindError::BadFrame)
+        );
+    }
+
+    /// Covers deviation `eh-frame-hdr-scan-fallback` for an unsorted table.
+    #[test]
+    fn unsorted_table_still_finds_fde() {
+        let buf = image(
+            (1, DATAREL_SDATA4, DATAREL_SDATA4),
+            2,
+            [SORTED[1], SORTED[0]],
+        );
+        let mem = SliceMemory::new(HDR, &buf);
+        // Binary search over the swapped table settles on the first FDE
+        // for this IP, which does not cover it; recovery must do better.
+        let fde = proc_fde_in_eh_frame_header(&mem, HDR, HDR_SIZE, 0x41120).unwrap();
+        assert_eq!((fde.start_ip, fde.end_ip), (0x41100, 0x41140));
+    }
+
+    #[test]
+    fn sorted_short_table_recovers_only_with_record_bounds() {
+        // eh-frame-hdr-scan-fallback: a short count still fits and is
+        // sorted. The uncounted pair must never be treated as index data.
+        let buf = image((1, PCREL_SDATA4, DATAREL_SDATA4), 1, SORTED);
+        let mem = SliceMemory::new(HDR, &buf);
+        let bases = PointerBases::new_64(Some(HDR));
+        let parsed = parse_eh_frame_hdr(&mem, HDR, HDR + HDR_SIZE, &bases).unwrap();
+        assert_eq!(
+            parsed.find_fde(&mem, None, &bases, 0x41120),
+            Err(UnwindError::NoInfo)
+        );
+        let bounds = Some((FRAME, HDR + buf.len() as u64));
+        assert_eq!(
+            parsed
+                .find_fde(&mem, bounds, &bases, 0x41120)
+                .unwrap()
+                .start_ip,
+            0x41100
+        );
+    }
+
+    #[test]
+    fn full_index_gap_does_not_visit_unrelated_records() {
+        // Poison the second FDE's length. A record scan for this gap
+        // would fail with BadFrame. Sub-entry padding is not a short count.
+        let mut buf = image((1, PCREL_SDATA4, DATAREL_SDATA4), 2, SORTED);
+        let at = (SORTED[1].1 - HDR) as usize;
+        buf[at..at + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+        let mem = SliceMemory::new(HDR, &buf);
+        let bases = PointerBases::new_64(Some(HDR));
+        for padding in [0, 4] {
+            let parsed = parse_eh_frame_hdr(&mem, HDR, HDR + HDR_SIZE + padding, &bases).unwrap();
+            let bounds = Some((FRAME, HDR + buf.len() as u64));
+            assert_eq!(
+                parsed.find_fde(&mem, bounds, &bases, 0x41080),
+                Err(UnwindError::NoInfo)
+            );
+        }
+    }
+
+    #[test]
+    fn eh_frame_before_the_header_finds_fde() {
+        let entries = [(0x41000, HDR + 20), (0x41100, HDR + 40)];
+        let buf = image_at(
+            HDR,
+            FRAME,
+            HDR,
+            (1, DATAREL_SDATA4, DATAREL_SDATA4),
+            2,
+            entries,
+        );
+        let mem = SliceMemory::new(HDR, &buf);
+        let fde = proc_fde_in_eh_frame_header(&mem, FRAME, HDR_SIZE, 0x41120).unwrap();
+        assert_eq!((fde.start_ip, fde.end_ip), (0x41100, 0x41140));
+    }
+
+    #[test]
+    fn nonzero_count_with_no_complete_entry_is_a_bad_frame() {
+        let buf = image((1, DATAREL_SDATA4, DATAREL_SDATA4), 2, SORTED);
+        let mem = SliceMemory::new(HDR, &buf);
+        assert_eq!(
+            proc_fde_in_eh_frame_header(&mem, HDR, 12, 0x41020),
+            Err(UnwindError::BadFrame)
+        );
+    }
+
+    #[test]
+    fn aligned_table_encoding_has_no_fixed_stride() {
+        let buf = image((1, DATAREL_SDATA4, 0x50 | 0x0b), 2, SORTED);
+        let mem = SliceMemory::new(HDR, &buf);
+        let bases = PointerBases::new_64(Some(HDR));
+        let parsed = parse_eh_frame_hdr(&mem, HDR, HDR + HDR_SIZE, &bases).unwrap();
+        assert_eq!(parsed.table, None);
+    }
+
+    #[test]
+    fn unknown_header_version_is_not_interpreted() {
+        let buf = image((2, DATAREL_SDATA4, DATAREL_SDATA4), 2, SORTED);
+        let mem = SliceMemory::new(HDR, &buf);
+        assert_eq!(
+            proc_fde_in_eh_frame_header(&mem, HDR, HDR_SIZE, 0x41020),
+            Err(UnwindError::BadVersion)
+        );
+    }
+}
+
+/// The RISC-V Linux ELF HWCAP advertises V only when vector state
+/// is enabled for userspace (asm/hwcap.h, riscv_get_elf_hwcap).
+#[cfg(target_arch = "riscv64")]
+pub fn vector_enabled() -> bool {
+    const ISA_V: libc::c_ulong = 1 << (b'V' - b'A');
+    // SAFETY: AT_HWCAP is part of the process's immutable auxiliary vector.
+    unsafe { libc::getauxval(libc::AT_HWCAP) & ISA_V != 0 }
+}
+
+#[cfg(all(test, not(target_arch = "riscv64")))]
+#[test]
+fn negative_load_bias_relocates_only_link_time_got_addresses() {
+    let bias = 0x100000_u64.wrapping_sub(0x400000);
+    assert_eq!(procedure_gp(0x401000, bias, false), Some(0x101000));
+    assert_eq!(procedure_gp(0x101000, bias, true), Some(0x101000));
+    assert_eq!(procedure_gp(0x101000, bias, false), None);
+    assert_eq!(procedure_gp(u64::MAX, 1, false), None);
+}

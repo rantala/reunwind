@@ -1035,9 +1035,47 @@ enum MapsLineState {
     Skip,
 }
 
+#[cfg(target_pointer_width = "64")]
+struct HeaderSearch<'a> {
+    code: MapMatch,
+    inspect: &'a mut dyn FnMut(u64, u64) -> bool,
+    saw_code: bool,
+    found_header: bool,
+}
+
+#[cfg(target_pointer_width = "64")]
+impl<'a> HeaderSearch<'a> {
+    fn new(code: MapMatch, inspect: &'a mut dyn FnMut(u64, u64) -> bool) -> Self {
+        Self {
+            code,
+            inspect,
+            saw_code: false,
+            found_header: false,
+        }
+    }
+
+    // proc_pid_maps(5) orders VMAs by address, which need not be file
+    // order. Stop only after matching the load layout and rechecking the
+    // original code mapping in this same pass.
+    fn matches(&mut self, entry: MapEntry<'_>) -> bool {
+        if entry.file == self.code.file {
+            if entry.start == self.code.segbase {
+                self.saw_code = entry.end == self.code.end
+                    && entry.offset == self.code.mapoff
+                    && entry.executable;
+            } else if !self.found_header && entry.offset == 0 {
+                self.found_header = (self.inspect)(entry.start, entry.end);
+            }
+        }
+        self.saw_code && self.found_header
+    }
+}
+
 /// Incremental `/proc/<pid>/maps` parser that streams the pathname of the line covering `ip`
 /// straight into the caller's buffer, so pathnames up to `PATH_MAX` need no line buffer.
 struct MapsScanner<'p> {
+    #[cfg(target_pointer_width = "64")]
+    header: Option<HeaderSearch<'p>>,
     ip: u64,
     path_buf: &'p mut [MaybeUninit<u8>],
     fields: [u8; MAPS_FIELDS_MAX],
@@ -1057,6 +1095,8 @@ impl<'p> MapsScanner<'p> {
 
     fn new(ip: u64, path_buf: &'p mut [MaybeUninit<u8>]) -> Self {
         Self {
+            #[cfg(target_pointer_width = "64")]
+            header: None,
             ip,
             path_buf,
             fields: [0; MAPS_FIELDS_MAX],
@@ -1134,12 +1174,17 @@ impl<'p> MapsScanner<'p> {
         }
     }
 
-    /// Match the line whose range covers the IP.
+    /// Match either an IP or a pair of related code and header VMAs.
     fn match_fields(&mut self) -> MapsLineState {
         let Some(entry) = parse_maps_line(&self.fields[..self.fields_len]) else {
             return MapsLineState::Skip;
         };
         let matched = (entry.start..entry.end).contains(&self.ip);
+        #[cfg(target_pointer_width = "64")]
+        let matched = self
+            .header
+            .as_mut()
+            .map_or(matched, |search| search.matches(entry));
         if matched {
             MapsLineState::Matched {
                 entry: MapMatch {
@@ -1208,6 +1253,66 @@ pub unsafe fn find_mapping_for_ip_raw(
     // assumption about the old contents or the bytes after the terminator.
     let out = unsafe { core::slice::from_raw_parts_mut(path.cast::<MaybeUninit<u8>>(), len) };
     scan_mapping(pid, &mut MapsScanner::new(ip, out))
+}
+
+#[cfg(target_pointer_width = "64")]
+fn local_mapping(ip: u64) -> Option<MapMatch> {
+    query_mapping(-1, ip, &mut []).or_else(|| find_mapping_for_ip(-1, ip, &mut []))
+}
+
+/// Check that a separate program header table belongs to the same file
+/// and maps the requested bytes (proc_pid_maps(5), offset, dev and inode).
+#[cfg(target_pointer_width = "64")]
+pub(crate) fn same_image_range(base: u64, end: u64, start: u64, limit: u64) -> bool {
+    let Some(header) = local_mapping(base) else {
+        return false;
+    };
+    header.segbase == base
+        && header.end == end
+        && header.mapoff == 0
+        && header.file.inode != 0
+        && local_mapping(start).is_some_and(|table| {
+            table.file == header.file
+                && limit <= table.end
+                && table.mapoff.checked_add(start - table.segbase) == start.checked_sub(base)
+        })
+}
+
+/// Probe offset-zero mappings of the code file until its load layout
+/// accounts for both the header address and the file offset of `ip`.
+#[cfg(target_pointer_width = "64")]
+pub(crate) fn with_local_header<T>(
+    ip: u64,
+    mut inspect: impl FnMut(u64, u64, u64) -> Option<T>,
+) -> Option<T> {
+    let _errno = crate::errno::ErrnoGuard::save();
+    let code = local_mapping(ip)?;
+    let within = ip - code.segbase;
+    if code.file.inode == 0 {
+        // Anonymous mappings share an identity. Only probe this VMA,
+        // including the vDSO on kernels that use its address as mapoff.
+        return (memory_image_mapoff(&code, b"") == 0)
+            .then(|| inspect(code.segbase, code.end, within))?;
+    }
+    let offset = code.mapoff.checked_add(within)?;
+    if code.mapoff == 0
+        && let Some(result) = inspect(code.segbase, code.end, offset)
+    {
+        return Some(result);
+    }
+
+    if !code.executable {
+        return None;
+    }
+    let mut result = None;
+    let mut visit = |start, end| {
+        result = inspect(start, end, offset);
+        result.is_some()
+    };
+    let mut scanner = MapsScanner::new(ip, &mut []);
+    scanner.header = Some(HeaderSearch::new(code, &mut visit));
+    scan_mapping(-1, &mut scanner)?;
+    result
 }
 
 fn scan_mapping(pid: i32, scanner: &mut MapsScanner<'_>) -> Option<MapMatch> {
@@ -1433,6 +1538,32 @@ mod tests {
         // The following line still parses after a long one.
         let m = scan(&text, 0x3000, 5, &mut small).expect("line after the long one");
         assert_eq!(&small[..=m.path_len], b"/b\0");
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn scanner_matches_split_headers_across_unrelated_mappings() {
+        let maps = b"1000-2000 r--p 0 08:02 91 /old\n\
+                     2000-3000 r--p 0 08:01 91 /other\n\
+                     3000-4000 r--p 0 00:00 0\n\
+                     4000-5000 r--p 0 08:02 91 /real\n\
+                     5000-6000 r--p 0 08:02 92 /other\n\
+                     6000-7000 r-xp 1000 08:02 91 /real\n";
+        let code = MapsScanner::new(0x6123, &mut []).feed(maps).unwrap();
+        let mut candidates = [0; 2];
+        let mut n = 0;
+        let mut visit = |start, _| {
+            candidates[n] = start;
+            n += 1;
+            start == 0x4000
+        };
+        let mut scanner = MapsScanner::new(0x6123, &mut []);
+        scanner.header = Some(HeaderSearch::new(code, &mut visit));
+        assert_eq!(
+            maps.chunks(7).find_map(|part| scanner.feed(part)),
+            Some(code)
+        );
+        assert_eq!(candidates, [0x1000, 0x4000]);
     }
 
     #[test]

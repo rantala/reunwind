@@ -3,6 +3,11 @@
 
 //! Linux program header lookup for the object that contains an address.
 
+#[cfg(target_pointer_width = "64")]
+pub(crate) mod live;
+#[cfg(target_arch = "x86_64")]
+mod x86_64;
+
 use core::ffi::{c_int, c_void};
 
 use reunwind_core::{MemoryAccess, UnwindError};
@@ -334,6 +339,12 @@ pub fn find_eh_frame_hdr_for_ip_with(
     ip: u64,
     custom_iter: Option<RawIteratePhdrFunc>,
 ) -> Option<EhFrameHdrMatch> {
+    // glibc holds the loader lock across dl_iterate_phdr callbacks. A
+    // signal handler on another thread must be able to unwind meanwhile.
+    #[cfg(target_arch = "x86_64")]
+    if custom_iter.is_none() {
+        return x86_64::find(ip);
+    }
     search_segment(ip, PT_GNU_EH_FRAME, custom_iter, parse_eh_frame_segment)
 }
 

@@ -62,6 +62,8 @@ thumb_return:
 arm_vfp_return:
 .cfi_startproc
     .cfi_def_cfa sp, 0
+    /* D8 in D9, columns 264 and 265. The test fills in the captured D9. */
+    .cfi_register 264, 265
     vmov s0, lr
     .cfi_register 14, 64
     mov lr, #0

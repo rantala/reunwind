@@ -102,8 +102,6 @@ compatibility decisions.
       DWARF clears it. [AArch64 DWARF](crates/reunwind-arch-aarch64/src/lib.rs)
       retains V0 while clearing x0. Preserve explicit saves and the C ABI's
       existing register retention.
-- [ ] Honor Arm `DW_CFA_register` saving D8 in D9. Both native libraries
-      reject `unw_get_fpreg` and `unw_set_fpreg` despite the explicit save.
 - [ ] **Verify** LoongArch64 resume from a supplied signal context.
       [LocalCursor::from_context](crates/reunwind-arch-loongarch64/src/local.rs)
       omits saved FP state, leaving live fs0–fs7 in place as libunwind

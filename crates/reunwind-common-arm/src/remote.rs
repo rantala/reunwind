@@ -267,6 +267,25 @@ impl RemoteCursor {
         self.frame.vfp_location(reg as u64)
     }
 
+    /// The error for a D register that only the plain `unw_getcontext` capture holds.
+    #[cfg(target_arch = "arm")]
+    fn unlisted_capture(&self, reg: c_int) -> Option<UnwindError> {
+        let local = self.local?;
+        match self.fpreg_location(reg) {
+            // DEVIATION(arm-vfp-register-source, DWARF 5 §6.4.1): An explicit rule can name
+            // another captured register, whose slot then holds the caller's value.
+            Some(RegisterLocation::Reg(source)) if source == reg => {}
+            _ => return None,
+        }
+        // The pinned native ABI has no cursor-visible register save for D0–D15
+        // in a plain unw_getcontext capture. Direct accessors can read those slots.
+        Some(if !local.generic && (D0..D0 + 16).contains(&reg) {
+            UnwindError::Unspecified
+        } else {
+            UnwindError::BadReg
+        })
+    }
+
     // SAFETY: value must point to a writable C floating-point register.
     unsafe fn read_fpreg(
         &self,
@@ -764,17 +783,8 @@ pub unsafe fn get_fpreg(cursor: *mut UnwCursor, reg: c_int, value: *mut UnwFpreg
         Err(e) => return e.to_c_return(),
     };
     #[cfg(target_arch = "arm")]
-    if let Some(local) = state.local
-        && matches!(state.fpreg_location(reg), Some(RegisterLocation::Reg(_)))
-    {
-        // The pinned native ABI has no cursor-visible register save for D0–D15
-        // in a plain unw_getcontext capture. Direct accessors can read those slots.
-        return if !local.generic && (D0..D0 + 16).contains(&reg) {
-            UnwindError::Unspecified
-        } else {
-            UnwindError::BadReg
-        }
-        .to_c_return();
+    if let Some(error) = state.unlisted_capture(reg) {
+        return error.to_c_return();
     }
     // SAFETY: The caller provides one writable C floating-point register.
     unsafe { state.read_fpreg(reg, state.fpreg_location(reg), value) }
@@ -802,17 +812,8 @@ pub unsafe extern "C" fn set_fpreg_by_ptr(
         Err(e) => return e.to_c_return(),
     };
     #[cfg(target_arch = "arm")]
-    if let Some(local) = state.local
-        && matches!(state.fpreg_location(reg), Some(RegisterLocation::Reg(_)))
-    {
-        // The pinned native ABI has no cursor-visible register save for D0–D15
-        // in a plain unw_getcontext capture. Direct accessors can read those slots.
-        return if !local.generic && (D0..D0 + 16).contains(&reg) {
-            UnwindError::Unspecified
-        } else {
-            UnwindError::BadReg
-        }
-        .to_c_return();
+    if let Some(error) = state.unlisted_capture(reg) {
+        return error.to_c_return();
     }
     match state.fpreg_location(reg) {
         // SAFETY: The ABI supplies readable long double storage.
@@ -878,7 +879,13 @@ pub unsafe fn get_save_loc(cursor: *mut UnwCursor, reg: c_int, loc: *mut UnwSave
             RegisterLocation::Reg(((address - local.core) / 4) as i32)
         }
         (Some(local), RegisterLocation::Reg(_)) if !local.generic && (D0..=D31).contains(&reg) => {
-            RegisterLocation::Null
+            match state.fpreg_location(reg) {
+                Some(RegisterLocation::Reg(source)) if source != reg => {
+                    context::double_slot(local.core, source)
+                        .map_or(RegisterLocation::Null, RegisterLocation::Mem)
+                }
+                _ => RegisterLocation::Null,
+            }
         }
         _ => location,
     };

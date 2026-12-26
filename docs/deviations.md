@@ -310,7 +310,7 @@ Recover core registers from VFP sources. With LR saved in S0, the pinned local l
 
 **Why:** Upstream treats unrepresentable source registers as undefined ([issue #1080](https://github.com/libunwind/libunwind/issues/1080), [commit e5ccbc37](https://github.com/libunwind/libunwind/commit/e5ccbc37)). AADWARF32 §4.1 defines S0 as column 64, which we can read from the low half of D0.
 
-Code: `crates/reunwind-arch-arm/src/lib.rs`, `crates/reunwind-arch-arm/src/vfp.rs`
+Code: `crates/reunwind-arch-arm/src/lib.rs`, `crates/reunwind-arch-arm/src/vfp.rs`, `crates/reunwind-common-arm/src/remote.rs`
 
 ## `null-call-recovery` (unw_step man page)
 

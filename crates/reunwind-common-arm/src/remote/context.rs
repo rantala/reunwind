@@ -50,6 +50,13 @@ pub unsafe extern "C" fn access_reg(
     UnwindError::BadReg.to_c_return()
 }
 
+/// Address of a D register in a captured [`Registers`].
+pub(super) fn double_slot(context: u64, reg: c_int) -> Option<u64> {
+    (D0..D0 + 16)
+        .contains(&reg)
+        .then(|| context + core::mem::offset_of!(Registers, doubles) as u64 + (reg - D0) as u64 * 8)
+}
+
 /// Access a floating-point register in the native context.
 ///
 /// # Safety
@@ -72,12 +79,12 @@ pub unsafe extern "C" fn access_fpreg(
     } else {
         reg
     };
-    if !(D0..D0 + 16).contains(&reg) || arg.is_null() || value.is_null() {
+    if arg.is_null() || value.is_null() {
         return UnwindError::BadReg.to_c_return();
     }
-    let slot = arg as usize as u64
-        + core::mem::offset_of!(Registers, doubles) as u64
-        + (reg - D0) as u64 * 8;
+    let Some(slot) = double_slot(arg as usize as u64, reg) else {
+        return UnwindError::BadReg.to_c_return();
+    };
     if write == 0 {
         if let Some(bits) = mem_validate::read_u64(slot) {
             // SAFETY: The output holds a C long double (AAPCS32 §5.1).

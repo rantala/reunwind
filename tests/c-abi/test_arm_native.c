@@ -10,7 +10,8 @@
      and the saved r4. The printed offsets are compared with libunwind.
    - --vfp: an assembled `vmov s0, lr` frame clears LR and declares
      `.cfi_register 14, 64`. A DWARF step must recover the caller from D0
-     (`arm-vfp-register-source`). */
+     (`arm-vfp-register-source`), and D8 from D9 with its value, writes and
+     save location in the captured D9. */
 
 #include <assert.h>
 #include <libunwind.h>
@@ -89,6 +90,20 @@ int main(int argc, char **argv)
         assert(unw_init_local(&cursor, &ctx) == 0);
         assert(unw_step(&cursor) == 1);
         assert(read_reg(&cursor, UNW_REG_IP) == caller);
+        unw_fpreg_t value;
+        unw_save_loc_t loc;
+        ctx.fpregs[9] = UINT64_C(0x4029000000000000); /* 12.5 */
+        assert(unw_get_fpreg(&cursor, UNW_ARM_D8, &value) == 0 && value == 12.5L);
+        assert(unw_set_fpreg(&cursor, UNW_ARM_D8, 73.0L) == 0);
+        assert(ctx.fpregs[9] == UINT64_C(0x4052400000000000) && ctx.fpregs[8] == 0);
+        assert(unw_get_save_loc(&cursor, UNW_ARM_D8, &loc) == 0);
+#ifdef UNW_LOCAL_ONLY
+        assert(loc.type == UNW_SLT_MEMORY && loc.u.addr == (unw_word_t)&ctx.fpregs[9]);
+#else
+        assert(loc.type == UNW_SLT_REG && loc.u.regnum == UNW_ARM_S0 + 9);
+#endif
+        /* D9 itself has no rule and stays unlisted. */
+        assert(unw_get_fpreg(&cursor, UNW_ARM_D8 + 1, &value) < 0);
         return 0;
     }
     struct frames frames;

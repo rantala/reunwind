@@ -145,7 +145,9 @@ for variant in local generic; do
             -L"$stage/lib" -Wl,-rpath-link,"$stage/lib" "${libs[@]}" -o "$fixture"
         for mode in ordinary direct walk caller caller-direct; do
             run_guest "$stage/lib" "$fixture" "$mode"
-            if [[ -n "$ref" && "$variant" == generic ]]; then run_guest "$mixed" "$fixture" "$mode"; fi
+            if [[ -n "$ref" && "$variant" == generic ]]; then
+                run_guest "$mixed" "$fixture" "$mode" --pinned-local
+            fi
         done
         run_guest "$stage/lib" -E UNW_ARM_UNWIND_METHOD=1 "$fixture" second-signal
         # libunwind-arm.h: METHOD_EXIDX | METHOD_LR.

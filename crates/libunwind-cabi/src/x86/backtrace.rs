@@ -106,7 +106,9 @@ unsafe extern "C" fn collect(
         let mut pc = 0;
         // SAFETY: Cursor is initialized and count is within the output buffer.
         unsafe {
-            if remote::get_reg(cursor, UNW_X86_EIP, &mut pc) < 0 || pc == 0 {
+            // Report a zero PC like any other. A call through a null pointer has callers,
+            // and step returns zero at the end of the stack.
+            if remote::get_reg(cursor, UNW_X86_EIP, &mut pc) < 0 {
                 break;
             }
             buffer.add(count as usize).write(pc as *mut c_void);

@@ -11,7 +11,8 @@
      preserved mask). An unreadable ECX spill must return the read error
      before control transfers (skipped with `--pinned`). A plain resume
      installs an EAX override. A signal after any instruction of the
-     resume must not corrupt it.
+     resume must not corrupt it. After a call through a null pointer, the
+     backtrace functions report the zero PC and the callers.
    - direct and walk: a SIGUSR1 handler on an alternate stack resumes from
      unw_init_local2(UNW_INIT_SIGNAL_FRAME) or by walking through the
      trampoline. Both check that all six segment selectors exclude the high
@@ -120,6 +121,51 @@ static void ordinary(void)
     continued = 1;
     unw_resume(&c);
     assert(0);
+}
+
+/* Intel386 psABI §2.2.1: call through a null pointer below an EBP frame.
+   Recovery follows the frame record, so it starts at that frame's caller. */
+extern void null_outer(void);
+extern const char after_null_caller[], after_null_call[];
+__asm__(".text\n"
+        ".type null_outer,@function\n"
+        "null_outer:\n"
+        "push %ebp\n mov %esp,%ebp\n sub $8,%esp\n"
+        "call 1f\n"
+        "after_null_caller:\n leave\n ret\n"
+        "1: push %ebp\n mov %esp,%ebp\n sub $8,%esp\n"
+        "xor %eax,%eax\n call *%eax\n"
+        "after_null_call:\n leave\n ret\n"
+        ".size null_outer,.-null_outer\n");
+
+static volatile sig_atomic_t saw_null_call;
+__attribute__((force_align_arg_pointer)) static void handle_null_call(int sig, siginfo_t *info,
+                                                                      void *arg)
+{
+    ucontext_t *uc = arg;
+    void *trace[16];
+    int zero = 0;
+    (void)info;
+    assert(sig == SIGSEGV && uc->uc_mcontext.gregs[REG_EIP] == 0);
+    int n = unw_backtrace2(trace, 16, arg, UNW_INIT_SIGNAL_FRAME);
+    assert(n > 1 && trace[0] == NULL && trace[1] == after_null_caller);
+    if (!pinned) {
+        n = unw_backtrace(trace, 16);
+        while (zero < n && trace[zero] != NULL) zero++;
+        assert(zero + 1 < n && trace[zero + 1] == after_null_caller);
+    }
+    uc->uc_mcontext.gregs[REG_EIP] = (greg_t)after_null_call;
+    uc->uc_mcontext.gregs[REG_ESP] += sizeof(void *);
+    saw_null_call = 1;
+}
+
+static void check_null_call(void)
+{
+    struct sigaction action = {.sa_sigaction = handle_null_call, .sa_flags = SA_SIGINFO}, old;
+    sigemptyset(&action.sa_mask);
+    assert(sigaction(SIGSEGV, &action, &old) == 0);
+    null_outer();
+    assert(saw_null_call && sigaction(SIGSEGV, &old, NULL) == 0);
 }
 
 /* Intel386 psABI §2.2.2: a signal handler may use everything below ESP.
@@ -263,6 +309,7 @@ int main(int argc, char **argv)
         if (!pinned)
             check_unreadable_spill();
         check_signals_during_resume();
+        check_null_call();
         ordinary();
         return 0;
     }

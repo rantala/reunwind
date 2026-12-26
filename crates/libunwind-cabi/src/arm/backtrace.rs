@@ -126,7 +126,9 @@ unsafe fn collect(
         let mut pc = 0;
         // SAFETY: Initialization succeeded, pc is writable, and count is in bounds.
         unsafe {
-            if remote::get_reg(cursor, PC as c_int, &mut pc) < 0 || pc == 0 {
+            // Report a zero PC like any other. A call through a null pointer has callers,
+            // and step returns zero at the end of the stack.
+            if remote::get_reg(cursor, PC as c_int, &mut pc) < 0 {
                 break;
             }
             buffer.add(count as usize).write(pc as *mut c_void);

@@ -8,6 +8,8 @@
      override and D8 set through access_fpreg. The generic namespace reports D8
      at its advertised save slot, and the accessor reads that number
      (`arm-local-vfp-alias`). unw_set_fpreg also updates a caller's real D8 spill.
+     A call through a null pointer steps, and unless `--pinned-local` backtraces, to
+     its caller (`null-call-recovery`).
    - direct, walk, caller, caller-direct: a SIGUSR1 handler on an alternate stack
      starts from the signal context or walks through the restorer
      (`arm-sigreturn-recognition`), then resumes the interrupted frame or its
@@ -154,6 +156,8 @@ static void handle(int sig, siginfo_t *info, void *arg)
 extern void arm_null_outer(void);
 extern const char arm_after_zero[], arm_null_outer_start[], arm_null_outer_end[];
 static volatile sig_atomic_t saw_null_call;
+/* unw_backtrace lives in the local library, which stops at the zero PC in the pin. */
+static int pinned_local;
 
 __asm__(".text\n.syntax unified\n.arm\n.balign 4\n"
         ".type arm_null_caller,%function\n"
@@ -205,6 +209,19 @@ static void handle_null_call(int sig, siginfo_t *info, void *arg)
            (pc & ~1u) < (uintptr_t)arm_null_outer_end);
     assert(unw_step(&c) == 1);
 
+    /* Both backtrace entry points must report the zero PC and go on. */
+    if (!pinned_local) {
+        void *trace[16];
+        int n = unw_backtrace2(trace, 16, arg, UNW_INIT_SIGNAL_FRAME);
+        assert(n > 3 && ((uintptr_t)trace[0] & ~1u) == 0);
+        assert(((uintptr_t)trace[1] & ~1u) == ((uintptr_t)arm_after_zero & ~1u));
+        n = unw_backtrace(trace, 16);
+        int zero = 0;
+        while (zero < n && ((uintptr_t)trace[zero] & ~1u) != 0) zero++;
+        assert(zero + 2 < n);
+        assert(((uintptr_t)trace[zero + 1] & ~1u) == ((uintptr_t)arm_after_zero & ~1u));
+    }
+
     uc->uc_mcontext.arm_pc = uc->uc_mcontext.arm_lr & ~1u;
     if (uc->uc_mcontext.arm_lr & 1u)
         uc->uc_mcontext.arm_cpsr |= (1u << 5);
@@ -227,6 +244,7 @@ static void check_null_call(void)
 int main(int argc, char **argv)
 {
     if (argc == 1 || strcmp(argv[1], "ordinary") == 0) {
+        pinned_local = argc > 2 && strcmp(argv[2], "--pinned-local") == 0;
         ordinary();
         check_saved_double();
         check_null_call();

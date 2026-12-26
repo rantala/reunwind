@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+
+//! Runs the audit binary on small ELF files that real toolchains do not produce.
+
+#![cfg(test)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const PT_LOAD: u32 = 1;
+const PT_GNU_EH_FRAME: u32 = 0x6474_e550;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("elf-audit-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn write(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = self.0.join(name);
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// One program header: type, file offset, address, file size and memory size.
+type Segment = (u32, u64, u64, u64, u64);
+
+/// An x86-64 shared object without section headers (System V gABI ch. 4 and 5). `data` follows
+/// the program headers at the returned offset.
+fn elf64(segments: impl FnOnce(u64) -> Vec<Segment>, count: usize, data: &[u8]) -> Vec<u8> {
+    let at = 64 + 56 * count as u64;
+    let segments = segments(at);
+    assert_eq!(segments.len(), count);
+    let mut out = b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0".to_vec();
+    for half in [3u16, 62] {
+        out.extend_from_slice(&half.to_le_bytes());
+    }
+    out.extend_from_slice(&1u32.to_le_bytes());
+    for word in [0u64, 64, 0] {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    out.extend_from_slice(&0u32.to_le_bytes());
+    for half in [64u16, 56, count as u16, 0, 0, 0] {
+        out.extend_from_slice(&half.to_le_bytes());
+    }
+    for (kind, offset, vaddr, filesz, memsz) in segments {
+        out.extend_from_slice(&kind.to_le_bytes());
+        out.extend_from_slice(&4u32.to_le_bytes());
+        for word in [offset, vaddr, vaddr, filesz, memsz, 1] {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+    assert_eq!(out.len() as u64, at);
+    out.extend_from_slice(data);
+    out
+}
+
+fn audit(args: &[&str], paths: &[&Path]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_elf-unwind-audit"))
+        .args(args)
+        .args(["--no-readelf", "--no-llvm"])
+        .args(paths)
+        .output()
+        .unwrap()
+}
+
+/// Records printed for one file, after checking that the analysis finished.
+fn records(path: &Path) -> String {
+    let out = audit(&["file"], &[path]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// A header at the top of the address space, or with a size that reaches past it.
+#[test]
+fn eh_frame_hdr_bounds_do_not_overflow() {
+    let dir = TempDir::new("hdr");
+    let data = [1, 0x1b, 3, 0x3b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let top = u64::MAX - 16;
+    for (name, vaddr, hdr, size) in [
+        ("top", top, top + 13, 2),
+        ("size", 0x1000, 0x1000, u64::MAX),
+    ] {
+        let file = elf64(
+            |at| {
+                vec![
+                    (PT_LOAD, at, vaddr, 16, 16),
+                    (PT_GNU_EH_FRAME, at + (hdr - vaddr), hdr, size, size),
+                ]
+            },
+            2,
+            &data,
+        );
+        let text = records(&dir.write(name, &file));
+        assert!(text.contains("anom:eh-frame-hdr-"), "{name}: {text}");
+    }
+}

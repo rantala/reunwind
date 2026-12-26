@@ -42,7 +42,7 @@ differences](AGENTS.md#standards-precedence-and-deviation-tracking).
 | --- | --- |
 | [Cursor and architecture reviews](#cursor-and-architecture-reviews) | Remote resume and register writes |
 | [Linux ptrace and coredump](#register-and-core-coverage) | i386 FP-bank validation, FXSAVE-only cores, Thumb offsets and x86 extended registers |
-| [C ABI](#shared-c-abi), [linking](#reunwind-cabi-build) and [core types](#reunwind-core) | Mixed libraries, remote metadata and symbol resolution |
+| [C ABI](#shared-c-abi) and [linking](#reunwind-cabi-build) | Mixed libraries, remote metadata and symbol resolution |
 | [DWARF](#reunwind-dwarf) and [ELF](#reunwind-elf) | High register columns, symbol ranking and load bounds |
 | [Linux](#reunwind-os-linux) | Remote pathnames |
 | [elf-unwind-audit](#elf-unwind-audit) | `.eh_frame_hdr` overflow, localized `readelf`, CFA-only rows and worker accounting |
@@ -437,11 +437,6 @@ Row-retention and buffer-copy items remain under
 [Avoidable copies in the crates](#avoidable-copies-in-the-crates), and
 decoder crate upgrades under [Tooling and environment](#tooling-and-environment).
 
-- [ ] **Use checked address arithmetic for `.eh_frame_hdr` bounds.**
-      [`eh_frame_from_hdr` and `audit_eh_frame_hdr`](tools/elf-unwind-audit/src/analyze.rs)
-      compute `hdr + 1`, `hdr + 4` and `hdr + hsize` without checked
-      arithmetic, aborting debug builds on overflow and wrapping in release.
-      Compute and validate the exclusive end once.
 - [ ] **Force `LC_ALL=C` for oracle subprocesses.**
       [`oracle.rs`](tools/elf-unwind-audit/src/oracle.rs) inherits the host
       locale; localized `readelf` section headings go unrecognized, leaving

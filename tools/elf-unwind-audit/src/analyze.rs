@@ -600,8 +600,8 @@ fn symbols(elf: &Elf) -> Syms {
 }
 
 fn eh_frame_from_hdr(img: &Image, hdr: u64, bases: &PointerBases) -> Option<u64> {
-    let enc = img.read_u8(hdr + 1).ok()?;
-    let mut cur = hdr + 4;
+    let enc = img.read_u8(hdr.checked_add(1)?).ok()?;
+    let mut cur = hdr.checked_add(4)?;
     read_encoded_pointer(img, &mut cur, None, enc, bases).ok()?
 }
 
@@ -1308,6 +1308,15 @@ fn audit_eh_frame_hdr(
     bases: &PointerBases,
 ) {
     let head = img.slice(hdr, 4.min(hsize)).unwrap_or(&[]);
+    let Some(end) = hdr.checked_add(hsize) else {
+        ctx.anom(
+            "eh-frame-hdr-range-overflow",
+            hdr,
+            format!("size {hsize:#x}"),
+            head,
+        );
+        return;
+    };
     let (Some(&version), Some(&ptr_enc), Some(&cnt_enc), Some(&tab_enc)) =
         (head.first(), head.get(1), head.get(2), head.get(3))
     else {
@@ -1327,8 +1336,9 @@ fn audit_eh_frame_hdr(
         );
         return;
     }
+    // All four bytes were read, so this is at most `end`.
     let mut cur = hdr + 4;
-    let eh_ptr = read_encoded_pointer(img, &mut cur, Some(hdr + hsize), ptr_enc, bases);
+    let eh_ptr = read_encoded_pointer(img, &mut cur, Some(end), ptr_enc, bases);
     match (eh_ptr, eh) {
         (Ok(Some(p)), Some(s)) if p != s.addr => ctx.anom(
             "eh-frame-hdr-eh-frame-ptr-mismatch",
@@ -1347,7 +1357,7 @@ fn audit_eh_frame_hdr(
         }
         _ => {}
     }
-    let count = match read_encoded_pointer(img, &mut cur, Some(hdr + hsize), cnt_enc, bases) {
+    let count = match read_encoded_pointer(img, &mut cur, Some(end), cnt_enc, bases) {
         Ok(Some(c)) => c,
         Ok(None) => {
             ctx.count("hdr:no-search-table", 1);
@@ -1411,7 +1421,7 @@ fn audit_eh_frame_hdr(
     };
     let table = cur;
     let need = count.saturating_mul(esize);
-    if table.saturating_add(need) > hdr + hsize {
+    if table.checked_add(need).is_none_or(|e| e > end) {
         ctx.anom(
             "eh-frame-hdr-table-truncated",
             hdr,

@@ -1,0 +1,292 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+#
+# Run cross-built tests on an emulated machine with a real Linux kernel. qemu-user
+# builds its own signal frames and has no ptrace, so it cannot check either.
+#
+# Usage:
+#   scripts/qemu-vm.sh prepare GUEST       download an Ubuntu 24.04 kernel and BusyBox
+#   scripts/qemu-vm.sh start GUEST [DIR...]
+#                                          boot. The guest sees this checkout, the cross
+#                                          sysroot and each DIR at their host paths, and
+#                                          can write to each DIR.
+#   scripts/qemu-vm.sh stop GUEST
+#   scripts/qemu-vm.sh link GUEST FILE     create FILE, which stands in for qemu-user in
+#                                          ARM_QEMU and the like: [-L DIR] [-E NAME=VALUE]...
+#                                          PROGRAM [ARG]... A run with -cpu uses qemu-user.
+#   scripts/qemu-vm.sh link-runner GUEST FILE
+#                                          create FILE for PTRACE_RUNNER and
+#                                          ARM_COMPAT_RUNNER: LIBDIR PROGRAM
+#
+# Guests: arm, aarch64, aarch64-64k (64 KiB pages), riscv64 and s390x. The aarch64 guest
+# also runs armhf programs. Files are kept in QEMU_VM_DIR (default: target/qemu-vm).
+# Needs curl, cpio, dpkg-deb, modprobe, zstd and the qemu-system emulator.
+set -euo pipefail
+
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+die() {
+    echo "qemu-vm.sh: $*" >&2
+    exit 1
+}
+usage() {
+    sed -n '8,25p' "${BASH_SOURCE[0]}" >&2
+    exit 2
+}
+
+(($# >= 2)) || usage
+command=$1
+guest=$2
+shift 2
+
+console=ttyAMA0
+flavour=generic
+case "$guest" in
+    arm)
+        deb=armhf
+        user=qemu-arm
+        triplets=(arm-linux-gnueabihf)
+        # Without highmem=off, this kernel finds no PCI bus.
+        machine=(qemu-system-arm -M "virt,highmem=off" -cpu cortex-a15)
+        ;;
+    aarch64 | aarch64-64k)
+        deb=arm64
+        user=qemu-aarch64
+        triplets=(aarch64-linux-gnu arm-linux-gnueabihf)
+        [[ $guest == aarch64-64k ]] && flavour=generic-64k
+        # Cortex-A72 also runs AArch32 programs.
+        machine=(qemu-system-aarch64 -M virt -cpu cortex-a72)
+        ;;
+    riscv64)
+        deb=riscv64
+        user=qemu-riscv64
+        triplets=(riscv64-linux-gnu)
+        console=ttyS0
+        machine=(qemu-system-riscv64 -M virt -cpu "rv64,v=true")
+        ;;
+    s390x)
+        deb=s390x
+        user=qemu-s390x
+        triplets=(s390x-linux-gnu)
+        console=ttysclp0
+        machine=(qemu-system-s390x -M s390-ccw-virtio -cpu max)
+        ;;
+    *) usage ;;
+esac
+base=${QEMU_VM_DIR:-$repo/target/qemu-vm}
+mkdir -p "$base/$guest"
+dir=$(cd "$base/$guest" && pwd)
+jobs="$dir/jobs"
+
+# Print the pool path, SHA-256 and dependencies of a package in the newest listed suite.
+package_field() {
+    awk -v want="$1" -v field="$2" '
+        /^Package: / { hit = ($2 == want) }
+        hit && index($0, field ": ") == 1 { print substr($0, length(field) + 3); exit }
+    ' "$dir/packages"
+}
+
+fetch() {
+    local package=$1 path
+    path=$(package_field "$package" Filename)
+    [[ -n $path ]] || die "no package $package for $deb"
+    curl -fsS -o "$dir/package.deb" "$mirror/$path"
+    echo "$(package_field "$package" SHA256)  $dir/package.deb" | sha256sum -c --quiet
+    dpkg-deb -x "$dir/package.deb" "$dir/root"
+    rm "$dir/package.deb"
+}
+
+prepare() {
+    local mirror=${QEMU_VM_MIRROR:-http://ports.ubuntu.com} suite image version module
+    rm -rf "${dir:?}/root" "${dir:?}/initrd"
+    for suite in noble-updates noble; do
+        curl -fsS "$mirror/dists/$suite/main/binary-$deb/Packages.xz" | xz -d
+    done >"$dir/packages"
+    image=$(package_field "linux-image-$flavour" Depends | grep -o "linux-image-[0-9][^ ,]*" | head -n 1)
+    [[ -n $image ]] || die "no kernel for $guest"
+    version=${image#linux-image-}
+    fetch "$image"
+    fetch "linux-modules-$version"
+    fetch busybox-static
+
+    local initrd="$dir/initrd"
+    mkdir -p "$initrd"/{bin,modules}
+    cp "$(find "$dir/root" -type f -name busybox)" "$initrd/bin/busybox"
+    ln -s busybox "$initrd/bin/sh"
+    depmod -b "$dir/root" "$version" 2>/dev/null ||
+        depmod -b "$dir/root/usr" "$version"
+    local count=100
+    for name in 9pnet_virtio 9p; do
+        while read -r _ module _; do
+            count=$((count + 1))
+            case "$module" in
+                *.zst) zstd -dqc "$module" >"$initrd/modules/$count.ko" ;;
+                *) cp "$module" "$initrd/modules/$count.ko" ;;
+            esac
+        done < <(modprobe -d "$dir/root" -S "$version" --show-depends "$name" | grep '^insmod')
+    done
+    cp "$(find "$dir/root" -name "vmlinu[xz]-$version")" "$dir/kernel"
+    cat >"$initrd/init" <<'INIT'
+#!/bin/sh
+b=/bin/busybox
+$b mkdir -p /proc /sys /dev /tmp /host /jobs /lib /etc
+$b mount -t proc proc /proc
+$b mount -t sysfs sysfs /sys
+$b mount -t devtmpfs dev /dev
+$b mkdir -p /dev/shm /dev/pts
+$b mount -t tmpfs shm /dev/shm
+$b mount -t devpts pts /dev/pts
+$b mount -t tmpfs tmp /tmp
+$b ip link set lo up
+for module in /modules/*.ko; do $b insmod "$module" 2>/dev/null; done
+$b mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144 host /host
+$b mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144 jobs /jobs
+while read -r tag path; do
+    $b mkdir -p "$path"
+    case $tag in
+        host) $b mount -o bind "/host$path" "$path" ;;
+        *) $b mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144 "$tag" "$path" ;;
+    esac
+done </jobs/paths
+files='*'
+while read -r path; do
+    # Of a sysroot that is not native, /lib needs only the program interpreter.
+    for file in "$path"/lib/$files; do $b ln -s "$file" /lib/; done
+    $b ln -s "$path/lib" "/lib/${path##*/}"
+    files='ld-linux*'
+done </jobs/sysroots
+echo "guest: $($b uname -rm)"
+: >/jobs/ready
+while :; do
+    for job in /jobs/*.job; do
+        [ -e "$job" ] || continue
+        name=${job%.job}
+        $b mv "$job" "$name.running"
+        ($b sh "$name.running" </dev/null >"$name.out" 2>"$name.err"
+            echo $? >"$name.status"
+            $b mv "$name.status" "$name.rc") &
+    done
+    [ -e /jobs/stop ] && $b poweroff -f
+    $b usleep 50000
+done
+INIT
+    chmod +x "$initrd/init"
+    (cd "$initrd" && find . | cpio -o -H newc --quiet | gzip -1) >"$dir/initrd.gz"
+    rm -rf "${dir:?}/root" "${dir:?}/initrd" "$dir/packages"
+    echo "Prepared $guest with Linux $version in $dir"
+}
+
+running() {
+    [[ -f $dir/pid ]] && kill -0 "$(<"$dir/pid")" 2>/dev/null
+}
+
+start() {
+    [[ -f $dir/initrd.gz ]] || die "run '$0 prepare $guest' first"
+    ! running || die "$guest is already running"
+    rm -rf "${jobs:?}"
+    mkdir -p "$jobs"
+    local triplet path writable=()
+    echo "host $repo" >"$jobs/paths"
+    for path in "$@"; do
+        path=$(realpath "$path")
+        echo "dir${#writable[@]} $path" >>"$jobs/paths"
+        writable+=(-virtfs "local,path=$path,mount_tag=dir${#writable[@]},security_model=none,multidevs=remap")
+    done
+    : >"$jobs/sysroots"
+    for triplet in "${triplets[@]}"; do
+        [[ -d /usr/$triplet ]] || continue
+        echo "host /usr/$triplet" >>"$jobs/paths"
+        echo "/usr/$triplet" >>"$jobs/sysroots"
+    done
+    "${machine[@]}" -m 2G -smp 2 -display none -monitor none -no-reboot -nic none \
+        -serial "file:$dir/console" -kernel "$dir/kernel" -initrd "$dir/initrd.gz" \
+        -append "console=$console quiet panic=-1" \
+        -virtfs "local,path=/,mount_tag=host,security_model=none,readonly=on,multidevs=remap" \
+        "${writable[@]}" \
+        -virtfs "local,path=$jobs,mount_tag=jobs,security_model=none" \
+        </dev/null >"$dir/qemu.log" 2>&1 &
+    echo $! >"$dir/pid"
+    disown
+    for ((i = 0; i < 1200; i++)); do
+        if [[ -e $jobs/ready ]]; then
+            echo "Started $guest"
+            return
+        fi
+        running || break
+        sleep 0.1
+    done
+    cat "$dir/qemu.log" "$dir/console" >&2
+    stop
+    die "$guest did not boot"
+}
+
+stop() {
+    running || return 0
+    : >"$jobs/stop"
+    for ((i = 0; i < 50; i++)); do
+        running || return 0
+        sleep 0.1
+    done
+    kill "$(<"$dir/pid")"
+}
+
+# Run the program with stdout, stderr and the status passed on.
+run() {
+    local environment=() name status
+    # The guest's CPU is fixed. Leave tests of other CPUs to qemu-user.
+    if [[ " $* " == *" -cpu "* ]]; then
+        exec "$user" "$@"
+    fi
+    while (($#)); do
+        case "$1" in
+            -L) shift 2 ;;
+            -E)
+                environment+=("$2")
+                shift 2
+                ;;
+            *) break ;;
+        esac
+    done
+    # qemu-user passes on the environment. The tests use it for these settings.
+    for name in "${!UNW_@}"; do environment=("$name=${!name}" "${environment[@]}"); done
+    running || die "$guest is not running"
+    name=$(mktemp -u "$jobs/XXXXXXXXXX")
+    {
+        printf 'cd %q || exit 125\nexec' "$PWD"
+        ((${#environment[@]} == 0)) || printf ' /bin/busybox env'
+        (($# == 0)) || printf ' %q' "${environment[@]}" "$@"
+        echo
+    } >"$name.tmp"
+    mv "$name.tmp" "$name.job"
+    while [[ ! -e $name.rc ]]; do
+        running || die "$guest stopped"
+        sleep 0.05
+    done
+    cat "$name.out"
+    cat "$name.err" >&2
+    status=$(<"$name.rc")
+    rm "$name".*
+    return "$status"
+}
+
+case "$command" in
+    prepare) prepare ;;
+    start) start "$@" ;;
+    stop) stop ;;
+    run) run "$@" ;;
+    link | link-runner)
+        (($# == 1)) || usage
+        {
+            echo '#!/usr/bin/env bash'
+            printf 'export QEMU_VM_DIR=%q\n' "$(dirname "$dir")"
+            printf 'exec %q run %q' "$repo/scripts/qemu-vm.sh" "$guest"
+            if [[ $command == link ]]; then
+                echo ' "$@"'
+            else
+                echo ' -E "LD_LIBRARY_PATH=$1" "${@:2}"'
+            fi
+        } >"$1"
+        chmod +x "$1"
+        ;;
+    *) usage ;;
+esac

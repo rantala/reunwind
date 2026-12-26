@@ -1687,7 +1687,6 @@ mod tests {
         assert!(!sym.name.is_empty());
     }
 
-    // The test also checks the ELF64 vDSO's GNU exception frame header.
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn copies_the_vdso_image_from_memory() {
@@ -1711,11 +1710,11 @@ mod tests {
         let mut original = std::vec![0u8; usize::try_from(len).unwrap()];
         assert!(read(m.segbase, &mut original));
         assert_eq!(copy.as_slice(), original.as_slice());
-        assert!(
-            copy.elf()
-                .and_then(|elf| elf.eh_frame_hdr_range())
-                .is_some()
-        );
+        // The kernel leaves .eh_frame_hdr out of the vDSO on arm64 and s390x.
+        let elf = copy.elf().expect("vDSO ELF header");
+        #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
+        assert!(elf.eh_frame_hdr_range().is_some());
+        assert!(elf.program_headers().next().is_some());
 
         // Sizes that are empty, unaligned, or above the limit, unreadable bytes, and memory
         // without the ELF magic are rejected.

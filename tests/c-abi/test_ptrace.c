@@ -15,6 +15,8 @@
      the saved integer register and the first FP register and reject
      register -1. x86-64 and LoongArch64 reject FP access. Armv7 repeats
      the walk with UNW_CACHE_GLOBAL before and after unw_flush_cache.
+   - PTRACE_NATIVE_COMPANION builds also name a vDSO function in the tracer
+     (unw_local_addr_space) and in the child.
    - verify-ptrace-native.sh also runs the walk in copies of the program
      whose .eh_frame_hdr has an unknown version, a short count or no table.
    - AArch64 companion: unw_resume continues the stopped child in its
@@ -46,7 +48,7 @@
    PTRACE_BATCH_EXPERIMENT (ptrace_batch.c), PTRACE_PROCMAP_EXPERIMENT
    (ptrace_procmap.c) and PTRACE_REGSET_EXPERIMENT (aarch64_ptrace_cache.c). */
 
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include <assert.h>
 #include <errno.h>
 #include <libunwind-ptrace.h>
@@ -436,6 +438,44 @@ static void check_native_registers(unw_addr_space_t as, void *ui)
 }
 #endif
 
+#ifdef PTRACE_NATIVE_COMPANION
+#include <link.h>
+#include <sys/auxv.h>
+
+/* The forked child has the vDSO at the same address. Name its first function
+   in both processes. No file backs it, so its image comes from memory. */
+static void check_vdso_name(unw_addr_space_t as, void *ui)
+{
+    const char *base = (const char *)getauxval(AT_SYSINFO_EHDR);
+    if (!base) {
+        puts("SKIP: no vDSO");
+        return;
+    }
+    const ElfW(Ehdr) *ehdr = (const void *)base;
+    const ElfW(Phdr) *phdr = (const void *)(base + ehdr->e_phoff);
+    while (phdr->p_type != PT_LOAD)
+        phdr++;
+    const char *bias = base + phdr->p_offset - phdr->p_vaddr;
+    const ElfW(Shdr) *sections = (const void *)(base + ehdr->e_shoff), *dynsym = sections;
+    while (dynsym->sh_type != SHT_DYNSYM)
+        dynsym++;
+    const ElfW(Sym) *symbols = (const void *)(base + dynsym->sh_offset), *function = symbols;
+    while ((function->st_info & 15) != STT_FUNC || !function->st_shndx)
+        function++;
+    unw_word_t ip = (uintptr_t)(bias + function->st_value) + 2, offset;
+    char local[64], remote[64];
+    assert(unw_get_proc_name_by_ip(unw_local_addr_space, ip, local, sizeof(local), &offset, NULL) == 0 && offset == 2);
+    assert(unw_get_proc_name_by_ip(as, ip, remote, sizeof(remote), &offset, ui) == 0 && offset == 2);
+    assert(strcmp(local, remote) == 0);
+    /* Several exported names can share the address. */
+    const char *names = base + sections[dynsym->sh_link].sh_offset;
+    const ElfW(Sym) *end = symbols + dynsym->sh_size / sizeof(*symbols);
+    while (symbols < end && (symbols->st_value != function->st_value || strcmp(names + symbols->st_name, local)))
+        symbols++;
+    assert(symbols < end);
+}
+#endif
+
 #if defined(PTRACE_NATIVE_COMPANION) && defined(__arm__)
 /* The caller uses the other instruction set. It stops at this address only if
    resume also switches CPSR.T. Else the child dies or runs into another trap. */
@@ -565,6 +605,7 @@ int main(void)
     check_ptrace_walk(as, ui, &stopped, 1);
 #ifdef PTRACE_NATIVE_COMPANION
     check_native_registers(as, ui);
+    check_vdso_name(as, ui);
 #ifdef __i386__
     check_xmm(child, as, ui);
 #endif

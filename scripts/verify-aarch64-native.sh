@@ -212,8 +212,11 @@ done
     "$upstream/tests/aarch64-test-signal-frame.c" -L"$stage/lib" -lunwind -o "$stage/bin/upstream-signal-frame"
 "$qemu" -L "$sysroot" -E LD_LIBRARY_PATH="$stage/lib" "$stage/bin/upstream-signal-frame"
 fixture="$stage/bin/upstream-lr-fallback"
+# The test signals its worker thread every 100 us. On a slow machine, a worker that has not
+# reached the loop yet never gets there, so give it a second instead of 10 ms.
+sed 's/usleep (10000);/usleep (1000000);/' "$upstream/tests/aarch64-test-lr-fallback.c" >"$stage/lr-fallback.c"
 "$cc" -std=gnu11 -O2 -D_GNU_SOURCE -DUNW_LOCAL_ONLY -fno-optimize-sibling-calls -fasynchronous-unwind-tables \
-    -I"$stage/include" -I"$upstream/include" "$upstream/tests/aarch64-test-lr-fallback.c" \
+    -I"$stage/include" -I"$upstream/include" -I"$upstream/tests" "$stage/lr-fallback.c" \
     "$upstream/tests/aarch64-test-lr-fallback-asm.S" -L"$stage/lib" -lunwind -pthread -ldl -o "$fixture"
 "$qemu" -L "$sysroot" -E LD_LIBRARY_PATH="$stage/lib" "$fixture" verbose
 if [[ -n "${REF_AARCH64_NATIVE_LIBDIR:-}" ]]; then

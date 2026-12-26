@@ -10,7 +10,7 @@ repository root after `git submodule update --init --recursive`.
   cross-compiled executables under QEMU user mode. For the host x86-64
   libraries, see [x86-64 C ABI verification](building.md#verify-the-x86-64-c-abi).
 - **Live ptrace and core capture.** Use the [companion tests](#ptrace-and-coredump)
-  on the target kernel, on hardware or in a full-system VM.
+  on the target kernel, on hardware or in a [full-system VM](#emulated-machines).
 - **Recordings from another architecture.** Follow the
   [perf replay guide](perf-replay.md) on x86-64.
 
@@ -43,6 +43,36 @@ under `${CARGO_TARGET_DIR:-target}/<arch>-native-stage`. For a differential
 run, set the target's `REF_<ARCH>_NATIVE_LIBDIR` to the directory containing
 both pinned shared libraries. See [reference comparisons](#reference-comparisons)
 for differences in fixture coverage.
+
+### Emulated machines
+
+QEMU user mode builds its own signal frames and has no ptrace. To check
+both against a real kernel, run the cross-built tests in a full-system VM.
+[`qemu-vm.sh`](../scripts/qemu-vm.sh) boots Ubuntu 24.04 kernels for Armv7,
+AArch64 with 4 KiB or 64 KiB pages, RV64 and s390x. No KVM is needed. For
+example, with the AArch64 cross tools and `qemu-system-aarch64`:
+
+```sh
+./scripts/qemu-vm.sh prepare aarch64
+./scripts/qemu-vm.sh start aarch64 target
+./scripts/qemu-vm.sh link aarch64 target/vm-qemu
+./scripts/qemu-vm.sh link-runner aarch64 target/vm-runner
+AARCH64_QEMU=$PWD/target/vm-qemu ./scripts/verify-aarch64-native.sh
+CC=aarch64-linux-gnu-gcc PTRACE_TARGET=aarch64-unknown-linux-gnu \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+    PTRACE_RUNNER=$PWD/target/vm-runner ./scripts/verify-ptrace-native.sh
+./scripts/qemu-vm.sh stop aarch64
+```
+
+The guest runs tests as root. It sees the host's files read-only, apart
+from the directories given to `start`. Pass the directory that holds a
+`REF_<ARCH>_NATIVE_LIBDIR`, too. The AArch64 guests also run armhf
+programs, for `ARM_COMPAT_RUNNER`. The emulated Cortex-A72 has neither SVE
+nor pointer authentication. Runs with a `-cpu` option stay in QEMU user
+mode. Ubuntu has no LoongArch64 kernel.
+
+On 2026-12-26 the native and ptrace suites passed in all five guests on
+Linux 6.8 (RV64: 7.0). So did the vDSO lookups, with 4 KiB and 64 KiB pages.
 
 ### AArch64
 

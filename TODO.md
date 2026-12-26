@@ -44,7 +44,6 @@ differences](AGENTS.md#standards-precedence-and-deviation-tracking).
 | [Linux ptrace and coredump](#register-and-core-coverage) | x86 extended registers and the remaining accessor contracts |
 | [C ABI](#shared-c-abi) | Mixed libraries, remote metadata and symbol resolution |
 | [DWARF](#reunwind-dwarf) | High register columns |
-| [Linux](#reunwind-os-linux) | vDSO lookup with 64 KiB pages |
 
 ## Cursor and architecture reviews
 
@@ -209,8 +208,6 @@ Confirm the runtime effects on glibc and musl. The December 2026 x86-64
 probes ran on Linux `7.0.0-48-generic`. Test newer interfaces on supporting
 kernels and retain the existing paths where the interfaces are unavailable.
 
-- [ ] Verify local and remote vDSO lookup on an AArch64 kernel with 64 KiB pages.
-
 ## Perf compatibility
 
 - [ ] Replay the Go recordings (`bin/go`, `bin/go-noopt`, `bin/gocgo`) and
@@ -363,9 +360,9 @@ The full verification of December 17, 2026 passed on x86-64
 and, under QEMU, on all six foreign targets with the workarounds in
 [cross-toolchain notes](docs/native-targets.md#cross-toolchain-notes).
 
-- [ ] Run the live signal tests on a real kernel or in a full-system VM
-      for architectures tested only under qemu-user, which builds its own
-      signal frames.
+- [ ] Run the live signal and ptrace tests on a LoongArch64 kernel, as
+      `scripts/qemu-vm.sh` does for the other architectures. Ubuntu has no
+      LoongArch64 kernel, and qemu-user builds its own signal frames.
 - [ ] Upgrade `ruzstd` and `miniz_oxide` in
       [elf.rs](tools/elf-unwind-audit/src/elf.rs) once releases after
       `0.9.1` are published. zstd-rs `master` adds three unreleased

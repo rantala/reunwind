@@ -128,7 +128,7 @@ unsafe extern "C" fn segment_search_cb<T>(
         if phdr.p_type == PT_DYNAMIC {
             dynamic = Some((vaddr, memsz));
         }
-        if phdr.p_type == PT_LOAD {
+        if phdr.p_type == PT_LOAD && memsz != 0 {
             // An end address past `u64::MAX` wraps to a low address; such a segment
             // cannot contain `ip`, so it contributes no range.
             if let Some(hi) = vaddr.checked_add(memsz) {

@@ -304,6 +304,48 @@ fn load_offset_follows_the_segment_holding_ip() {
 }
 
 #[test]
+fn empty_and_overlapping_loads() {
+    // System V gABI Ch. 5, Program Loading. A PT_LOAD without memory is never mapped, so it
+    // neither extends the object nor claims the file offset of the next segment.
+    let mut img = build_synthetic_elf(ELFDATA2LSB);
+    put_load(&mut img, 0, PF_X | 4, 0x1000, 0, [0, 0]);
+    put_load(&mut img, 1, 4, 0x1000, 0x5000, [0x100, 0x200]);
+    put_load(&mut img, 2, 4, 0x1080, 0x5080, [0x100, 0x100]);
+    let elf = Elf64File::parse(&img).unwrap();
+    let bias = 0x7f00_0000_0000u64;
+    assert_eq!(
+        elf.runtime_load_bounds(bias),
+        Some((bias + 0x5000, bias + 0x5200))
+    );
+    // The PC is in the memory past the file bytes, so only the mapped offset matches.
+    assert_eq!(
+        elf.load_offset(bias + 0x5000, 0x1000, bias + 0x51f0),
+        Some(bias)
+    );
+    // Overlapping segments with the same offset delta give the same bias.
+    assert_eq!(
+        elf.load_offset(bias + 0x5000, 0x1000, bias + 0x5090),
+        Some(bias)
+    );
+}
+
+#[test]
+fn load_offset_with_64_kib_pages() {
+    // The kernel maps the data segment from file offset 0x10000, below its 4 KiB page. The
+    // PC is in .bss, past the file bytes.
+    let mut img = build_synthetic_elf(ELFDATA2LSB);
+    put_load(&mut img, 0, 4, 0, 0, [0x8000, 0x8000]);
+    put_load(&mut img, 1, PF_X | 4, 0x8000, 0x1_8000, [0x4000, 0x4000]);
+    put_load(&mut img, 2, 6, 0x1_c000, 0x3_c000, [0x100, 0x2000]);
+    let elf = Elf64File::parse(&img).unwrap();
+    let bias = 0x7f00_0000_0000u64;
+    let lookup = |start, offset, ip| elf.load_offset(bias + start, offset, bias + ip);
+    assert_eq!(lookup(0x3_0000, 0x1_0000, 0x3_d000), Some(bias));
+    assert_eq!(lookup(0x1_0000, 0, 0x1_8010), Some(bias));
+    assert_eq!(lookup(0, 0, 0x10), Some(bias));
+}
+
+#[test]
 fn separate_debug_code_and_data_can_share_a_file_offset() {
     // System V gABI Ch. 5, GDB Manual §18.3. objcopy --only-keep-debug
     // removes the code bytes but retains the executable segment's p_memsz.

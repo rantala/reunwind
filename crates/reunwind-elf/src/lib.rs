@@ -744,7 +744,8 @@ fn load_offset_for_segment(
     mapoff: u64,
     ip: u64,
 ) -> Option<u64> {
-    const PAGE_MASK: u64 = !0xfffu64;
+    // Kernels map whole pages of up to 64 KiB (Linux arch/arm64/Kconfig, "Page size").
+    const LARGE_PAGE: u64 = 0x10000;
     let ip_off = ip.checked_sub(segbase).and_then(|d| d.checked_add(mapoff));
     // The first segment of the lowest rank wins.
     let mut best: Option<(u8, LoadSegment)> = None;
@@ -770,11 +771,14 @@ fn load_offset_for_segment(
             3
         } else if phdr.file_offset == mapoff {
             4
-        } else if phdr.file_offset & PAGE_MASK <= mapoff && file_end.is_some_and(|end| mapoff < end)
-        {
+        } else if phdr.file_offset & !0xfff <= mapoff && file_end.is_some_and(|end| mapoff < end) {
             5
-        } else {
+        } else if phdr.file_offset & !(LARGE_PAGE - 1) <= mapoff
+            && file_end.is_some_and(|end| mapoff < end)
+        {
             6
+        } else {
+            7
         };
         if best.is_none_or(|(best_rank, _)| rank < best_rank) {
             best = Some((rank, phdr));
@@ -1088,14 +1092,15 @@ impl<'a> Elf64File<'a> {
     /// address just past its last instruction. In separate debuginfo an executable segment
     /// without file bytes still takes precedence over data within its memory extent.
     /// Failing that, prefer the segment that starts at `mapoff`, then the one whose
-    /// page-aligned file range holds `mapoff`, then the first `PT_LOAD`.
+    /// page-aligned file range holds `mapoff`, for 4 KiB and then for 64 KiB pages, then the
+    /// first `PT_LOAD`. Segments without memory are never mapped and do not count.
     pub fn load_offset(&self, segbase: u64, mapoff: u64, ip: u64) -> Option<u64> {
         load_offset_for_segment(self.load_segments(), segbase, mapoff, ip)
     }
 
     fn load_segments(&self) -> impl Iterator<Item = LoadSegment> + '_ {
         self.program_headers()
-            .filter(|phdr| phdr.p_type == PT_LOAD)
+            .filter(|phdr| phdr.p_type == PT_LOAD && phdr.p_memsz != 0)
             .map(|phdr| LoadSegment {
                 file_offset: phdr.p_offset,
                 vaddr: phdr.p_vaddr,
@@ -1112,7 +1117,7 @@ impl<'a> Elf64File<'a> {
         let mut max_hi = 0u64;
         let mut found = false;
         for phdr in self.program_headers() {
-            if phdr.p_type != PT_LOAD {
+            if phdr.p_type != PT_LOAD || phdr.p_memsz == 0 {
                 continue;
             }
             // System V gABI Ch. 5, Base Address. load_offset stores the

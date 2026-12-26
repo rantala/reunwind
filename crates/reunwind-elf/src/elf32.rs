@@ -538,7 +538,7 @@ impl<'a> Elf32File<'a> {
 
     fn load_segments(&self) -> impl Iterator<Item = LoadSegment> + '_ {
         self.program_headers()
-            .filter(|header| header.kind == PT_LOAD)
+            .filter(|header| header.kind == PT_LOAD && header.mem_size != 0)
             .map(|header| LoadSegment {
                 vaddr: u64::from(header.vaddr),
                 file_offset: u64::from(header.file_offset),
@@ -554,7 +554,7 @@ impl<'a> Elf32File<'a> {
         let mut max_hi = 0;
         for header in self
             .program_headers()
-            .filter(|header| header.kind == PT_LOAD)
+            .filter(|header| header.kind == PT_LOAD && header.mem_size != 0)
         {
             let lo = load_offset.wrapping_add(header.vaddr);
             let hi = lo.checked_add(header.mem_size)?;
@@ -733,6 +733,22 @@ mod tests {
         assert_eq!(truncated.arm_exidx_range(), None);
         assert_eq!(truncated.debug_frame_range(), None);
         assert!(Elf32File::parse(&bytes[..51]).is_none());
+    }
+
+    #[test]
+    fn load_bounds_in_the_upper_half_and_with_a_negative_bias() {
+        let mut bytes = elf_fixture();
+        // System V gABI Ch. 5, Base Address: a mapping below the link address has a
+        // negative bias, which wraps at 32 bits.
+        for start in [0xf700_1000u32, 0x1000, 0xfffe_f000] {
+            for vaddr in [0x1000, 0xf800_1000] {
+                put_u32(&mut bytes, EHDR_SIZE + 8, vaddr);
+                let elf = Elf32File::parse(&bytes).unwrap();
+                let bias = elf.load_offset(start, 0, start + 0x34).unwrap();
+                assert_eq!(bias, start.wrapping_sub(vaddr));
+                assert_eq!(elf.runtime_load_bounds(bias), Some((start, start + 0x120)));
+            }
+        }
     }
 
     #[test]

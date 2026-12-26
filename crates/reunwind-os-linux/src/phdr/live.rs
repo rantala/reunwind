@@ -72,6 +72,8 @@ pub(super) fn from_headers(
         for bytes in batch[..n].as_chunks::<ELF64_PHDR_SIZE>().0 {
             let ph = Elf64Phdr::parse(bytes, order)?;
             match ph.p_type {
+                // A segment without memory is never mapped.
+                PT_LOAD if ph.p_memsz == 0 && ph.p_filesz == 0 => {}
                 PT_LOAD => {
                     // gABI Ch. 5, Base Address. PT_LOADs are sorted by virtual
                     // address. Anchor the bias at the ELF header, then check

@@ -43,7 +43,7 @@ differences](AGENTS.md#standards-precedence-and-deviation-tracking).
 | [Cursor and architecture reviews](#cursor-and-architecture-reviews) | Remote resume and register writes |
 | [Linux ptrace and coredump](#register-and-core-coverage) | x86 extended registers and the remaining accessor contracts |
 | [C ABI](#shared-c-abi) | Mixed libraries, remote metadata and symbol resolution |
-| [DWARF](#reunwind-dwarf) and [ELF](#reunwind-elf) | High register columns, symbol ranking and load bounds |
+| [DWARF](#reunwind-dwarf) | High register columns |
 | [Linux](#reunwind-os-linux) | Remote pathnames |
 
 ## Cursor and architecture reviews
@@ -299,13 +299,6 @@ access, three recovered frames and a second stop after resume.
         x86-64 epilogue analysis must not treat an intra-function `jmp`
         (`0xeb`/`0xe9`) after a `0x58`–`0x5f` byte as a tail call
        .
-
-## reunwind-elf
-
-- [ ] **Verify load bounds.** Compare zero-length and overlapping loads,
-      negative ELF32 bias and a DSO at `0xf7000000`. Exercise the 4 KiB
-      page assumption on larger-page kernels and a return PC exactly at
-      an executable segment's end.
 
 ## reunwind-os-linux
 

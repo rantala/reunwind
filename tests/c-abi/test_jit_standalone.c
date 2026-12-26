@@ -305,8 +305,10 @@ int main(int argc, char **argv)
     list.version = 0;
     list.generation = 0;
     list.first = NULL;
+    /* libunwind's walker reports the result of the generic library's ELF image lookup. */
     assert(unw_get_proc_name_by_ip(unw_local_addr_space, entry.start_ip,
-                                   out, sizeof(out), NULL, NULL) == -UNW_ENOINFO);
+                                   out, sizeof(out), NULL, NULL)
+           == (pinned_local ? -UNW_EUNSPEC : -UNW_ENOINFO));
     /* The generic library searches tables itself on either local library. */
     check_paused_update();
     /* libunwind's local walker copies without a generation recheck. */

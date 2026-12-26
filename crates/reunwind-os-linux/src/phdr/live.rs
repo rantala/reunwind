@@ -211,7 +211,10 @@ mod tests {
         let base = unsafe { libc::getauxval(libc::AT_SYSINFO_EHDR) };
         if base != 0 {
             let segment = super::super::find_segment_for_ip(base, PT_GNU_EH_FRAME);
-            assert_eq!(find(base), segment);
+            // A static musl program has no link map entry for the vDSO.
+            if segment.is_some() || cfg!(not(target_env = "musl")) {
+                assert_eq!(find(base), segment);
+            }
         }
     }
 

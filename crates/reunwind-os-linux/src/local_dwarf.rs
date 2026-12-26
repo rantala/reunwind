@@ -102,12 +102,7 @@ fn live_frame_header(
         let ptr = dynamic_pltgot(size, |off| {
             LocalMemory.read_u64(start.checked_add(off)?).ok()
         })?;
-        // ELF loaders may already have relocated DT_PLTGOT in memory.
-        procedure_gp(
-            ptr,
-            segment.load_bias,
-            (segment.start_ip..segment.end_ip).contains(&ptr),
-        )
+        procedure_gp(ptr, segment.load_bias, segment.pltgot_is_relocated(ptr))
     });
     Ok(ObjectFrameHeader {
         start: segment.vaddr,
@@ -563,4 +558,39 @@ fn negative_load_bias_relocates_only_link_time_got_addresses() {
     assert_eq!(procedure_gp(0x101000, bias, true), Some(0x101000));
     assert_eq!(procedure_gp(0x101000, bias, false), None);
     assert_eq!(procedure_gp(u64::MAX, 1, false), None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_got_address_with_a_bias_smaller_than_the_object() {
+        // System V gABI Ch. 5, Dynamic Section. DT_PLTGOT is 3 and DT_NULL is 0.
+        let gp = |bias: u64, got: u64| {
+            let dynamic = [3, got, 0, 0];
+            live_frame_header(crate::phdr::ObjectSegment {
+                load_bias: bias,
+                dynamic: Some((dynamic.as_ptr() as u64, 32)),
+                start_ip: bias,
+                end_ip: bias + 0x10_0000,
+                vaddr: bias + 0x100,
+                memsz: 0x40,
+            })
+            .unwrap()
+            .gp
+        };
+        let verbatim = cfg!(target_arch = "riscv64");
+        let (link, bias) = (0x8_0000, 0x1_0000);
+        // The link-time address is below a usual bias but inside this small one.
+        let relocated = if verbatim { link } else { 0x7000_0000 + link };
+        assert_eq!(gp(0x7000_0000, link), relocated);
+        let small = if verbatim || cfg!(not(target_env = "musl")) {
+            link
+        } else {
+            bias + link
+        };
+        assert_eq!(gp(bias, link), small);
+        assert_eq!(gp(0, link), link);
+    }
 }

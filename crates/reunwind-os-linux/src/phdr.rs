@@ -47,6 +47,17 @@ pub struct ObjectSegment {
     pub memsz: u64,
 }
 
+impl ObjectSegment {
+    /// Whether the loader already added the bias to a `DT_PLTGOT` read from memory.
+    ///
+    /// glibc relocates a writable dynamic section in place (System V gABI Ch. 5, Dynamic
+    /// Section, leaves this open). musl keeps the link-time address, which can also fall inside
+    /// the mapping when the bias is smaller than the object.
+    pub fn pltgot_is_relocated(&self, got: u64) -> bool {
+        !cfg!(target_env = "musl") && (self.start_ip..self.end_ip).contains(&got)
+    }
+}
+
 /// A search for the segment of type `p_type` in the object holding `ip`. `inspect` runs inside
 /// the `dl_iterate_phdr` callback, while the loader keeps the object mapped.
 struct SegmentSearch<T> {

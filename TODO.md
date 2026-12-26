@@ -306,10 +306,6 @@ Confirm the runtime effects on glibc and musl. The December 2026 x86-64
 probes ran on Linux `7.0.0-48-generic`. Test newer interfaces on supporting
 kernels and retain the existing paths where the interfaces are unavailable.
 
-- [ ] Check the `DT_PLTGOT` relocation heuristic with a small nonzero
-      load bias on musl. Compare file-backed and live header lookups
-      when the link-time address also falls inside the runtime mapping.
-      Preserve the RV64 convention of returning the unadjusted value.
 - [ ] Verify local and remote vDSO lookup on an AArch64 kernel with 64 KiB pages.
 
 ## Perf compatibility

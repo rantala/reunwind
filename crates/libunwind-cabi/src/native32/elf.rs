@@ -157,7 +157,7 @@ pub(super) unsafe fn with_tables(
             let got = reunwind_elf::dynamic_pltgot32(len, |off| {
                 LocalMemory.read_u32(addr.checked_add(off)?).ok()
             })?;
-            if (object.start_ip..object.end_ip).contains(&u64::from(got)) {
+            if object.pltgot_is_relocated(got.into()) {
                 Some(got)
             } else {
                 // System V gABI Ch. 5, Base Address. ELF32 represents a

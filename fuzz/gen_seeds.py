@@ -206,6 +206,57 @@ def main():
         struct.pack_into("<I", image, 52 + 16, 84)
         return image
 
+    def trailer(raw, bias=0):
+        return struct.pack("<QQ", raw, bias)
+
+    # ELF32 gABI Ch. 4 and AAELF32 "Symbol Values": a .text section with a
+    # Thumb function at 0x1010 and a mapping symbol, looked up at 0x1012.
+    def arm_thumb():
+        names = b"\0thumb_function\0$t\0.text\0.symtab\0.strtab\0"
+        symbols = bytes(16)
+        for name, value, size, info in [
+            (b"$t\0", 0x1010, 0, 0),
+            (b"thumb_function\0", 0x1011, 8, 0x12),
+        ]:
+            symbols += struct.pack("<IIIBBH", names.index(name), value, size, info, 0, 1)
+        text = 52 + 32
+        symtab = text + 0x20
+        strtab = symtab + len(symbols)
+        shoff = (strtab + len(names) + 3) & ~3
+        image = struct.pack("<4s12sHHIIIIIHHHHHH", b"\x7fELF", bytes([1, 1, 1]), 3, 40, 1,
+                            0, 52, shoff, 0x5000000, 52, 32, 1, 40, 4, 3)
+        image += struct.pack("<8I", 1, text, 0x1000, 0x1000, 0x20, 0x20, 5, 4)
+        image += bytes(0x20) + symbols + names
+        image = image.ljust(shoff, b"\0") + bytes(40)
+        for name, kind, flags, addr, off, size, link, entsize in [
+            (b".text\0", 1, 6, 0x1000, text, 0x20, 0, 0),
+            (b".symtab\0", 2, 0, 0, symtab, len(symbols), 3, 16),
+            (b".strtab\0", 3, 0, 0, strtab, len(names), 0, 0),
+        ]:
+            image += struct.pack("<10I", names.index(name), kind, flags, addr, off, size, link,
+                                 1 if kind == 2 else 0, 4, entsize)
+        return image
+
+    # A Linux core: one half-dumped load, and a note segment with an
+    # NT_PRSTATUS and an NT_FILE record (linux/elf.h, fs/binfmt_elf.c).
+    def core64():
+        def note(kind, data):
+            data = data + bytes(-len(data) % 4)
+            return struct.pack("<III", 5, len(data), kind) + b"CORE\0\0\0\0" + data
+
+        files = struct.pack("<QQ", 2, 4096)
+        files += struct.pack("<6Q", 0x400000, 0x401000, 0, 0x7000, 0x9000, 1)
+        files += b"/bin/a\0/lib/b.so\0"
+        notes = note(1, bytes(336)) + note(0x46494C45, files)
+        start = 64 + 2 * 56
+        image = struct.pack("<4s12sHHIQQQIHHHHHH", b"\x7fELF", bytes([2, 1, 1]), 4, 62, 1,
+                            0, 64, 0, 0, 64, 56, 2, 64, 0, 0)
+        image += struct.pack("<IIQQQQQQ", 4, 0, start, 0, 0, len(notes), 0, 4)
+        image += struct.pack("<IIQQQQQQ", 1, 5, start + len(notes), 0x7000, 0, 32, 64, 1)
+        return image + notes + bytes(range(32))
+
+    write("elf_parse", "arm-thumb-symbol", arm_thumb() + trailer(0x1012, 0x40000))
+    write("elf_parse", "core64-notes", core64() + trailer(0x7010))
     write("elf_parse", "elf64-load", elf64())
     write("elf_parse", "elf32-load", elf32())
     write("elf_parse", "bad-magic", b"\x7fELX" + bytes(60))

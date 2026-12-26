@@ -8,7 +8,7 @@ Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
 `cargo-fuzz` targets for the parsers that consume untrusted bytes from
 recorded binaries. Each target requires no panics and bounded work per
 step: inputs are length-capped in the target, and the libraries cap
-LEB128 length (10 bytes), expression steps (1024), CFI rules (56),
+LEB128 length (10 bytes), expression steps (8192), CFI rules (56),
 and remember-state depth (8). A section walk consumes at least four
 bytes per record.
 
@@ -20,7 +20,7 @@ bytes per record.
 | `cie_fde` | `parse_cie`, `parse_fde`, `scan_section_for_fde`, `visit_section_fdes` |
 | `cfi_eval` | `evaluate_cfi`, `evaluate_cfi_ranges` for the FDEs of a section, plus raw CFI bytecode under a synthetic CIE |
 | `expr_eval` | `eval_expression` (DWARF 5 section 2.5) |
-| `elf_parse` | `Elf64File`, `Elf32File`, `CoreFile` parsing and lookups |
+| `elf_parse` | `Elf64File`, `Elf32File`, `CoreFile` and `FileMappings` parsing, symbol and load lookups, note iteration and core memory reads. The last 16 bytes of the input select the address and the load bias |
 
 ## Running
 

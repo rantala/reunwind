@@ -306,9 +306,6 @@ access, three recovered frames and a second stop after resume.
       negative ELF32 bias and a DSO at `0xf7000000`. Exercise the 4 KiB
       page assumption on larger-page kernels and a return PC exactly at
       an executable segment's end.
-- [ ] Extend [parser fuzz coverage](fuzz/fuzz_targets/elf_parse.rs)
-      to native Thumb name lookup, core memory, note iteration and file
-      mappings with input-dependent addresses.
 
 ## reunwind-os-linux
 

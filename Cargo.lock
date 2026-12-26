@@ -69,13 +69,16 @@ name = "libunwind-cabi"
 version = "0.1.0"
 dependencies = [
  "reunwind-arch-aarch64",
+ "reunwind-arch-arm",
  "reunwind-arch-x86_64",
  "reunwind-cabi-build",
  "reunwind-cabi-common",
  "reunwind-common-aarch64",
+ "reunwind-common-arm",
  "reunwind-common-x86_64",
  "reunwind-core",
  "reunwind-dwarf",
+ "reunwind-elf",
  "reunwind-os-linux",
  "reunwind-panic",
 ]

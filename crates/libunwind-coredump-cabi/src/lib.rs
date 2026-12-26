@@ -642,7 +642,7 @@ pub unsafe extern "C" fn _UCD_access_fpreg(
         return INVALID;
     }
     let Some(Register::Slot(slot)) = native::register(reg, true) else {
-        return INVALID;
+        return UnwindError::BadReg.to_c_return();
     };
     // DEVIATION(x86-companion-xmm, unw_create_addr_space man page): Keep
     // the extended register bank separate from the packed x87 slots.

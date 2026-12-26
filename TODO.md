@@ -202,10 +202,6 @@ access, three recovered frames and a second stop after resume.
       `.debug_frame` miss.
 - [ ] **Align coredump accessor error codes, output clearing and backing-file
       order.**
-  - [ ] Return `-UNW_EBADREG` for unmapped FP register numbers in
-        [`_UCD_access_fpreg`](crates/libunwind-coredump-cabi/src/lib.rs)
-        instead of `-UNW_EINVAL` (matching `_UCD_access_reg`, short note
-        banks and both ptrace accessors; verify pin parity if needed).
   - [ ] Validate NULL `dilap` with `-UNW_EINVAL` and clear `*dilap` to 0 in
         [`_UCD_get_dyn_info_list_addr`](crates/libunwind-coredump-cabi/src/lib.rs)
         (`unw_create_addr_space(3)`, matching `_UPT_get_dyn_info_list_addr`).

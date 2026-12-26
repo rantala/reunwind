@@ -188,6 +188,11 @@ enum { thread_count = 67 }; /* Exercise several allocation blocks. */
 static void check_threads(struct UCD_info *core)
 {
     assert(_UCD_get_num_threads(core) == thread_count);
+    /* libunwind-common.h: an unmapped number is a bad register in both banks. */
+    unw_fpreg_t unmapped;
+    unw_word_t unmapped_word;
+    assert(_UCD_access_fpreg(NULL, -1, &unmapped, 0, core) == -UNW_EBADREG);
+    assert(_UCD_access_reg(NULL, -1, &unmapped_word, 0, core) == -UNW_EBADREG);
     for (int i = thread_count - 1; i >= 0; --i) {
         unsigned char marker = 17 + i;
         _UCD_select_thread(core, i);

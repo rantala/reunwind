@@ -94,6 +94,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "libunwind-cabi-arm"
+version = "0.1.0"
+dependencies = [
+ "reunwind-cabi-build",
+ "reunwind-cabi-common",
+ "reunwind-common-arm",
+ "reunwind-core",
+ "reunwind-panic",
+]
+
+[[package]]
 name = "libunwind-cabi-x86_64"
 version = "0.1.0"
 dependencies = [
@@ -219,6 +230,19 @@ dependencies = [
  "reunwind-cabi-common",
  "reunwind-core",
  "reunwind-native-debug",
+]
+
+[[package]]
+name = "reunwind-common-arm"
+version = "0.1.0"
+dependencies = [
+ "reunwind-arch-arm",
+ "reunwind-cabi-common",
+ "reunwind-core",
+ "reunwind-dwarf",
+ "reunwind-elf",
+ "reunwind-native-debug",
+ "reunwind-os-linux",
 ]
 
 [[package]]

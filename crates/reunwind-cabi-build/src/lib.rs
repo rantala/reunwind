@@ -576,6 +576,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "launches the C compiler")]
     fn interfaces_export_symbols_with_strict_and_hidden_flags() {
         let dir = env::temp_dir().join(format!("reunwind-cabi-build-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();

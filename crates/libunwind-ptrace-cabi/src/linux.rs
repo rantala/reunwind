@@ -6,6 +6,7 @@
 
 #![allow(clippy::useless_conversion, irrefutable_let_patterns)] // Native unw_word_t is 32 or 64 bits.
 
+use core::cell::Cell;
 use core::ffi::{c_char, c_int, c_void};
 use core::ptr;
 use reunwind_cabi_common::companion::*;
@@ -649,8 +650,14 @@ unsafe fn with_image(
     // and its slot access completes before any reentrant memory callback.
     let (pid, cache) = unsafe { ((*h).pid, &(*h).cache) };
     let mut path = [0; PATH_MAX];
+    // unw_create_addr_space(3): find_proc_info reports the end of the frame
+    // chain with -UNW_ESTOPUNWIND, so no other image source may hide it.
+    let stopped = Cell::new(false);
     let result = cache.image(pid, u64::from(ip), &mut path, |addr, dst| {
         let Some(read) = access else { return false };
+        if stopped.get() {
+            return false;
+        }
         if core::ptr::fn_addr_eq(
             read,
             _UPT_access_mem as unsafe extern "C" fn(_, _, _, _, _) -> _,
@@ -680,13 +687,18 @@ unsafe fn with_image(
                 return false;
             };
             // SAFETY: word is writable and the callback accepts this handle.
-            if unsafe { read(space, at, &mut word, 0, arg) } < 0 {
+            let rc = unsafe { read(space, at, &mut word, 0, arg) };
+            if rc != 0 {
+                stopped.set(rc == UnwindError::StopUnwind.to_c_return());
                 return false;
             }
             chunk.copy_from_slice(&word.to_ne_bytes()[..chunk.len()]);
         }
         true
     });
+    if stopped.get() {
+        return UnwindError::StopUnwind.to_c_return();
+    }
     let (mut module, m, reusable) = match result {
         Ok(v) => v,
         Err(e) => return e.to_c_return(),

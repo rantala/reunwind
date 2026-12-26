@@ -7,11 +7,48 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/types.h>
 
 #include "test_alloc.h"
 
 extern const char ptrace_first_stop[], ptrace_middle_return[], ptrace_leaf[];
+
+static int memory_status;
+static int memory_reads;
+static int refuse_memory(unw_addr_space_t as, unw_word_t addr, unw_word_t *value, int write, void *arg)
+{
+    (void)as; (void)addr; (void)value; (void)write; (void)arg;
+    ++memory_reads;
+    return memory_status;
+}
+
+/* The vDSO has no file, so its image comes from the caller's access_mem.
+   A forked child keeps the parent's vDSO address (getauxval(3)). A stop
+   reaches the caller, and any other refusal means the image is missing. */
+static void check_image_stop(void *ui)
+{
+    const unw_word_t vdso = getauxval(AT_SYSINFO_EHDR);
+    if (!vdso)
+        return;
+    unw_accessors_t accessors = _UPT_accessors;
+    accessors.access_mem = refuse_memory;
+    unw_addr_space_t as = unw_create_addr_space(&accessors, 0);
+    assert(as);
+    const struct { int status, want; } cases[] = {
+        {-UNW_EUNSPEC, -UNW_ENOINFO}, {1, -UNW_ENOINFO}, {-UNW_ESTOPUNWIND, -UNW_ESTOPUNWIND}};
+    for (int i = 0; i < 3; ++i) {
+        unw_proc_info_t pi;
+        char name[64];
+        unw_word_t off;
+        memory_status = cases[i].status;
+        memory_reads = 0;
+        assert(_UPT_find_proc_info(as, vdso, &pi, 1, ui) == cases[i].want);
+        assert(memory_reads > 0);
+        assert(_UPT_get_proc_name(as, vdso, name, sizeof(name), &off, ui) == cases[i].want);
+    }
+    unw_destroy_addr_space(as);
+}
 
 /* Exercise the public callback table on the stopped child from test_ptrace.c. */
 void check_ptrace_accessors(unw_addr_space_t as, void *ui, pid_t child)
@@ -93,4 +130,5 @@ void check_ptrace_accessors(unw_addr_space_t as, void *ui, pid_t child)
 #endif
     _UPT_put_unwind_info(as, &leaf, ui);
     _UPT_put_unwind_info(as, &middle, ui);
+    check_image_stop(ui);
 }

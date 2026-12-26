@@ -200,11 +200,6 @@ access, three recovered frames and a second stop after resume.
       already reads separate debuginfo on both classes. Generalize separate
       `.debug_frame` discovery to ELF32 and allow fallback after a main
       `.debug_frame` miss.
-- [ ] **Propagate `-UNW_ESTOPUNWIND` during ptrace image recovery.** The
-      custom `access_mem` read loop in
-      [linux.rs](crates/libunwind-ptrace-cabi/src/linux.rs) turns every
-      negative callback return into `false`, losing explicit stops so the
-      image resolver falls back or returns `-UNW_ENOINFO`.
 - [ ] **Align coredump accessor error codes, output clearing and backing-file
       order.**
   - [ ] Return `-UNW_EBADREG` for unmapped FP register numbers in

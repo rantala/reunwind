@@ -204,7 +204,7 @@ stopped children and crashing processes for each target.
 | --- | --- | --- |
 | [test_ptrace.c](../tests/c-abi/test_ptrace.c) | Stopped-child _UPT walk and resume on seven arches; companion register writes, i386 XMM/x87/selectors, signal resume, compat exec. | [`x86-companion-xmm`](deviations.md#x86-companion-xmm-unw_create_addr_space-man-page), [`x86-fp-controls`](deviations.md#x86-fp-controls-unw_create_addr_space-man-page), [`x86-signal-eflags`](deviations.md#x86-signal-eflags-unw_resume-man-page) |
 | [test_ptrace_dsos.c](../tests/c-abi/test_ptrace_dsos.c) | x86-64 local and nonleader symbol lookup with and without a seccomp filter returning EPERM or ENOSYS for openat2, 16-DSO walks with word, window and aligned-page reads, guard boundaries and handle reuse after direct resume. | — |
-| [x86_64_ptrace_accessors.c](../tests/c-abi/x86_64_ptrace_accessors.c) | x86-64 PTRACE_BACKEND_TEST hook: _UPT memory/register R/W, proc name, ELF filename, proc info, debuglink, .debug_frame variants. | — |
+| [x86_64_ptrace_accessors.c](../tests/c-abi/x86_64_ptrace_accessors.c) | x86-64 PTRACE_BACKEND_TEST hook: _UPT memory/register R/W, proc name, ELF filename, proc info, stops from vDSO image reads, debuglink, .debug_frame variants. | — |
 | [ptrace_batch.c](../tests/c-abi/ptrace_batch.c) | x86-64 --batch experiment: four-window process_vm_readv access_mem versus _UPT_access_mem walks, timing, guard-page partial reads. | — |
 | [ptrace_windows.h](../tests/c-abi/ptrace_windows.h) | Four bounded read windows shared by the shallow and deep ptrace experiments. | — |
 | [ptrace_batch.h](../tests/c-abi/ptrace_batch.h) | Prototypes shared by test_ptrace.c and the ptrace_batch.c batch experiment. | — |

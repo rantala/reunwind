@@ -2,12 +2,16 @@
 // Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
 
 #![no_std]
+#![doc = include_str!("../README.md")]
 
 pub use reunwind_core::{ByteOrder, MemoryAccess, SliceMemory, UnwRegnum, UnwindError};
 use reunwind_dwarf::FrameRules;
 pub use reunwind_dwarf::{CfaRule, CfiRegState, RegRule, RegisterLocation, RegisterReader};
 
 pub mod linux;
+#[cfg(all(target_arch = "riscv64", target_os = "linux"))]
+pub mod local;
+mod prologue;
 pub mod regnum;
 
 /// Return address `ra` (x1, RISC-V psABI v1.0 §1.1), the usual CIE return-address column.

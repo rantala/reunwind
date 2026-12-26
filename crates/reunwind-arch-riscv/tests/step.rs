@@ -349,6 +349,23 @@ fn unwinds_gcc_save_and_restore_helpers() {
             cursor.read_reg(RA, &memory, &registers),
             ra.ok_or(UnwindError::BadReg)
         );
+        if let Some(link) = ra {
+            // riscv-prologue-save-routine: the caller has no CFI.
+            // JAL t0,+8 then a helper equivalent to __riscv_save_0
+            // (C.ADDI sp,-16, C.SDSP s0,0(sp), C.SDSP ra,8(sp), C.JR t0).
+            let mut image = vec![0; 0x8020];
+            let code =
+                [0x02efu16, 0x0080, 1, 1, 0x1141, 0xe022, 0xe406, 0x8282].map(u16::to_le_bytes);
+            image[0x2000..0x2010].copy_from_slice(code.as_flattened());
+            image[0x8000..0x8010].copy_from_slice(&stack);
+            image[0x8018..].copy_from_slice(&0xdead08u64.to_le_bytes());
+            let image = SliceMemory::new(0, &image);
+            assert_eq!(
+                cursor.step_without_info(Some(0x2000), &image, &registers),
+                Ok(true)
+            );
+            assert_eq!((cursor.pc(), cursor.sp()), (link, sp));
+        }
     }
 }
 

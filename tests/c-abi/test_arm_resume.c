@@ -127,6 +127,11 @@ static void handle(int sig, siginfo_t *info, void *arg)
     assert(unw_get_reg(&c, UNW_REG_IP, &pc) == 0);
     assert(unw_get_reg(&c, UNW_REG_SP, &sp) == 0);
     assert((pc & ~1u) == kernel->uc_mcontext.arm_pc && sp == kernel->uc_mcontext.arm_sp);
+    unw_word_t r4;
+    unw_save_loc_t loc;
+    assert(unw_get_reg(&c, UNW_ARM_R4, &r4) == 0 && r4 == kernel->uc_mcontext.arm_r4);
+    assert(unw_get_save_loc(&c, UNW_ARM_R4, &loc) == 0 && loc.type == UNW_SLT_MEMORY);
+    assert(loc.u.addr == (uintptr_t)&kernel->uc_mcontext.arm_r4);
     if (second_signal) {
         /* A later signal CIE identifies a different interrupted frame.
            The first sigcontext's mask must not be used for it. */

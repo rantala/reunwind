@@ -87,9 +87,6 @@ compatibility decisions.
 - [ ] **Verify** Thumb state recovery for DWARF-only signal frames.
       The recovered PC lacks the Thumb bit. Recognized Linux trampolines
       already recover it from CPSR.T. Check what the CFI alone can supply.
-- [ ] Make the generic `unw_get_save_loc` for R4 after signal-context
-      initialization resolve to the value from `unw_get_reg`. The accessor
-      reads the `ucontext_t` header while the local library uses `arm_r4`.
 
 ### Register recovery and incomplete unwind data
 

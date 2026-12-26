@@ -870,8 +870,11 @@ pub unsafe fn get_save_loc(cursor: *mut UnwCursor, reg: c_int, loc: *mut UnwSave
     };
     #[cfg(target_arch = "arm")]
     let location = match (state.local, location) {
+        // access_reg takes an unw_context_t. A signal ucontext has its registers elsewhere, so
+        // their slots stay memory locations.
         (Some(local), RegisterLocation::Mem(address))
             if local.generic
+                && local.signal.is_none()
                 && address >= local.core
                 && address - local.core < 16 * 4
                 && (address - local.core).is_multiple_of(4) =>

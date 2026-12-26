@@ -12,6 +12,8 @@ members = [
     "crates/reunwind-elf",
     "crates/reunwind-arch-x86_64",
     "crates/reunwind-os-linux",
+    "crates/reunwind-common-x86_64",
+    "crates/libunwind-cabi",
 ]
 
 [workspace.dependencies]
@@ -20,6 +22,7 @@ proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
 reunwind-arch-x86_64 = { version = "=0.1.0", path = "crates/reunwind-arch-x86_64" }
 reunwind-cabi-build = { version = "=0.1.0", path = "crates/reunwind-cabi-build" }
 reunwind-cabi-common = { version = "=0.1.0", path = "crates/reunwind-cabi-common" }
+reunwind-common-x86_64 = { version = "=0.1.0", path = "crates/reunwind-common-x86_64" }
 reunwind-core = { version = "=0.1.0", path = "crates/reunwind-core" }
 reunwind-dwarf = { version = "=0.1.0", path = "crates/reunwind-dwarf" }
 reunwind-elf = { version = "=0.1.0", path = "crates/reunwind-elf" }

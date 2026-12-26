@@ -65,6 +65,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "libunwind-cabi"
+version = "0.1.0"
+dependencies = [
+ "reunwind-arch-x86_64",
+ "reunwind-cabi-build",
+ "reunwind-common-x86_64",
+ "reunwind-core",
+ "reunwind-os-linux",
+ "reunwind-panic",
+]
+
+[[package]]
 name = "num-traits"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -149,6 +161,15 @@ dependencies = [
  "reunwind-dwarf",
  "reunwind-elf",
  "reunwind-os-linux",
+]
+
+[[package]]
+name = "reunwind-common-x86_64"
+version = "0.1.0"
+dependencies = [
+ "reunwind-arch-x86_64",
+ "reunwind-cabi-common",
+ "reunwind-core",
 ]
 
 [[package]]

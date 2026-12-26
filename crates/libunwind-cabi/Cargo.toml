@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+
+[package]
+name = "libunwind-cabi"
+description = "Drop-in C ABI shared/static library for libunwind.so.11 (native unwinding)"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "unwind"
+crate-type = ["cdylib", "staticlib"]
+test = false
+doctest = false
+
+[build-dependencies]
+reunwind-cabi-build.workspace = true
+
+[dependencies]
+reunwind-core.workspace = true
+reunwind-os-linux.workspace = true
+reunwind-panic.workspace = true
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+reunwind-arch-x86_64.workspace = true
+reunwind-common-x86_64.workspace = true
+
+[lints]
+workspace = true

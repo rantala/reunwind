@@ -288,14 +288,6 @@ access, three recovered frames and a second stop after resume.
       arguments. Test quoted compiler paths and arguments with spaces
       without invoking a shell.
 
-## reunwind-core
-
-- [ ] Document that [ElfDynInfo](crates/reunwind-core/src/types.rs#L286)
-      needs the [Arm wrapper](crates/reunwind-common-arm/src/lib.rs#L71)
-      for the native ABI. Assert `di_arm` at offset 104 and total size 152.
-      Cite DWARF 5 §7.5.5 for byte order and the public common header for
-      save-location discriminants.
-
 ## reunwind-dwarf
 
 - [ ] Verify and extend cursor mappings for high DWARF columns, including

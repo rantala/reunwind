@@ -66,7 +66,8 @@ impl UnwInitLocal2Flags {
     }
 }
 
-/// Save-location kind (`unw_save_loc_type_t`, `unw_get_save_loc(3)`).
+/// Save-location kind (`unw_save_loc_type_t`, `unw_get_save_loc(3)`). The
+/// numbers follow the order of the enumerators in `libunwind-common.h`.
 #[repr(i32)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum UnwSaveLocType {
@@ -284,6 +285,10 @@ pub struct ElfImage {
 }
 
 /// ELF dynamic unwind info cache (`struct elf_dyn_info`).
+///
+/// Arm's structure has a third table, for EHABI. The native Arm functions
+/// take `reunwind_common_arm::UnwElfDynInfo` instead, and a pointer to this
+/// type must never reach them.
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct ElfDynInfo<W: Copy> {

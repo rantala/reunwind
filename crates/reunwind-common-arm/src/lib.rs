@@ -75,6 +75,14 @@ pub struct UnwElfDynInfo {
     pub di_arm: UnwDynInfo,
 }
 
+// struct elf_dyn_info of the armhf ABI: an 8-byte image descriptor, then three
+// 48-byte tables. Pointers are wider in the hosted x86-64 build.
+#[cfg(target_pointer_width = "32")]
+const _: () = {
+    assert!(core::mem::offset_of!(UnwElfDynInfo, di_arm) == 104);
+    assert!(size_of::<UnwElfDynInfo>() == 152);
+};
+
 /// `UNW_ARM_CFA`, `UNW_ARM_S0`, `UNW_ARM_D0`, and `UNW_ARM_D31` from libunwind-arm.h.
 pub const CFA: c_int = 288;
 pub const S0: c_int = 64;

@@ -5,7 +5,8 @@
 
 use crate::UnwindError;
 
-/// Byte order of fixed-width integers in the target image (DWARF 5 §7.1).
+/// Byte order of fixed-width integers in the target image. DWARF data uses
+/// the order of the target machine (DWARF 5 §7.5.5, class constant).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ByteOrder {
     #[default]

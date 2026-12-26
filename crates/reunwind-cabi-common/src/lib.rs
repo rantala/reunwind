@@ -9,6 +9,8 @@ pub mod cache;
 pub mod cursor_claim;
 pub mod debug_frame;
 pub mod dwarf;
+pub mod dwarf32;
+pub mod elf;
 pub mod registry;
 
 /// Error values returned by libunwind-compatible entry points.

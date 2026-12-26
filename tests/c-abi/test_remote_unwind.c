@@ -69,7 +69,10 @@
  *  16. Rejected writes to the IP, SP and a preserved register, and an unreadable saved
  *      register, each abort unw_resume; the resume callback runs only after successful
  *      installation (`x86-resume-write-error`).
- *  17. dlopen("libunwind-x86_64.so.11") pulls in libunwind.so.11 via DT_NEEDED. The
+ *  17. An explicit stop from each accessor call of a step without CFI is returned and
+ *      leaves the cursor unchanged, and every memory access is an aligned word
+ *      (`fallback-stop-unwind`).
+ *  18. dlopen("libunwind-x86_64.so.11") pulls in libunwind.so.11 via DT_NEEDED. The
  *      local-only _ULx86_64_get_save_loc export receives a generic remote cursor while both
  *      libraries are loaded, and its R12 location must remain a register.
  */
@@ -235,7 +238,17 @@ struct remote_ctx {
     int reject_reg;
     int reject_read_reg;
     int resumed;
+    /* Refuse the stop_call'th accessor call, counting from one. */
+    unsigned calls;
+    unsigned stop_call;
+    bool require_aligned;
+    /* get_proc_name reports this start when it is set. */
+    unw_word_t proc_start;
 };
+
+static bool stop_requested(struct remote_ctx *ctx) {
+    return ++ctx->calls == ctx->stop_call;
+}
 
 static int remote_find_proc_info(
     unw_addr_space_t as,
@@ -296,6 +309,9 @@ static int remote_access_mem(
 ) {
     (void)as;
     struct remote_ctx *ctx = arg;
+    if (stop_requested(ctx))
+        return -UNW_ESTOPUNWIND;
+    assert(!ctx->require_aligned || addr % sizeof(*valp) == 0);
     if (write && ctx->writable_slot && addr == (uintptr_t)ctx->writable_slot) {
         *ctx->writable_slot = *valp;
         return 0;
@@ -322,6 +338,8 @@ static int remote_access_reg(
 ) {
     (void)as;
     struct remote_ctx *ctx = arg;
+    if (stop_requested(ctx))
+        return -UNW_ESTOPUNWIND;
     if (regnum < 0 || regnum > UNW_X86_64_RIP)
         return -UNW_EBADREG;
     if (!write && regnum == UNW_REG_SP && ctx->deny_rsp) {
@@ -374,12 +392,14 @@ static int remote_get_proc_name(
     void *arg
 ) {
     (void)as;
-    (void)ip;
-    (void)buf;
-    (void)len;
-    (void)offp;
-    (void)arg;
-    return -UNW_ENOINFO;
+    struct remote_ctx *ctx = arg;
+    if (stop_requested(ctx))
+        return -UNW_ESTOPUNWIND;
+    if (!ctx->proc_start || len < 2)
+        return -UNW_ENOINFO;
+    memcpy(buf, "f", 2);
+    *offp = ip - ctx->proc_start;
+    return 0;
 }
 
 static unw_accessors_t g_acc = {
@@ -1809,6 +1829,89 @@ static void test_resume_writes(void) {
     }
 }
 
+/* fallback-stop-unwind: stop each accessor call of a step without CFI in turn.
+   The cursor must keep its frame, and a retry must recover the same caller.
+   access_mem takes aligned words (unw_create_addr_space(3)). */
+static void check_stops(struct remote_ctx *ctx, unw_word_t caller) {
+    unw_cursor_t start;
+    ctx->force_no_cfi = ctx->require_aligned = true;
+    unw_flush_cache(g_as, 0, 0);
+    assert(unw_init_remote(&start, g_as, ctx) == 0);
+    for (unsigned stop = 0, last = 1; stop <= last; ++stop) {
+        unw_cursor_t cursor = start;
+        unw_word_t ip;
+        ctx->calls = 0;
+        ctx->stop_call = stop;
+        const int rc = unw_step(&cursor);
+        if (stop) {
+            assert(rc == -UNW_ESTOPUNWIND);
+            assert(memcmp(&cursor, &start, sizeof(cursor)) == 0);
+            ctx->stop_call = 0;
+            assert(unw_step(&cursor) == 1);
+        } else {
+            assert(rc == 1);
+            last = ctx->calls;
+            assert(last > 0);
+        }
+        assert(unw_get_reg(&cursor, UNW_REG_IP, &ip) == 0 && ip == caller);
+    }
+}
+
+static void test_fallback_stops(void) {
+    /* Intel SDM Vol. 2: CALL rel32 ends at each return address. The odd
+       addresses also check that instruction probes read aligned words. */
+    static const _Alignas(16) uint8_t code[128] = {
+        [0] = 0x50, 0x53, 0x48, 0x83, 0xec, 0x10, 0x90,       /* push; push; sub; nop */
+        [17] = 0x5b, 0xc3,                                    /* pop %rbx; ret */
+        [33] = 0x90, 0x90,                                    /* nothing to decode */
+        [49] = 0xff, 0x25, 0, 0, 0, 0, 0x68, 0, 0, 0, 0, 0xe9, /* lazy PLT entry */
+        [65] = 0x48, 0xc7, 0xc0, 0x0f, 0, 0, 0, 0x0f, 0x05,   /* rt_sigreturn */
+        [96] = 0xe8,                                          /* call; return at 101 */
+    };
+    const unw_word_t text = (uintptr_t)code, caller = text + 101;
+    unw_word_t stack[8] = {0};
+    greg_t *regs;
+#define FALLBACK_CTX(name, ip)                              \
+    struct remote_ctx name = {.reject_reg = -1};            \
+    regs = name.uc.uc_mcontext.gregs;                       \
+    regs[REG_RIP] = (greg_t)(ip);                           \
+    regs[REG_RSP] = (uintptr_t)stack
+
+    /* The prologue pushed two words and reserved another two. */
+    stack[4] = caller;
+    FALLBACK_CTX(prologue, text + 6);
+    prologue.proc_start = text;
+    check_stops(&prologue, caller);
+
+    stack[1] = caller;
+    FALLBACK_CTX(epilogue, text + 17);
+    check_stops(&epilogue, caller);
+
+    stack[2] = (uintptr_t)&stack[6];
+    stack[3] = caller;
+    FALLBACK_CTX(frame_pointer, text + 33);
+    regs[REG_RBP] = (uintptr_t)&stack[2];
+    check_stops(&frame_pointer, caller);
+
+    stack[0] = caller;
+    FALLBACK_CTX(plt, text + 49);
+    check_stops(&plt, caller);
+    FALLBACK_CTX(vsyscall, 0xffffffffff600400ULL);
+    check_stops(&vsyscall, caller);
+    FALLBACK_CTX(null_call, 0);
+    check_stops(&null_call, caller);
+    FALLBACK_CTX(bad_call, 0x801);
+    check_stops(&bad_call, caller);
+
+    ucontext_t interrupted = {0};
+    interrupted.uc_mcontext.gregs[REG_RIP] = (greg_t)caller;
+    interrupted.uc_mcontext.gregs[REG_RSP] = (uintptr_t)stack;
+    FALLBACK_CTX(sigreturn, text + 65);
+    regs[REG_RSP] = (uintptr_t)&interrupted;
+    check_stops(&sigreturn, caller);
+#undef FALLBACK_CTX
+}
+
 struct lsda_provider {
     struct remote_ctx ctx;
     unw_word_t lsda;
@@ -1890,6 +1993,7 @@ int main(void) {
     test_remote_cache_size_cap();
     test_ip_writes();
     test_resume_writes();
+    test_fallback_stops();
 
     /* 1. Multi-frame unwind across libc's bsearch() (perf dwarf-unwind pattern). */
     assert(krava_1() > 0);

@@ -90,11 +90,6 @@ compatibility decisions.
         [s390x](crates/reunwind-arch-s390x/src/lib.rs) swallows a saved-SP
         stop when the recovered PC is zero and commits a terminal frame.
         Stage candidate frames before committing.
-  - [ ] [x86-64 no-CFI heuristics](crates/reunwind-arch-x86_64/src/remote.rs):
-        `CodeMemory::byte`, `read_loc_exact`, `get_proc_name` inside prologue
-        decoding, and `step_frame_pointer` (which also updates cursor slots
-        before reading the return address). Use `StopWatch` and commit only
-        after recovery completes.
 - [ ] **Verify** [RV64 fallback](crates/reunwind-arch-riscv/src/lib.rs)
       reporting the same frame twice when a frame without CFI or prologue
       reuses the RA spill already consumed by the previous DWARF step.
@@ -111,11 +106,8 @@ compatibility decisions.
       and [`step_linux_signal`](crates/reunwind-arch-loongarch64/src/linux.rs).
       A `-UNW_ENOINFO` read of a recognized trampoline's saved PC currently
       falls through to CFI and can fabricate an unrelated caller.
-- [ ] Honor the aligned-word `access_mem` contract in
-      [x86-64 instruction probes](crates/reunwind-arch-x86_64/src/remote.rs)
-      (use the aligned byte-reading helper instead of raw `read_loc_exact`
-      on arbitrary IPs/RAs) and in memory-backed `unw_set_reg` writes for
-      unaligned expression locations on
+- [ ] Honor the aligned-word `access_mem` contract in memory-backed
+      `unw_set_reg` writes for unaligned expression locations on
       [RV64](crates/libunwind-cabi-riscv/src/remote.rs),
       [LoongArch64](crates/libunwind-cabi-loongarch64/src/remote.rs) and
       [s390x](crates/libunwind-cabi-s390x/src/remote.rs) (split aligned

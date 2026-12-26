@@ -7,7 +7,10 @@ members = [
     "crates/reunwind-core",
     "crates/reunwind-cabi-build",
     "crates/reunwind-cabi-common",
+    "crates/reunwind-common-aarch64",
+    "crates/libunwind-cabi-aarch64",
     "crates/reunwind-panic",
+    "crates/reunwind-native-debug",
     "crates/reunwind-dwarf",
     "crates/reunwind-elf",
     "crates/reunwind-arch-aarch64",
@@ -25,11 +28,13 @@ reunwind-arch-aarch64 = { version = "=0.1.0", path = "crates/reunwind-arch-aarch
 reunwind-arch-x86_64 = { version = "=0.1.0", path = "crates/reunwind-arch-x86_64" }
 reunwind-cabi-build = { version = "=0.1.0", path = "crates/reunwind-cabi-build" }
 reunwind-cabi-common = { version = "=0.1.0", path = "crates/reunwind-cabi-common" }
+reunwind-common-aarch64 = { version = "=0.1.0", path = "crates/reunwind-common-aarch64" }
 reunwind-common-x86_64 = { version = "=0.1.0", path = "crates/reunwind-common-x86_64" }
 reunwind-core = { version = "=0.1.0", path = "crates/reunwind-core" }
 reunwind-dwarf = { version = "=0.1.0", path = "crates/reunwind-dwarf" }
 reunwind-elf = { version = "=0.1.0", path = "crates/reunwind-elf" }
 reunwind-os-linux = { version = "=0.1.0", path = "crates/reunwind-os-linux" }
+reunwind-native-debug = { version = "=0.1.0", path = "crates/reunwind-native-debug" }
 reunwind-panic = { version = "=0.1.0", path = "crates/reunwind-panic" }
 
 [workspace.package]

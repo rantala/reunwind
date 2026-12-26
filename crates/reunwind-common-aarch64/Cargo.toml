@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+
+[package]
+name = "reunwind-common-aarch64"
+description = "Shared AArch64 libunwind C ABI types and entry points"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+reunwind-cabi-common.workspace = true
+reunwind-core.workspace = true
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+reunwind-native-debug.workspace = true
+
+[lints]
+workspace = true

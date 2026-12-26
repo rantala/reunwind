@@ -56,11 +56,10 @@ pub(in super::super) unsafe extern "C" fn local_get_proc_name(
     }
     // SAFETY: The non-empty buffer is writable.
     unsafe { buf.write(0) };
+    // Look in the ELF symbols when a registration or cancellation holds the list.
     // SAFETY: The output buffer and offset satisfy this accessor's contract.
-    match unsafe { registry::lookup_name(ip, buf, len, off) } {
-        Ok(Some(rc)) => return rc,
-        Err(e) => return e.to_c_return(),
-        Ok(None) => {}
+    if let Ok(Some(rc)) = unsafe { registry::lookup_name(ip, buf, len, off) } {
+        return rc;
     }
     local_elf(ip, |path, _, elf, bias| {
         let debug = maps::open_separate_debuginfo32(path, &elf);

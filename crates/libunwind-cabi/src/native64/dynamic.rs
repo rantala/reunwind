@@ -119,8 +119,13 @@ pub(super) fn lookup(
     need: c_int,
     hook: Option<reunwind_os_linux::phdr::RawIteratePhdrFunc>,
 ) -> Result<Option<Registration>, UnwindError> {
-    let entry = registry::with_entry(ip, |di| read_registration(di, ip, need))?.transpose()?;
-    match entry {
+    // Every other step still needs the ELF tables while a writer holds the list, and a
+    // signal handler cannot wait for the thread it interrupted. Treat contention as a
+    // miss. The writer flushes the cache afterwards, so no row fetched now survives it.
+    let Ok(entry) = registry::with_entry(ip, |di| read_registration(di, ip, need)) else {
+        return Ok(None);
+    };
+    match entry.transpose()? {
         Some(Match::Resolved(value)) => Ok(Some(value)),
         Some(Match::Alias { start, template }) => {
             let delta = start.wrapping_sub(template);

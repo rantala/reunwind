@@ -15,6 +15,8 @@
  *   intervening miss (`dyn-registration-flushes-cache`).
  * - Cancelling and overwriting a two-row table in the first unw_reg_states_iterate()
  *   callback stops iteration with -UNW_ENOINFO.
+ * - Walks and name lookups in ELF code stay complete while another thread registers and
+ *   cancels entries.
  * - An UNW_INFO_FORMAT_DYNAMIC alias of an assembled template steps, iterates and reports
  *   its bounds and name. find_proc_info returns a DYNAMIC entry's handler and descriptor.
  * - Arm and i386 also alias a .debug_frame template whose DW_OP_addr names a
@@ -33,6 +35,8 @@
 
 #define _GNU_SOURCE
 #include <assert.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <libunwind.h>
 #include <stdint.h>
 #include <signal.h>
@@ -72,6 +76,58 @@ extern unw_word_t _U_dyn_info_list_addr(void);
 #endif
 #define STRINGIFY_(x) #x
 #define STRINGIFY(x) STRINGIFY_(x)
+
+/* Registrations in another thread must not end walks through ordinary ELF code. */
+static atomic_int churning = 1;
+static void *churn(void *arg)
+{
+    unw_dyn_info_t *di = arg;
+    while (atomic_load(&churning)) {
+        _U_dyn_register(di);
+        _U_dyn_cancel(di);
+    }
+    return NULL;
+}
+
+static __attribute__((noinline)) int walk_depth(void)
+{
+    unw_context_t ctx;
+    unw_cursor_t c;
+    int depth = 0, rc;
+    assert(unw_getcontext(&ctx) == 0 && unw_init_local(&c, &ctx) == 0);
+    while ((rc = unw_step(&c)) > 0)
+        assert(++depth < 64);
+    assert(rc == 0);
+    return depth;
+}
+
+static void check_concurrent_registration(void)
+{
+    /* An entry that stays registered keeps every lookup on the locked path. */
+    static unw_word_t unused[4];
+    unw_dyn_info_t entries[2] = {0};
+    for (int i = 0; i < 2; ++i) {
+        entries[i].start_ip = (unw_word_t)&unused[2 * i];
+        entries[i].end_ip = entries[i].start_ip + sizeof(unused[0]);
+        entries[i].format = UNW_INFO_FORMAT_DYNAMIC;
+    }
+    _U_dyn_register(&entries[0]);
+    int expected = walk_depth();
+    pthread_t thread;
+    assert(pthread_create(&thread, NULL, churn, &entries[1]) == 0);
+    for (int i = 0; i < 300; ++i) {
+        assert(walk_depth() == expected);
+        unw_context_t ctx;
+        unw_cursor_t c;
+        char name[64];
+        unw_word_t offset;
+        assert(unw_getcontext(&ctx) == 0 && unw_init_local(&c, &ctx) == 0);
+        assert(unw_get_proc_name(&c, name, sizeof(name), &offset) == 0);
+    }
+    atomic_store(&churning, 0);
+    assert(pthread_join(thread, NULL) == 0);
+    _U_dyn_cancel(&entries[0]);
+}
 
 /* The cursor only reads these addresses. DWARF 5 §6.4 and LSB §10.6:
  * each zR CIE selects PC-relative signed four-byte FDE addresses,
@@ -294,6 +350,7 @@ int main(int argc, char **argv)
     unw_context_t ctx = {0};
     unw_word_t stack[32] = {0, 0x4000, 0, 0x8000};
     assert(unw_getcontext(&ctx) == 0);
+    check_concurrent_registration();
     unw_word_t pc = (unw_word_t)code + 4;
     const unw_word_t ra = 0xc000;
 #if defined(__arm__)

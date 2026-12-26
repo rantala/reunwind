@@ -125,7 +125,13 @@ pub(super) fn lookup(
     table: impl FnOnce(&UnwDynInfo) -> Result<UnwProcInfo, UnwindError>,
     template_info: impl FnOnce(u32) -> Result<UnwProcInfo, UnwindError>,
 ) -> Result<Option<UnwProcInfo>, UnwindError> {
-    match registry::with_entry(ip, |di| registered(di, need, table))?.transpose()? {
+    // Every other step still needs the ELF tables while a writer holds the list, and a
+    // signal handler cannot wait for the thread it interrupted. Treat contention as a
+    // miss. The writer flushes the cache afterwards, so no row fetched now survives it.
+    let Ok(entry) = registry::with_entry(ip, |di| registered(di, need, table)) else {
+        return Ok(None);
+    };
+    match entry.transpose()? {
         Some(Registration::Procedure(info)) => Ok(Some(info)),
         Some(Registration::Alias {
             start,

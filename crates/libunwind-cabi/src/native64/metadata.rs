@@ -36,11 +36,11 @@ pub(super) unsafe extern "C" fn local_get_proc_name(
     }
     // SAFETY: The caller provides at least one writable byte at buf.
     unsafe { buf.write(0) };
+    // Look in the ELF symbols when a registration or cancellation holds the list.
     // SAFETY: The output buffer and offset satisfy this accessor's contract.
-    match unsafe { reunwind_cabi_common::registry::lookup_name(ip, buf, len, offp) } {
-        Ok(Some(rc)) => return rc,
-        Err(e) => return e.to_c_return(),
-        Ok(None) => {}
+    if let Ok(Some(rc)) = unsafe { reunwind_cabi_common::registry::lookup_name(ip, buf, len, offp) }
+    {
+        return rc;
     }
     match with_proc_name(ip, |symbol| {
         if !offp.is_null() {

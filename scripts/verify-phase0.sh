@@ -277,6 +277,15 @@ cc -std=c11 -g -Wall -Wextra -Werror -fno-optimize-sibling-calls \
     -o "$STAGE/bin/test-resume-signal-generic"
 "$STAGE/bin/test-resume-signal-generic"
 
+for variant in local generic; do
+    flags=(-DUNW_LOCAL_ONLY) libs=(-lunwind)
+    if [[ "$variant" == generic ]]; then flags=() libs=(-lunwind-x86_64 -lunwind); fi
+    cc -std=c11 -g -Wall -Wextra -Werror -fno-optimize-sibling-calls "${flags[@]}" \
+        -I"$STAGE/include" "$ROOT/tests/c-abi/test_cancel.c" \
+        -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" "${libs[@]}" -pthread -o "$STAGE/bin/test-cancel-$variant"
+    "$STAGE/bin/test-cancel-$variant"
+done
+
 if command -v objcopy >/dev/null 2>&1; then
     mkdir -p "$STAGE/bin/.debug"
     cp "$STAGE/bin/test-phase3-apis" "$STAGE/bin/test-phase3-apis-stripped"

@@ -15,6 +15,7 @@ use core::mem::MaybeUninit;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
+use crate::sys;
 pub use embedded::{closer_symbol, open_embedded_debuginfo};
 use open::{Fd, TaskFiles};
 use reunwind_elf::{ELF_MAGIC, ELFCLASS32, gnu_debuglink_crc32};
@@ -395,8 +396,7 @@ fn query_mapping_id(
     let mut proc_path = [0; 40];
     let pathname = format_proc_maps_path(pid, &mut proc_path)?;
     let build_id_size = u32::try_from(id.len()).ok()?;
-    // SAFETY: pathname is a terminated /proc path.
-    let fd = unsafe { libc::open(pathname, libc::O_RDONLY | libc::O_CLOEXEC) };
+    let fd = sys::open(pathname, libc::O_RDONLY | libc::O_CLOEXEC);
     if fd < 0 {
         return None;
     }
@@ -425,7 +425,7 @@ fn query_mapping_id(
     // The `libc` request type is `c_ulong` on glibc and `c_int` on musl.
     let rc = unsafe { libc::ioctl(fd, QUERY as _, &raw mut query) };
     // SAFETY: fd was opened above and is no longer in use.
-    unsafe { libc::close(fd) };
+    unsafe { sys::close(fd) };
     if rc != 0 || !(query.start..query.end).contains(&ip) {
         return None;
     }
@@ -1074,9 +1074,9 @@ fn format_proc_path(pid: i32, suffix: &[u8], buf: &mut [u8]) -> Option<usize> {
 }
 
 /// Format `/proc/self/maps\0` (for `pid < 0`) or `/proc/<pid>/maps\0` into `buf` without `alloc`.
-fn format_proc_maps_path(pid: i32, buf: &mut [u8; 40]) -> Option<*const c_char> {
+fn format_proc_maps_path(pid: i32, buf: &mut [u8; 40]) -> Option<&CStr> {
     format_proc_path(pid, b"/maps", buf)?;
-    Some(buf.as_ptr().cast::<c_char>())
+    CStr::from_bytes_until_nul(buf).ok()
 }
 
 /// Room for `/proc/<pid>/root` with any non-negative `pid_t`, or `/proc/self/root`, plus a NUL.
@@ -1090,18 +1090,13 @@ pub const PROC_ROOT_MAX: usize = 32;
 /// differs between C libraries.
 pub fn proc_root_dir(pid: i32, buf: &mut [u8; PROC_ROOT_MAX]) -> Option<usize> {
     let len = format_proc_path(pid, b"/root", buf)?;
-    // SAFETY: `buf` holds a NUL-terminated path.
-    let fd = unsafe {
-        libc::open(
-            buf.as_ptr().cast::<c_char>(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
+    let path = CStr::from_bytes_until_nul(buf).ok()?;
+    let fd = sys::open(path, libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC);
     if fd < 0 {
         return None;
     }
     // SAFETY: Closing the descriptor opened above.
-    let _ = unsafe { libc::close(fd) };
+    unsafe { sys::close(fd) };
     Some(len)
 }
 
@@ -1411,8 +1406,7 @@ fn scan_mapping(pid: i32, scanner: &mut MapsScanner<'_>) -> Option<MapMatch> {
     let mut proc_path = [0u8; 40];
     let proc_cstr = format_proc_maps_path(pid, &mut proc_path)?;
 
-    // SAFETY: `proc_cstr` is a valid stack-allocated NUL-terminated path.
-    let fd = unsafe { libc::open(proc_cstr, libc::O_RDONLY | libc::O_CLOEXEC) };
+    let fd = sys::open(proc_cstr, libc::O_RDONLY | libc::O_CLOEXEC);
     if fd < 0 {
         return None;
     }
@@ -1421,7 +1415,7 @@ fn scan_mapping(pid: i32, scanner: &mut MapsScanner<'_>) -> Option<MapMatch> {
     let mut found = None;
     loop {
         // SAFETY: `fd` is open and `chunk` is valid writable stack storage.
-        let n = unsafe { libc::read(fd, chunk.as_mut_ptr().cast::<c_void>(), chunk.len()) };
+        let n = unsafe { sys::read(fd, chunk.as_mut_ptr().cast::<c_void>(), chunk.len()) };
         let Ok(n) = usize::try_from(n) else {
             break;
         };
@@ -1436,7 +1430,7 @@ fn scan_mapping(pid: i32, scanner: &mut MapsScanner<'_>) -> Option<MapMatch> {
     }
 
     // SAFETY: Closing valid `fd`.
-    let _ = unsafe { libc::close(fd) };
+    unsafe { sys::close(fd) };
     found
 }
 

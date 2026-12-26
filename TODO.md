@@ -84,6 +84,10 @@ compatibility decisions.
         `local` modules of the other cursors. Start with x86-64. The FreeBSD
         crate still lacks memory writes, file images and separate debuginfo
         lookup, `.eh_frame_hdr` lookup and the `local_dwarf` helpers.
+  - [ ] Make the pipe transfers in
+        [mem_validate](crates/reunwind-os-freebsd/src/mem_validate.rs) safe under
+        `pthread_cancel`: `read`, `write` and `close` are cancellation points,
+        which the Linux crate avoids with `syscall(2)`.
   - [ ] Handle asymmetric signal trampolines: `amd64`
         (`sys/amd64/amd64/sigtramp.S`) maps
         `__vdso_sigcode` in an ELF shared-page VDSO with

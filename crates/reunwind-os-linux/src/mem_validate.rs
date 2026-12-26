@@ -26,6 +26,7 @@
 use core::ffi::{c_int, c_void};
 
 use crate::errno::{ErrnoGuard, errno};
+use crate::sys;
 use reunwind_core::{MemoryAccess, UnwindError};
 
 /// Fault-checked access to the calling process for native DWARF tables and stack data.
@@ -161,17 +162,15 @@ unsafe fn pipe_transfer(src: usize, dst: usize, len: usize) -> bool {
     let mut off = 0usize;
     while off < len {
         let n = (len - off).min(PIPE_CHUNK);
-        // SAFETY: The kernel validates the source range and fails with `EFAULT` if unreadable.
-        let written =
-            retry_eintr(|| unsafe { libc::write(wr, src.wrapping_add(off) as *const c_void, n) });
+        // The kernel validates the source range and fails with `EFAULT` if unreadable.
+        let written = retry_eintr(|| sys::write(wr, src.wrapping_add(off) as *const c_void, n));
         if written != n as isize {
             ok = false;
             break;
         }
         // SAFETY: The kernel validates the destination range and fails with `EFAULT` if it is
         // not writable; the pipe holds exactly `n` bytes.
-        let got =
-            retry_eintr(|| unsafe { libc::read(rd, dst.wrapping_add(off) as *mut c_void, n) });
+        let got = retry_eintr(|| unsafe { sys::read(rd, dst.wrapping_add(off) as *mut c_void, n) });
         if got != n as isize {
             ok = false;
             break;
@@ -180,8 +179,8 @@ unsafe fn pipe_transfer(src: usize, dst: usize, len: usize) -> bool {
     }
     // SAFETY: Both descriptors were created above and are closed exactly once.
     unsafe {
-        libc::close(rd);
-        libc::close(wr);
+        sys::close(rd);
+        sys::close(wr);
     }
     ok
 }

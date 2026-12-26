@@ -6,6 +6,7 @@
 use core::ffi::{CStr, c_int};
 
 use crate::errno::{ErrnoGuard, errno};
+use crate::sys;
 
 // Linux UAPI linux/openat2.h: the first openat2-only flag lives above
 // the int-sized flags accepted by open(2).
@@ -19,7 +20,7 @@ pub(super) struct Fd(c_int);
 impl Drop for Fd {
     fn drop(&mut self) {
         // SAFETY: Each successful open transfers one descriptor to this owner.
-        unsafe { libc::close(self.0) };
+        unsafe { sys::close(self.0) };
     }
 }
 
@@ -62,8 +63,7 @@ impl Fd {
             // filtered syscall. Never retry EFTYPE (Linux fs/namei.c,
             // do_open), ELOOP or a missing file through a different path.
             Err(libc::ENOSYS | libc::EINVAL | libc::EPERM) => {
-                // SAFETY: fallback is terminated and FLAGS needs no mode.
-                Self::from_result(unsafe { libc::open(fallback.as_ptr(), FLAGS) }).ok()
+                Self::from_result(sys::open(fallback, FLAGS)).ok()
             }
             Err(_) => None,
         }

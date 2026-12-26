@@ -12,5 +12,6 @@ pub mod mem_validate;
 pub mod mmap_pool;
 pub mod phdr;
 pub mod sigframe;
+mod sys;
 
 pub use reunwind_core::{ByteOrder, MemoryAccess, UnwindError};

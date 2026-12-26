@@ -24,7 +24,6 @@
 //! `errno` for the code a signal handler interrupted.
 
 use core::ffi::{c_int, c_void};
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::errno::{ErrnoGuard, errno};
 use reunwind_core::{MemoryAccess, UnwindError};
@@ -74,12 +73,6 @@ const PIPE_CHUNK: usize = 4096;
 
 // Errno values and open flags come from `libc` (Linux
 // `include/uapi/asm-generic/errno-base.h`, `errno.h` and `fcntl.h`).
-
-/// Cleared for good once `process_vm_readv(2)` / `process_vm_writev(2)` fail with `ENOSYS`
-/// (kernel without `CONFIG_CROSS_MEMORY_ATTACH`) or `EPERM` (seccomp policy). Access to the
-/// caller's own process always passes the ptrace check, so those errors do not depend on the
-/// address.
-static PROCESS_VM_USABLE: AtomicBool = AtomicBool::new(true);
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum Transfer {
@@ -136,12 +129,10 @@ unsafe fn process_vm_transfer(addr: usize, local: *mut u8, len: usize, dir: Dire
         // path, which retries the whole range and fails only if it is truly inaccessible.
         return Transfer::Unsupported;
     }
+    // A refusal is not remembered. A seccomp(2) filter belongs to one thread and can deny one
+    // direction only, and the extra system call is cheap next to the pipe's five.
     match errno() {
         libc::EFAULT => Transfer::Fault,
-        libc::ENOSYS | libc::EPERM => {
-            PROCESS_VM_USABLE.store(false, Ordering::Relaxed);
-            Transfer::Unsupported
-        }
         _ => Transfer::Unsupported,
     }
 }
@@ -208,13 +199,11 @@ pub fn read(addr: u64, dst: &mut [u8]) -> bool {
         return false;
     };
     let _errno = ErrnoGuard::save();
-    if PROCESS_VM_USABLE.load(Ordering::Relaxed) {
-        // SAFETY: The destination slice permits writes to the whole range.
-        match unsafe { process_vm_transfer(src, dst.as_mut_ptr(), len, Direction::FromAddr) } {
-            Transfer::Done => return true,
-            Transfer::Fault => return false,
-            Transfer::Unsupported => {}
-        }
+    // SAFETY: The destination slice permits writes to the whole range.
+    match unsafe { process_vm_transfer(src, dst.as_mut_ptr(), len, Direction::FromAddr) } {
+        Transfer::Done => return true,
+        Transfer::Fault => return false,
+        Transfer::Unsupported => {}
     }
     // SAFETY: The destination slice permits writes to the whole range.
     unsafe { pipe_transfer(src, dst.as_mut_ptr() as usize, len) }
@@ -246,14 +235,12 @@ pub unsafe fn write(addr: u64, src: &[u8]) -> bool {
         return false;
     };
     let _errno = ErrnoGuard::save();
-    if PROCESS_VM_USABLE.load(Ordering::Relaxed) {
-        // `process_vm_writev` only reads the local buffer.
-        // SAFETY: The caller permits any prefix of this write.
-        match unsafe { process_vm_transfer(dst, src.as_ptr().cast_mut(), len, Direction::ToAddr) } {
-            Transfer::Done => return true,
-            Transfer::Fault => return false,
-            Transfer::Unsupported => {}
-        }
+    // `process_vm_writev` only reads the local buffer.
+    // SAFETY: The caller permits any prefix of this write.
+    match unsafe { process_vm_transfer(dst, src.as_ptr().cast_mut(), len, Direction::ToAddr) } {
+        Transfer::Done => return true,
+        Transfer::Fault => return false,
+        Transfer::Unsupported => {}
     }
     // SAFETY: The caller permits any prefix of this write.
     unsafe { pipe_transfer(src.as_ptr() as usize, dst, len) }
@@ -300,6 +287,8 @@ pub fn is_readable(addr: u64, len: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
 
     // `PROT_*`, `MAP_*` (Linux `include/uapi/asm-generic/mman-common.h`, `mman.h`) and
@@ -424,6 +413,83 @@ mod tests {
             assert!(pipe_write(g.base + 24, &val));
             assert_eq!(read_u64(g.base + 24), Some(0x0123_4567_89ab_cdef));
             assert!(!write(g.base + g.page - 4, &val));
+        }
+    }
+
+    /// Fail one system call with `EPERM` in this thread and its future children. False means that
+    /// the kernel or an emulator has no seccomp filters.
+    fn deny_syscall(number: libc::c_long) -> bool {
+        // seccomp(2), Linux UAPI linux/filter.h: load `seccomp_data.nr` and compare it.
+        let op = |code: u32, jt, jf, k| libc::sock_filter {
+            code: code as u16,
+            jt,
+            jf,
+            k,
+        };
+        let mut filter = [
+            op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 0),
+            op(
+                libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+                0,
+                1,
+                number as u32,
+            ),
+            op(
+                libc::BPF_RET | libc::BPF_K,
+                0,
+                0,
+                libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
+            ),
+            op(libc::BPF_RET | libc::BPF_K, 0, 0, libc::SECCOMP_RET_ALLOW),
+        ];
+        let program = libc::sock_fprog {
+            len: filter.len() as u16,
+            filter: filter.as_mut_ptr(),
+        };
+        // SAFETY: Both options affect only the calling thread, and the program outlives the call.
+        unsafe {
+            libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
+                && libc::prctl(
+                    libc::PR_SET_SECCOMP,
+                    libc::SECCOMP_MODE_FILTER,
+                    &raw const program,
+                ) == 0
+        }
+    }
+
+    /// Transfer eight bytes in each direction with the system call and with the fallback.
+    fn transfers() -> [Transfer; 2] {
+        let (mut word, value) = (0u64, 42u64);
+        let addr = &raw mut word as u64;
+        // SAFETY: `word` is owned by this function and no reference to it is live.
+        assert!(unsafe { write(addr, &value.to_ne_bytes()) });
+        assert_eq!(read_u64(addr), Some(value));
+        let mut copy = [0u8; 8];
+        let copy = copy.as_mut_ptr();
+        // SAFETY: Both buffers are live, distinct and eight bytes long.
+        unsafe {
+            [
+                process_vm_transfer(addr as usize, copy, 8, Direction::FromAddr),
+                process_vm_transfer(addr as usize, copy, 8, Direction::ToAddr),
+            ]
+        }
+    }
+
+    #[test]
+    fn a_denied_call_affects_one_thread_and_direction() {
+        let before = transfers();
+        let denied = [
+            (libc::SYS_process_vm_readv, 0),
+            (libc::SYS_process_vm_writev, 1),
+        ];
+        for (number, index) in denied {
+            let inside = std::thread::spawn(move || deny_syscall(number).then(transfers)).join();
+            if let Some(inside) = inside.unwrap() {
+                let mut expected = before;
+                expected[index] = Transfer::Unsupported;
+                assert_eq!(inside, expected);
+            }
+            assert_eq!(transfers(), before);
         }
     }
 

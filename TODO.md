@@ -445,9 +445,6 @@ kernels and retain the existing paths where the interfaces are unavailable.
 - [ ] Compare remote pathnames containing newlines across the maps ioctl
       and text fallback with different buffer sizes. Preserve file identity
       checks when opening the path.
-- [ ] Track [direct read and write support](crates/reunwind-os-linux/src/mem_validate.rs#L162)
-      independently. An unsupported write or a thread-specific denial
-      should leave working direct reads available to other threads.
 - [ ] Verify local and remote vDSO lookup on an AArch64 kernel with 64 KiB pages.
 
 ## elf-unwind-audit

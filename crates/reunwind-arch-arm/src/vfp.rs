@@ -147,6 +147,19 @@ impl VfpRegisters {
         }))
     }
 
+    pub(crate) fn set_stack_slots(&mut self, first: u8, count: u64, sp: u64) {
+        for (index, location) in self
+            .0
+            .iter_mut()
+            .skip(usize::from(first))
+            .take(count as usize)
+            .enumerate()
+        {
+            *location =
+                DLocation::Whole(RegisterLocation::Mem(sp.saturating_add(index as u64 * 8)));
+        }
+    }
+
     pub(crate) fn captured() -> Self {
         Self(core::array::from_fn(|index| {
             DLocation::Whole(RegisterLocation::Reg(D0 as i32 + index as i32))

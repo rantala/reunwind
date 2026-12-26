@@ -2,11 +2,13 @@
 // Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
 
 #![no_std]
+#![doc = include_str!("../README.md")]
 
 pub use reunwind_core::{ByteOrder, MemoryAccess, SliceMemory, UnwindError};
 use reunwind_dwarf::FrameRules;
 pub use reunwind_dwarf::{CfaRule, CfiRegState, RegRule, RegisterLocation, RegisterReader};
 
+pub mod ehabi;
 pub mod linux;
 mod vfp;
 

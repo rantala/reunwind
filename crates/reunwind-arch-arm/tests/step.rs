@@ -374,6 +374,57 @@ fn set_pc_updates_r15_location_for_dwarf_register_rules() {
 }
 
 #[test]
+fn set_pc_feeds_ehabi_lookup_and_signal_steps() {
+    use reunwind_arch_arm::ehabi::IndexTable;
+
+    // Two-entry .ARM.exidx table at 0x6000:
+    //   0x1000 -> EXIDX_CANTUNWIND (1)
+    //   0x2220 -> inline Su16: vsp += 8 (0x01), finish (0xb0), finish (0xb0) -> 0x8001_b0b0
+    let table_addr: u64 = 0x6000;
+    let prel31 = |place: u64, target: u64| (target.wrapping_sub(place) as u32) & 0x7fff_ffff;
+    let exidx = words(&[
+        prel31(table_addr, 0x1000),
+        1,
+        prel31(table_addr + 8, 0x2220),
+        0x8001_b0b0,
+    ]);
+    let exidx_mem = SliceMemory::new(table_addr, &exidx);
+    let table = IndexTable {
+        addr: table_addr,
+        len: exidx.len() as u64,
+    };
+    let registers = captured(0x1000, 0x8000, 0x3005);
+    let mut cursor = Cursor::new(&registers).unwrap();
+    cursor.set_pc(0x2220);
+    assert_eq!(
+        cursor.step_ehabi(&table, &exidx_mem, &exidx_mem, &registers),
+        Ok(true)
+    );
+    assert_eq!((cursor.pc(), cursor.sp()), (0x3005, 0x8008));
+
+    // Overriding PC to an Arm EABI rt_sigreturn trampoline lets step_linux_signal
+    // recover the interrupted context from SP.
+    // Linux arch/arm/kernel/signal.c: `mov r7, #173; swi #0`.
+    let mut image = vec![0u8; 0x300];
+    let tramp_off = 0x0;
+    image[tramp_off..tramp_off + 4].copy_from_slice(&0xe3a0_70ad_u32.to_le_bytes());
+    image[tramp_off + 4..tramp_off + 8].copy_from_slice(&0xef00_0000_u32.to_le_bytes());
+    // rt_sigframe: siginfo (128 bytes) + ucontext header (32 bytes) + sigcontext core regs at +160.
+    let frame_base: u64 = 0x5100;
+    let sig_core = (frame_base - 0x5000) as usize + 160;
+    image[sig_core + (SP as usize) * 4..sig_core + (SP as usize) * 4 + 4]
+        .copy_from_slice(&0x7770_u32.to_le_bytes());
+    image[sig_core + (PC as usize) * 4..sig_core + (PC as usize) * 4 + 4]
+        .copy_from_slice(&0x4444_u32.to_le_bytes());
+    let sig_mem = SliceMemory::new(0x5000, &image);
+    let sig_regs = captured(0x1000, frame_base, 0xdead);
+    let mut sig_cursor = Cursor::new(&sig_regs).unwrap();
+    sig_cursor.set_pc(0x5000);
+    assert_eq!(sig_cursor.step_linux_signal(&sig_mem), Ok(true));
+    assert_eq!((sig_cursor.pc(), sig_cursor.sp()), (0x4444, 0x7770));
+}
+
+#[test]
 fn remote_lr_needs_a_fresh_source_even_when_sp_advances() {
     // arm-consumed-lr: recursion may return to the same PC from different slots.
     let regs = captured(0x1000, 0x8000, 0x2005);

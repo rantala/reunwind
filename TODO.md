@@ -411,9 +411,7 @@ access, three recovered frames and a second stop after resume.
       negative ELF32 bias and a DSO at `0xf7000000`. Exercise the 4 KiB
       page assumption on larger-page kernels and a return PC exactly at
       an executable segment's end.
-- [ ] Make [the compressed-frame test](crates/reunwind-elf/tests/compressed_debug_frame.rs#L23)
-      portable across supported hosts. AArch64 `as` rejects `--64`.
-      Keep both ELF classes. Extend [parser fuzz coverage](fuzz/fuzz_targets/elf_parse.rs)
+- [ ] Extend [parser fuzz coverage](fuzz/fuzz_targets/elf_parse.rs)
       to native Thumb name lookup, core memory, note iteration and file
       mappings with input-dependent addresses.
 

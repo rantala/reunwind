@@ -1,0 +1,361 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+
+#![doc = include_str!("../README.md")]
+
+use std::env;
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// The architecture whose libunwind C namespace the generic library exports.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Architecture {
+    /// 64-bit Arm.
+    Aarch64,
+    /// 32-bit Arm.
+    Arm,
+    /// 64-bit LoongArch.
+    LoongArch64,
+    /// 64-bit RISC-V with the LP64D ABI.
+    Riscv64,
+    /// 64-bit IBM Z.
+    S390x,
+    /// 32-bit x86.
+    X86,
+    /// 64-bit x86.
+    X86_64,
+}
+
+impl Architecture {
+    fn names(self) -> (&'static str, &'static str) {
+        // Cargo target_arch and the spelling used by libunwind's ELF ABI.
+        match self {
+            Self::Aarch64 => ("aarch64", "aarch64"),
+            Self::Arm => ("arm", "arm"),
+            Self::LoongArch64 => ("loongarch64", "loongarch64"),
+            Self::Riscv64 => ("riscv64", "riscv"),
+            Self::S390x => ("s390x", "s390x"),
+            Self::X86 => ("x86", "x86"),
+            Self::X86_64 => ("x86_64", "x86_64"),
+        }
+    }
+}
+
+/// Whether the generic library is built for its native architecture.
+///
+/// Foreign backends (built on x86-64 for another target) and x86-64 itself
+/// have no strong references to the local DSO, so they link an empty
+/// interface instead.
+fn is_native(architecture: Architecture, target_arch: &str) -> bool {
+    let (native_arch, _) = architecture.names();
+    native_arch == target_arch && architecture != Architecture::X86_64
+}
+
+/// Whether a `RUSTC_LINKER` value names a C compiler driver rather than a
+/// bare linker (`ld.lld`, `rust-lld`, ...), which cannot compile C.
+fn looks_like_compiler(cmd: &str) -> bool {
+    let base = cmd.rsplit(['/', '\\']).next().unwrap_or(cmd);
+    !matches!(
+        base,
+        "ld" | "ld.lld" | "ld.gold" | "lld" | "rust-lld" | "link.exe" | "gcc-ld" | "gold"
+    )
+}
+
+/// Pick the C compiler driving the link-interface compile: `CC_<target>`
+/// first, then a compiler-like `RUSTC_LINKER`, then `CC`, then `cc`.
+fn select_compiler(
+    target_cc: Option<OsString>,
+    rustc_linker: Option<OsString>,
+    cc: Option<OsString>,
+) -> OsString {
+    if let Some(cc) = target_cc {
+        return cc;
+    }
+    if let Some(linker) = rustc_linker
+        && looks_like_compiler(&linker.to_string_lossy())
+    {
+        return linker;
+    }
+    cc.unwrap_or_else(|| "cc".into())
+}
+
+/// Split a possibly multi-word compiler command (`ccache gcc`, `gcc -m32`)
+/// into the program and its leading arguments. Prefer an executable path as supplied.
+fn split_compiler(cmd: OsString) -> (OsString, Vec<OsString>) {
+    let Some(text) = cmd.to_str() else {
+        return (cmd, Vec::new());
+    };
+    if !text.is_empty()
+        && (!text.contains(char::is_whitespace)
+            || Path::new(&cmd).is_file()
+            || (!text.contains(std::path::MAIN_SEPARATOR)
+                && env::var_os("PATH").is_some_and(|path| {
+                    env::split_paths(&path).any(|dir| dir.join(&cmd).is_file())
+                })))
+    {
+        return (cmd, Vec::new());
+    }
+    let mut words = text.split_whitespace();
+    let program = words.next().unwrap_or("cc").to_string().into();
+    let args = words.map(OsString::from).collect();
+    (program, args)
+}
+
+#[expect(clippy::expect_used, reason = "Cargo must supply TARGET")]
+fn target_compiler() -> (OsString, Vec<OsString>) {
+    let target = env::var("TARGET")
+        .expect("Cargo target triple")
+        .replace('-', "_");
+    let target_cc = format!("CC_{target}");
+    for name in [target_cc.as_str(), "RUSTC_LINKER", "CC"] {
+        println!("cargo::rerun-if-env-changed={name}");
+    }
+    let target_value = env::var_os(&target_cc);
+    let linker_value = env::var_os("RUSTC_LINKER");
+    let cc_value = env::var_os("CC");
+    // A cross build with no target compiler configured would silently fall
+    // back to the host `cc` and produce a host-arch stub; name the fix.
+    let host = env::var("HOST").unwrap_or_default();
+    let target_triple = env::var("TARGET").unwrap_or_default();
+    if !host.is_empty()
+        && !target_triple.is_empty()
+        && host != target_triple
+        && target_value.is_none()
+        && cc_value.is_none()
+        && linker_value
+            .as_ref()
+            .is_none_or(|v| !looks_like_compiler(&v.to_string_lossy()))
+    {
+        println!(
+            "cargo::warning={target_cc} is not set for this cross build; \
+             falling back to the host compiler, which may produce a \
+             wrong-architecture link interface"
+        );
+    }
+    let cc = select_compiler(target_value, linker_value, cc_value);
+    split_compiler(cc)
+}
+
+/// Resolve the personality routine references in 32-bit Arm Linux unwind tables.
+///
+/// Every `.ARM.exidx` entry in Rust's precompiled `core` carries an
+/// `R_ARM_NONE` relocation to `__aeabi_unwind_cpp_pr0` or `pr1` (EHABI32
+/// §"The Arm-defined compact model", AAELF32 §"Static miscellaneous
+/// relocations"). GNU ld counts these as undefined references under
+/// `--no-undefined`. The pinned armhf libraries resolve them from
+/// `libgcc_s.so.1` (`DT_NEEDED` in `vendor/libunwind/src/abi/arm/linux-gnu/`).
+/// The libraries never call these routines and reunwind does not define
+/// them. Linking the toolchain's runtime matches the pinned GNU
+/// dependencies. This function emits nothing for other targets.
+pub fn link_arm_personality_routines() {
+    let os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    // The pinned armhf libraries and their GNU ld link use libgcc_s. Rust's
+    // self-contained musl targets use LLD, which does not reject the
+    // R_ARM_NONE personality references, and may not provide libgcc_s.
+    if os == "linux" && arch == "arm" && env == "gnu" {
+        println!("cargo::rustc-cdylib-link-arg=-Wl,--push-state,--no-as-needed");
+        println!("cargo::rustc-cdylib-link-arg=-lgcc_s");
+        println!("cargo::rustc-cdylib-link-arg=-Wl,--pop-state");
+    }
+}
+
+/// Emit Cargo linker arguments for a generic libunwind shared library.
+///
+/// On Linux, create a link-time interface in Cargo's `OUT_DIR` so the ELF
+/// linker can validate the dependency on the local library. The resulting
+/// shared object records the SONAME from libunwind's Linux ABI baselines
+/// (`vendor/libunwind/src/abi/<arch>/linux-gnu/`). This function emits no
+/// linker arguments on other operating systems.
+///
+/// # Panics
+///
+/// Panics if Cargo's build-script environment is incomplete, the interface
+/// cannot be written, or the target C compiler fails.
+#[expect(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "A missing or invalid link interface must stop the build"
+)]
+pub fn link_generic_library(architecture: Architecture) {
+    println!("cargo::rerun-if-changed=build.rs");
+    match env::var("CARGO_CFG_TARGET_OS") {
+        Ok(os) if os == "linux" => {}
+        Ok(_) => return,
+        Err(env::VarError::NotPresent) => return,
+        Err(env::VarError::NotUnicode(_)) => {
+            panic!("CARGO_CFG_TARGET_OS is not valid UTF-8")
+        }
+    }
+
+    let (program, prefix_args) = target_compiler();
+    let (_, abi_arch) = architecture.names();
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
+    let source = out.join("local-link-interface.c");
+    let interface = out.join("libunwind.so");
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").expect("Cargo target architecture");
+    // Foreign backends and x86-64 have no strong references to the local DSO.
+    let native = is_native(architecture, &target_arch);
+    let contents = if native {
+        include_str!("local-link-interface.c")
+    } else {
+        ""
+    };
+    fs::write(&source, contents).expect("write libunwind link interface");
+    // SONAME `libunwind.so.11` per `vendor/libunwind/src/abi/<arch>/linux-gnu/`.
+    let status = Command::new(program)
+        .args(&prefix_args)
+        .arg(format!("-DLOCAL_PREFIX=_UL{abi_arch}_"))
+        .args(["-shared", "-Wl,-soname,libunwind.so.11", "-o"])
+        .arg(&interface)
+        .arg(source)
+        .status()
+        .expect("invoke target C compiler for libunwind link interface");
+    assert!(status.success(), "build libunwind link interface: {status}");
+
+    // SONAME `libunwind-<arch>.so.11` per the same ABI baseline directory.
+    println!("cargo::rustc-cdylib-link-arg=-Wl,-soname,libunwind-{abi_arch}.so.11");
+    println!("cargo::rustc-cdylib-link-arg=-Wl,--no-as-needed");
+    println!("cargo::rustc-cdylib-link-arg={}", interface.display());
+    println!("cargo::rustc-cdylib-link-arg=-Wl,--as-needed");
+    println!("cargo::rustc-cdylib-link-arg=-Wl,--no-undefined");
+    println!("cargo::rustc-cdylib-link-arg=-lc");
+    link_arm_personality_routines();
+}
+
+/// Link against the native local and generic SONAMEs from the Linux ABI
+/// baseline. Only the public architecture entry points are used at runtime.
+///
+/// # Panics
+/// If the target compiler cannot build its link interfaces.
+#[expect(clippy::expect_used, reason = "The build needs both link interfaces")]
+pub fn link_companion_library(companion: &str) {
+    println!("cargo::rerun-if-changed=build.rs");
+    let os = env::var("CARGO_CFG_TARGET_OS").expect("Cargo target OS");
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").expect("Cargo target architecture");
+    if os != "linux"
+        || !matches!(
+            arch.as_str(),
+            "x86_64" | "x86" | "aarch64" | "arm" | "riscv64" | "s390x" | "loongarch64"
+        )
+    {
+        println!("cargo::error=libunwind-{companion} does not support {arch} on {os}");
+        return;
+    }
+    let arch = if arch == "riscv64" { "riscv" } else { &arch };
+    println!("cargo::rustc-env=UNW_ARCH={arch}");
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
+    let (program, args) = target_compiler();
+    // The pinned companion ABI lists the generic and local SONAMEs in DT_NEEDED.
+    println!("cargo::rustc-cdylib-link-arg=-Wl,--push-state,--no-as-needed");
+    for (soname, symbols) in [
+        (
+            format!("libunwind-{arch}.so.11"),
+            &[
+                "dwarf_find_unwind_table",
+                if arch == "arm" {
+                    "search_unwind_table"
+                } else {
+                    "dwarf_search_unwind_table"
+                },
+            ][..],
+        ),
+        ("libunwind.so.11".into(), &["get_accessors"][..]),
+    ] {
+        let source = out.join(format!("{soname}.c"));
+        let interface = out.join(&soname);
+        let source_text: String = symbols
+            .iter()
+            .map(|name| format!("void _U{arch}_{name}(void) {{}}\n"))
+            .collect();
+        fs::write(&source, source_text).expect("write link interface");
+        let status = Command::new(&program)
+            .args(&args)
+            .args(["-shared", "-nostdlib", "-fPIC"])
+            .arg(format!("-Wl,-soname,{soname}"))
+            .arg("-o")
+            .arg(&interface)
+            .arg(source)
+            .status()
+            .expect("invoke target compiler");
+        assert!(
+            status.success(),
+            "target compiler {program:?} failed building {soname}: {status}"
+        );
+        println!("cargo::rustc-cdylib-link-arg={}", interface.display());
+    }
+    println!("cargo::rustc-cdylib-link-arg=-Wl,--pop-state");
+    println!("cargo::rustc-cdylib-link-arg=-Wl,-soname,libunwind-{companion}.so.0");
+    println!("cargo::rustc-cdylib-link-arg=-Wl,--no-undefined");
+    link_arm_personality_routines();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn architecture_names_match_cargo_and_abi_spellings() {
+        assert_eq!(Architecture::Aarch64.names(), ("aarch64", "aarch64"));
+        assert_eq!(Architecture::Arm.names(), ("arm", "arm"));
+        assert_eq!(
+            Architecture::LoongArch64.names(),
+            ("loongarch64", "loongarch64")
+        );
+        // riscv64 is the Cargo spelling; the libunwind ABI uses `riscv`.
+        assert_eq!(Architecture::Riscv64.names(), ("riscv64", "riscv"));
+        assert_eq!(Architecture::S390x.names(), ("s390x", "s390x"));
+        assert_eq!(Architecture::X86.names(), ("x86", "x86"));
+        assert_eq!(Architecture::X86_64.names(), ("x86_64", "x86_64"));
+    }
+
+    #[test]
+    fn native_detection_excludes_x86_64_and_foreign() {
+        assert!(is_native(Architecture::Aarch64, "aarch64"));
+        assert!(is_native(Architecture::Arm, "arm"));
+        assert!(is_native(Architecture::Riscv64, "riscv64"));
+        assert!(is_native(Architecture::S390x, "s390x"));
+        assert!(is_native(Architecture::X86, "x86"));
+        assert!(!is_native(Architecture::X86_64, "x86_64"));
+        assert!(!is_native(Architecture::Aarch64, "x86_64"));
+        assert!(!is_native(Architecture::Riscv64, "x86_64"));
+    }
+
+    #[test]
+    fn compiler_precedence_target_then_linker_then_cc() {
+        let pick = |t: Option<&str>, l: Option<&str>, c: Option<&str>| {
+            select_compiler(
+                t.map(OsString::from),
+                l.map(OsString::from),
+                c.map(OsString::from),
+            )
+        };
+        assert_eq!(pick(Some("clang"), Some("gcc"), Some("cc1")), "clang");
+        assert_eq!(pick(None, Some("gcc"), Some("cc1")), "gcc");
+        assert_eq!(pick(None, None, Some("cc1")), "cc1");
+        assert_eq!(pick(None, None, None), "cc");
+        // A bare linker from RUSTC_LINKER is skipped in favor of CC.
+        assert_eq!(pick(None, Some("ld.lld"), Some("cc1")), "cc1");
+        assert_eq!(pick(None, Some("/usr/bin/rust-lld"), None), "cc");
+        assert_eq!(
+            pick(None, Some("/opt/clang/bin/clang"), None),
+            "/opt/clang/bin/clang"
+        );
+    }
+
+    #[test]
+    fn multi_word_compiler_commands_split() {
+        let (prog, args) = split_compiler("ccache gcc".into());
+        assert_eq!(prog, "ccache");
+        assert_eq!(args, vec![OsString::from("gcc")]);
+        let (prog, args) = split_compiler("gcc -m32".into());
+        assert_eq!(prog, "gcc");
+        assert_eq!(args, vec![OsString::from("-m32")]);
+        let (prog, args) = split_compiler("".into());
+        assert_eq!(prog, "cc");
+        assert!(args.is_empty());
+    }
+}

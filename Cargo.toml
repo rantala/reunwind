@@ -5,6 +5,7 @@
 resolver = "3"
 members = [
     "crates/reunwind-core",
+    "crates/reunwind-cabi-build",
     "crates/reunwind-cabi-common",
     "crates/reunwind-panic",
     "crates/reunwind-dwarf",
@@ -15,6 +16,7 @@ members = [
 [workspace.dependencies]
 libc = { version = "0.2", default-features = false }
 proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
+reunwind-cabi-build = { version = "=0.1.0", path = "crates/reunwind-cabi-build" }
 reunwind-cabi-common = { version = "=0.1.0", path = "crates/reunwind-cabi-common" }
 reunwind-core = { version = "=0.1.0", path = "crates/reunwind-core" }
 reunwind-dwarf = { version = "=0.1.0", path = "crates/reunwind-dwarf" }

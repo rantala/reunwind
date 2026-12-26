@@ -3,7 +3,13 @@
 
 [workspace]
 resolver = "3"
-members = []
+members = [
+    "crates/reunwind-core",
+]
+
+[workspace.dependencies]
+proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
+reunwind-core = { version = "=0.1.0", path = "crates/reunwind-core" }
 
 [workspace.package]
 version = "0.1.0"

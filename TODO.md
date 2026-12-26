@@ -86,11 +86,6 @@ compatibility decisions.
       [s390x](crates/libunwind-cabi-s390x/src/remote.rs). RV64 and
       LoongArch64 accept odd DWARF return PCs in `unw_step` (s390x already
       rejects them), and all three resume to odd target IPs.
-- [ ] Separate trampoline recognition failure from context-read failure in
-      [LoongArch64 `try_step`](crates/libunwind-cabi-loongarch64/src/remote.rs)
-      and [`step_linux_signal`](crates/reunwind-arch-loongarch64/src/linux.rs).
-      A `-UNW_ENOINFO` read of a recognized trampoline's saved PC currently
-      falls through to CFI and can fabricate an unrelated caller.
 - [ ] Honor the aligned-word `access_mem` contract in memory-backed
       `unw_set_reg` writes for unaligned expression locations on
       [RV64](crates/libunwind-cabi-riscv/src/remote.rs),

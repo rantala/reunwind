@@ -160,9 +160,8 @@ impl RemoteCursor {
             let stepped = self.frame.step_without_info_public(None, &memory, &target);
             return reunwind_arch_loongarch64::dwarf_step_result(stepped);
         }
-        match self.frame.step_linux_signal(&memory) {
-            Err(UnwindError::NoInfo) => {}
-            result => return result,
+        if let Some(stepped) = self.frame.try_step_linux_signal(&memory)? {
+            return Ok(stepped);
         }
         // SAFETY: The cursor keeps the target and its accessor argument live through apply.
         let result = unsafe {

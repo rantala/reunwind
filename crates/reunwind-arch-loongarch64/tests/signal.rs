@@ -18,6 +18,7 @@ fn trampoline_requires_the_complete_aligned_instruction_pair() {
     let mut cursor = Cursor::new(0x1004, 0);
     assert_eq!(cursor.signal_trampoline(&empty), Err(UnwindError::Invalid));
     assert_eq!(cursor.step_linux_signal(&empty), Err(UnwindError::NoInfo));
+    assert_eq!(cursor.try_step_linux_signal(&empty), Ok(None));
     // The pair may start on a four-byte boundary within an eight-byte word.
     let bytes = [[0; 4].as_slice(), &TRAMPOLINE].concat();
     let mem = SliceMemory::new(0x1000, &bytes);

@@ -56,14 +56,25 @@ impl Cursor {
     }
 
     /// Recover the interrupted integer context from the signal restorer's stack.
-    /// Keep save locations for subsequent CFI rules and use the exact interrupted PC.
+    /// `NoInfo` also reports a frame that is not a signal restorer.
     pub fn step_linux_signal(&mut self, memory: &dyn MemoryAccess) -> Result<bool, UnwindError> {
+        self.try_step_linux_signal(memory)?
+            .ok_or(UnwindError::NoInfo)
+    }
+
+    /// Like [`Self::step_linux_signal`], but return `None` for any other frame. An
+    /// error then belongs to a recognized restorer, whose caller no CFI can supply.
+    /// Keep save locations for subsequent CFI rules and use the exact interrupted PC.
+    pub fn try_step_linux_signal(
+        &mut self,
+        memory: &dyn MemoryAccess,
+    ) -> Result<Option<bool>, UnwindError> {
         // An unreadable code sample may still have usable CFI. An explicit
         // accessor stop must reach the caller (unw_create_addr_space(3)).
         match self.signal_trampoline(memory) {
             Ok(true) => {}
             Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
-            _ => return Err(UnwindError::NoInfo),
+            _ => return Ok(None),
         }
         let context = self
             .sp
@@ -95,6 +106,6 @@ impl Cursor {
             activation: true,
             eh_args: self.eh_args,
         };
-        Ok(true)
+        Ok(Some(true))
     }
 }

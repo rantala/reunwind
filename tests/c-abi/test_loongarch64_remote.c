@@ -8,10 +8,11 @@
      recovers the caller SP, PC and saved fp (`loongarch64-prologue-scan`). Without
      get_proc_name the walk ends at that frame, as in pinned libunwind.
    - A get_proc_name stop returns its error (`fallback-stop-unwind`).
+   - A signal trampoline whose saved PC is unreadable returns that error.
    - Leaf rows and an unreadable r1 spill end the walk with 0.
    - A registered DYNAMIC procedure is reported by IP and for a cursor
      (test_remote_dynamic.h, `remote-dyn-cursor-proc-info`).
-   `--pinned` skips the slot checks, the recovered caller and the stop error, because
+   `--pinned` skips the slot and signal checks, the recovered caller and the stop error, because
    the pin ends every frame without CFI and returns 0 for that stop. */
 
 #include <assert.h>
@@ -224,6 +225,83 @@ static void check_ip(unw_cursor_t *cursor, struct capture *capture)
     *capture = saved;
 }
 
+/* Linux arch/loongarch/include/asm/sigframe.h: a 128-byte siginfo and a ucontext
+   whose sigcontext, sc_pc then sc_regs[32], starts at byte 176. */
+#define SC_WORD ((128 + 176) / 8)
+#define INTERRUPTED (CODE + 0x40)
+
+struct signal_sample {
+    unw_word_t regs[UNW_LOONGARCH64_PC + 1];
+    unw_word_t frame[SC_WORD + 33];
+    unw_word_t hidden; /* an address that access_mem does not have */
+    unsigned lookups;
+};
+
+static int signal_mem(unw_addr_space_t as, unw_word_t addr, unw_word_t *v, int write, void *arg)
+{
+    (void)as;
+    struct signal_sample *s = arg;
+    if (addr == s->hidden)
+        return -UNW_ENOINFO;
+    if (addr == CODE && !write) {
+        /* arch/loongarch/vdso/sigreturn.S: li.w a7,139; syscall 0. */
+        *v = UINT64_C(0x002b000003822c0b);
+        return 0;
+    }
+    if (addr < STACK || addr >= STACK + sizeof(s->frame))
+        return -UNW_EINVAL;
+    unw_word_t *slot = &s->frame[(addr - STACK) / sizeof(*slot)];
+    if (write)
+        *slot = *v;
+    else
+        *v = *slot;
+    return 0;
+}
+
+static int signal_reg(unw_addr_space_t as, unw_regnum_t n, unw_word_t *v, int write, void *arg)
+{
+    (void)as;
+    struct signal_sample *s = arg;
+    if (n < 0 || n > UNW_LOONGARCH64_PC || n == 32)
+        return -UNW_EBADREG;
+    if (write)
+        s->regs[n] = *v;
+    else
+        *v = s->regs[n];
+    return 0;
+}
+
+static int signal_find(unw_addr_space_t as, unw_word_t ip, unw_proc_info_t *pi, int need, void *arg)
+{
+    (void)as; (void)ip; (void)pi; (void)need;
+    ++((struct signal_sample *)arg)->lookups;
+    return -UNW_ENOINFO;
+}
+
+static void check_signal(void)
+{
+    unw_accessors_t accessors = {.access_reg = signal_reg, .access_mem = signal_mem,
+                                 .find_proc_info = signal_find, .put_unwind_info = put,
+                                 .get_dyn_info_list_addr = no_dyn_list};
+    unw_addr_space_t as = unw_create_addr_space(&accessors, 0);
+    assert(as);
+    struct signal_sample s = {.regs = {[1] = CALLER, [3] = STACK, [UNW_LOONGARCH64_PC] = CODE}};
+    s.frame[SC_WORD] = INTERRUPTED;
+    for (int r = 0; r < 32; ++r)
+        s.frame[SC_WORD + 1 + r] = 0x1000 + r * 16;
+    unw_cursor_t c;
+    /* A recognized trampoline without its sc_pc has no CFI caller to try. */
+    s.hidden = STACK + SC_WORD * 8;
+    assert(unw_init_remote(&c, as, &s) == 0);
+    assert(unw_is_signal_frame(&c) == 1);
+    assert(unw_step(&c) == -UNW_ENOINFO && s.lookups == 0);
+    assert(get(&c, UNW_REG_IP) == CODE && get(&c, UNW_REG_SP) == STACK);
+    s.hidden = 0;
+    assert(unw_step(&c) == 1 && get(&c, UNW_REG_IP) == INTERRUPTED);
+    assert(get(&c, UNW_REG_SP) == 0x1030 && get(&c, 22) == 0x1000 + 22 * 16);
+    unw_destroy_addr_space(as);
+}
+
 int main(int argc, char **argv)
 {
     const int pinned = argc == 2 && strcmp(argv[1], "--pinned") == 0;
@@ -231,6 +309,8 @@ int main(int argc, char **argv)
                                  .put_unwind_info = put, .get_dyn_info_list_addr = no_dyn_list};
     accessors.resume = resume;
     check_remote_dynamic(pinned, 0, 4, 0); /* remote-dyn-cursor-proc-info */
+    if (!pinned)
+        check_signal();
     unw_addr_space_t as = unw_create_addr_space(&accessors, 0);
     assert(as);
     struct capture capture = {.regs = {[1] = 0xdead, [3] = STACK, [23] = 0x5353,

@@ -493,18 +493,6 @@ workloads in distinct PID and mount namespaces.
       in-container C ABI and replay the same capture on the host.
       [Target scope](AGENTS.md#target-scope)
 
-## Avoidable copies in the crates
-
-Measure the CPU time and peak RSS impact of cache changes with the
-[perf replay benchmark](docs/perf-benchmark.md).
-
-- [ ] Have `lookup_or_fetch` write cache hits directly into the caller's
-      result storage. The release build copies the 1,080-byte result
-      after taking a snapshot under the shard lock. Pass the row by
-      reference on insertion to avoid staging another roughly 1 KiB on
-      a miss. Keep the shard lock scoped to cache access.
-      [Register-state cache](crates/reunwind-cabi-common/src/cache.rs#L391)
-
 ## Coverage notes for fallbacks
 
 - Most Ubuntu armhf C code has no EHABI entry. In glibc, `.ARM.exidx` starts

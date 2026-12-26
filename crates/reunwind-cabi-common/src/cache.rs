@@ -5,6 +5,7 @@
 
 use core::cell::UnsafeCell;
 use core::ffi::c_int;
+use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 
 use reunwind_core::{UnwCachingPolicy, UnwindError};
@@ -281,7 +282,7 @@ impl RsCache {
     /// storage. Runtime address spaces initialize their embedded cache in
     /// place with [`Self::init_at`], so all 128 slots stay off the stack.
     pub(crate) const fn new() -> Self {
-        let mut cache = core::mem::MaybeUninit::uninit();
+        let mut cache = MaybeUninit::uninit();
         // SAFETY: The slot is exclusive and init_at initializes every field.
         unsafe {
             Self::init_at(cache.as_mut_ptr());
@@ -408,23 +409,29 @@ impl RsCache {
     /// invoking user callbacks. The fetched flag says whether to keep the
     /// row. A concurrent policy change, resize, or flush discards any
     /// insert whose lookup began under the previous epoch.
-    pub fn lookup_or_fetch(
+    ///
+    /// `consume` borrows the row, because a row is about 1 KiB and moving it out
+    /// would copy it again. No shard lock is held during the call.
+    pub fn lookup_or_fetch<R>(
         &self,
         policy: &AtomicI32,
         ip: u64,
         fetch: impl FnOnce() -> Result<(UnwProcInfo, CfiRegState, bool), UnwindError>,
-    ) -> Result<(UnwProcInfo, CfiRegState), UnwindError> {
-        let Some((epoch, tag)) = self.lookup_context(policy) else {
-            return fetch().map(|(pi, row, _)| (pi, row));
-        };
-        if let Some(hit) = self.get_for_thread(ip, tag) {
-            return Ok(hit);
+        consume: impl FnOnce(UnwProcInfo, &CfiRegState) -> R,
+    ) -> Result<R, UnwindError> {
+        let context = self.lookup_context(policy);
+        if let Some((_, tag)) = context {
+            let mut row = MaybeUninit::uninit();
+            if let Some(pi) = self.read_into(ip, tag, &mut row) {
+                // SAFETY: read_into initializes the row for a hit.
+                return Ok(consume(pi, unsafe { row.assume_init_ref() }));
+            }
         }
         let (pi, row, keep) = fetch()?;
-        if keep {
-            self.insert_for_thread(epoch, ip, tag, &pi, row);
+        if keep && let Some((epoch, tag)) = context {
+            self.insert_for_thread(epoch, ip, tag, &pi, &row);
         }
-        Ok((pi, row))
+        Ok(consume(pi, &row))
     }
 
     /// Look up a cached `(UnwProcInfo, CfiRegState)` for `lookup_ip` in global mode (`thread_tag = 0`).
@@ -441,6 +448,20 @@ impl RsCache {
         lookup_ip: u64,
         thread_tag: u64,
     ) -> Option<(UnwProcInfo, CfiRegState)> {
+        let mut row = MaybeUninit::uninit();
+        let pi = self.read_into(lookup_ip, thread_tag, &mut row)?;
+        // SAFETY: read_into initializes the row for a hit.
+        Some((pi, unsafe { row.assume_init() }))
+    }
+
+    /// Copy a cached row straight from its slot to `row`. Initialize `row` and return
+    /// the procedure only for a hit.
+    fn read_into(
+        &self,
+        lookup_ip: u64,
+        thread_tag: u64,
+        row: &mut MaybeUninit<CfiRegState>,
+    ) -> Option<UnwProcInfo> {
         let (shard_idx, entry_idx) = self.locate(lookup_ip, thread_tag);
         let mut guard = self.shards[shard_idx].try_lock()?;
         let cur_epoch = self.epoch.load(Ordering::Acquire);
@@ -463,7 +484,8 @@ impl RsCache {
             unwind_info: core::ptr::null_mut(),
             extra: UnwTdepProcInfo::default(),
         };
-        Some((pi, entry.cfi))
+        row.write(entry.cfi);
+        Some(pi)
     }
 
     /// Insert a successful lookup into the cache in global mode (`thread_tag = 0`).
@@ -473,7 +495,7 @@ impl RsCache {
         snapshot: RsCacheEpoch,
         lookup_ip: u64,
         pi: &UnwProcInfo,
-        cfi: CfiRegState,
+        cfi: &CfiRegState,
     ) {
         self.insert_for_thread(snapshot, lookup_ip, 0, pi, cfi);
     }
@@ -492,7 +514,7 @@ impl RsCache {
         lookup_ip: u64,
         thread_tag: u64,
         pi: &UnwProcInfo,
-        cfi: CfiRegState,
+        cfi: &CfiRegState,
     ) {
         // DWARF 5 §6.4.1 expression rules borrow bytecode from the CIE or FDE.
         // A cache hit has no live provider to keep those bytes readable.
@@ -524,7 +546,7 @@ impl RsCache {
             gp: pi.gp,
             flags: pi.flags,
             format: pi.format,
-            cfi,
+            cfi: *cfi,
         };
     }
 
@@ -575,7 +597,7 @@ mod tests {
         let pi = test_pi(0x1000, 0x1040);
         let old = CACHE.epoch();
         let row = CfiRegState::new(16, 8, false);
-        CACHE.insert(old, ip, &pi, row);
+        CACHE.insert(old, ip, &pi, &row);
         assert!(CACHE.get(ip).is_some());
         publish_state(&seen, 2, || {
             // Simulate a signal handler entering at the exact pre-flush
@@ -584,9 +606,9 @@ mod tests {
             assert!(CACHE.get(ip).is_none());
             CACHE.flush(0, 0);
         });
-        CACHE.insert(old, ip, &pi, row);
+        CACHE.insert(old, ip, &pi, &row);
         assert!(CACHE.get(ip).is_none());
-        CACHE.insert(CACHE.epoch(), ip, &pi, row);
+        CACHE.insert(CACHE.epoch(), ip, &pi, &row);
         publish_state(&seen, 2, || CACHE.flush(0, 0));
         assert!(CACHE.get(ip).is_some());
     }
@@ -601,7 +623,7 @@ mod tests {
             let state =
                 |(version, generation, first)| DynListState::new(version, generation, first);
             CACHE.sync_dyn_list(&seen, state(old));
-            CACHE.insert(CACHE.epoch(), 0x1010, &pi, row);
+            CACHE.insert(CACHE.epoch(), 0x1010, &pi, &row);
             CACHE.sync_dyn_list(&seen, state(new));
             CACHE.get(0x1010).is_some()
         };
@@ -630,7 +652,7 @@ mod tests {
         let cfi = CfiRegState::new(16, 8, false);
 
         assert!(cache.get(0x1010).is_none());
-        cache.insert(cache.epoch(), 0x1010, &pi, cfi);
+        cache.insert(cache.epoch(), 0x1010, &pi, &cfi);
         let (hit_pi, hit_cfi) = cache.get(0x1010).expect("expected cache hit");
         assert_eq!(hit_pi.start_ip, 0x1000);
         assert_eq!(hit_cfi.return_addr_reg, 16);
@@ -641,16 +663,16 @@ mod tests {
         assert!(cache.get(0x1010).is_none());
 
         // Full flush via (0, 0)
-        cache.insert(cache.epoch(), 0x1010, &pi, cfi);
+        cache.insert(cache.epoch(), 0x1010, &pi, &cfi);
         assert!(cache.get(0x1010).is_some());
         cache.flush(0, 0);
         assert!(cache.get(0x1010).is_none());
 
         // Resizing flushes; setting the same size again does not.
-        cache.insert(cache.epoch(), 0x1010, &pi, cfi);
+        cache.insert(cache.epoch(), 0x1010, &pi, &cfi);
         cache.set_size(16).unwrap();
         assert!(cache.get(0x1010).is_none());
-        cache.insert(cache.epoch(), 0x1010, &pi, cfi);
+        cache.insert(cache.epoch(), 0x1010, &pi, &cfi);
         cache.set_size(16).unwrap();
         assert!(cache.get(0x1010).is_some());
 
@@ -658,7 +680,7 @@ mod tests {
         let tid_a = current_thread_tag();
         assert_ne!(tid_a, 0);
         let tid_b = tid_a.wrapping_add(0x1000);
-        cache.insert_for_thread(cache.epoch(), 0x1010, tid_a, &pi, cfi);
+        cache.insert_for_thread(cache.epoch(), 0x1010, tid_a, &pi, &cfi);
         assert!(cache.get_for_thread(0x1010, tid_a).is_some());
         assert!(cache.get_for_thread(0x1010, tid_b).is_none());
         cache.flush(0, 0);
@@ -675,7 +697,7 @@ mod tests {
             addr: 0x2000,
             len: 3,
         };
-        cache.insert(cache.epoch(), 0x1010, &pi, row);
+        cache.insert(cache.epoch(), 0x1010, &pi, &row);
         assert!(cache.get(0x1010).is_none());
 
         row.cfa = CfaRule::RegisterOffset { reg: 7, offset: 8 };
@@ -690,12 +712,12 @@ mod tests {
             },
         ] {
             row.set_reg_rule(16, rule).unwrap();
-            cache.insert(cache.epoch(), 0x1010, &pi, row);
+            cache.insert(cache.epoch(), 0x1010, &pi, &row);
             assert!(cache.get(0x1010).is_none());
         }
 
         row.set_reg_rule(16, RegRule::Offset(-8)).unwrap();
-        cache.insert(cache.epoch(), 0x1010, &pi, row);
+        cache.insert(cache.epoch(), 0x1010, &pi, &row);
         assert_eq!(cache.get(0x1010).unwrap().1, row);
     }
 
@@ -709,22 +731,22 @@ mod tests {
         // Snapshot, then a flush (e.g. `dlclose` + `unw_flush_cache`) while the lookup runs.
         let stale = cache.epoch();
         cache.flush(0, 0);
-        cache.insert(stale, 0x1010, &test_pi(0x1000, 0x1040), cfi);
+        cache.insert(stale, 0x1010, &test_pi(0x1000, 0x1040), &cfi);
         assert!(cache.get(0x1010).is_none());
-        cache.insert_for_thread(stale, 0x1010, tag, &test_pi(0x1000, 0x1040), cfi);
+        cache.insert_for_thread(stale, 0x1010, tag, &test_pi(0x1000, 0x1040), &cfi);
         assert!(cache.get_for_thread(0x1010, tag).is_none());
 
         // A resize also voids lookups that started before it.
         let stale = cache.epoch();
         cache.set_size(4).unwrap();
-        cache.insert(stale, 0x1010, &test_pi(0x1000, 0x1040), cfi);
+        cache.insert(stale, 0x1010, &test_pi(0x1000, 0x1040), &cfi);
         assert!(cache.get(0x1010).is_none());
 
         // A dropped insert leaves a live entry for the same key in place.
         let stale = cache.epoch();
         cache.flush(0, 0);
-        cache.insert(cache.epoch(), 0x1010, &test_pi(0x1000, 0x1040), cfi);
-        cache.insert(stale, 0x1010, &test_pi(0x0bad, 0x0bad), cfi);
+        cache.insert(cache.epoch(), 0x1010, &test_pi(0x1000, 0x1040), &cfi);
+        cache.insert(stale, 0x1010, &test_pi(0x0bad, 0x0bad), &cfi);
         let (hit, _) = cache.get(0x1010).expect("live entry must survive");
         assert_eq!(hit.start_ip, 0x1000);
     }
@@ -734,7 +756,7 @@ mod tests {
         static CACHE: RsCache = RsCache::new();
         let pi = test_pi(0x1000, 0x1040);
         let cfi = CfiRegState::new(16, 8, false);
-        CACHE.insert(CACHE.epoch(), 0x1010, &pi, cfi);
+        CACHE.insert(CACHE.epoch(), 0x1010, &pi, &cfi);
         assert!(CACHE.get(0x1010).is_some());
 
         // Hold the entry's shard lock, as a lookup interrupted by a signal handler would.
@@ -745,7 +767,7 @@ mod tests {
 
         // Same thread (the signal-handler case): lookups miss and inserts are skipped.
         assert!(CACHE.get(0x1010).is_none());
-        CACHE.insert(CACHE.epoch(), 0x1010, &pi, cfi);
+        CACHE.insert(CACHE.epoch(), 0x1010, &pi, &cfi);
 
         // Flushes must return while the lock is held. Run them on another thread so that a
         // regression fails the test instead of hanging it.
@@ -766,7 +788,7 @@ mod tests {
             CACHE.get(0x1010).is_none(),
             "flush while the shard was locked must still invalidate its entries"
         );
-        CACHE.insert(CACHE.epoch(), 0x1010, &pi, cfi);
+        CACHE.insert(CACHE.epoch(), 0x1010, &pi, &cfi);
         assert!(CACHE.get(0x1010).is_some());
     }
 
@@ -785,7 +807,7 @@ mod tests {
                     let pi = test_pi(tag, tag);
                     for phase in 0..2 {
                         if phase == turn {
-                            CACHE.insert_for_thread(CACHE.epoch(), IP, tag, &pi, cfi);
+                            CACHE.insert_for_thread(CACHE.epoch(), IP, tag, &pi, &cfi);
                             let (hit, _) = CACHE.get_for_thread(IP, tag).expect("own entry");
                             assert_eq!(hit.start_ip, tag);
                         }
@@ -830,7 +852,7 @@ mod tests {
         };
         let fill = |tag| {
             for &ip in &keys {
-                cache.insert_for_thread(cache.epoch(), ip, tag, &test_pi(ip, tag), cfi);
+                cache.insert_for_thread(cache.epoch(), ip, tag, &test_pi(ip, tag), &cfi);
             }
         };
         // Tag zero is the global mode. The others start at different shards.
@@ -882,7 +904,7 @@ mod tests {
                                 assert_eq!((hit.start_ip, hit.end_ip), (ip, tag));
                             }
                             None => {
-                                CACHE.insert_for_thread(epoch, ip, tag, &test_pi(ip, tag), cfi);
+                                CACHE.insert_for_thread(epoch, ip, tag, &test_pi(ip, tag), &cfi);
                             }
                         }
                         if worker == 0 && i % period == 0 {
@@ -903,7 +925,7 @@ mod tests {
         cache.set_size(16).unwrap();
         assert_eq!(cache.slot_mask.load(Ordering::Relaxed), 15);
         let epoch_before = cache.epoch();
-        cache.insert(epoch_before, 0x1010, &test_pi(0x1000, 0x1040), cfi);
+        cache.insert(epoch_before, 0x1010, &test_pi(0x1000, 0x1040), &cfi);
         assert!(cache.get(0x1010).is_some());
 
         for oversized in [RS_CACHE_ENTRIES + 1, usize::MAX] {

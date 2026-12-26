@@ -1024,24 +1024,23 @@ pub unsafe fn with_frame_cfi<const N: usize, W: CAbiWord, F: Copy, R>(
         };
         Ok((metadata, row, keep))
     };
-    let lookup = if registered.is_some() {
-        fetch().map(|(metadata, row, _)| (metadata, row))
-    } else {
-        cache.lookup_or_fetch(policy, lookup_ip, fetch)
-    };
-
-    let result = lookup.map(|(metadata, row)| {
+    let consume = |metadata: UnwProcInfo, row: &CfiRegState| {
         if metadata.format == UnwDynInfoFormat::Table as c_int
             || metadata.flags & UNW_PI_FLAG_DEBUG_FRAME != 0
         {
             // SAFETY: The cursor keeps the address space live. Always copy
             // expression operands through the kernel, including after lookup.
             let host = HostMemory::new(unsafe { (*as_ptr).byte_order });
-            consume(metadata, &row, Some(&host))
+            consume(metadata, row, Some(&host))
         } else {
-            consume(metadata, &row, None)
+            consume(metadata, row, None)
         }
-    });
+    };
+    let result = if registered.is_some() {
+        fetch().map(|(metadata, row, _)| consume(metadata, &row))
+    } else {
+        cache.lookup_or_fetch(policy, lookup_ip, fetch, consume)
+    };
     if let Some(put) = release {
         // SAFETY: Only a successful find arms release. Pair it even on parse or step errors.
         unsafe { put(as_ptr, &mut pi, arg) };

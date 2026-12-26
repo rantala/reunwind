@@ -583,7 +583,7 @@ impl RemoteCursor {
                             unwind_info: ptr::null_mut(),
                             extra: UnwTdepProcInfo::default(),
                         };
-                        cache.insert_for_thread(epoch, cache_key, tag, &metadata, row);
+                        cache.insert_for_thread(epoch, cache_key, tag, &metadata, &row);
                     }
                     Ok(self.apply_dwarf(&row, Some(mem)))
                 })

@@ -890,7 +890,7 @@ mod tests {
                 let pi: UnwProcInfo = core::mem::zeroed();
                 let row = CfiRegState::new(16, 8, false);
                 let epoch = space.rs_cache.epoch();
-                space.rs_cache.insert(epoch, 0x2000, &pi, row);
+                space.rs_cache.insert(epoch, 0x2000, &pi, &row);
                 assert!(space.rs_cache.get(0x2000).is_some());
 
                 for oversized in [RS_CACHE_ENTRIES + 1, usize::MAX] {

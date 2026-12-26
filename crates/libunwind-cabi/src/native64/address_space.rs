@@ -97,8 +97,10 @@ pub(super) unsafe fn step(
     // SAFETY: The cursor's address space supplies its iterator.
     let hook = unsafe { local_hook(space) };
     cursor.step_with(|ip| {
-        cache
-            .lookup_or_fetch(policy, ip, || {
+        cache.lookup_or_fetch(
+            policy,
+            ip,
+            || {
                 let (fde, bases, info) = if let Some(entry) = super::dynamic::lookup(ip, 0, hook)? {
                     let (fde, bases) = entry.dwarf.ok_or(UnwindError::NoInfo)?;
                     (fde, bases, entry.info)
@@ -111,8 +113,9 @@ pub(super) unsafe fn step(
                 };
                 let row = reunwind_dwarf::evaluate_cfi(&LocalMemory, &fde, ip, &bases)?;
                 Ok((info, row, true))
-            })
-            .map(|(_, row)| row)
+            },
+            |_, row| *row,
+        )
     })
 }
 

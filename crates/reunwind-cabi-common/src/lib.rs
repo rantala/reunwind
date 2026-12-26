@@ -12,7 +12,7 @@ pub mod debug_frame;
 pub mod dwarf;
 pub mod dwarf32;
 pub mod elf;
-mod native_generic;
+pub mod native_generic;
 pub mod registry;
 
 /// Error values returned by libunwind-compatible entry points.

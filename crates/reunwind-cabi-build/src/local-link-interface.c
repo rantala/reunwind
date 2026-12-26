@@ -14,6 +14,7 @@
 
 extern void *LOCAL(local_addr_space);
 void *LOCAL(local_addr_space);
+FUNCTION(init_local2)
 FUNCTION(set_cache_size)
 FUNCTION(get_proc_info_in_range)
 FUNCTION(dwarf_search_unwind_table)
@@ -23,7 +24,6 @@ void _U_dyn_info_list_addr(void);
 void _U_dyn_info_list_addr(void) {}
 FUNCTION(dwarf_find_unwind_table)
 #else
-FUNCTION(init_local2)
 FUNCTION(step)
 FUNCTION(resume)
 FUNCTION(get_reg)
@@ -40,6 +40,10 @@ FUNCTION(reg_states_iterate)
 FUNCTION(apply_reg_state)
 #endif
 
+#if defined(__i386__)
+void _Ux86_setcontext(void);
+void _Ux86_setcontext(void) {}
+#endif
 #if defined(__arm__)
 FUNCTION(search_unwind_table)
 #endif

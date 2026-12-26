@@ -16,7 +16,8 @@
  *   table and a supplied range on a remote space it created.
  * - unw_get_proc_info_by_ip() and unw_get_proc_name_by_ip() on the local
  *   space find main. A Rust generic library on libunwind's local base
- *   forwards its local accessors with libunwind's own local space.
+ *   forwards its local accessors with libunwind's own local space, also
+ *   before anything else has initialized libunwind.
  *
  * The harness passes the expected defining DSO basenames for the flush
  * entry point and the local-space variable so a run whose symbols
@@ -152,25 +153,12 @@ static void check_remote_tables(void)
     unw_destroy_addr_space(as);
 }
 
-int main(int argc, char **argv)
+/* The by-IP entry points bind to the generic library. A Rust generic
+ * library on libunwind's local base forwards its local accessors with
+ * libunwind's own local space (foreign-addr-space). */
+int main(int argc, char **argv);
+static void check_by_ip(void)
 {
-    if (argc == 3 || argc == 4) {
-        check_owner((const void *)unw_flush_cache, argv[1]);
-        check_owner((const void *)&unw_local_addr_space, argv[2]);
-    } else {
-        assert(argc == 1);
-    }
-
-    assert(unw_set_caching_policy(unw_local_addr_space, UNW_CACHE_GLOBAL) == 0);
-    unw_flush_cache(unw_local_addr_space, 0, 0);
-    step_once();
-    assert(unw_set_cache_size(unw_local_addr_space, 64, 0) == 0);
-    unw_flush_cache(unw_local_addr_space, 0, 0);
-    step_once();
-
-    /* The by-IP entry points bind to the generic library. A Rust generic
-     * library on libunwind's local base forwards its local accessors with
-     * libunwind's own local space (foreign-addr-space). */
     unw_proc_info_t pi;
     unw_word_t ip = (unw_word_t)(uintptr_t)&main;
     assert(unw_get_proc_info_by_ip(unw_local_addr_space, ip, &pi, NULL) == 0);
@@ -180,6 +168,28 @@ int main(int argc, char **argv)
     assert(unw_get_proc_name_by_ip(unw_local_addr_space, ip, name, sizeof(name), &off,
                                    NULL) == 0);
     assert(off == 0 && strcmp(name, "main") == 0);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 3 || argc == 4) {
+        check_owner((const void *)unw_flush_cache, argv[1]);
+        check_owner((const void *)&unw_local_addr_space, argv[2]);
+    } else {
+        assert(argc == 1);
+    }
+
+    /* libunwind fills in its local accessor table on first use. */
+    if (argc == 4 && strcmp(argv[3], "rust-generic") == 0)
+        check_by_ip();
+    assert(unw_set_caching_policy(unw_local_addr_space, UNW_CACHE_GLOBAL) == 0);
+    unw_flush_cache(unw_local_addr_space, 0, 0);
+    step_once();
+    assert(unw_set_cache_size(unw_local_addr_space, 64, 0) == 0);
+    unw_flush_cache(unw_local_addr_space, 0, 0);
+    step_once();
+
+    check_by_ip();
     if (argc == 4) {
         if (strcmp(argv[3], "rust-local") == 0)
             check_foreign_cache(strcmp(argv[1], "libunwind.so.11") == 0);

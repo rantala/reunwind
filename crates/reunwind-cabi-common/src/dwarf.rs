@@ -25,6 +25,8 @@ use crate::abi::{
 use crate::addr_space::AccessorMemory;
 
 mod registration;
+#[cfg(any(target_arch = "arm", target_arch = "x86"))]
+pub(crate) use registration::local_list_proc_info;
 pub use registration::{TableSearch, local_list_covers, remote_dyn_proc_name, remote_proc_info};
 
 mod saved;

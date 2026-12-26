@@ -107,7 +107,10 @@ the matching and mismatched Arm and Thumb instruction pairs.
 
 With `REF_ARM_NATIVE_LIBDIR` set, the remote fixtures also run with
 the Rust generic library on libunwind's local library. They exercise
-EXIDX and DWARF searches on Rust-created remote address spaces.
+EXIDX and DWARF searches on Rust-created remote address spaces. The
+local walk, resume and JIT fixtures run there too. That pair does not
+unwind through a procedure that only `.debug_frame` describes, or
+through a `DYNAMIC` registration.
 
 Both libraries unwind mixed Arm and Thumb frames through EHABI and DWARF.
 The C fixtures check saved integer and VFP registers, ELF32 procedure
@@ -132,7 +135,9 @@ stages both shared libraries and static archives under
 `target/x86-native-stage/lib`. Set `REF_X86_NATIVE_LIBDIR` to the directory
 containing both pinned i386 shared libraries for the differential checks.
 This also runs the remote fixture with the Rust generic library on
-libunwind's local library, including the i386 DWARF table search.
+libunwind's local library, including the i386 DWARF table search, and
+the local walk, resume and JIT fixtures. The limits noted for Arm apply
+to that pair too.
 
 The C fixtures walk frames with and without a frame pointer, compare recovered
 EIP and ESP, and check x87 control-word restoration and signal resume.

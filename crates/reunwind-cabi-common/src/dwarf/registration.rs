@@ -345,9 +345,25 @@ pub unsafe fn remote_proc_info<const N: usize, W: CAbiWord, F: Copy>(
     Ok(unsafe { remote_proc_info_with_guard(as_ptr, ip, need, arg, search) }?.map(|(pi, _)| pi))
 }
 
+/// Like [`remote_proc_info`], for the list of a local space whose provider does not consult it.
+///
+/// # Safety
+/// Same as [`remote_proc_info`].
+#[cfg(any(target_arch = "arm", target_arch = "x86"))]
+pub(crate) unsafe fn local_list_proc_info<const N: usize, W: CAbiWord, F: Copy>(
+    as_ptr: UnwAddrSpacePtr<N, W, F>,
+    ip: W,
+    need: c_int,
+    arg: *mut c_void,
+    search: TableSearch<N, W, F>,
+) -> Result<Option<UnwProcInfo<W>>, UnwindError> {
+    // SAFETY: Forward the caller's live address-space and callback contract.
+    Ok(unsafe { listed_proc_info(as_ptr, ip, need, arg, search, true) }?.map(|(pi, _)| pi))
+}
+
 /// Resolve the remote registration covering `ip`, with a guard to check
 /// after consuming target memory: a cancellation in between frees the
-/// descriptor.
+/// descriptor. Skip a local space unless `local` is set.
 ///
 /// # Safety
 /// Same as [`remote_proc_info`], without the table search.
@@ -355,6 +371,7 @@ unsafe fn remote_dyn_entry<const N: usize, W: CAbiWord, F: Copy>(
     as_ptr: UnwAddrSpacePtr<N, W, F>,
     ip: W,
     arg: *mut c_void,
+    local: bool,
 ) -> Result<Option<(UnwDynInfo<W>, RegistrationGuard)>, UnwindError> {
     // DEVIATION(foreign-addr-space, unw_create_addr_space man page): Walk no
     // registration list through a foreign space.
@@ -371,7 +388,7 @@ unsafe fn remote_dyn_entry<const N: usize, W: CAbiWord, F: Copy>(
         let Some(space) = as_ptr.as_ref() else {
             return Ok(None);
         };
-        if space.is_local {
+        if space.is_local && !local {
             return Ok(None);
         }
         let Some(get) = space.accessors.get_dyn_info_list_addr else {
@@ -442,9 +459,23 @@ pub(crate) unsafe fn remote_proc_info_with_guard<const N: usize, W: CAbiWord, F:
     arg: *mut c_void,
     search: TableSearch<N, W, F>,
 ) -> Result<Option<(UnwProcInfo<W>, RegistrationGuard)>, UnwindError> {
+    // SAFETY: Forward the caller's live address-space and callback contract.
+    unsafe { listed_proc_info(as_ptr, ip, need, arg, search, false) }
+}
+
+// SAFETY: Same as `remote_proc_info`.
+unsafe fn listed_proc_info<const N: usize, W: CAbiWord, F: Copy>(
+    as_ptr: UnwAddrSpacePtr<N, W, F>,
+    ip: W,
+    need: c_int,
+    arg: *mut c_void,
+    search: TableSearch<N, W, F>,
+    local: bool,
+) -> Result<Option<(UnwProcInfo<W>, RegistrationGuard)>, UnwindError> {
     for _ in 0..LOOKUP_ATTEMPTS {
         // SAFETY: Forward the caller's live address-space and callback contract.
-        let Some((mut table, guard)) = (unsafe { remote_dyn_entry(as_ptr, ip, arg) })? else {
+        let Some((mut table, guard)) = (unsafe { remote_dyn_entry(as_ptr, ip, arg, local) })?
+        else {
             return Ok(None);
         };
         let found = if table.format == UnwDynInfoFormat::Dynamic as c_int {
@@ -527,7 +558,7 @@ pub unsafe fn remote_dyn_proc_name<const N: usize, W: CAbiWord, F: Copy>(
     // freed storage.
     for _ in 0..LOOKUP_ATTEMPTS {
         // SAFETY: Forward the caller's live address-space contract.
-        let Some((entry, guard)) = (unsafe { remote_dyn_entry(as_ptr, ip, arg) })? else {
+        let Some((entry, guard)) = (unsafe { remote_dyn_entry(as_ptr, ip, arg, false) })? else {
             return Ok(None);
         };
         // SAFETY: `format` selects the union payload read_entry filled in;

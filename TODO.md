@@ -152,18 +152,6 @@ access, three recovered frames and a second stop after resume.
       Hand libunwind its own local space there, for example as the generic
       `unw_local_addr_space`, and run [the mixed cache fixture](scripts/verify-aarch64-native.sh#L92)
       in that order too.
-- [ ] Make local lookups work in a Rust native generic library on
-      libunwind's local library. libunwind fills in its local accessor
-      table on first use, but [the forwarding accessors](crates/reunwind-cabi-common/src/native_generic.rs#L116)
-      read it directly. Until something initializes libunwind they return
-      `-UNW_ENOINFO`. By-IP queries fail on AArch64, Arm and i386, an Arm
-      cursor cannot be initialized, and an i386 walk stops at once. After
-      initialization the i386 walk ends after one step, against four with
-      matched libraries. On Arm and i386 libunwind's `find_proc_info` also
-      never consults the `_U_dyn_register` list, so registered procedures
-      stay invisible.
-      Then run [the native JIT fixture](tests/c-abi/test_native_dynamic.c)
-      in the mixed directories that the Arm and i386 verifiers stage.
 - [ ] Decide whether exported ELF helpers should keep treating every
       negative PID as self. Compare `getpid()`, −1 and `INT_MIN` in
       pathname-only and image modes on x86-64, AArch64, RV64, LoongArch64

@@ -10,6 +10,28 @@ use reunwind_common_x86::{UnwCursor, UnwDynInfo, UnwElfDynInfo, UnwProcInfo, Unw
 reunwind_cabi_common::native_generic_space!(reunwind_common_x86, "x86");
 pub(super) use space::{is_local_space, local_space_for_base, space_for_base};
 
+/// Accessors that read this library's cursor layout.
+mod context {
+    use core::ffi::{c_int, c_void};
+    use reunwind_common_x86::{UnwAddrSpacePtr, UnwCursor, remote::context};
+
+    pub(super) use context::{access_fpreg, access_reg};
+
+    unsafe extern "C" {
+        fn _Ux86_setcontext(context: *const c_void) -> c_int;
+    }
+
+    // SAFETY: The caller requests transfer to a live local frame in this thread.
+    pub(super) unsafe extern "C" fn resume(
+        _: UnwAddrSpacePtr,
+        cursor: *mut UnwCursor,
+        _: *mut c_void,
+    ) -> c_int {
+        // SAFETY: The caller owns the live continuation. The base library supplies setcontext.
+        unsafe { context::resume_local(cursor, _Ux86_setcontext) }
+    }
+}
+
 // The local DSO owns retained ELF32 debug descriptors for both symbol namespaces.
 unsafe extern "C" {
     #[link_name = "_ULx86_set_cache_size"]

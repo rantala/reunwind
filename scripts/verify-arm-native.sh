@@ -81,7 +81,7 @@ if [[ -n "$ref" ]]; then
     ln -sfn "$stage/lib/libunwind-arm.so.11" "$mixed/libunwind-arm.so.11"
     ln -sfn "$ref/libunwind.so.11" "$mixed/libunwind.so.11"
 else
-    echo "SKIP: mixed Arm remote table checks (REF_ARM_NATIVE_LIBDIR unset)"
+    echo "SKIP: mixed Arm library checks (REF_ARM_NATIVE_LIBDIR unset)"
 fi
 for test in remote remote_vfp; do
     fixture="$stage/bin/test-arm-$test"
@@ -133,6 +133,10 @@ for variant in local generic; do
                 run_guest "$ref" "$fixture" "--$method" >"$fixture.ref"
                 diff -u "$fixture.ref" "$fixture.out"
             fi
+            if [[ -n "$ref" && "$variant" == generic ]]; then
+                run_guest "$mixed" "$fixture" "--$method" >"$fixture.mixed"
+                diff -u "$fixture.out" "$fixture.mixed"
+            fi
             echo "PASS: $variant $isa capture and $method mixed frame walk"
         done
         fixture="$stage/bin/$variant-resume-$isa"
@@ -141,6 +145,7 @@ for variant in local generic; do
             -L"$stage/lib" -Wl,-rpath-link,"$stage/lib" "${libs[@]}" -o "$fixture"
         for mode in ordinary direct walk caller caller-direct; do
             run_guest "$stage/lib" "$fixture" "$mode"
+            if [[ -n "$ref" && "$variant" == generic ]]; then run_guest "$mixed" "$fixture" "$mode"; fi
         done
         run_guest "$stage/lib" -E UNW_ARM_UNWIND_METHOD=1 "$fixture" second-signal
         # libunwind-arm.h: METHOD_EXIDX | METHOD_LR.
@@ -163,6 +168,9 @@ for variant in local generic; do
         if [[ "$test" == arm_metadata || "$test" == native32_bias || "$test" == native_cache || "$test" == native_dynamic ]]; then ref_args=(--pinned); fi
         run_guest "$stage/lib" "${guest_env[@]}" "$fixture"
         if [[ -n "$ref" ]]; then run_guest "$ref" "${guest_env[@]}" "$fixture" "${ref_args[@]}"; fi
+        if [[ -n "$ref" && "$variant $test" == "generic native_dynamic" ]]; then
+            run_guest "$mixed" "$fixture" --pinned
+        fi
         echo "PASS: $variant $test"
     done
 done

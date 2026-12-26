@@ -56,6 +56,15 @@ run_guest() {
     shift
     "$qemu" -L "$sysroot" -E LD_LIBRARY_PATH="$libs" "$@"
 }
+if [[ -n "$ref" ]]; then
+    # The Rust generic library on libunwind's local library.
+    mixed="$stage/mixed-rust-generic"
+    mkdir -p "$mixed"
+    ln -sfn "$libdir/libunwind-x86.so.11" "$mixed/libunwind-x86.so.11"
+    ln -sfn "$ref/libunwind.so.11" "$mixed/libunwind.so.11"
+else
+    echo "SKIP: mixed i386 library checks (REF_X86_NATIVE_LIBDIR unset)"
+fi
 for variant in local generic; do
     for method in dwarf ebp; do
         flags=(-fomit-frame-pointer)
@@ -68,6 +77,10 @@ for variant in local generic; do
             run_guest "$ref" "$fixture" >"$fixture.ref"
             diff -u "$fixture.ref" "$fixture.out"
         fi
+        if [[ -n "$ref" && "$variant" == generic ]]; then
+            run_guest "$mixed" "$fixture" >"$fixture.mixed"
+            diff -u "$fixture.out" "$fixture.mixed"
+        fi
         echo "PASS: $variant $method frame walk"
     done
     for name in x86_native x86_metadata native32_bias native_reg_state native_cache native_dynamic; do
@@ -78,6 +91,11 @@ for variant in local generic; do
             ref_args=()
             case "$name" in x86_native | x86_metadata | native32_bias | native_cache | native_dynamic) ref_args=(--pinned) ;; esac
             run_guest "$ref" "$fixture" "${ref_args[@]}"
+            case "$variant $name" in
+                "generic native_reg_state" | "generic native_dynamic")
+                    run_guest "$mixed" "$fixture" "${ref_args[@]}"
+                    ;;
+            esac
         fi
         echo "PASS: $variant $name"
     done
@@ -86,17 +104,15 @@ for variant in local generic; do
     for mode in ordinary direct walk; do
         run_guest "$libdir" "$fixture" "$mode"
         if [[ -n "$ref" ]]; then run_guest "$ref" "$fixture" "$mode" --pinned; fi
+        if [[ -n "$ref" && "$variant" == generic ]]; then
+            # libunwind's local memory accessor does not check the unreadable spill.
+            ref_args=()
+            if [[ "$mode" == ordinary ]]; then ref_args=(--pinned); fi
+            run_guest "$mixed" "$fixture" "$mode" "${ref_args[@]}"
+        fi
         echo "PASS: $variant $mode resume"
     done
 done
-if [[ -n "$ref" ]]; then
-    mixed="$stage/mixed-rust-generic"
-    mkdir -p "$mixed"
-    ln -sfn "$libdir/libunwind-x86.so.11" "$mixed/libunwind-x86.so.11"
-    ln -sfn "$ref/libunwind.so.11" "$mixed/libunwind.so.11"
-else
-    echo "SKIP: mixed i386 remote table checks (REF_X86_NATIVE_LIBDIR unset)"
-fi
 for name in layout context generic remote; do
     fixture="$stage/bin/x86-$name"
     build_fixture "$fixture" generic "tests/c-abi/test_x86_$name.c"

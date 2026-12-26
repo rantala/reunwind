@@ -3,6 +3,7 @@
 
 #![no_std]
 
+mod dynamic;
 mod elf32;
 
 pub use elf32::{Elf32File, Elf32Phdr, Elf32Shdr};
@@ -1250,7 +1251,29 @@ impl<'a> Elf64File<'a> {
                 }
             }
         }
+
+        if self.shnum == 0
+            && let Some((symbols, names)) = self.dynamic_symbols()
+        {
+            self.scan_symbols(symbols, ELF64_SYM_SIZE, names, None, &mut lookup);
+        }
         lookup.finish()
+    }
+
+    fn dynamic_symbols(&self) -> Option<(&'a [u8], &'a [u8])> {
+        let ph = self.program_headers().find(|ph| ph.p_type == PT_DYNAMIC)?;
+        let start = usize::try_from(ph.p_offset).ok()?;
+        let end = usize::try_from(ph.p_offset.checked_add(ph.p_filesz)?).ok()?;
+        dynamic::tables::<8>(
+            self.byte_order,
+            self.hdr.e_machine,
+            self.data.get(start..end)?,
+            ELF64_SYM_SIZE,
+            |addr| {
+                self.load_segments()
+                    .find_map(|segment| dynamic::suffix(self.data, segment, addr))
+            },
+        )
     }
 
     fn find_section_scope(&self, vaddr: u64) -> SectionScope {

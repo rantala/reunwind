@@ -388,7 +388,21 @@ impl<'a> Elf32File<'a> {
                 }
             }
         }
+        if count == 0
+            && let Some((symbols, names)) = self.dynamic_symbols()
+        {
+            Self::scan_symbols(symbols, SYM_SIZE, names, None, &mut lookup);
+        }
         lookup.finish()
+    }
+
+    fn dynamic_symbols(&self) -> Option<(&'a [u8], &'a [u8])> {
+        let ph = self.program_headers().find(|ph| ph.kind == PT_DYNAMIC)?;
+        let dynamic = self.file_slice(ph.file_offset, ph.file_size)?;
+        crate::dynamic::tables::<4>(ByteOrder::Little, self.machine, dynamic, SYM_SIZE, |addr| {
+            self.load_segments()
+                .find_map(|segment| crate::dynamic::suffix(self.data, segment, addr))
+        })
     }
 
     fn find_section_scope(&self, vaddr: u32) -> SectionScope {

@@ -4,6 +4,7 @@
 //! Native Linux i386 C ABI. Local and callback-driven cursors use the same frame interpreter.
 
 use core::ffi::{c_char, c_int, c_void};
+use core::mem::MaybeUninit;
 
 use reunwind_common_x86::{
     UnwAddrSpacePtr, UnwCursor, UnwFpreg, UnwProcInfo, UnwRegStatesCallback, UnwSaveLoc, UnwWord,
@@ -70,9 +71,9 @@ pub extern "C" fn _ULx86_init_remote(
 pub unsafe extern "C" fn _ULx86_set_fpreg(
     cursor: *mut UnwCursor,
     reg: c_int,
-    value: UnwFpreg,
+    value: MaybeUninit<UnwFpreg>,
 ) -> c_int {
-    // SAFETY: The argument is the by-value C union.
+    // SAFETY: The argument is the by-value C union, initialized at the width of the register.
     unsafe { remote::set_fpreg(cursor, reg, value) }
 }
 

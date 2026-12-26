@@ -9,6 +9,7 @@
 //! Libunwind errors are returned as negative C integers.
 
 use core::ffi::{c_char, c_int, c_void};
+use core::mem::MaybeUninit;
 use core::ptr;
 
 #[cfg(target_arch = "x86")]
@@ -18,8 +19,9 @@ mod signal;
 mod simd;
 
 use crate::{
-    CFA, CURSOR_WORDS, UnwAccessors, UnwAddrSpacePtr, UnwCursor, UnwFpreg, UnwProcInfo,
-    UnwRegStatesCallback, UnwSaveLoc, UnwSaveLocUnion, UnwTdepSaveLoc, UnwWord, is_fpreg,
+    CFA, CURSOR_WORDS, ST0, ST7, UnwAccessors, UnwAddrSpacePtr, UnwCursor, UnwFpreg, UnwProcInfo,
+    UnwRegStatesCallback, UnwSaveLoc, UnwSaveLocUnion, UnwTdepSaveLoc, UnwWord, XMM0, XMM0_LO,
+    XMM7, XMM7_HI, is_fpreg,
 };
 use reunwind_arch_x86::linux::{SignalFrame, greg_offset};
 use reunwind_arch_x86::{Cursor, DWARF_TO_UNW, EIP, ESP, dwarf_to_unw, unw_to_dwarf};
@@ -701,10 +703,21 @@ pub unsafe fn get_fpreg(cursor: *mut UnwCursor, reg: c_int, value: *mut UnwFpreg
 ///
 /// # Safety
 /// The cursor and its address space, callbacks and callback argument must remain valid for the
-/// call. The saved register location must allow writes.
-pub unsafe fn set_fpreg(cursor: *mut UnwCursor, reg: c_int, mut value: UnwFpreg) -> c_int {
-    if !is_fpreg(reg) {
-        return UnwindError::BadReg.to_c_return();
+/// call. The saved register location must allow writes. A C caller may assign only the union
+/// member that holds the register, so `value` is initialized at the width of `reg`: ten bytes
+/// for an x87 register, eight for an XMM half and 16 for an XMM register.
+pub unsafe fn set_fpreg(cursor: *mut UnwCursor, reg: c_int, union: MaybeUninit<UnwFpreg>) -> c_int {
+    let width = match reg {
+        ST0..=ST7 => 10,
+        XMM0_LO..=XMM7_HI => 8,
+        XMM0..=XMM7 => 16,
+        _ => return UnwindError::BadReg.to_c_return(),
+    };
+    let mut value = UnwFpreg::default();
+    // SAFETY: The caller initialized the first width bytes, and width is at most 16, the size
+    // of both values.
+    unsafe {
+        ptr::copy_nonoverlapping(union.as_ptr().cast(), value.0.as_mut_ptr(), width);
     }
     // SAFETY: The C caller supplies exclusive access to its cursor.
     unsafe { RemoteCursor::load(cursor) }.map_or_else(UnwindError::to_c_return, |c| {

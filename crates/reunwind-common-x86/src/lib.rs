@@ -165,6 +165,21 @@ mod tests {
         assert_eq!(cstr(_Ux86_strerror(-3)), "bad register number");
     }
 
+    // Checked by Miri: a C caller may leave the bytes past the register uninitialized.
+    #[test]
+    fn set_fpreg_reads_only_the_register() {
+        for (reg, width) in [(ST0, 10), (XMM0_LO, 8), (XMM0, 16)] {
+            let mut value = core::mem::MaybeUninit::<UnwFpreg>::uninit();
+            // SAFETY: width is at most the 16 bytes of the value.
+            unsafe { value.as_mut_ptr().cast::<u8>().write_bytes(0x55, width) };
+            assert_eq!(
+                // SAFETY: A null cursor is rejected.
+                unsafe { remote::set_fpreg(core::ptr::null_mut(), reg, value) },
+                reunwind_core::UnwindError::Invalid.to_c_return()
+            );
+        }
+    }
+
     #[test]
     fn is_fpreg_ranges() {
         assert!(is_fpreg(11));

@@ -42,8 +42,8 @@
    - `x86-simd-cfi`: saved XMM0, half-width writes and MXCSR are restored
      through the resume callback. A rejected MXCSR write leaves XMM0
      uninstalled, a provider exposing only the two halves restores the full
-     register, MXCSR can be in EDX, and a DW_CFA_expression at 0xfffffff8 holds one half but not
-     the complete XMM save.
+     register, MXCSR can be in EDX, and a DW_CFA_expression at 0xfffffff8
+     holds one half but not the complete XMM save.
    - CFI rules: EFLAGS, GS and ST1 spilled by a frame are read, written
      and resumed at their own widths, undefined ones are unavailable, and
      EFLAGS in EDX is reported and written there. `--pinned` skips them for
@@ -899,8 +899,10 @@ static void check_other_cfi(unw_addr_space_t as)
     assert(value(&c, UNW_X86_FS) == 0x7b);
     /* Intel SDM Vol. 2, FSTP m80fp: ten bytes, so the padding above them stays. */
     assert(!unw_get_fpreg(&c, UNW_X86_ST1, &fp) && !memcmp(&fp, f.stack, 10));
-    memset(&fp, 0x55, sizeof(fp));
-    assert(!unw_set_fpreg(&c, UNW_X86_ST1, fp));
+    /* libunwind-x86.h: only the ten-byte union member needs a value. */
+    unw_fpreg_t st;
+    memset(&st.val80, 0x55, sizeof(st.val80));
+    assert(!unw_set_fpreg(&c, UNW_X86_ST1, st));
     assert(f.stack[0] == 0x55555555 && f.stack[2] == 0xaaaa5555);
     assert(!unw_set_reg(&c, UNW_X86_GS, 0x2b) && f.stack[3] == 0xbbbb002b);
     assert(!unw_set_reg(&c, UNW_X86_EFLAGS, 0x246) && f.stack[4] == 0x246);

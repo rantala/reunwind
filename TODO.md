@@ -61,11 +61,6 @@ compatibility decisions.
       reuses the RA spill already consumed by the previous DWARF step.
       Pinned RV64 reproduces this; decide whether to reject stale-RA
       duplicate frames per `unw_step(3)` or document it.
-- [ ] **Verify** [i386 `_Ux86_set_fpreg`](crates/libunwind-cabi-x86/src/lib.rs)
-      taking [`UnwFpreg([u8; 16])`](crates/reunwind-common-x86/src/lib.rs) by
-      value when a C caller initializes only the 10-byte `val80` union
-      member. Use an ABI-compatible `MaybeUninit`/union parameter at the FFI
-      boundary and copy only the register's defined bytes.
 - [ ] Clean up C ABI wrapper edge cases and contract documentation:
   - [ ] **Verify** pin-parity decisions and document or align: non-stop
         `find_proc_info` errors (`-UNW_EBADVERSION`) falling back on RV64 or

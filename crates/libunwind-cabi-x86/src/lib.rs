@@ -13,6 +13,7 @@ mod native;
 use reunwind_common_x86::remote;
 
 use core::ffi::{c_char, c_int, c_void};
+use core::mem::MaybeUninit;
 #[cfg(target_arch = "x86_64")]
 use core::sync::atomic::AtomicPtr;
 
@@ -148,7 +149,7 @@ pub unsafe extern "C" fn _Ux86_get_fpreg(
 pub unsafe extern "C" fn _Ux86_set_fpreg(
     cursor: *mut UnwCursor,
     reg: c_int,
-    value: UnwFpreg,
+    value: MaybeUninit<UnwFpreg>,
 ) -> c_int {
     // SAFETY: Forwards C ABI cursor to the floating-point register write routine.
     unsafe { remote::set_fpreg(cursor, reg, value) }

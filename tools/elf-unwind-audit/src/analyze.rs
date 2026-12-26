@@ -152,7 +152,6 @@ fn etype_name(t: u16) -> String {
 }
 
 fn audit_elf(ctx: &mut Ctx, path: &Path, elf: &Elf, opts: &Opts) {
-    let machine = elf::machine_name(elf.machine, elf.is64);
     let mut note_problems = Vec::new();
     let build_id = elf.build_id_reporting(&mut note_problems);
     let mut features: Vec<String> = Vec::new();
@@ -251,7 +250,7 @@ fn audit_elf(ctx: &mut Ctx, path: &Path, elf: &Elf, opts: &Opts) {
         ctx.count(format!("producer:{p}"), 1);
     }
     let file_rec = Rec::File {
-        machine: machine.clone(),
+        machine: elf::machine_name(elf.machine, elf.is64),
         class: if elf.is64 { 64 } else { 32 },
         endian: if elf.endian == ByteOrder::Little {
             'L'

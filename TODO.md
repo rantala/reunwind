@@ -45,7 +45,6 @@ differences](AGENTS.md#standards-precedence-and-deviation-tracking).
 | [C ABI](#shared-c-abi) and [linking](#reunwind-cabi-build) | Mixed libraries, remote metadata and symbol resolution |
 | [DWARF](#reunwind-dwarf) and [ELF](#reunwind-elf) | High register columns, symbol ranking and load bounds |
 | [Linux](#reunwind-os-linux) | Remote pathnames |
-| [elf-unwind-audit](#elf-unwind-audit) | Record size limits, oracle normalization and discovery bounds |
 
 ## Cursor and architecture reviews
 
@@ -430,14 +429,6 @@ kernels and retain the existing paths where the interfaces are unavailable.
       checks when opening the path.
 - [ ] Verify local and remote vDSO lookup on an AArch64 kernel with 64 KiB pages.
 
-## elf-unwind-audit
-
-Offline analysis tool ([tools/elf-unwind-audit](tools/elf-unwind-audit/README.md)).
-Row-retention and buffer-copy items remain under
-[Avoidable copies in the crates](#avoidable-copies-in-the-crates), and
-decoder crate upgrades under [Tooling and environment](#tooling-and-environment).
-
-
 ## Perf compatibility
 
 - [ ] Resolve the Go and compressed `.debug_frame` callchain gap vs `libdw`.
@@ -619,8 +610,6 @@ Measure the CPU time and peak RSS impact of cache changes with the
 - [ ] Compare borrowed rows in the LLVM oracle path. Normalize owned rows
       for `readelf`, which filters register rules and truncates CFA offsets.
       [Oracle row comparison](tools/elf-unwind-audit/src/oracle.rs#L709)
-- [ ] Move `machine` into the audit file record. Clippy flagged the clone.
-      [File record](tools/elf-unwind-audit/src/analyze.rs#L248)
 
 ## Coverage notes for fallbacks
 

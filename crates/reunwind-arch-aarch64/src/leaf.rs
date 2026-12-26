@@ -12,6 +12,40 @@ const MAX_INSTRUCTIONS: usize = 64;
 // AAPCS64 §6.4.5: SP must be aligned at a public interface.
 const STACK_ALIGNMENT: u64 = 16;
 
+#[cfg(all(target_arch = "aarch64", target_os = "linux", target_endian = "little"))]
+pub(super) fn local_sp(
+    memory: &dyn MemoryAccess,
+    range: core::ops::Range<u64>,
+    pc: u64,
+    sp: u64,
+) -> Result<Option<u64>, UnwindError> {
+    let Some(length) = range
+        .end
+        .checked_sub(range.start)
+        .and_then(|len| usize::try_from(len).ok())
+    else {
+        return Ok(None);
+    };
+    if length > MAX_INSTRUCTIONS * INSTRUCTION_BYTES || !length.is_multiple_of(INSTRUCTION_BYTES) {
+        return Ok(None);
+    }
+
+    // DEVIATION(fallback-stop-unwind, unw_create_addr_space man page): Propagate
+    // -UNW_ESTOPUNWIND from instruction reads while scanning an AArch64 leaf.
+    let watch = StopWatch::new(memory);
+    let mut code = [0; MAX_INSTRUCTIONS * INSTRUCTION_BYTES];
+    let result = watch.read_bytes(range.start, &mut code[..length]);
+    watch.result()?;
+    if result.is_err() {
+        return Ok(None);
+    }
+    let (instructions, _) = code[..length].as_chunks::<INSTRUCTION_BYTES>();
+
+    Ok(scan(range.start, instructions.len(), pc, sp, |i| {
+        Some(u32::from_le_bytes(instructions[i]))
+    }))
+}
+
 pub(super) fn remote_sp(
     memory: &dyn MemoryAccess,
     start: u64,

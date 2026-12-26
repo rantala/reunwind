@@ -1,0 +1,503 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+
+//! Native Linux AArch64 unwinding from a public unwind context or signal context.
+
+use reunwind_core::{MemoryAccess, UnwindError};
+use reunwind_dwarf::{CfiRegState, RegisterLocation, RegisterReader};
+pub use reunwind_os_linux::local_dwarf::{
+    LocalMemory, dwarf_row, find_proc_fde, find_proc_fde_with, find_proc_fde_with_bases,
+    proc_fde_in_eh_frame_header, visit_dwarf_rows, with_proc_symbol,
+};
+use reunwind_os_linux::mem_validate;
+
+use crate::{Cursor, NUM_REGS, PC, PSTATE, SP, VG, fp_index};
+
+mod fallback;
+use crate::signal_vectors::{
+    FPSIMD_MAGIC, FPSIMD_SIZE, SIGINFO_SIZE, SIGNAL_RECORDS, signal_fp_base,
+};
+
+// libunwind-aarch64.h and Linux arm64 uapi/asm/{ucontext,sigcontext}.h: the
+// compact and full Linux contexts share the prefix up through PSTATE. The
+// aligned ucontext prefix (176) and fault_address (8) precede x0.
+const UCONTEXT_GPRS: u64 = 184;
+const REG_BYTES: usize = size_of::<u64>();
+
+/// A cursor for the integer and SIMD registers of the current Linux AArch64 process.
+#[derive(Clone, Debug)]
+pub struct LocalCursor {
+    cursor: Cursor,
+    registers: CapturedRegisters,
+    capture_regs_address: u64,
+    stepped: bool,
+    signal_frame: Option<u64>,
+    fp_base: Option<u64>,
+}
+
+impl LocalCursor {
+    /// Copy the integer registers from a Linux `unw_context_t` or signal `ucontext_t`.
+    ///
+    /// Set `signal_frame` for the kernel-provided context passed to a signal handler.
+    /// The public `unw_getcontext` macro leaves PSTATE uninitialized, so other contexts
+    /// are read only through PC. The captured stack must remain live when stepping.
+    pub fn from_ucontext(address: u64, signal_frame: bool) -> Result<Self, UnwindError> {
+        Self::from_context(address, signal_frame, true, Cursor::new)
+    }
+
+    /// Like `from_ucontext`, with libunwind's default register rules.
+    pub fn from_libunwind_context(address: u64, signal_frame: bool) -> Result<Self, UnwindError> {
+        Self::from_context(address, signal_frame, true, Cursor::new_libunwind)
+    }
+
+    /// Initialize from the integer-only capture used internally by unw_backtrace.
+    pub fn from_backtrace_capture(address: u64) -> Result<Self, UnwindError> {
+        Self::from_context(address, false, false, Cursor::new_libunwind)
+    }
+
+    fn from_context(
+        address: u64,
+        signal_frame: bool,
+        has_fp_storage: bool,
+        init: impl FnOnce(&dyn RegisterReader) -> Result<Cursor, UnwindError>,
+    ) -> Result<Self, UnwindError> {
+        let regs_address = address
+            .checked_add(UCONTEXT_GPRS)
+            .ok_or(UnwindError::Invalid)?;
+        let mut bytes = [0; NUM_REGS * REG_BYTES];
+        let count = if signal_frame {
+            NUM_REGS
+        } else {
+            PC as usize + 1
+        };
+        LocalMemory.read_bytes(regs_address, &mut bytes[..count * REG_BYTES])?;
+        let (fp_base, initialized_fp) = if signal_frame {
+            (signal_fp_base(&LocalMemory, address)?, u32::MAX)
+        } else if has_fp_storage {
+            let record = address
+                .checked_add(SIGNAL_RECORDS)
+                .ok_or(UnwindError::BadFrame)?;
+            let base = record.checked_add(16).ok_or(UnwindError::BadFrame)?;
+            // Older libunwind-aarch64.h macros captured only integer registers.
+            // Their reserved slots remain accessible through the public FP API.
+            let size_slot = record.checked_add(4).ok_or(UnwindError::BadFrame)?;
+            let initialized = LocalMemory.read_u32(record) == Ok(FPSIMD_MAGIC)
+                && LocalMemory.read_u32(size_slot) == Ok(FPSIMD_SIZE as u32);
+            (Some(base), if initialized { u32::MAX } else { 0 })
+        } else {
+            (None, 0)
+        };
+        let registers = CapturedRegisters {
+            values: core::array::from_fn(|index| {
+                let offset = index * REG_BYTES;
+                let mut value = [0; REG_BYTES];
+                value.copy_from_slice(&bytes[offset..offset + REG_BYTES]);
+                u64::from_ne_bytes(value)
+            }),
+            has_pstate: signal_frame,
+            fp_base,
+            initialized_fp,
+        };
+        let mut cursor = init(&registers)?;
+        let signal_frame = if signal_frame {
+            Some(
+                address
+                    .checked_sub(SIGINFO_SIZE)
+                    .ok_or(UnwindError::BadFrame)?,
+            )
+        } else {
+            None
+        };
+        cursor.vg = if let Some(frame) = signal_frame {
+            // DEVIATION(aarch64-signal-vg, AADWARF64 §4.1): Use the same
+            // interrupted VL as trampoline traversal, including extra_context.
+            // Why: commit 7001a99f only searches the inline signal records.
+            crate::linux::signal_vector_granule(&LocalMemory, frame)?
+        } else {
+            reunwind_os_linux::local_dwarf::live_vector_granule()
+                .map_or(RegisterLocation::Null, RegisterLocation::Val)
+        };
+        if fp_base.is_none() {
+            cursor.fp.fill(RegisterLocation::Null);
+        }
+        Ok(Self {
+            cursor,
+            registers,
+            capture_regs_address: regs_address,
+            stepped: false,
+            signal_frame,
+            fp_base,
+        })
+    }
+
+    /// The PC of the current frame.
+    pub const fn pc(&self) -> u64 {
+        self.cursor.pc()
+    }
+
+    /// Resolve procedure metadata inside an ordinary call or at an interrupted PC.
+    pub fn metadata_lookup_ip(&self) -> u64 {
+        if !self.stepped && self.signal_frame.is_none() {
+            self.pc().saturating_sub(1)
+        } else {
+            self.cursor.lookup_ip()
+        }
+    }
+
+    /// Interpret the captured PC as a call's return address for CFI lookup.
+    pub fn set_return_address_lookup(&mut self) {
+        self.cursor.activation = false;
+    }
+
+    /// The kernel signal frame to restore, when this walk started in or crossed a signal context.
+    pub const fn signal_frame_address(&self) -> Option<u64> {
+        self.signal_frame
+    }
+
+    /// Address of V0 in the kernel FPSIMD record used for signal resume.
+    pub fn signal_fpreg_base(&self) -> Option<u64> {
+        self.signal_frame.and(self.fp_base)
+    }
+
+    /// Whether the current frame is the Linux signal restorer.
+    pub fn is_signal_frame(&self) -> bool {
+        self.cursor.is_linux_signal_trampoline(&LocalMemory)
+    }
+
+    /// Explicit query for unw_is_signal_frame(3), including unavailable code.
+    pub fn try_is_signal_frame(&self) -> Result<bool, UnwindError> {
+        self.cursor.try_is_linux_signal_trampoline(&LocalMemory)
+    }
+
+    /// Classify the current PC using fault-checked local instruction reads.
+    pub fn is_plt_entry(&self) -> bool {
+        self.cursor.is_plt_entry(&LocalMemory)
+    }
+
+    /// Get the original register or memory location for a saved register.
+    pub fn location(&self, reg: u64) -> RegisterLocation {
+        match fp_index(reg) {
+            Some(index) => self.cursor.fp[index],
+            None => self.cursor.location(reg),
+        }
+    }
+
+    /// Locate a register in the original context or its saved stack slot for the C ABI.
+    pub fn save_location(&self, reg: u64) -> RegisterLocation {
+        if reg == PC || (reg == SP && !self.stepped) {
+            let registers = self
+                .signal_frame
+                .map_or(Some(self.capture_regs_address), |frame| {
+                    frame.checked_add(SIGINFO_SIZE + UCONTEXT_GPRS)
+                });
+            return self.context_slot(reg, registers);
+        }
+        match self.location(reg) {
+            RegisterLocation::Reg(reg) => self.captured_slot(reg as u64),
+            location => location,
+        }
+    }
+
+    /// unw_get_save_loc(3) through the generic ABI describes untouched GPRs
+    /// as registers accessible through access_reg, including the original PC.
+    pub fn generic_save_location(&self, reg: u64) -> RegisterLocation {
+        if reg == VG {
+            // DEVIATION(aarch64-saved-vg, AADWARF64 §4.1): The context
+            // has no live VG slot. A DW_CFA_register save can still name
+            // an ordinary register available via access_reg.
+            return match self.location(reg) {
+                RegisterLocation::Reg(source) if source == VG as i32 => RegisterLocation::Null,
+                location => location,
+            };
+        }
+        if reg > PSTATE {
+            return RegisterLocation::Null;
+        }
+        if reg == PC || (reg == SP && !self.stepped) {
+            let location = self.save_location(reg);
+            if location == self.context_slot(reg, Some(self.capture_regs_address)) {
+                return RegisterLocation::Reg(reg as i32);
+            }
+            return location;
+        }
+        if reg == PSTATE {
+            return RegisterLocation::Reg(PSTATE as i32);
+        }
+        self.location(reg)
+    }
+
+    fn context_slot(&self, reg: u64, registers: Option<u64>) -> RegisterLocation {
+        if reg > PSTATE || (reg == PSTATE && !self.registers.has_pstate) {
+            return RegisterLocation::Null;
+        }
+        registers
+            .and_then(|registers| registers.checked_add(reg * REG_BYTES as u64))
+            .map_or(RegisterLocation::Null, RegisterLocation::Mem)
+    }
+
+    /// Replace a register value in the cursor.
+    pub fn set_reg(&mut self, reg: u64, value: u64) -> Result<(), UnwindError> {
+        self.cursor.set_reg(reg, value)
+    }
+
+    /// Read an integer register using its AArch64 DWARF number.
+    pub fn read_reg(&self, reg: u64) -> Result<u64, UnwindError> {
+        self.cursor.read_reg(reg, &LocalMemory, &self.registers)
+    }
+
+    fn captured_slot(&self, reg: u64) -> RegisterLocation {
+        if let Some(i) = fp_index(reg) {
+            return self
+                .fp_base
+                .and_then(|base| base.checked_add(i as u64 * 16))
+                .map_or(RegisterLocation::Null, RegisterLocation::Mem);
+        }
+        self.context_slot(reg, Some(self.capture_regs_address))
+    }
+
+    /// Backing slot in the original context for a native local accessor.
+    /// The public IP alias is x30 here, irrespective of the current frame PC.
+    pub fn context_register_address(&self, reg: u64) -> Result<u64, UnwindError> {
+        match self.context_slot(reg, Some(self.capture_regs_address)) {
+            RegisterLocation::Mem(address) => Ok(address),
+            _ => Err(UnwindError::BadReg),
+        }
+    }
+
+    /// The original context's FPSIMD slot, even after crossing a signal frame.
+    pub fn context_fpreg_address(&self, reg: u64) -> Result<u64, UnwindError> {
+        fp_index(reg)
+            .and_then(|i| self.registers.fp_base?.checked_add(i as u64 * 16))
+            .ok_or(UnwindError::BadReg)
+    }
+
+    /// Update the captured register used by DWARF rules after an accessor write.
+    pub fn update_captured_register(&mut self, reg: u64, value: u64) {
+        if let Some(slot) = self.registers.values.get_mut(reg as usize) {
+            *slot = value;
+        }
+    }
+
+    /// Read the saved low 64 bits of a callee-saved SIMD/FP register.
+    pub fn read_fpreg_low64(&self, reg: u64) -> Result<u64, UnwindError> {
+        let index = fp_index(reg).ok_or(UnwindError::BadReg)?;
+        let location = match self.cursor.fp[index] {
+            RegisterLocation::Reg(source) if fp_index(source as u64).is_some() => {
+                self.captured_slot(source as u64)
+            }
+            location => location,
+        };
+        super::read_location(location, &LocalMemory, &self.registers)
+    }
+
+    /// Read a preserved register for resume, skipping untouched legacy capture slots.
+    pub fn resume_fpreg(&self, reg: u64) -> Result<u64, UnwindError> {
+        if let RegisterLocation::Reg(source) = self.location(reg)
+            && let Some(index) = fp_index(source as u64)
+            && self.registers.initialized_fp & (1 << index) == 0
+        {
+            return Err(UnwindError::BadReg);
+        }
+        self.read_fpreg_low64(reg)
+    }
+
+    /// Both halves of a full V save, or only the defined D lane for
+    /// a narrow spill. Skip untouched slots from legacy integer captures.
+    pub fn resume_vector(&self, reg: u64) -> Result<(u64, Option<u64>), UnwindError> {
+        let low = self.resume_fpreg(reg)?;
+        let high = match self.fp_slot(reg) {
+            Some((address, 16)) => {
+                Some(LocalMemory.read_u64(address.checked_add(8).ok_or(UnwindError::BadFrame)?)?)
+            }
+            _ => None,
+        };
+        Ok((low, high))
+    }
+
+    // DEVIATION(aarch64-fpreg-width, AADWARF64 §4.1): Linux context slots are
+    // independent 128-bit V registers. A DWARF memory save holds only the low
+    // 64 bits by default. Accessing it must preserve the neighboring save.
+    // Why: libunwind (commit 9bec6eea) indexes the context in
+    // 64-bit words and copies a long double for a memory save.
+    fn fp_slot(&self, reg: u64) -> Option<(u64, usize)> {
+        let (location, width) = self.cursor.fpreg_location(reg).ok()?;
+        match location {
+            RegisterLocation::Mem(address) => Some((address, width)),
+            RegisterLocation::Reg(source) => match self.captured_slot(source as u64) {
+                RegisterLocation::Mem(address) => Some((
+                    address,
+                    if fp_index(source as u64).is_some() {
+                        16
+                    } else {
+                        REG_BYTES
+                    },
+                )),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Read a native unw_fpreg_t, zero-extending a DWARF D-register save.
+    pub fn read_fpreg(&self, reg: u64) -> Result<[u8; 16], UnwindError> {
+        let index = fp_index(reg).ok_or(UnwindError::BadReg)?;
+        let location = self.cursor.fp[index];
+        let mut bytes = [0; 16];
+        if let RegisterLocation::Val(value) = location {
+            bytes[..REG_BYTES].copy_from_slice(&value.to_ne_bytes());
+        } else {
+            let (address, width) = self.fp_slot(reg).ok_or(UnwindError::BadReg)?;
+            LocalMemory.read_bytes(address, &mut bytes[..width])?;
+        }
+        Ok(bytes)
+    }
+
+    /// # Safety
+    /// SAFETY: The cursor's register save locations must refer to writable live
+    /// context or frame slots that the caller may modify.
+    pub unsafe fn write_fpreg(&mut self, reg: u64, bytes: &[u8; 16]) -> Result<(), UnwindError> {
+        let index = fp_index(reg).ok_or(UnwindError::BadReg)?;
+        let location = self.cursor.fp[index];
+        if matches!(location, RegisterLocation::Val(_)) {
+            return Err(UnwindError::ReadOnlyReg);
+        }
+        let (address, width) = self.fp_slot(reg).ok_or(UnwindError::BadReg)?;
+        // SAFETY: The caller owns the live save slot and permits this register update.
+        if !unsafe { mem_validate::write(address, &bytes[..width]) } {
+            return Err(UnwindError::BadFrame);
+        }
+        if let RegisterLocation::Reg(source) = location {
+            if let Some(index) = fp_index(source as u64) {
+                self.registers.initialized_fp |= 1 << index;
+            } else if let Some(slot) = self.registers.values.get_mut(source as usize) {
+                *slot = u128::from_ne_bytes(*bytes) as u64;
+            }
+        }
+        Ok(())
+    }
+
+    /// Advance through a Linux signal trampoline, a loaded ELF's DWARF row, or a frame record.
+    pub fn step(&mut self) -> Result<bool, UnwindError> {
+        // SAFETY: No foreign iterator is used by the standalone cursor.
+        self.step_with(|ip| unsafe { dwarf_row(ip, None).map(|(_, _, row)| row) })
+    }
+
+    /// Step using the address space's DWARF lookup for ordinary frames.
+    pub fn step_with(
+        &mut self,
+        lookup: impl FnOnce(u64) -> Result<CfiRegState, UnwindError>,
+    ) -> Result<bool, UnwindError> {
+        let stepped = self.step_frame(lookup)?;
+        self.stepped = true;
+        Ok(stepped)
+    }
+
+    fn step_frame(
+        &mut self,
+        lookup: impl FnOnce(u64) -> Result<CfiRegState, UnwindError>,
+    ) -> Result<bool, UnwindError> {
+        if self.cursor.pc() == 0 {
+            if !self.cursor.is_activation() {
+                return Ok(false);
+            }
+            return self.step_without_cfi();
+        }
+        if self.cursor.signal_trampoline(&LocalMemory, true)? {
+            let frame = self.cursor.sp;
+            let ucontext = frame
+                .checked_add(SIGINFO_SIZE)
+                .ok_or(UnwindError::BadFrame)?;
+            let base = signal_fp_base(&LocalMemory, ucontext)?;
+            let stepped = self.cursor.step_signal_with_base(&LocalMemory, base)?;
+            if stepped {
+                self.signal_frame = Some(frame);
+                self.fp_base = base;
+            }
+            return Ok(stepped);
+        }
+        // unw_init_local(3), DWARF 5 §6.4.4. The captured LR is still
+        // available for a leaf even when the lookup uses the call site.
+        match lookup(self.metadata_lookup_ip()) {
+            Ok(row) => self.apply_dwarf_row(&row),
+            Err(UnwindError::NoInfo) => self.step_without_cfi(),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Apply a saved DWARF row with the same register and PAC rules as an ordinary step.
+    pub fn apply_dwarf_row(&mut self, row: &CfiRegState) -> Result<bool, UnwindError> {
+        let stepped = self.cursor.step_dwarf_with(
+            row,
+            &LocalMemory,
+            &LocalMemory,
+            &self.registers,
+            |pc| Ok(strip_pac(pc)),
+        )?;
+        self.stepped = true;
+        Ok(stepped)
+    }
+}
+
+impl RegisterReader for LocalCursor {
+    fn read_dwarf_reg(&self, reg: u64) -> Result<u64, UnwindError> {
+        if reg == crate::ELR_MODE {
+            return Err(UnwindError::BadReg);
+        }
+        let reg = crate::vector_column(reg);
+        match fp_index(reg) {
+            Some(_) => self.read_fpreg_low64(reg),
+            None => self.read_reg(reg),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CapturedRegisters {
+    values: [u64; NUM_REGS],
+    has_pstate: bool,
+    fp_base: Option<u64>,
+    initialized_fp: u32,
+}
+
+impl RegisterReader for CapturedRegisters {
+    fn read_dwarf_reg(&self, reg: u64) -> Result<u64, UnwindError> {
+        if let Some(i) = fp_index(reg) {
+            // The compact legacy capture does not populate any V slots.
+            if self.initialized_fp & (1 << i) == 0 {
+                return Err(UnwindError::BadReg);
+            }
+            let addr = self
+                .fp_base
+                .and_then(|base| base.checked_add(i as u64 * 16))
+                .ok_or(UnwindError::BadReg)?;
+            return LocalMemory.read_u64(addr);
+        }
+        if reg == PSTATE && !self.has_pstate {
+            return Err(UnwindError::BadReg);
+        }
+        self.values
+            .get(reg as usize)
+            .copied()
+            .ok_or(UnwindError::BadReg)
+    }
+}
+
+// Arm Architecture Reference Manual, XPACLRI: remove an instruction PAC from LR.
+// The HINT encoding executes as a no-op on hardware without pointer authentication.
+fn strip_pac(mut pc: u64) -> u64 {
+    // SAFETY: XPACLRI modifies only its x30 input and output and accesses no memory.
+    unsafe {
+        core::arch::asm!("hint #7", inout("x30") pc, options(nomem, nostack, preserves_flags));
+    }
+    pc
+}
+
+fn find_symbol_range(ip: u64) -> Option<core::ops::Range<u64>> {
+    with_proc_symbol(ip, |symbol| {
+        let start = ip.checked_sub(symbol.offset)?;
+        let end = start.checked_add(symbol.st_size)?;
+        (ip < end).then_some(start..end)
+    })
+    .ok()
+    .flatten()
+}

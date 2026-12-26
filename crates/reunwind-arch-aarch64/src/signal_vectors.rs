@@ -95,3 +95,41 @@ fn find_record(
     }
     Err(bad)
 }
+
+#[cfg(all(target_arch = "aarch64", target_os = "linux", target_endian = "little"))]
+mod native {
+    use super::*;
+    use crate::{
+        FP_COUNT,
+        local::{LocalCursor, LocalMemory},
+    };
+
+    impl LocalCursor {
+        /// Locate the first Z register and its byte stride when SVE is live.
+        pub fn signal_sve_registers(&self) -> Result<Option<(u64, u64)>, UnwindError> {
+            let frame = self.signal_frame_address().ok_or(UnwindError::BadFrame)?;
+            let ucontext = frame
+                .checked_add(SIGINFO_SIZE)
+                .ok_or(UnwindError::BadFrame)?;
+            let Some((addr, size)) = find_record(&LocalMemory, ucontext, SVE_MAGIC)? else {
+                return Ok(None);
+            };
+            if size == ALIGNMENT {
+                return Ok(None); // Header only: no scalable state to restore.
+            }
+            let vl_addr = addr.checked_add(8).ok_or(UnwindError::BadFrame)?;
+            let vl = u64::from(LocalMemory.read_u16(vl_addr)?);
+            // SVE_SIG_CONTEXT_SIZE: 32 Z registers, 16 predicates and FFR.
+            if vl == 0
+                || !vl.is_multiple_of(ALIGNMENT)
+                || size < ALIGNMENT + FP_COUNT as u64 * vl + 17 * (vl / 8)
+            {
+                return Err(UnwindError::BadFrame);
+            }
+            Ok(Some((
+                addr.checked_add(ALIGNMENT).ok_or(UnwindError::BadFrame)?,
+                vl,
+            )))
+        }
+    }
+}

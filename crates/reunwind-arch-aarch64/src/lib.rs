@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
 
 #![no_std]
+#![doc = include_str!("../README.md")]
 
 pub use reunwind_core::{ByteOrder, MemoryAccess, SliceMemory, UnwindError};
 use reunwind_dwarf::FrameRules;
@@ -9,6 +10,8 @@ pub use reunwind_dwarf::{CfaRule, CfiRegState, RegRule, RegisterLocation, Regist
 
 mod leaf;
 pub mod linux;
+#[cfg(all(target_arch = "aarch64", target_os = "linux", target_endian = "little"))]
+pub mod local;
 mod signal_vectors;
 
 /// Frame pointer (x29, AAPCS64 §6.1.1 and AADWARF64 §4.1).

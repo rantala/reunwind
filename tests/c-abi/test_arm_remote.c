@@ -18,7 +18,8 @@
    - unw_set_reg(UNW_REG_IP) keeps R15 in sync while preserving its reported save
      location, both in the first frame and after a Linux signal-frame step.
    - Matching and mismatched Arm and Thumb compat restorers at both instructions
-     (`arm-sigreturn-recognition`).
+     (`arm-sigreturn-recognition`). unw_is_signal_frame returns the read error
+     when the trampoline is unreadable.
    - At an adjacent EXIDX entry, Arm and Thumb returns, EXIDX-to-DWARF transitions,
      and procedure info before and after a failed stack read use the call site
      (`arm-exidx-return-ip`). A second implicit return must stop even when SP
@@ -521,6 +522,25 @@ static void check_saved_d8_without_fpreg(unw_addr_space_t as, unw_cursor_t *curs
     unw_destroy_addr_space(as);
 }
 
+/* unw_is_signal_frame(3): an unreadable instruction is an error, not a zero. */
+static void check_unreadable_trampoline(unw_addr_space_t as, unw_cursor_t *cursor)
+{
+    struct fixture f = {
+        .regs = {[UNW_REG_IP] = TRAMPOLINE, [UNW_REG_SP] = SIGNAL_STACK},
+        .fail_addr = TRAMPOLINE,
+        .read_error = -UNW_EUNSPEC,
+    };
+    assert(unw_init_remote(cursor, as, &f) == 0);
+    assert(unw_is_signal_frame(cursor) < 0);
+    /* A stop keeps its value, also from the second instruction. */
+    f.read_error = -UNW_ESTOPUNWIND;
+    assert(unw_is_signal_frame(cursor) == -UNW_ESTOPUNWIND);
+    f.fail_addr = TRAMPOLINE + 4;
+    assert(unw_is_signal_frame(cursor) == -UNW_ESTOPUNWIND);
+    f.read_error = 0;
+    assert(unw_is_signal_frame(cursor) > 0);
+}
+
 /* arm-sigreturn-recognition: Linux arch/arm64/kernel/sigreturn32.S.
    Reuse the ucontext following the 128-byte siginfo for both layouts. */
 static void check_compat_restorers(unw_addr_space_t as, unw_cursor_t *cursor)
@@ -773,8 +793,10 @@ int main(int argc, char **argv)
     assert(reg_value(cursor, UNW_REG_IP) == STOPPED_PC);
     assert(unw_get_save_loc(cursor, UNW_REG_IP, &loc) == 0);
     assert(loc.type == UNW_SLT_MEMORY && loc.u.addr == SIGNAL_STACK + 160 + UNW_ARM_R15 * 4);
-    if (!pinned)
+    if (!pinned) {
         check_compat_restorers(as, cursor);
+        check_unreadable_trampoline(as, cursor);
+    }
     check_boundary_names(as, cursor, pinned);
 
     f.regs[UNW_REG_IP] = STOPPED_PC;

@@ -917,9 +917,16 @@ pub unsafe fn is_signal_frame(cursor: *mut UnwCursor) -> c_int {
     // SAFETY: The caller supplies an initialized cursor.
     unsafe { RemoteCursor::load(cursor) }
         .and_then(|state| {
-            Ok(state
-                .frame
-                .is_linux_signal_trampoline(&state.target.memory()?))
+            let memory = state.target.memory()?;
+            let watch = reunwind_core::StopWatch::new(&memory);
+            let signal = state.frame.is_linux_signal_trampoline(&watch);
+            watch.result()?;
+            if !signal {
+                // An unreadable instruction says nothing about the frame. Thumb
+                // instructions are halfword aligned (Arm ARM T1/T2).
+                memory.read_u16(state.frame.pc() & !1)?;
+            }
+            Ok(signal)
         })
         .map_or_else(UnwindError::to_c_return, c_int::from)
 }

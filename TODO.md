@@ -90,8 +90,6 @@ compatibility decisions.
       local resume returns `-UNW_EINVAL`. EXIDX stepping accepts an
       Arm-state LR of `0x2002`. Check `-UNW_EINVALIDIP` against the
       `unw_resume(3)` and `unw_step(3)` contracts.
-- [ ] Return the instruction read error from `unw_is_signal_frame` when
-      the trampoline cannot be inspected. Arm currently reports 0.
 - [ ] **Verify** Thumb state recovery for DWARF-only signal frames.
       The recovered PC lacks the Thumb bit. Recognized Linux trampolines
       already recover it from CPSR.T. Check what the CFI alone can supply.

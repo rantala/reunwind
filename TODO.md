@@ -247,9 +247,6 @@ access, three recovered frames and a second stop after resume.
       exact-size buffer. Correct the `PATH_MAX` preconditions on the native
       wrappers and document the 64 KiB vDSO exception in the
       [x86-64 ELF helper](crates/reunwind-common-x86_64/src/lib.rs#L52).
-- [ ] Recover a [debug cursor claim](crates/reunwind-cabi-common/src/cursor_claim.rs#L227)
-      if bounded release loses contention. Hold the slot lock through the
-      retry budget, then verify another thread can acquire the cursor.
 - [ ] **Multi-process `UNW_CACHE_GLOBAL` isolation for `strace -f -k`.**
       strace's `src/unwind-libunwind.c` creates one global
       `unw_addr_space_t` with `UNW_CACHE_GLOBAL` and passes per-tracee

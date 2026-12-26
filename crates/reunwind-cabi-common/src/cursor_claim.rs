@@ -64,7 +64,8 @@ const ENTER_ATTEMPTS: usize = 1 << 10;
 /// Slot lock attempts before a release gives up. Another thread holds a
 /// slot lock for only a few instructions, so this bound is reached only
 /// when a signal handler releases a claim whose slot lock the interrupted
-/// code on the same thread holds; the claim then stays recorded.
+/// code on the same thread holds. The slot is then marked as
+/// [`Slot::missed_release`].
 #[cfg(debug_assertions)]
 const RELEASE_ATTEMPTS: usize = 1 << 16;
 
@@ -96,6 +97,9 @@ struct Entry {
 #[cfg(debug_assertions)]
 struct Slot {
     lock: AtomicBool,
+    /// A release gave up on the lock, so the entry may name a finished call.
+    /// The next holder of the lock forgets it, which fails open.
+    missed_release: AtomicBool,
     entry: UnsafeCell<Entry>,
 }
 
@@ -109,6 +113,7 @@ impl Slot {
     const fn free() -> Self {
         Self {
             lock: AtomicBool::new(false),
+            missed_release: AtomicBool::new(false),
             entry: UnsafeCell::new(Entry {
                 addr: 0,
                 owner: 0,
@@ -129,7 +134,11 @@ impl Slot {
                 // SAFETY: The lock grants exclusive access to the entry
                 // until the release store below; `f` cannot reenter this
                 // module.
-                let result = f(unsafe { &mut *self.entry.get() });
+                let entry = unsafe { &mut *self.entry.get() };
+                if self.missed_release.swap(false, Ordering::Acquire) {
+                    entry.addr = 0;
+                }
+                let result = f(entry);
                 self.lock.store(false, Ordering::Release);
                 return Some(result);
             }
@@ -228,7 +237,8 @@ impl CursorClaim {
         #[cfg(debug_assertions)]
         {
             let (addr, owner) = (self.addr, thread_tag());
-            let _ = TABLE[slot_index(addr)].with(RELEASE_ATTEMPTS, |entry| {
+            let slot = &TABLE[slot_index(addr)];
+            let released = slot.with(RELEASE_ATTEMPTS, |entry| {
                 if entry.addr == addr && entry.owner == owner {
                     entry.depth = entry.depth.saturating_sub(1);
                     if entry.depth == 0 {
@@ -236,6 +246,9 @@ impl CursorClaim {
                     }
                 }
             });
+            if released.is_none() {
+                slot.missed_release.store(true, Ordering::Release);
+            }
         }
     }
 }
@@ -391,6 +404,22 @@ mod tests {
             CursorClaim::enter(core::ptr::without_provenance::<u64>(addr)).map(drop)
         });
         other.join().unwrap_or(Err(UnwindError::Unspecified))
+    }
+
+    /// A signal handler can release while the code it interrupted holds the
+    /// slot lock. The lost release must not block other threads later.
+    #[test]
+    fn recovers_from_a_release_that_loses_the_lock() {
+        let _serial = serial();
+        let cursor = storage();
+        let ptr = cursor.as_ptr();
+        let claim = CursorClaim::enter(ptr).unwrap();
+        assert_eq!(claim_elsewhere(ptr as usize), Err(UnwindError::Invalid));
+        TABLE[slot_index(ptr as usize)]
+            .with(ENTER_ATTEMPTS, |_| drop(claim))
+            .unwrap();
+        assert_eq!(claim_elsewhere(ptr as usize), Ok(()));
+        assert_eq!(entry(ptr as usize), None);
     }
 
     #[test]

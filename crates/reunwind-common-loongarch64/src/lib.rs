@@ -98,9 +98,8 @@ pub extern "C" fn _Uloongarch64_strerror(code: c_int) -> *const c_char {
 /// Return a static NUL-terminated name for a libunwind register number.
 #[unsafe(no_mangle)]
 pub extern "C" fn _Uloongarch64_regname(reg: UnwRegnum) -> *const c_char {
-    if reg < 0 {
-        return core::ptr::null();
-    }
+    // DEVIATION(regname-negative, unw_regname man page): A negative number
+    // becomes an index beyond the table.
     REGISTER_NAMES
         .get(reg as usize)
         .copied()

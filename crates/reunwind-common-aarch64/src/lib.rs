@@ -83,6 +83,10 @@ pub extern "C" fn _Uaarch64_strerror(code: c_int) -> *const c_char {
 /// Return a static NUL-terminated name for a libunwind register number.
 #[unsafe(no_mangle)]
 pub extern "C" fn _Uaarch64_regname(reg: UnwRegnum) -> *const c_char {
+    // DEVIATION(regname-negative, unw_regname man page): Return "???" for a
+    // negative register number, on every target.
+    // Why: The pin (commit 9bec6eea) checks only the upper bound and indexes
+    // its name table with the negative number.
     let name = match reg {
         V0..=V31 => VECTOR_NAMES
             .get((reg - V0) as usize)
@@ -145,6 +149,7 @@ const _: () = assert!(INTEGER_NAMES.len() == 33);
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
     use core::ffi::CStr;
 
@@ -161,14 +166,19 @@ mod tests {
         assert_eq!(name(30), "lr");
         assert_eq!(name(31), "sp");
         assert_eq!(name(32), "pc");
-        assert_eq!(name(-1), "???");
-        assert_eq!(name(999), "???");
+        // libunwind-aarch64.h names X16, X17, X29 and X30 by their PCS roles.
+        assert_eq!((name(16), name(17)), ("ip0", "ip1"));
+        assert_eq!((name(28), name(29)), ("x28", "fp"));
+        // Numbers without a name between PC and V0, and after FPCR.
+        for reg in [i32::MIN, -1, 33, 34, 63, 98, 999, i32::MAX] {
+            assert_eq!(name(reg), "???", "{reg}");
+        }
     }
 
     #[test]
     fn vector_names_align_with_registers() {
         for n in 0..=31 {
-            assert_eq!(name(V0 + n), VECTOR_NAMES[n as usize].to_str().unwrap());
+            assert_eq!(name(64 + n), std::format!("v{n}"));
         }
         assert_eq!(name(FPSR), "fpsr");
         assert_eq!(name(FPCR), "fpcr");

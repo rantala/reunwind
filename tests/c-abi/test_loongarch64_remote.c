@@ -374,6 +374,10 @@ int main(int argc, char **argv)
     assert(strcmp(unw_regname(4), "a0(v0)") == 0);
     assert(strcmp(unw_regname(32), "pc") == 0);
     assert(strcmp(unw_regname(UNW_LOONGARCH64_PC), "???") == 0);
+    if (!pinned) { /* regname-negative */
+        assert(strcmp(unw_regname(-1), "???") == 0);
+        assert(strcmp(unw_regname(INT32_MIN), "???") == 0);
+    }
     assert(unw_set_reg(&c, 4, 0x4567) == 0 && get(&c, 4) == 0x4567);
     assert(capture.regs[4] == 0);
     unw_proc_info_t pi;

@@ -247,11 +247,6 @@ access, three recovered frames and a second stop after resume.
       exact-size buffer. Correct the `PATH_MAX` preconditions on the native
       wrappers and document the 64 KiB vDSO exception in the
       [x86-64 ELF helper](crates/reunwind-common-x86_64/src/lib.rs#L52).
-- [ ] Return a stable `"???"` for invalid register numbers, including
-      [negative LoongArch64 inputs](crates/reunwind-common-loongarch64/src/lib.rs#L97).
-      Record pin differences for AArch64, i386 and RV64. Probe −1 and
-      `INT_MIN` in isolated processes. Test AArch64 v0–v31, aliases,
-      unnamed slots and FPCR independently of the name table.
 - [ ] Recover a [debug cursor claim](crates/reunwind-cabi-common/src/cursor_claim.rs#L227)
       if bounded release loses contention. Hold the slot lock through the
       retry budget, then verify another thread can acquire the cursor.

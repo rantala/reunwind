@@ -608,6 +608,14 @@ Return `-UNW_ENOMEM` for a short `get_elf_image` path and leave empty buffers un
 
 Code: `crates/reunwind-cabi-common/src/elf.rs`
 
+## `regname-negative` (unw_regname man page)
+
+Return "???" for a negative register number, on every target.
+
+**Why:** The pin ([commit 9bec6eea](https://github.com/libunwind/libunwind/commit/9bec6eea)) checks only the upper bound and indexes its name table with the negative number.
+
+Code: `crates/reunwind-common-aarch64/src/lib.rs`, `crates/reunwind-common-loongarch64/src/lib.rs`, `crates/reunwind-common-riscv/src/lib.rs`, `crates/reunwind-common-x86/src/lib.rs`
+
 ## `arm-method-before-init` (unw_get_proc_info_by_ip man page)
 
 Honor method selection on native metadata queries before the first cursor.

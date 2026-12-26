@@ -99,6 +99,8 @@ pub extern "C" fn _Uriscv_strerror(code: c_int) -> *const c_char {
 /// Return a static NUL-terminated name for a libunwind register number.
 #[unsafe(no_mangle)]
 pub extern "C" fn _Uriscv_regname(reg: UnwRegnum) -> *const c_char {
+    // DEVIATION(regname-negative, unw_regname man page): A negative number
+    // becomes an index beyond the table.
     REGISTER_NAMES
         .get(reg as usize)
         .copied()
@@ -175,6 +177,7 @@ mod tests {
         assert_eq!(name(31), "t6");
         assert_eq!(name(64), "pc");
         assert_eq!(name(-1), "???");
+        assert_eq!(name(i32::MIN), "???");
         assert_eq!(name(65), "???");
         assert_eq!(name(999), "???");
     }

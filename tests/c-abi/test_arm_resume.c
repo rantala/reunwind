@@ -27,8 +27,9 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include <ucontext.h>
 #include <unistd.h>
+
+#include "arm_context.h"
 
 /* Ordinary resume must return to the captured instruction set and stack with
    the value supplied for r0. Both -marm and -mthumb use the public capture. */
@@ -119,7 +120,11 @@ static void handle(int sig, siginfo_t *info, void *arg)
     if (walk_handler) {
         assert(unw_getcontext(&uc) == 0);
         assert(unw_init_local(&c, &uc) == 0);
-        assert(unw_step(&c) == 1);
+        /* libthr on FreeBSD calls the handler. Elsewhere it returns to the trampoline. */
+        int depth = 0;
+        do
+            assert(depth++ < 4 && unw_step(&c) == 1);
+        while (unw_is_signal_frame(&c) == 0);
         /* arm-sigreturn-recognition: the Rust C ABI returns 1 for realtime frames. */
         assert(unw_is_signal_frame(&c) == 1);
         assert(unw_step(&c) == 1);
@@ -128,12 +133,12 @@ static void handle(int sig, siginfo_t *info, void *arg)
     }
     assert(unw_get_reg(&c, UNW_REG_IP, &pc) == 0);
     assert(unw_get_reg(&c, UNW_REG_SP, &sp) == 0);
-    assert((pc & ~1u) == kernel->uc_mcontext.arm_pc && sp == kernel->uc_mcontext.arm_sp);
+    assert((pc & ~1u) == CONTEXT_REG(kernel, UNW_ARM_R15) && sp == CONTEXT_REG(kernel, UNW_ARM_R13));
     unw_word_t r4;
     unw_save_loc_t loc;
-    assert(unw_get_reg(&c, UNW_ARM_R4, &r4) == 0 && r4 == kernel->uc_mcontext.arm_r4);
+    assert(unw_get_reg(&c, UNW_ARM_R4, &r4) == 0 && r4 == CONTEXT_REG(kernel, UNW_ARM_R4));
     assert(unw_get_save_loc(&c, UNW_ARM_R4, &loc) == 0 && loc.type == UNW_SLT_MEMORY);
-    assert(loc.u.addr == (uintptr_t)&kernel->uc_mcontext.arm_r4);
+    assert(loc.u.addr == (uintptr_t)&CONTEXT_REG(kernel, UNW_ARM_R4));
     if (second_signal) {
         /* A later signal CIE identifies a different interrupted frame.
            The first sigcontext's mask must not be used for it. */
@@ -144,8 +149,8 @@ static void handle(int sig, siginfo_t *info, void *arg)
         assert(unw_step(&c) == 1);
     if (cant || finish) {
         unw_word_t lr;
-        assert(unw_get_reg(&c, UNW_REG_IP, &pc) == 0 && pc == kernel->uc_mcontext.arm_lr);
-        assert(unw_get_reg(&c, UNW_REG_SP, &sp) == 0 && sp == kernel->uc_mcontext.arm_sp);
+        assert(unw_get_reg(&c, UNW_REG_IP, &pc) == 0 && pc == CONTEXT_REG(kernel, UNW_ARM_R14));
+        assert(unw_get_reg(&c, UNW_REG_SP, &sp) == 0 && sp == CONTEXT_REG(kernel, UNW_ARM_R13));
         assert(unw_get_reg(&c, UNW_ARM_R14, &lr) == (cant ? -UNW_EBADREG : 0));
     }
     continued++;
@@ -184,7 +189,7 @@ static void handle_null_call(int sig, siginfo_t *info, void *arg)
     unw_context_t cap;
     unw_cursor_t c;
     unw_word_t pc = 0;
-    assert(sig == SIGSEGV && info != NULL && (uc->uc_mcontext.arm_pc & ~1u) == 0);
+    assert(sig == SIGSEGV && info != NULL && (CONTEXT_REG(uc, UNW_ARM_R15) & ~1u) == 0);
 
     /* Walk 1: initialized directly from the signal ucontext. */
     assert(unw_init_local2(&c, arg, UNW_INIT_SIGNAL_FRAME) == 0);
@@ -222,11 +227,11 @@ static void handle_null_call(int sig, siginfo_t *info, void *arg)
         assert(((uintptr_t)trace[zero + 1] & ~1u) == ((uintptr_t)arm_after_zero & ~1u));
     }
 
-    uc->uc_mcontext.arm_pc = uc->uc_mcontext.arm_lr & ~1u;
-    if (uc->uc_mcontext.arm_lr & 1u)
-        uc->uc_mcontext.arm_cpsr |= (1u << 5);
+    CONTEXT_REG(uc, UNW_ARM_R15) = CONTEXT_REG(uc, UNW_ARM_R14) & ~1u;
+    if (CONTEXT_REG(uc, UNW_ARM_R14) & 1u)
+        CONTEXT_CPSR(uc) |= (1u << 5);
     else
-        uc->uc_mcontext.arm_cpsr &= ~(1u << 5);
+        CONTEXT_CPSR(uc) &= ~(1u << 5);
     saw_null_call = 1;
 }
 

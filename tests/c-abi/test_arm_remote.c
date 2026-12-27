@@ -171,23 +171,38 @@ struct fixture {
     int stop_dyn_list;
 };
 
+#ifdef __FreeBSD__
+/* A native library expects the frame of its own system. struct sigframe in <machine/frame.h>
+   stores siginfo (64 bytes), the ucontext_t with the GPRs after the signal mask, and the
+   mcontext_vfp_t that mc_vfp_ptr points to. */
+enum { SIGNAL_GPRS = 64 + 16, VFP_RECORD = SIGNAL_GPRS + 17 * 4, VFP_REGISTERS = 64 + 264 };
+#define VFP_HEADER 264, SIGNAL_STACK + VFP_REGISTERS
+#else
 /* The kernel signal frame stores siginfo (128 bytes) then the ucontext
    (arch/arm/kernel/signal.h). The first GPR is 32 bytes into the ucontext. */
 /* Linux arch/arm/include/asm/ucontext.h, VFP_MAGIC and vfp_sigframe. */
-enum { VFP_RECORD = 128 + 232, SIGNAL_D8 = VFP_RECORD + 8 + 8 * 8 };
-static const unw_word_t signal_frame[VFP_RECORD / 4 + 72] = {
-    [VFP_RECORD / 4] = 0x56465001, 288,
+enum { SIGNAL_GPRS = 128 + 32, VFP_RECORD = 128 + 232, VFP_REGISTERS = VFP_RECORD + 8 };
+#define VFP_HEADER 0x56465001, 288
+#endif
+enum { SIGNAL_D8 = VFP_REGISTERS + 8 * 8 };
+static const unw_word_t signal_frame[VFP_REGISTERS / 4 + 70] = {
+    [SIGNAL_GPRS / 4 + UNW_ARM_R13] = STACK,
+    [SIGNAL_GPRS / 4 + UNW_ARM_R14] = SAVED_LR,
+    [SIGNAL_GPRS / 4 + UNW_ARM_R15] = CODE_START,
+    [SIGNAL_GPRS / 4 + UNW_ARM_R15 + 1] = 0,
+    [VFP_RECORD / 4] = VFP_HEADER,
     [SIGNAL_D8 / 4] = 0x89abcdef, 0x01234567,
-    [(VFP_RECORD + 8 + 16 * 8) / 4] = 0x2468ace0, 0x12345678,
-    [(VFP_RECORD + 8 + 31 * 8) / 4] = 0x13579bdf, 0xfedcba98,
-    [(160 / 4) + UNW_ARM_R13] = STACK,
-    [(160 / 4) + UNW_ARM_R14] = SAVED_LR,
-    [(160 / 4) + UNW_ARM_R15] = CODE_START,
-    [(160 / 4) + UNW_ARM_R15 + 1] = 0,
+    [(VFP_REGISTERS + 16 * 8) / 4] = 0x2468ace0, 0x12345678,
+    [(VFP_REGISTERS + 31 * 8) / 4] = 0x13579bdf, 0xfedcba98,
 };
 
+#ifdef __FreeBSD__
+/* sys/arm/arm/locore.S: mov r0, sp; add r0, r0, #64; ldr r7, [pc, #12]; swi #SYS_sigreturn. */
+static const unw_word_t trampoline[] = {0xe1a0000d, 0xe2800040, 0xe59f700c, 0xef0001a1};
+#else
 /* Arm Linux EABI sigreturn_codes.S: mov r7, #__NR_rt_sigreturn; svc #0. */
 static const unw_word_t trampoline[] = {0xe3a070ad, 0xef000000};
+#endif
 
 static int read_word(unw_word_t addr, unw_word_t *value, unw_word_t base,
                      const void *bytes, size_t size)
@@ -542,6 +557,7 @@ static void check_unreadable_trampoline(unw_addr_space_t as, unw_cursor_t *curso
     assert(unw_is_signal_frame(cursor) > 0);
 }
 
+#ifndef __FreeBSD__
 /* arm-sigreturn-recognition: Linux arch/arm64/kernel/sigreturn32.S.
    Reuse the ucontext following the 128-byte siginfo for both layouts. */
 static void check_compat_restorers(unw_addr_space_t as, unw_cursor_t *cursor)
@@ -573,6 +589,7 @@ static void check_compat_restorers(unw_addr_space_t as, unw_cursor_t *cursor)
         }
     }
 }
+#endif
 
 static void check_mixed_walk(unw_addr_space_t as, unw_cursor_t *cursor)
 {
@@ -795,9 +812,11 @@ int main(int argc, char **argv)
     assert(unw_set_reg(cursor, UNW_REG_IP, STOPPED_PC) == 0);
     assert(reg_value(cursor, UNW_REG_IP) == STOPPED_PC);
     assert(unw_get_save_loc(cursor, UNW_REG_IP, &loc) == 0);
-    assert(loc.type == UNW_SLT_MEMORY && loc.u.addr == SIGNAL_STACK + 160 + UNW_ARM_R15 * 4);
+    assert(loc.type == UNW_SLT_MEMORY && loc.u.addr == SIGNAL_STACK + SIGNAL_GPRS + UNW_ARM_R15 * 4);
     if (!pinned) {
+#ifndef __FreeBSD__
         check_compat_restorers(as, cursor);
+#endif
         check_unreadable_trampoline(as, cursor);
     }
     check_boundary_names(as, cursor, pinned);

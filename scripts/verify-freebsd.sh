@@ -6,9 +6,9 @@
 # On FreeBSD everything happens on the machine itself. Elsewhere, set FREEBSD_SYSROOT to
 # cross-compile with Clang and LLD, and FREEBSD_RUNNER to a command, such as
 # `ssh root@host`, that runs its last argument in a shell on a FreeBSD machine.
-# FREEBSD_TARGET selects x86_64-unknown-freebsd, aarch64-unknown-freebsd, or
-# riscv64gc-unknown-freebsd. Rust has no prebuilt standard library for the last one, so building
-# for it needs a nightly toolchain with the rust-src component.
+# FREEBSD_TARGET selects x86_64-unknown-freebsd, aarch64-unknown-freebsd,
+# riscv64gc-unknown-freebsd, or armv7-unknown-freebsd. Rust has no prebuilt standard library for
+# the last two, so building for them needs a nightly toolchain with the rust-src component.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -31,6 +31,14 @@ case $arch in
         packages=(-plibunwind-{ptrace,coredump}-cabi)
         arch=riscv
         clang_target=riscv64-unknown-freebsd
+        cargo=(cargo +nightly)
+        cargo_args=(-Zbuild-std=core,alloc)
+        ;;
+    armv7)
+        packages=(-plibunwind-{ptrace,coredump}-cabi)
+        arch=arm
+        # LLD needs the Arm EABI version of the target.
+        clang_target=armv7-unknown-freebsd-gnueabihf
         cargo=(cargo +nightly)
         cargo_args=(-Zbuild-std=core,alloc)
         ;;
@@ -263,6 +271,56 @@ riscv_fixtures() {
         $tests/riscv64_ptrace_frames.S -L"$stage/lib" -lunwind-ptrace "${shared[@]}"
     fixture ptrace-static -- -O2 -DPTRACE_NATIVE_COMPANION $tests/test_ptrace.c \
         $tests/riscv64_ptrace_frames.S "$stage/lib/libunwind-ptrace.a" "${static[@]}"
+}
+
+arm_fixtures() {
+    local name variant isa mode libs opt=(-std=gnu11 -O2 -funwind-tables)
+    # The public Arm-state capture macro includes PC in STMIA.
+    opt+=(-Wno-inline-asm)
+    for name in remote remote_vfp; do
+        fixture "test-arm-$name" --dwarf-step -- "${opt[@]}" "$tests/test_arm_$name.c" "${shared[@]}"
+    done
+    for isa in arm thumb; do
+        fixture "test-arm-layout-$isa" -- "${opt[@]}" "-m$isa" $tests/test_arm_layout.c
+    done
+    for variant in local generic; do
+        libs=("${local_shared[@]}")
+        if [[ $variant == generic ]]; then libs=("${shared[@]}"); fi
+        for isa in arm thumb; do
+            name=test-arm-native-$variant-$isa
+            fixture "$name" --vfp -- "${opt[@]}" "-m$isa" $tests/test_arm_native.c \
+                $tests/arm_native_frames.S "${libs[@]}"
+            for mode in exidx dwarf; do echo "./$name --$mode" >>"$stage/run.sh"; done
+            name=test-arm-resume-$variant-$isa
+            fixture "$name" ordinary -- "${opt[@]}" "-m$isa" $tests/test_arm_resume.c \
+                $tests/arm_resume_frames.S "${libs[@]}"
+            for mode in direct walk caller caller-direct; do echo "./$name $mode" >>"$stage/run.sh"; done
+            echo "UNW_ARM_UNWIND_METHOD=1 ./$name second-signal" >>"$stage/run.sh"
+            # libunwind-arm.h: METHOD_EXIDX | METHOD_LR.
+            for mode in leaf-cant leaf-finish; do
+                echo "UNW_ARM_UNWIND_METHOD=12 ./$name $mode" >>"$stage/run.sh"
+            done
+        done
+        for name in arm_metadata native32_bias native_reg_state native_dynamic native_cache cancel; do
+            if [[ $name == native_cache ]]; then echo 'export UNW_ARM_UNWIND_METHOD=1' >>"$stage/run.sh"; fi
+            fixture "test-$name-$variant" -- "${opt[@]}" -marm "$tests/test_$name.c" "${libs[@]}"
+            if [[ $name == native_cache ]]; then echo 'unset UNW_ARM_UNWIND_METHOD' >>"$stage/run.sh"; fi
+        done
+        echo "UNW_ARM_UNWIND_METHOD=1 ./test-arm_metadata-$variant --range" >>"$stage/run.sh"
+        echo "UNW_ARM_UNWIND_METHOD=0 ./test-arm_metadata-$variant --by-ip" >>"$stage/run.sh"
+    done
+    fixture test-arm-generic -- "${opt[@]}" $tests/test_arm_generic.c "${shared[@]}"
+    fixture test-arm-generic-static -- "${opt[@]}" $tests/test_arm_generic.c "${static[@]}"
+    for name in Ltest-init-local-signal test-reg-state test-iterate-phdr-reentry test-iterate-phdr-cache-null; do
+        libs=("${local_shared[@]}")
+        if [[ $name == Ltest-init-local-signal ]]; then libs=("$upstream/$name-lib.c" "${libs[@]}"); fi
+        fixture "upstream-$name" -- "${opt[@]}" -marm -w -DHAVE_LINK_H -I"$stage/upstream-test-include" \
+            "$upstream/$name.c" "${libs[@]}"
+    done
+    fixture ptrace-native -- "${opt[@]}" -DPTRACE_NATIVE_COMPANION $tests/test_ptrace.c \
+        $tests/arm_ptrace_frames.S -L"$stage/lib" -lunwind-ptrace "${shared[@]}"
+    fixture ptrace-static -- "${opt[@]}" -DPTRACE_NATIVE_COMPANION $tests/test_ptrace.c \
+        $tests/arm_ptrace_frames.S "$stage/lib/libunwind-ptrace.a" "${static[@]}"
 }
 
 core_fixtures() {

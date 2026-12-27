@@ -107,7 +107,7 @@ fn required_s0_must_be_present_after_a_signal_or_undefined_d0() {
     core[PC as usize] = 0x3000;
     core[SP as usize] = 0x9000;
     let bytes = core.map(u32::to_le_bytes);
-    let signal = reunwind_arch_arm::linux::SignalContext {
+    let signal = reunwind_arch_arm::signal::SignalContext {
         ucontext: 0x8000,
         realtime: true,
     };

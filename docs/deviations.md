@@ -208,6 +208,14 @@ Use the selected thread's NT_ARM_PAC_MASK to recover instruction addresses from 
 
 Code: `crates/libunwind-coredump-cabi/src/lib.rs`
 
+## `arm-ptrace-instruction-set` (AAPCS32 §6.3)
+
+Continue in the instruction set that bit 0 of the written PC selects, as an interworking return does. FreeBSD does not let a debugger change it, so there the resume fails if the tracee is in the other one.
+
+**Why:** The pin leaves CPSR.T alone, so Thumb code runs as Arm code or the reverse ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)). FreeBSD's `set_regs` in sys/arm/arm/machdep_kdb.c takes only the condition flags of the new CPSR.
+
+Code: `crates/libunwind-ptrace-cabi/src/freebsd.rs`, `crates/libunwind-ptrace-cabi/src/linux.rs`
+
 ## `aarch64-ptrace-sve-writes` (unw_create_addr_space man page)
 
 Update the active SVE state too. There is none if the regset holds only the FPSIMD registers.
@@ -215,14 +223,6 @@ Update the active SVE state too. There is none if the regset holds only the FPSI
 **Why:** `set_fpregs` in sys/arm64/arm64/exec_machdep.c changes only the FPSIMD copy, and the kernel restores a thread with SVE state from the other one.
 
 Code: `crates/libunwind-ptrace-cabi/src/freebsd.rs`, `crates/libunwind-ptrace-cabi/src/linux.rs`, `crates/reunwind-ptrace/src/native/aarch64.rs`, `crates/reunwind-ptrace/src/sve.rs`
-
-## `arm-ptrace-instruction-set` (AAPCS32 §6.3)
-
-Continue in the instruction set that bit 0 of the written PC selects, as an interworking return does.
-
-**Why:** The pin leaves CPSR.T alone, so Thumb code runs as Arm code or the reverse ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)).
-
-Code: `crates/libunwind-ptrace-cabi/src/linux.rs`
 
 ## `setjmp-extended-frame` (libunwind-setjmp man page)
 
@@ -374,7 +374,7 @@ Propagate `-UNW_ESTOPUNWIND` from procedure, memory, register, signal-probe, VFP
 
 **Why:** Upstream propagated `find_proc_info` errors in [commit 112c9273](https://github.com/libunwind/libunwind/commit/112c9273), while Arm's `has_stopunwind` LR fallback (updated in [commit ed07f2b7](https://github.com/libunwind/libunwind/commit/ed07f2b7)) handles `-UNW_ESTOPUNWIND` uniformly across EXIDX refusal and callback errors.
 
-Code: `crates/reunwind-arch-arm/src/linux.rs`, `crates/reunwind-common-arm/src/remote.rs`
+Code: `crates/reunwind-arch-arm/src/signal.rs`, `crates/reunwind-common-arm/src/remote.rs`
 
 ## `arm-sigreturn-recognition` (unw_is_signal_frame man page)
 
@@ -382,7 +382,7 @@ Match a complete Arm or Thumb restorer at its syscall instruction as well as at 
 
 **Why:** libunwind introduced the single-word check and the two positive return values in [commit fd02fd59](https://github.com/libunwind/libunwind/commit/fd02fd59). The Rust cursor keeps the frame kind internally for stepping.
 
-Code: `crates/reunwind-arch-arm/src/linux.rs`, `crates/reunwind-common-arm/src/remote.rs`
+Code: `crates/reunwind-arch-arm/src/signal/linux.rs`, `crates/reunwind-common-arm/src/remote.rs`
 
 ## `loongarch64-signal-ip` (unw_set_reg man page)
 

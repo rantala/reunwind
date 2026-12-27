@@ -147,6 +147,7 @@ initialization.
 
 | Fixture | Checks | Deviations |
 | --- | --- | --- |
+| [arm_context.h](../tests/c-abi/arm_context.h) | Registers of the Linux and FreeBSD `ucontext_t` on 32-bit Arm. | — |
 | [arm_native_frames.S](../tests/c-abi/arm_native_frames.S) | Arm parent and Thumb child EHABI/DWARF frames, plus an LR-in-S0 VFP frame, for test_arm_native.c. | [`arm-vfp-register-source`](deviations.md#arm-vfp-register-source-dwarf-5-641) |
 | [arm_resume_frames.S](../tests/c-abi/arm_resume_frames.S) | Frames for test_arm_resume.c: an interrupt with no libc wrapper, a second DWARF signal row, CANTUNWIND and finish leaves. | — |
 | [test_arm_backtrace.c](../tests/c-abi/test_arm_backtrace.c) | libgcc _Unwind_Backtrace through a local libunwind EHABI entry naming the Rust personality stub stops with _URC_FAILURE. | — |

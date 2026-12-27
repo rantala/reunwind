@@ -8,7 +8,7 @@
 
    AAPCS32 §6.1 and §6.3: preserve r4 and r7 and keep SP aligned.
    EHABI32 §6: each function has an exception index entry. */
-#include <asm/unistd.h>
+#include "arm_context.h"
 .syntax unified
 .text
 .macro begin_frame name, marker
@@ -27,10 +27,10 @@
 .endm
 
 .macro trap_self stop
-    mov r7, #__NR_getpid
+    mov r7, #SYS_getpid
     svc #0
-    mov r1, #5      /* SIGTRAP, Linux UAPI asm/signal.h */
-    mov r7, #__NR_kill
+    mov r1, #5      /* SIGTRAP, <signal.h> */
+    mov r7, #SYS_kill
     svc #0
     .globl \stop
 \stop:

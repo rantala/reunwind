@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com> */
 
-/* Arm GNU/Linux header fixture, built -marm and -mthumb without linking libunwind
-   (verify-arm.sh under QEMU): asserts public type layouts and sigframe offsets, and
+/* Arm header fixture, built -marm and -mthumb without linking libunwind
+   (verify-arm.sh under QEMU, verify-freebsd.sh): asserts public type layouts and sigframe offsets, and
    that unw_getcontext stores r0 = 0, the SP and a PC in main tagged for its ISA. */
 
 #define _GNU_SOURCE
@@ -11,9 +11,10 @@
 #include <stdalign.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <ucontext.h>
 
 #include <libunwind.h>
+
+#include "arm_context.h"
 
 /* libunwind 1.11 Arm GNU/Linux ABI baseline (src/abi/arm/linux-gnu) and libunwind-arm.h. */
 _Static_assert(sizeof(unw_word_t) == 4, "Arm word size");
@@ -31,11 +32,19 @@ _Static_assert(offsetof(unw_accessors_t, ptrauth_insn_mask) == 40, "PAC accessor
 _Static_assert((int)UNW_REG_IP == (int)UNW_ARM_R15, "libunwind IP alias");
 _Static_assert((int)UNW_REG_SP == (int)UNW_ARM_R13, "libunwind SP alias");
 
-/* Linux arch/arm sigframe { ucontext uc; ... } and rt_sigframe { siginfo info; sigframe sig; }
-   put r0-r15 and the CPSR contiguously in the sigcontext. crates/reunwind-arch-arm/src/linux.rs
+/* The signal frame holds r0-r15 and the CPSR contiguously. crates/reunwind-arch-arm/src/signal/
    relies on these offsets. */
-_Static_assert(offsetof(ucontext_t, uc_mcontext.arm_r0) == 32, "sigframe r0 offset");
-_Static_assert(sizeof(siginfo_t) + offsetof(ucontext_t, uc_mcontext.arm_r0) == 160,
+#ifdef __FreeBSD__
+/* struct sigframe { siginfo_t; ucontext_t; mcontext_vfp_t; } in <machine/frame.h>. */
+_Static_assert(sizeof(siginfo_t) == 64, "sigframe context offset");
+_Static_assert(offsetof(ucontext_t, CONTEXT_REGS) == 16, "ucontext r0 offset");
+_Static_assert(offsetof(ucontext_t, uc_mcontext.mc_vfp_size) == 84, "VFP size offset");
+_Static_assert(offsetof(ucontext_t, uc_mcontext.mc_vfp_ptr) == 88, "VFP pointer offset");
+_Static_assert(sizeof(mcontext_vfp_t) == 264, "VFP context size");
+#else
+/* Linux arch/arm sigframe { ucontext uc; ... } and rt_sigframe { siginfo info; sigframe sig; }. */
+_Static_assert(offsetof(ucontext_t, CONTEXT_REGS) == 32, "sigframe r0 offset");
+_Static_assert(sizeof(siginfo_t) + offsetof(ucontext_t, CONTEXT_REGS) == 160,
                "rt_sigframe r0 offset");
 _Static_assert(offsetof(ucontext_t, uc_mcontext.arm_pc) -
                    offsetof(ucontext_t, uc_mcontext.arm_r0) == 15 * 4,
@@ -43,6 +52,7 @@ _Static_assert(offsetof(ucontext_t, uc_mcontext.arm_pc) -
 _Static_assert(offsetof(ucontext_t, uc_mcontext.arm_cpsr) -
                    offsetof(ucontext_t, uc_mcontext.arm_r0) == 16 * 4,
                "sigcontext CPSR offset");
+#endif
 
 int main(void)
 {

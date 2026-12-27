@@ -11,6 +11,9 @@ pub const OWNER: &[u8] = b"CORE\0";
 /// Owner of the notes with architecture-specific register sets.
 #[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))]
 pub const ARCH_OWNER: &[u8] = b"LINUX\0";
+/// Owner of `NT_ARM_VFP`.
+#[cfg(target_arch = "arm")]
+pub const VFP_OWNER: &[u8] = b"LINUX\0";
 
 /// File mappings that one note describes.
 pub type Mappings<'a> = FileMappings<'a>;

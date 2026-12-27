@@ -3,7 +3,7 @@
 
 # libunwind-cabi-arm
 
-Generic 32-bit Arm libunwind C ABI. Build on 32-bit Arm Linux for native local and remote cursors, or on x86-64 Linux for callback-driven walks of a 32-bit Arm target.
+Generic 32-bit Arm libunwind C ABI. Build on 32-bit Arm Linux or FreeBSD for native local and remote cursors, or on x86-64 Linux for callback-driven walks of a 32-bit Arm target.
 The public C interface is declared in `libunwind-arm.h`,
 included in this package's `include/` directory.
 

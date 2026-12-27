@@ -22,6 +22,7 @@
         any(
             target_arch = "x86_64",
             target_arch = "aarch64",
+            target_arch = "arm",
             target_arch = "riscv64"
         )
     )
@@ -335,7 +336,7 @@ fn collect_threads<'a>(
                 #[cfg(not(target_arch = "arm"))]
                 (target::OWNER, 2) => thread.fp = note.data,
                 #[cfg(target_arch = "arm")]
-                (b"LINUX\0", 0x400) => thread.fp = note.data, // NT_ARM_VFP
+                (target::VFP_OWNER, 0x400) => thread.fp = note.data, // NT_ARM_VFP
                 // DEVIATION(x86-companion-xmm, unw_create_addr_space man page): Read i386
                 // XMM registers and their halves from the selected thread's NT_PRXFPREG.
                 // The pinned core reader rejects these reads. Its ptrace accessor can

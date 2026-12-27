@@ -21,7 +21,7 @@ doctest = false
 reunwind-cabi-build.workspace = true
 
 # The build script diagnoses unsupported targets before compiling OS-specific dependencies.
-[target.'cfg(any(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm", target_arch = "loongarch64", target_arch = "riscv64", target_arch = "s390x", target_arch = "x86", target_arch = "x86_64")), all(target_os = "freebsd", any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "x86_64"))))'.dependencies]
+[target.'cfg(any(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm", target_arch = "loongarch64", target_arch = "riscv64", target_arch = "s390x", target_arch = "x86", target_arch = "x86_64")), all(target_os = "freebsd", any(target_arch = "aarch64", target_arch = "arm", target_arch = "riscv64", target_arch = "x86_64"))))'.dependencies]
 reunwind-core.workspace = true
 reunwind-cabi-common.workspace = true
 reunwind-elf.workspace = true

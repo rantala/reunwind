@@ -318,6 +318,7 @@ dependencies = [
 name = "reunwind-arch-arm"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "reunwind-core",
  "reunwind-dwarf",
  "reunwind-elf",
@@ -404,6 +405,7 @@ dependencies = [
 name = "reunwind-common-arm"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "reunwind-arch-arm",
  "reunwind-cabi-common",
  "reunwind-core",

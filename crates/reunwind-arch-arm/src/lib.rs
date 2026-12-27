@@ -9,7 +9,7 @@ use reunwind_dwarf::FrameRules;
 pub use reunwind_dwarf::{CfaRule, CfiRegState, RegRule, RegisterLocation, RegisterReader};
 
 pub mod ehabi;
-pub mod linux;
+pub mod signal;
 mod vfp;
 
 use vfp::VfpRegisters;
@@ -79,11 +79,11 @@ impl Cursor {
     }
 
     /// Start a native cursor at a captured register array. libunwind-arm.h places
-    /// r0-r15 in consecutive words; Linux sigcontext uses the same order.
+    /// r0-r15 in consecutive words; a signal context uses the same order.
     pub fn from_context(
         memory: &dyn MemoryAccess,
         core: u64,
-        signal: Option<linux::SignalContext>,
+        signal: Option<signal::SignalContext>,
     ) -> Result<Self, UnwindError> {
         // With a signal context the CPSR word at PC+1 is also read, so its last
         // byte must fit the 32-bit target space as well.
@@ -99,7 +99,7 @@ impl Cursor {
         let sp = u64::from(memory.read_u32(core + SP * 4)?);
         let mut pc = u64::from(memory.read_u32(core + PC * 4)?);
         if signal.is_some() && memory.read_u32(core + (PC + 1) * 4)? & (1 << 5) != 0 {
-            // Linux sigcontext stores Thumb state in CPSR.T, Arm ARM §A2.5.
+            // A signal context stores Thumb state in CPSR.T, Arm ARM §A2.5.
             pc |= THUMB_BIT;
         }
         let vfp = match signal {

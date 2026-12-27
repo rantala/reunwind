@@ -5,12 +5,22 @@
 
 use crate::{D0, UnwAddrSpacePtr, UnwCursor};
 use core::ffi::{c_int, c_void};
-use reunwind_arch_arm::{LR, PC, SP, linux::SignalContext};
+use reunwind_arch_arm::{LR, PC, SP, signal::SignalContext};
 use reunwind_core::UnwindError;
 use reunwind_dwarf::RegisterLocation;
 use reunwind_os::mem_validate;
 
 use super::RemoteCursor;
+
+#[cfg_attr(target_os = "freebsd", path = "context/freebsd.rs")]
+#[cfg_attr(not(target_os = "freebsd"), path = "context/linux.rs")]
+mod system;
+use system::ReturnFrame;
+
+/// Bytes of the saved r0-r15 and CPSR.
+type CoreBytes = [[u8; 4]; PC as usize + 2];
+/// Bytes of the saved d0-d31.
+type DoubleBytes = [[u8; 8]; 32];
 
 /// libunwind-arm.h unw_tdep_context_t: sixteen words followed by sixteen VFP doubles.
 #[repr(C)]
@@ -187,71 +197,38 @@ unsafe extern "C" fn restore(_: *const Registers) -> ! {
     );
 }
 
-// Linux arch/arm/include/asm/ucontext.h, kernel/signal.h: rt_sigframe starts with
-// a 128-byte siginfo followed by the ucontext and a four-word return-code area.
-const SIGINFO_SIZE: usize = 128;
-const UCONTEXT_SIZE: usize = 232 + 512;
-
-#[repr(align(8))]
-struct ReturnFrame([u8; SIGINFO_SIZE + UCONTEXT_SIZE + 4 * size_of::<u32>()]);
-
 fn resume_signal(state: &RemoteCursor, signal: SignalContext, regs: &Registers) -> c_int {
-    let mut frame = ReturnFrame([0; size_of::<ReturnFrame>()]);
-    let uc = &mut frame.0[SIGINFO_SIZE..SIGINFO_SIZE + UCONTEXT_SIZE];
-    if !mem_validate::read(signal.ucontext, uc) {
-        return UnwindError::BadFrame.to_c_return();
-    }
-    let Ok(core) = signal.core_registers() else {
-        return UnwindError::BadFrame.to_c_return();
-    };
-    let Some(r0) = core
-        .checked_sub(signal.ucontext)
-        .and_then(|off| usize::try_from(off).ok())
-        .filter(|off| off + (PC as usize + 2) * 4 <= uc.len())
+    let mut frame = ReturnFrame::ZERO;
+    let Ok(core) = state
+        .target
+        .memory()
+        .and_then(|memory| frame.load(signal, &memory))
     else {
         return UnwindError::BadFrame.to_c_return();
     };
-    for (i, &word) in regs.core.iter().enumerate() {
-        let start = r0 + i * 4;
-        let word = if i == PC as usize { word & !1 } else { word };
-        uc[start..start + 4].copy_from_slice(&word.to_ne_bytes());
+    let [words @ .., cpsr] = core;
+    for (slot, word) in words.iter_mut().zip(regs.core) {
+        *slot = word.to_ne_bytes();
     }
-    // Linux sigcontext stores the code address without the Thumb bit and retains
+    // The context stores the code address without the Thumb bit and retains
     // the instruction set in CPSR.T (Arm ARM §A2.5).
-    let cpsr = r0 + (PC as usize + 1) * 4;
-    let thumb = regs.core[PC as usize] & 1;
-    uc[cpsr] = (uc[cpsr] & !(1 << 5)) | (thumb as u8) << 5;
+    let pc = regs.core[PC as usize];
+    words[PC as usize] = (pc & !1).to_ne_bytes();
+    let mut flags = (u32::from_ne_bytes(*cpsr) & !(1 << 5)) | (pc & 1) << 5;
     if !state.frame.is_activation() {
-        // Linux arch/arm/include/uapi/asm/ptrace.h, PSR_IT_MASK. A
-        // caller must not continue an interrupted Thumb IT block.
+        // Arm ARM §A2.5.2, ITSTATE. A caller must not continue an
+        // interrupted Thumb IT block.
         const IT_MASK: u32 = 0x0600_fc00;
-        let mut flags = [0; 4];
-        flags.copy_from_slice(&uc[cpsr..cpsr + 4]);
-        uc[cpsr..cpsr + 4].copy_from_slice(&(u32::from_ne_bytes(flags) & !IT_MASK).to_ne_bytes());
+        flags &= !IT_MASK;
     }
-    if let Ok(memory) = state.target.memory()
-        && let Some(base) = signal.vfp_registers(&memory)
-    {
-        let start = (base - signal.ucontext) as usize;
-        for i in 0..32 {
-            if let Some(bits) = state.saved_double(D0 + i as i32) {
-                let slot = start + i * 8;
-                uc[slot..slot + 8].copy_from_slice(&bits.to_ne_bytes());
+    *cpsr = flags.to_ne_bytes();
+    if let Some(doubles) = frame.doubles() {
+        for (reg, slot) in (D0..).zip(doubles) {
+            if let Some(bits) = state.saved_double(reg) {
+                *slot = bits.to_ne_bytes();
             }
         }
     }
-    let (ptr, syscall) = if signal.realtime {
-        (frame.0.as_ptr(), 173)
-    } else {
-        (frame.0[SIGINFO_SIZE..].as_ptr(), 119)
-    };
-    // SAFETY: The aligned kernel frame lives until control is transferred by sigreturn(2).
-    unsafe { sigreturn(ptr, syscall) }
-}
-
-// SAFETY: ptr identifies an aligned kernel return frame for the supplied ARM EABI syscall.
-#[unsafe(naked)]
-unsafe extern "C" fn sigreturn(_: *const u8, _: u32) -> ! {
-    // Linux arch/arm/tools/syscall.tbl: sigreturn 119, rt_sigreturn 173.
-    core::arch::naked_asm!("mov sp, r0", "mov r7, r1", "svc #0", "udf #0");
+    // SAFETY: load read the frame from a kernel signal frame, and only registers changed.
+    unsafe { frame.sigreturn() }
 }

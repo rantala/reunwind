@@ -374,7 +374,7 @@ fn set_pc_updates_r15_location_for_dwarf_register_rules() {
 }
 
 #[test]
-fn set_pc_feeds_ehabi_lookup_and_signal_steps() {
+fn set_pc_feeds_ehabi_lookup() {
     use reunwind_arch_arm::ehabi::IndexTable;
 
     // Two-entry .ARM.exidx table at 0x6000:
@@ -401,8 +401,12 @@ fn set_pc_feeds_ehabi_lookup_and_signal_steps() {
         Ok(true)
     );
     assert_eq!((cursor.pc(), cursor.sp()), (0x3005, 0x8008));
+}
 
-    // Overriding PC to an Arm EABI rt_sigreturn trampoline lets step_linux_signal
+#[cfg(not(target_os = "freebsd"))]
+#[test]
+fn set_pc_selects_a_signal_trampoline() {
+    // Overriding PC to an Arm EABI rt_sigreturn trampoline lets step_signal
     // recover the interrupted context from SP.
     // Linux arch/arm/kernel/signal.c: `mov r7, #173; swi #0`.
     let mut image = vec![0u8; 0x300];
@@ -420,7 +424,7 @@ fn set_pc_feeds_ehabi_lookup_and_signal_steps() {
     let sig_regs = captured(0x1000, frame_base, 0xdead);
     let mut sig_cursor = Cursor::new(&sig_regs).unwrap();
     sig_cursor.set_pc(0x5000);
-    assert_eq!(sig_cursor.step_linux_signal(&sig_mem), Ok(true));
+    assert_eq!(sig_cursor.step_signal(&sig_mem), Ok(true));
     assert_eq!((sig_cursor.pc(), sig_cursor.sp()), (0x4444, 0x7770));
 }
 

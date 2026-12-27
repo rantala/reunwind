@@ -84,7 +84,11 @@ pub mod native;
 pub const STATUS_SIZE: usize = STATUS_REGS + native::GREG_SIZE;
 /// Offset of `pr_reg`.
 #[cfg(target_os = "freebsd")]
-pub const STATUS_REGS: usize = 48;
+pub const STATUS_REGS: usize = if cfg!(target_pointer_width = "64") {
+    48
+} else {
+    28
+};
 
 // A slot describes only the bytes the public register occupies in its kernel note.
 #[derive(Debug)]

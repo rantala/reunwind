@@ -2,7 +2,7 @@
 /* Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com> */
 
 /* Native ELF32 load-bias fixture for libunwind.so.11 and libunwind-<arch>.so.11 on i386
-   and Arm under QEMU. It maps a synthetic image below its link address and checks the
+   and Arm under QEMU, and on FreeBSD armv7. It maps a synthetic image below its link address and checks the
    procedure bounds and that gp is the relocated DT_PLTGOT.
    - Raw and retained .debug_frame lookups relocate both endpoints under a
      negative bias and a high positive bias.
@@ -204,12 +204,17 @@ int main(int argc, char **argv)
     if (argc == 1)
         check_info();
     /* The pinned glibc iterator expects the loader to have relocated
-       DT_PLTGOT already. Also check that we do not apply the bias twice. */
+       DT_PLTGOT already. Also check that we do not apply the bias twice.
+       The loader of FreeBSD never relocates it. */
+#ifndef __FreeBSD__
     image.dyn[0].d_un.d_ptr = (uintptr_t)mapped + GOT;
     assert(pwrite(fd, image.dyn, sizeof(image.dyn), OFF(dyn)) == sizeof(image.dyn));
     assert(close(fd) == 0);
     unw_flush_cache(unw_local_addr_space, 0, 0);
     check_info();
+#else
+    assert(close(fd) == 0);
+#endif
     assert(munmap((void *)mapped, SIZE) == 0 && unlink(path) == 0);
     return 0;
 }

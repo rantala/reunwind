@@ -3,7 +3,7 @@
 
 [package]
 name = "reunwind-arch-arm"
-description = "32-bit Arm DWARF, EHABI, and Linux signal frame stepping for reunwind"
+description = "32-bit Arm DWARF, EHABI, and signal frame stepping for reunwind"
 version.workspace = true
 edition.workspace = true
 repository.workspace = true
@@ -20,3 +20,6 @@ workspace = true
 [dev-dependencies]
 reunwind-elf.workspace = true
 reunwind-os.workspace = true
+
+[target.'cfg(all(target_arch = "arm", target_os = "freebsd"))'.dependencies]
+libc.workspace = true

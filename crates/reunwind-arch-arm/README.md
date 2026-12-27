@@ -6,7 +6,7 @@ Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
 # reunwind-arch-arm
 
 Unwind captured 32-bit Arm and Thumb frames using DWARF rows, Arm EHABI
-tables, or Linux signal frames. The `no_std` cursor takes register values
+tables, or Linux or FreeBSD signal frames. The `no_std` cursor takes register values
 and little-endian target bytes from the caller and can run on another host.
 
 An EHABI index entry can hold its unwind instructions inline. Here the

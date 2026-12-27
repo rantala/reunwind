@@ -21,5 +21,8 @@ reunwind-os.workspace = true
 [target.'cfg(target_arch = "arm")'.dependencies]
 reunwind-native-debug.workspace = true
 
+[target.'cfg(all(target_arch = "arm", target_os = "freebsd"))'.dependencies]
+libc.workspace = true
+
 [lints]
 workspace = true

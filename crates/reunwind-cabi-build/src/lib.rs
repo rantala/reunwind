@@ -57,7 +57,7 @@ fn is_native(architecture: Architecture, target_arch: &str) -> bool {
 fn on_freebsd(architecture: Architecture) -> bool {
     matches!(
         architecture,
-        Architecture::X86_64 | Architecture::Aarch64 | Architecture::Riscv64
+        Architecture::X86_64 | Architecture::Aarch64 | Architecture::Arm | Architecture::Riscv64
     )
 }
 
@@ -474,7 +474,7 @@ pub fn link_companion_library(companion: &str) {
         ),
         "freebsd" => {
             arch == "x86_64"
-                || (matches!(arch.as_str(), "aarch64" | "riscv64") && companion != "setjmp")
+                || (matches!(arch.as_str(), "aarch64" | "arm" | "riscv64") && companion != "setjmp")
         }
         _ => false,
     };
@@ -582,7 +582,8 @@ mod tests {
         assert!(is_supported(Aarch64, "freebsd", "aarch64", "little"));
         assert!(is_supported(Riscv64, "freebsd", "riscv64", "little"));
         assert!(!is_supported(Aarch64, "freebsd", "x86_64", "little"));
-        assert!(!is_supported(Arm, "freebsd", "arm", "little"));
+        assert!(is_supported(Arm, "freebsd", "arm", "little"));
+        assert!(!is_supported(S390x, "freebsd", "s390x", "big"));
         assert!(!is_supported(X86_64, "macos", "x86_64", "little"));
     }
 

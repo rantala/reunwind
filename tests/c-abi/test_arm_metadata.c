@@ -92,8 +92,14 @@ __attribute__((used, noinline)) static void thumb_boundary_callee(void)
 static int main_got(struct dl_phdr_info *image, size_t size, void *arg)
 {
     (void)size;
+    unw_word_t bias = 0;
+#ifdef __FreeBSD__
+    /* The executable comes first, with its path. Its dynamic section is not relocated. */
+    bias = image->dlpi_addr;
+#else
     if (*image->dlpi_name)
         return 0;
+#endif
     for (ElfW(Half) i = 0; i < image->dlpi_phnum; ++i) {
         const ElfW(Phdr) *ph = image->dlpi_phdr + i;
         if (ph->p_type != PT_DYNAMIC)
@@ -102,7 +108,7 @@ static int main_got(struct dl_phdr_info *image, size_t size, void *arg)
         const ElfW(Dyn) *dynamic = (void *)(image->dlpi_addr + ph->p_vaddr);
         for (; dynamic->d_tag != DT_NULL; ++dynamic)
             if (dynamic->d_tag == DT_PLTGOT) {
-                *(unw_word_t *)arg = dynamic->d_un.d_ptr;
+                *(unw_word_t *)arg = bias + dynamic->d_un.d_ptr;
                 return 1;
             }
     }

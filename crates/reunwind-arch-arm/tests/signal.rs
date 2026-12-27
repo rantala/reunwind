@@ -3,6 +3,8 @@
 
 //! Synthetic Linux Arm signal trampolines and frames.
 
+#![cfg(not(target_os = "freebsd"))]
+
 use reunwind_arch_arm::{Cursor, LR, PC, SP};
 use reunwind_core::{SliceMemory, UnwindError};
 use reunwind_dwarf::{CfaRule, CfiRegState, RegisterReader};
@@ -168,11 +170,8 @@ fn recognizes_every_sigreturn_encoding_at_every_instruction() {
         for pc in pcs {
             let registers = captured(pc, FRAME);
             let mut cursor = Cursor::new(&registers).unwrap();
-            assert!(
-                cursor.is_linux_signal_trampoline(&memory),
-                "{name} at {pc:#x}"
-            );
-            assert_eq!(cursor.step_linux_signal(&memory), Ok(true), "{name}");
+            assert!(cursor.is_signal_trampoline(&memory), "{name} at {pc:#x}");
+            assert_eq!(cursor.step_signal(&memory), Ok(true), "{name}");
             let (tag, offset, interrupted_pc) = if rt {
                 // The CPSR T bit marks the interrupted PC as Thumb code.
                 (0x2000_0000, RT_SIGFRAME_R0, 0x3201)
@@ -196,7 +195,7 @@ fn recognizes_every_sigreturn_encoding_at_every_instruction() {
                 cursor.location(4),
                 reunwind_dwarf::RegisterLocation::Mem(FRAME + offset + 16)
             );
-            assert!(!cursor.is_linux_signal_trampoline(&memory));
+            assert!(!cursor.is_signal_trampoline(&memory));
 
             // A leaf interrupted by the signal returns through its own r14.
             let mut leaf = CfiRegState::new(LR, 4, false);
@@ -291,20 +290,17 @@ fn rejects_near_misses() {
         for pc in pcs {
             let registers = captured(pc, FRAME);
             let mut cursor = Cursor::new(&registers).unwrap();
-            assert!(
-                !cursor.is_linux_signal_trampoline(&memory),
-                "{name} at {pc:#x}"
-            );
-            assert_eq!(cursor.step_linux_signal(&memory), Err(UnwindError::NoInfo));
+            assert!(!cursor.is_signal_trampoline(&memory), "{name} at {pc:#x}");
+            assert_eq!(cursor.step_signal(&memory), Err(UnwindError::NoInfo));
             assert_eq!(cursor.pc(), pc);
         }
     }
     // Unreadable code is not a trampoline.
     let memory = SliceMemory::new(CODE, &[0x77, 0x70, 0xa0, 0xe3]);
     let cursor = Cursor::new(&captured(CODE, FRAME)).unwrap();
-    assert!(!cursor.is_linux_signal_trampoline(&memory));
+    assert!(!cursor.is_signal_trampoline(&memory));
     let cursor = Cursor::new(&captured(CODE + 0x1000, FRAME)).unwrap();
-    assert!(!cursor.is_linux_signal_trampoline(&memory));
+    assert!(!cursor.is_signal_trampoline(&memory));
 }
 
 #[test]
@@ -316,9 +312,9 @@ fn truncated_signal_frame_does_not_change_cursor() {
         let memory = SliceMemory::new(CODE, &bytes[..end as usize]);
         let registers = captured(pcs[0], FRAME);
         let mut cursor = Cursor::new(&registers).unwrap();
-        assert!(cursor.is_linux_signal_trampoline(&memory), "{name}");
+        assert!(cursor.is_signal_trampoline(&memory), "{name}");
         assert_eq!(
-            cursor.step_linux_signal(&memory),
+            cursor.step_signal(&memory),
             Err(UnwindError::Invalid),
             "{name}"
         );
@@ -334,9 +330,6 @@ fn signal_frame_must_fit_the_32_bit_address_space() {
     let memory = SliceMemory::new(CODE, &bytes);
     let registers = captured(CODE, u64::from(u32::MAX) - 0x80);
     let mut cursor = Cursor::new(&registers).unwrap();
-    assert_eq!(
-        cursor.step_linux_signal(&memory),
-        Err(UnwindError::BadFrame)
-    );
+    assert_eq!(cursor.step_signal(&memory), Err(UnwindError::BadFrame));
     assert_eq!(cursor.pc(), CODE);
 }

@@ -25,13 +25,14 @@
         any(
             target_arch = "x86_64",
             target_arch = "aarch64",
+            target_arch = "arm",
             target_arch = "riscv64"
         )
     )
 )))]
 compile_error!(
     "libunwind-cabi supports Linux x86_64, aarch64, arm, loongarch64, riscv64, s390x, and x86, \
-     and FreeBSD x86_64, aarch64, and riscv64 only"
+     and FreeBSD x86_64, aarch64, arm, and riscv64 only"
 );
 
 #[cfg(not(test))]
@@ -68,9 +69,9 @@ pub use riscv64::*;
 ))]
 pub use x86_64::*;
 
-#[cfg(all(target_os = "linux", target_arch = "arm"))]
+#[cfg(all(any(target_os = "linux", target_os = "freebsd"), target_arch = "arm"))]
 mod arm;
-#[cfg(all(target_os = "linux", target_arch = "arm"))]
+#[cfg(all(any(target_os = "linux", target_os = "freebsd"), target_arch = "arm"))]
 pub use arm::*;
 
 #[cfg(all(target_os = "linux", target_arch = "x86"))]

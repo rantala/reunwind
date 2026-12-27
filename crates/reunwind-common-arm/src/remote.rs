@@ -188,7 +188,7 @@ pub struct RemoteCursor {
 struct LocalContext {
     core: u64,
     generic: bool,
-    signal: Option<reunwind_arch_arm::linux::SignalContext>,
+    signal: Option<reunwind_arch_arm::signal::SignalContext>,
 }
 
 const _: () = assert!(size_of::<RemoteCursor>() <= size_of::<UnwCursor>());
@@ -626,7 +626,7 @@ pub unsafe fn init_local(
     flags: c_int,
     generic: bool,
 ) -> c_int {
-    use reunwind_arch_arm::linux::SignalContext;
+    use reunwind_arch_arm::signal::SignalContext;
     if cursor.is_null() || !cursor.is_aligned() || context.is_null() || as_ptr.is_null() {
         return UnwindError::Invalid.to_c_return();
     }
@@ -940,7 +940,7 @@ pub unsafe fn is_signal_frame(cursor: *mut UnwCursor) -> c_int {
         .and_then(|state| {
             let memory = state.target.memory()?;
             let watch = reunwind_core::StopWatch::new(&memory);
-            let signal = state.frame.is_linux_signal_trampoline(&watch);
+            let signal = state.frame.is_signal_trampoline(&watch);
             watch.result()?;
             if !signal {
                 // An unreadable instruction says nothing about the frame. Thumb

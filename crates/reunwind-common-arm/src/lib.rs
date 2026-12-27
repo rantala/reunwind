@@ -5,15 +5,19 @@
 #![no_std]
 
 #[cfg(all(
-    target_os = "linux",
-    target_endian = "little",
-    any(target_arch = "arm", target_arch = "x86_64")
+    any(
+        all(target_arch = "x86_64", target_os = "linux"),
+        all(target_arch = "arm", any(target_os = "linux", target_os = "freebsd"))
+    ),
+    target_endian = "little"
 ))]
 pub mod remote;
 #[cfg(all(
-    target_os = "linux",
-    target_endian = "little",
-    any(target_arch = "arm", target_arch = "x86_64")
+    any(
+        all(target_arch = "x86_64", target_os = "linux"),
+        all(target_arch = "arm", any(target_os = "linux", target_os = "freebsd"))
+    ),
+    target_endian = "little"
 ))]
 pub mod tables;
 

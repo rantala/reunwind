@@ -66,18 +66,9 @@ compatibility decisions.
         do not plan a kernel i386 backend. FreeBSD has no `loongarch64`
         or `s390x` port. `PT_*` in FreeBSD's `sys/sys/ptrace.h` does
         not match Linux `PTRACE_*` numbering.
-  - [ ] Give `libunwind-setjmp` working jump functions on arm64 and
-        riscv64, as
+  - [ ] Give `libunwind-setjmp` working jump functions on arm64,
+        riscv64 and armv7, as
         `libunwind-setjmp-cabi/src/freebsd.rs` does for amd64.
-  - [ ] Port the armv7 cursor, as
-        `reunwind-arch-aarch64/src/context/freebsd.rs` does for arm64: the
-        machine context layout, the signal trampoline and frame, and
-        register restore. Then enable `libunwind-cabi` and the generic
-        library there.
-  - [ ] Look up local images on armv7 without `dl_iterate_phdr`. The
-        runtime linker takes its locks for writing there, so a signal
-        handler can deadlock. The 64-bit targets read the program headers
-        through `KERN_PROC_VMMAP`.
 
 ## Linux ptrace and coredump backends
 

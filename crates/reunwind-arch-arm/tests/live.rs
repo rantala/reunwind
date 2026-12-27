@@ -417,8 +417,8 @@ extern "C" fn reunwind_arm_signal_handler(
     let Ok(mut cursor) = Cursor::new(&registers) else {
         return;
     };
-    record.trampoline = cursor.is_linux_signal_trampoline(&LocalMemory);
-    record.step = cursor.step_linux_signal(&LocalMemory);
+    record.trampoline = cursor.is_signal_trampoline(&LocalMemory);
+    record.step = cursor.step_signal(&LocalMemory);
     record.pc = cursor.pc();
     record.regs = core::array::from_fn(|reg| cursor.read_reg(reg as u64, &LocalMemory, &registers));
     if sig == SIGUSR1 {

@@ -15,7 +15,8 @@ pub const OFFSETS: [i32; 288] = {
 
     offsets
 };
-// ARM Linux UAPI asm/ptrace.h and linux/elf.h: NT_ARM_VFP supplies D0-D31.
+// ARM Linux UAPI asm/ptrace.h and linux/elf.h, FreeBSD <machine/reg.h> and <sys/elf_common.h>:
+// NT_ARM_VFP supplies D0-D31.
 // libunwind-arm.h also uses S0..S15 as accessor numbers for D0..D15.
 pub fn register(reg: i32, fp: bool) -> Option<Register> {
     let index = match (fp, reg) {
@@ -32,7 +33,11 @@ pub fn register(reg: i32, fp: bool) -> Option<Register> {
 }
 
 /// Linux UAPI asm/elf.h, sizeof(elf_gregset_t) in NT_PRSTATUS.
+#[cfg(not(target_os = "freebsd"))]
 pub const GREG_SIZE: usize = 72;
+/// Size of FreeBSD's `struct reg` (`<machine/reg.h>`): r0-r15 and the CPSR.
+#[cfg(target_os = "freebsd")]
+pub const GREG_SIZE: usize = 68;
 
 /// Accessor number of the PC.
 pub const PC: i32 = 15;

@@ -284,7 +284,7 @@ restores the interrupted PC exactly as the kernel saved it, without the bit.
 Lookups at the interrupted PC are not affected.
 
 Code: [`step_dwarf`](../crates/reunwind-arch-arm/src/lib.rs),
-[`step_signal_context`](../crates/reunwind-arch-arm/src/linux.rs)
+[`step_signal_context`](../crates/reunwind-arch-arm/src/signal.rs)
 
 ## Cursors do not report vector, opmask or APX registers
 

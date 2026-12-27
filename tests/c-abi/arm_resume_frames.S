@@ -3,7 +3,7 @@
 
 /* AAPCS32 §§6.1, 6.2 and EHABI32 §6. Interrupt a known frame without
    adding a libc wrapper between the signal and the caller to resume. */
-#include <asm/unistd.h>
+#include "arm_context.h"
 .syntax unified
 .text
 .arm
@@ -14,7 +14,7 @@ arm_interrupt:
 .fnstart
     .save {r7, lr}
     push {r7, lr}
-    mov r7, #__NR_kill
+    mov r7, #SYS_kill
     svc #0
     udf #0                  /* resume must transfer directly to the caller */
 .fnend

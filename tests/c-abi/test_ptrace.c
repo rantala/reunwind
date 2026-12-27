@@ -480,7 +480,13 @@ static void check_vdso_name(unw_addr_space_t as, void *ui)
 
 #if defined(PTRACE_NATIVE_COMPANION) && defined(__arm__)
 /* The caller uses the other instruction set. It stops at this address only if
-   resume also switches CPSR.T. Else the child dies or runs into another trap. */
+   resume also switches CPSR.T. Else the child dies or runs into another trap.
+   FreeBSD cannot switch it, so there the target is the caller's caller. */
+#ifdef __FreeBSD__
+enum { RESUME_DEPTH = 2 };
+#else
+enum { RESUME_DEPTH = 1 };
+#endif
 static void check_resume_to_caller(unw_addr_space_t as, void *ui, pid_t child, const char *stop, unw_word_t saved)
 {
     unw_accessors_t *access = unw_get_accessors(as);
@@ -488,11 +494,12 @@ static void check_resume_to_caller(unw_addr_space_t as, void *ui, pid_t child, c
     unw_word_t word;
     assert(unw_init_remote(&cursor, as, ui) == 0);
     unw_word_t sp = read_reg(&cursor, UNW_REG_SP);
-    assert(unw_step(&cursor) == 1);
+    for (int i = 0; i < RESUME_DEPTH; i++)
+        assert(unw_step(&cursor) == 1);
     assert(unw_resume(&cursor) == 0);
     wait_for_trap(child);
     assert(access->access_reg(as, LIVE_PC, &word, 0, ui) == 0 && word == (uintptr_t)stop);
-    assert(access->access_reg(as, UNW_REG_SP, &word, 0, ui) == 0 && word == sp + FRAME_BYTES);
+    assert(access->access_reg(as, UNW_REG_SP, &word, 0, ui) == 0 && word == sp + RESUME_DEPTH * FRAME_BYTES);
     assert(access->access_reg(as, SAVED_REG, &word, 0, ui) == 0 && word == saved);
 }
 #endif
@@ -656,7 +663,18 @@ int main(void)
 #endif
 #if defined(PTRACE_NATIVE_COMPANION) && defined(__arm__)
     extern const char ptrace_resumed_stop[], ptrace_outer_resumed_stop[];
+#ifdef __FreeBSD__
+    /* arm-ptrace-instruction-set: the stopped code is Arm code. */
+    assert(accessors.access_reg(as, LIVE_PC, &word, 0, ui) == 0);
+    unw_word_t thumb = (uintptr_t)ptrace_middle_return;
+    assert(accessors.access_reg(as, LIVE_PC, &thumb, 1, ui) == 0);
+    for (int i = 0; i < 2; i++)
+        assert(_UPT_resume(as, &stopped, ui) == -UNW_EBADREG);
+    assert(accessors.access_reg(as, LIVE_PC, &word, 1, ui) == 0);
+    (void)ptrace_resumed_stop;
+#else
     check_resume_to_caller(as, ui, child, ptrace_resumed_stop, 0x2222);
+#endif
     check_resume_to_caller(as, ui, child, ptrace_outer_resumed_stop, 0x1111);
 #endif
     assert(ptrace(PTRACE_DETACH, child, NULL, NULL) == 0);

@@ -113,7 +113,8 @@ CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
 ### FreeBSD
 
 The local and generic libraries and the ptrace and coredump companions build
-for FreeBSD amd64, arm64 and riscv64, and the setjmp companion for amd64.
+for FreeBSD amd64, arm64, riscv64 and armv7, and the setjmp companion for
+amd64.
 Always set `RUSTFLAGS=-Cforce-unwind-tables=yes`. Rust leaves the tables
 out on FreeBSD when panics abort, and a walk from `unw_backtrace` then stops
 in its first frame.
@@ -128,8 +129,8 @@ rustup target add x86_64-unknown-freebsd aarch64-unknown-freebsd
 FREEBSD_TARGET=aarch64-unknown-freebsd ./scripts/check-freebsd.sh
 ```
 
-Rust has no prebuilt standard library for `riscv64gc-unknown-freebsd`. Both
-scripts build it from source, which needs the nightly toolchain and its
+Rust has no prebuilt standard library for `riscv64gc-unknown-freebsd` and
+`armv7-unknown-freebsd`. Both scripts build it from source, which needs the nightly toolchain and its
 `rust-src` component. Without a script, use
 `cargo +nightly build -Zbuild-std=core,alloc`.
 
@@ -137,7 +138,7 @@ scripts build it from source, which needs the nightly toolchain and its
 libraries and runs the C ABI fixtures that apply to FreeBSD. On a FreeBSD
 machine it needs Bash, Rust, xz and the libunwind submodule. On Linux,
 point it to a sysroot and to a FreeBSD machine or VM. `FREEBSD_TARGET`
-selects arm64 or riscv64 here too.
+selects the other targets here too.
 
 ```sh
 FREEBSD_SYSROOT=/path/to/sysroot FREEBSD_RUNNER='ssh root@freebsd' \
@@ -166,7 +167,9 @@ with an empty password. In QEMU without KVM, use `-cpu Nehalem`. With
 `-cpu max`, `sshd` from FreeBSD 15.2 crashed. The arm64 image boots with
 `-M virt -cpu max` and the UEFI firmware, and that CPU has SVE. The riscv64
 image from `VM-IMAGES` boots with `-M virt` and the U-Boot of Debian's
-`u-boot-qemu` package as the kernel. Enable `sshd` on its serial console.
+`u-boot-qemu` package as the kernel. The armv7 `GENERICSD` image boots with
+`-M virt,highmem=off -cpu cortex-a15` and the 32-bit UEFI firmware. Enable
+`sshd` on their serial consoles.
 Keep such a VM off the network.
 
 For a broader, opt-in audit, run

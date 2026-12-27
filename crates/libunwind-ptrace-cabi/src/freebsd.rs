@@ -26,6 +26,8 @@ const PIOD_WRITE_D: c_int = 2;
 /// Size of `struct fpreg` (`<machine/reg.h>`). amd64 has no slots in it.
 const FPREG_SIZE: usize = if cfg!(target_arch = "riscv64") {
     520
+} else if cfg!(target_arch = "arm") {
+    264
 } else {
     528
 };
@@ -51,7 +53,7 @@ struct IoDesc {
 ///
 /// # Safety
 /// `local` holds `len` bytes, initialized for a write and writable for a read.
-unsafe fn copy(pid: c_int, op: c_int, remote: u64, local: *mut c_void, len: usize) -> bool {
+unsafe fn copy(pid: c_int, op: c_int, remote: usize, local: *mut c_void, len: usize) -> bool {
     let mut io = IoDesc {
         op,
         offs: remote as *mut c_void,
@@ -65,13 +67,19 @@ unsafe fn copy(pid: c_int, op: c_int, remote: u64, local: *mut c_void, len: usiz
 
 /// Copy memory of the tracee. A partial copy counts as a failure.
 pub(crate) fn read_bytes(pid: c_int, addr: u64, dst: &mut [u8]) -> bool {
+    let Ok(addr) = usize::try_from(addr) else {
+        return false;
+    };
     // SAFETY: dst is writable.
     unsafe { copy(pid, PIOD_READ_D, addr, dst.as_mut_ptr().cast(), dst.len()) }
 }
 
 pub(crate) fn read_word(pid: c_int, addr: Word) -> Option<Word> {
     let mut word = [0; size_of::<Word>()];
-    read_bytes(pid, addr, &mut word).then(|| Word::from_ne_bytes(word))
+    let (ptr, len) = (word.as_mut_ptr().cast(), word.len());
+    // SAFETY: word is writable.
+    let copied = unsafe { copy(pid, PIOD_READ_D, addr as usize, ptr, len) };
+    copied.then(|| Word::from_ne_bytes(word))
 }
 
 pub(crate) fn write_word(pid: c_int, addr: Word, mut word: Word) -> bool {
@@ -80,7 +88,7 @@ pub(crate) fn write_word(pid: c_int, addr: Word, mut word: Word) -> bool {
         copy(
             pid,
             PIOD_WRITE_D,
-            addr,
+            addr as usize,
             (&raw mut word).cast(),
             size_of::<Word>(),
         )
@@ -182,6 +190,8 @@ pub(crate) unsafe fn transfer(
         }
         return 0;
     }
+    #[cfg(target_arch = "arm")]
+    let old_pc = (!fp && reg == native::PC).then(|| [field[0], field[1], field[2], field[3]]);
     // SAFETY: the C accessor supplies capacity initialized bytes.
     field.copy_from_slice(unsafe { core::slice::from_raw_parts(value, field.len()) });
     #[cfg(target_arch = "aarch64")]
@@ -190,11 +200,72 @@ pub(crate) unsafe fn transfer(
     }
     let base = state.as_mut_ptr();
     // SAFETY: base holds the len bytes that the kernel supplied.
-    if unsafe { regset(libc::PT_SETREGSET, pid, slot.note, base, len) }.is_some() {
-        0
-    } else {
-        bad
+    if unsafe { regset(libc::PT_SETREGSET, pid, slot.note, base, len) }.is_none() {
+        return bad;
     }
+    #[cfg(target_arch = "arm")]
+    if let Some(old) = old_pc {
+        // SAFETY: value holds the word that was just written, and arg is live.
+        unsafe {
+            let write = &mut (*arg.cast::<Handle>()).pc_write;
+            *write = Some(native::PcWrite {
+                original: write.map_or(u32::from_ne_bytes(old), |write| write.original),
+                written: value.cast::<u32>().read_unaligned(),
+            });
+        }
+    }
+    0
+}
+
+// DEVIATION(arm-ptrace-instruction-set, AAPCS32 §6.3): Continue in the instruction set that bit 0
+// of the written PC selects, as an interworking return does. FreeBSD does not let a debugger
+// change it, so there the resume fails if the tracee is in the other one.
+// Why: The pin leaves CPSR.T alone, so Thumb code runs as Arm code or the reverse
+// (commit 7980a47f). FreeBSD's `set_regs` in sys/arm/arm/machdep_kdb.c takes only the condition
+// flags of the new CPSR.
+#[cfg(target_arch = "arm")]
+pub(crate) fn select_instruction_set(handle: &mut Handle) -> bool {
+    let Some(write) = handle.pc_write else {
+        return true;
+    };
+    let mut status = [0; STATUS_SIZE];
+    let base = status.as_mut_ptr();
+    // SAFETY: base holds STATUS_SIZE writable bytes.
+    let len = unsafe {
+        regset(
+            libc::PT_GETREGSET,
+            handle.pid,
+            NT_PRSTATUS,
+            base,
+            STATUS_SIZE,
+        )
+    };
+    if len != Some(STATUS_SIZE) {
+        return false;
+    }
+    let mut registers = [0u32; native::GREG_SIZE / 4];
+    let (bytes, _) = status[STATUS_REGS..].as_chunks_mut::<4>();
+    for (register, bytes) in registers.iter_mut().zip(&*bytes) {
+        *register = u32::from_ne_bytes(*bytes);
+    }
+    let [.., old_state] = registers;
+    if write.select_instruction_set(&mut registers) {
+        let [.., state] = registers;
+        if state != old_state {
+            // The caller can still write another PC.
+            return false;
+        }
+        for (bytes, register) in bytes.iter_mut().zip(registers) {
+            *bytes = register.to_ne_bytes();
+        }
+        let (base, note) = (status.as_mut_ptr(), NT_PRSTATUS);
+        // SAFETY: base holds STATUS_SIZE initialized bytes.
+        if unsafe { regset(libc::PT_SETREGSET, handle.pid, note, base, STATUS_SIZE) }.is_none() {
+            return false;
+        }
+    }
+    handle.pc_write = None;
+    true
 }
 
 /// Instruction address mask of pointer authentication.

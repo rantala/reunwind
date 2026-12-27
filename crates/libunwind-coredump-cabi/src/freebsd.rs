@@ -10,23 +10,33 @@ use reunwind_ptrace_backend::native;
 
 /// Owner of all notes.
 pub const OWNER: &[u8] = b"FreeBSD\0";
-#[cfg(not(target_arch = "riscv64"))]
+#[cfg(not(any(target_arch = "arm", target_arch = "riscv64")))]
 pub const ARCH_OWNER: &[u8] = OWNER;
 
-/// ELF gABI `EM_X86_64`, `EM_RISCV` and `EM_AARCH64`.
+/// Owner of `NT_ARM_VFP`.
+#[cfg(target_arch = "arm")]
+pub const VFP_OWNER: &[u8] = OWNER;
+
+/// ELF gABI `EM_X86_64`, `EM_RISCV`, `EM_ARM` and `EM_AARCH64`.
 pub const MACHINE: u16 = if cfg!(target_arch = "x86_64") {
     62
 } else if cfg!(target_arch = "riscv64") {
     243
+} else if cfg!(target_arch = "arm") {
+    40
 } else {
     183
 };
 // `prstatus_t` in <sys/procfs.h>. pr_pid holds the thread ID.
 pub const STATUS_SIZE: usize = reunwind_ptrace_backend::STATUS_SIZE;
 pub const REG_SIZE: usize = native::GREG_SIZE;
-pub const PID: usize = 40;
+pub const PID: usize = if cfg!(target_pointer_width = "64") {
+    40
+} else {
+    24
+};
 pub const REGS: usize = reunwind_ptrace_backend::STATUS_REGS;
-const SIGNAL: usize = 36;
+const SIGNAL: usize = PID - 4;
 
 pub fn signal(order: ByteOrder, status: &[u8]) -> Option<i32> {
     order.u32(status, SIGNAL).map(|signal| signal as i32)
@@ -44,14 +54,23 @@ fn auxv(core: &CoreFile<'_>, kind: u64) -> Option<u64> {
     let note = core
         .notes()
         .find(|n| n.owner == OWNER && n.kind == NT_PROCSTAT_AUXV)?;
-    // An int with the size of a record precedes the Elf64_Auxinfo records.
+    // An int with the size of a record precedes the Elf64_Auxinfo or Elf32_Auxinfo records.
     let (_, records) = note.data.split_at_checked(4)?;
     let record = records
-        .as_chunks::<16>()
+        .as_chunks::<{ 2 * size_of::<usize>() }>()
         .0
         .iter()
-        .find(|record| core.order.u64(&record[..], 0) == Some(kind))?;
-    core.order.u64(record, 8)
+        .find(|record| word(core.order, &record[..], 0) == Some(kind))?;
+    word(core.order, record, size_of::<usize>())
+}
+
+/// A word of the process, which has the size of ours.
+fn word(order: ByteOrder, bytes: &[u8], offset: usize) -> Option<u64> {
+    if cfg!(target_pointer_width = "64") {
+        order.u64(bytes, offset)
+    } else {
+        order.u32(bytes, offset).map(u64::from)
+    }
 }
 
 /// The dumped segment with the vDSO at `ip`, and the vDSO's address. The image starts inside

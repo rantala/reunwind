@@ -244,6 +244,8 @@ replay](perf-replay.md#arm-and-thumb-signal-replay).
 | Fixture | Checks | Deviations |
 | --- | --- | --- |
 | [perf_fp.c](../tests/perf/perf_fp.c) | x86-64 frame-pointer workload for [DWARF, FP and deferred FP sampling](perf-replay.md#x86-64-frame-pointer-controls). | — |
+| [container_app.c](../tests/perf/container_app.c), [container_lib.c](../tests/perf/container_lib.c) | Program and shared library for the [container checks](perf-replay.md#containers), built in two versions whose functions have different names, addresses and frame sizes. | — |
+| [container_replay.c](../tests/perf/container_replay.c) | Samples a process in a container and replays the samples like perf, checking build IDs and reading separate debuginfo. | — |
 | [arm_ehabi_signal.S](../tests/perf/arm_ehabi_signal.S) | Static Armv7 EHABI SIGALRM probe with an Arm or Thumb interrupted loop, for perf replay. | — |
 
 ## Related Rust tests

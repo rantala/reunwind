@@ -239,46 +239,6 @@ kernels and retain the existing paths where the interfaces are unavailable.
       [end at the frame without CFI](docs/intended-behaviour.md#s390x-walks-end-at-a-frame-without-unwind-information),
       and the fixture's legacy (`svc 119`) and RT (`svc 173`) restorers.
 
-## Container support for perf
-
-The [Ubuntu replay matrix](scripts/perf-ubuntu-matrix.sh#L301) records host
-processes launched with a copied rootfs's loader. Extend coverage to live
-workloads in distinct PID and mount namespaces.
-
-- [ ] **Host perf, container workload (A).** Attach host `perf record`
-      to the workload's host-visible PID with `--call-graph dwarf`.
-      Verify host `perf script` and `perf report` while the container is
-      running, then replay after it is removed with a preserved rootfs
-      supplied through `--symfs` or a populated build-ID cache.
-      [perf record](https://www.man7.org/linux/man-pages/man1/perf-record.1.html)
-      and [perf script](https://man7.org/linux/man-pages/man1/perf-script.1.html)
-- [ ] **Container perf, container workload (B).** With perf events permitted,
-      run `perf record`, `perf script`, and `perf report` inside the
-      container using reunwind and the container's own binaries and
-      debuginfo. Export the recording and matching ELF files and confirm
-      host replay reproduces the callchains.
-- [ ] Add a regression workload with known caller frames across an
-      executable and a stripped shared library with separate debuginfo.
-      Give a second container different builds at the same paths. Verify
-      that both workflows use the correct build IDs and recover the expected
-      caller IPs and symbols. Compare the same recordings with pinned
-      libunwind and trace differences through perf's DSO lookup and the
-      unwind step.
-- [ ] Profile a whole container from the host with `perf record --cgroup`.
-      Verify that workers which fork and exec during capture appear in
-      the recording and that a workload in a sibling cgroup is excluded.
-      [perf record documentation](https://github.com/torvalds/linux/blob/master/tools/perf/Documentation/perf-record.txt)
-- [ ] Replay a small container recording in CI with an empty build-ID
-      cache. Preserve its matching ELF files, separate debuginfo, build
-      IDs, and expected caller frames. Repeat with a required ELF missing
-      and with a different build at the same path. Verify that neither
-      case yields callers from the wrong binary.
-      [Replay manifest tooling](scripts/bench-perf-replay.py#L92)
-- [ ] Replay a perf recording of an x86-64 musl container on the host. Use a
-      workload with a shared library and a signal handler. The C ABI
-      checks of `scripts/verify-musl-shared.sh` pass in Alpine 3.25.
-      [Target scope](AGENTS.md#target-scope)
-
 ## Coverage notes for fallbacks
 
 - Most Ubuntu armhf C code has no EHABI entry. In glibc, `.ARM.exidx` starts

@@ -192,6 +192,8 @@ Add the checks that match the change.
 - Shared libraries on x86-64 musl: `./scripts/verify-musl-shared.sh`.
 - Step trace: `./scripts/verify-step-trace.sh`. Call `FrameSource::note()`
   where a new unwind method is applied.
+- Remote lookup that perf uses in containers:
+  `sudo ./scripts/verify-container-replay.sh` after `verify-phase0.sh`.
 - Setjmp library: `./scripts/verify-setjmp.sh` for the host and with
   `SETJMP_TARGET=x86_64-unknown-linux-musl`.
 - Stack use on the unwind path: the release smoke test with Rust 1.88, as in

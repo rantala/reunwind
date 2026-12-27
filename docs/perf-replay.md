@@ -67,6 +67,46 @@ the third argument. Compile with `-O2 -fno-omit-frame-pointer
 -fno-optimize-sibling-calls -fasynchronous-unwind-tables` and keep the
 symbols.
 
+## Containers
+
+[verify-perf-container.sh](../scripts/verify-perf-container.sh) records
+programs in Docker containers with `--call-graph dwarf` and checks every
+callchain. As root, with Docker and `musl-gcc`:
+
+```sh
+scripts/verify-perf-container.sh "$perf" "$PWD/target/abi-stage/lib" "$pinned"
+```
+
+`$pinned` is optional and names a directory with the pinned libraries, which
+must give the same callchains. The script covers:
+
+- perf on the host, attached to two containers that have different builds of
+  a program and its library at the same paths. The recording is replayed
+  while they run, after they are removed, and with `--symfs` from an exported
+  file system.
+- the same recording with the library missing, and with the other container's
+  files. The callers up to the library must be right and no frame may come
+  from the other build. perf compares build IDs and then leaves the frames in
+  the library without a name.
+- perf inside the container, and its recording replayed on the host.
+- `perf record -a --cgroup` of one container whose workers fork and exec.
+- an Alpine container, with a shared library and with a signal handler.
+
+perf in a container needs `CAP_PERFMON` and a seccomp profile that allows
+`perf_event_open`. Without `CAP_IPC_LOCK` its ring buffers can fail to map,
+because their size counts against a limit that all of root's processes share.
+Alpine's musl has call frame information for only a few functions, so a walk that
+passes through another libc function, such as `raise`, ends there.
+
+On December 27, 2026 all checks passed with perf 7.3, Ubuntu 24.04 and
+Alpine 3.22 containers, and the callchains were the same as those of the pinned
+libunwind (`7980a47f`).
+
+CI runs [verify-container-replay.sh](../scripts/verify-container-replay.sh)
+instead. It needs no perf: a small C program samples a container and replays
+the samples with the right files, without the library and with another build
+of it.
+
 ## AArch64
 
 Capture DWARF samples on an AArch64 kernel. The AArch64 verification

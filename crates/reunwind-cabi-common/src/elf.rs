@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
 
-//! Linux ELF image lookup for the remote C ABI.
+//! ELF image lookup for the remote C ABI.
 
 use core::ffi::{c_char, c_int, c_ulong, c_void};
 
@@ -16,14 +16,21 @@ use crate::abi::{CAbiWord, UnwAddrSpacePtr};
 /// Copy the executable image pathname expected by the native C ABI.
 ///
 /// # Safety
-/// SAFETY: A non-null `path` must be writable for the 15 bytes of [`SELF_EXE_PATH`] and its
-/// terminator, whatever the length of the executable's own pathname.
-///
-/// [`SELF_EXE_PATH`]: reunwind_os::maps::SELF_EXE_PATH
+/// SAFETY: On Linux, a non-null `path` must be writable for the 15 bytes of `/proc/self/exe` and
+/// its terminator, whatever the length of the executable's own pathname. FreeBSD has no such
+/// link. There it must be writable for [`PATH_MAX`] bytes, and receives an empty string if the
+/// kernel does not know the name.
 pub unsafe fn get_exe_image_path(path: *mut c_char) {
     if !path.is_null() {
+        #[cfg(target_os = "linux")]
         let source = reunwind_os::maps::SELF_EXE_PATH;
-        // SAFETY: The caller supplies sufficient writable storage distinct from the static path.
+        #[cfg(target_os = "freebsd")]
+        let mut buf = [0; PATH_MAX];
+        #[cfg(target_os = "freebsd")]
+        let source = reunwind_os::maps::executable_path(-1, &mut buf)
+            .and_then(|_| core::ffi::CStr::from_bytes_until_nul(&buf).ok())
+            .unwrap_or_default();
+        // SAFETY: The caller supplies sufficient writable storage distinct from the source.
         unsafe {
             core::ptr::copy_nonoverlapping(source.as_ptr(), path, source.to_bytes_with_nul().len())
         };
@@ -40,7 +47,8 @@ pub unsafe fn get_exe_image_path(path: *mut c_char) {
 /// - with a null `ei`, only the pathname is reported: it is stored in `path` (a null `path` too
 ///   is `-UNW_EINVAL`), truncated with `-UNW_ENOMEM` when it does not fit;
 /// - otherwise the image is mapped into `ei`, opened as `/proc/<pid>/root<pathname>` when the
-///   process's root directory is reachable and the file exists there, else as `<pathname>`;
+///   process's root directory is reachable and the file exists there, else as `<pathname>`
+///   (always on FreeBSD, whose kernel reports pathnames relative to the caller's root);
 ///   the path used is stored in `path`, and a `path` buffer too small for the prefixed
 ///   pathname fails with `-UNW_ENOMEM` before anything is mapped;
 /// - a mapping that no such file backs, such as the vDSO, is copied into `ei` from memory,
@@ -72,7 +80,7 @@ pub unsafe fn get_elf_image<const N: usize, W: CAbiWord, F: Copy>(
     if !path.is_null() && pathlen == 0 {
         return UnwindError::NoMem.to_c_return();
     }
-    // proc(5) has no directory for a negative process ID. The mapping lookups take one for self.
+    // No process has a negative ID. The mapping lookups take one for self.
     if pid < 0 {
         return UnwindError::Unspecified.to_c_return();
     }
@@ -207,6 +215,7 @@ mod tests {
     use crate::addr_space::AccessorMemory;
     use reunwind_core::{ByteOrder, MemoryAccess};
 
+    #[cfg(target_os = "linux")]
     /// The buffer is exactly as large as documented, so Miri catches an overrun.
     #[test]
     fn exe_image_path_needs_fifteen_bytes() {

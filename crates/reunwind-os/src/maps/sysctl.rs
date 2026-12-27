@@ -8,7 +8,7 @@ use core::mem::MaybeUninit;
 use core::ptr::null;
 
 use super::open::Fd;
-use super::{MapFileId, MapMatch, MappedElf, PATH_MAX, join_path_nul, matching_file};
+use super::{FileId, MapFileId, MapMatch, MappedElf, PATH_MAX, join_path_nul, matching_file};
 use crate::errno::ErrnoGuard;
 use crate::vmmap::{VmEntry, with_process_mappings};
 
@@ -137,7 +137,27 @@ fn lookup(pid: i32, ip: u64, name: &mut [MaybeUninit<u8>]) -> Option<MapMatch> {
         found.segbase = base;
         (found.path_len, found.path_truncated) = store_name(VDSO_NAME, name);
     }
+    // The kernel forgets the name of a file that left its name cache. It keeps the name of the
+    // executable separately.
+    if found.path_len == 0 && !found.path_truncated && !name.is_empty() {
+        let mut executable = [0; PATH_MAX];
+        if let Some(len) = executable_of(pid, found.file, &mut executable) {
+            (found.path_len, found.path_truncated) = store_name(&executable[..len], name);
+        }
+    }
     Some(found)
+}
+
+/// Store the pathname of the executable of process `pid` in `out` if it names `file`.
+fn executable_of(pid: i32, file: MapFileId, out: &mut [u8]) -> Option<usize> {
+    if file.inode == 0 {
+        return None;
+    }
+    let len = executable_path(pid, out)?;
+    let path = CStr::from_bytes_until_nul(out).ok()?;
+    let id = FileId::of_path(path)?;
+    // `kern_proc_vmmap_out` and stat(2) report the same attributes of the vnode.
+    ((id.device, id.inode) == (file.major, file.inode)).then_some(len)
 }
 
 fn as_uninit(name: &mut [u8]) -> &mut [MaybeUninit<u8>] {
@@ -224,26 +244,11 @@ pub fn open_remote_file(pid: i32, m: &MapMatch, name: &[u8]) -> Option<MappedElf
 
 /// Open a NUL-terminated pathname from a mapping of process `pid`. A negative pid refers to
 /// the calling process.
-///
-/// The kernel forgets the name of a file that left its name cache, so also try the executable,
-/// whose name it keeps separately.
-pub fn open_mapping_file(pid: i32, m: &MapMatch, path: &[u8]) -> Option<MappedElf> {
-    if m.path_truncated || m.file.inode == 0 {
+pub fn open_mapping_file(_pid: i32, m: &MapMatch, path: &[u8]) -> Option<MappedElf> {
+    if m.path_truncated || m.file.inode == 0 || !path.starts_with(b"/") {
         return None;
     }
-    let _errno = ErrnoGuard::save();
-    let open = |path: &[u8]| {
-        let path = CStr::from_bytes_until_nul(path).ok()?;
-        path.to_bytes()
-            .starts_with(b"/")
-            .then(|| matching_file(Fd::open(path)?, m.file))?
-    };
-    if let Some(file) = open(path) {
-        return Some(file);
-    }
-    let mut executable = [0; PATH_MAX];
-    executable_path(pid, &mut executable)?;
-    open(&executable)
+    matching_file(Fd::open(CStr::from_bytes_until_nul(path).ok()?)?, m.file)
 }
 
 /// FreeBSD does not report the build ID of a mapping, so a deleted file cannot be matched with
@@ -277,8 +282,12 @@ mod tests {
 
         let image = open_mapping_file(-1, &m, &path).unwrap();
         assert!(image.as_slice() == std::fs::read(&exe).unwrap());
-        // The executable's own name replaces one that the kernel forgot.
-        assert!(open_mapping_file(-1, &m, b"\0").is_some());
+        assert_eq!(executable_of(-1, m.file, &mut buf), Some(len));
+        let other = MapFileId {
+            inode: m.file.inode + 1,
+            ..m.file
+        };
+        assert_eq!(executable_of(-1, other, &mut buf), None);
         let pid = std::process::id() as i32;
         assert_eq!(remote_mapping(pid, ip, &mut path), Some(m));
         assert!(open_remote_file(pid, &m, &path[..m.path_len]).is_some());

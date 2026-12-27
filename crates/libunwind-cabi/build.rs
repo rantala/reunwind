@@ -6,7 +6,7 @@ use std::env;
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    if target_os == "linux" {
+    if matches!(target_os.as_str(), "linux" | "freebsd") {
         // rustc automatically generates a version script for cdylib exporting all
         // `#[no_mangle]` symbols and hiding internal symbols. Do not pass a second
         // anonymous `--version-script`, which GNU ld.bfd rejects.

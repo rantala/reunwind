@@ -15,6 +15,7 @@ use crate::abi::{
     UnwAccessors, UnwAddrSpacePtr, UnwCursor, UnwFpreg, UnwProcInfo, UnwRegStatesCallback,
     UnwSaveLoc, UnwSaveLocUnion, UnwTdepProcInfo, UnwTdepSaveLoc, UnwWord,
 };
+use crate::context::{self, REG_OFFSETS};
 use crate::fallback;
 use crate::regs::X86_64Regnum;
 
@@ -27,38 +28,6 @@ const NUM_REGS: usize = 17;
 
 /// Locations of the opmask and APX registers, which have no public number.
 type ExtendedLocs = [RegLoc; ExtendedRegister::COUNT];
-
-/// Linux x86-64 `rt_sigreturn` trampoline bytes:
-/// `mov $0xf, %rax; syscall` (`48 c7 c0 0f 00 00 00 0f 05`; Linux `NR_rt_sigreturn = 15`,
-/// `arch/x86/entry/syscalls/syscall_64.tbl` & `sigreturn(2)`).
-const LINUX_RT_SIGRETURN_INSNS: [u8; 9] = [0x48, 0xc7, 0xc0, 0x0f, 0x00, 0x00, 0x00, 0x0f, 0x05];
-
-/// Offset of `uc_mcontext.gregs` inside Linux x86-64 `struct ucontext_t`
-/// (glibc `sysdeps/unix/sysv/linux/x86/sys/ucontext.h`, Linux `arch/x86/include/uapi/asm/sigcontext.h`:
-/// `uc_flags`(8) + `uc_link`(8) + `uc_stack`(24) = 40 bytes).
-pub const LINUX_UCONTEXT_GREGS_OFFSET: u64 = 40;
-
-/// Mapping from `X86_64Regnum` (`0..=16`, AMD64 psABI §3.6.2) to Linux `gregset_t` indices
-/// (`REG_R8 = 0 .. REG_RIP = 16`, Linux `arch/x86/include/uapi/asm/sigcontext.h` / `sys/ucontext.h`).
-pub const DWARF_TO_LINUX_GREG: [u64; NUM_REGS] = [
-    13, // 0: RAX -> REG_RAX (13)
-    12, // 1: RDX -> REG_RDX (12)
-    14, // 2: RCX -> REG_RCX (14)
-    11, // 3: RBX -> REG_RBX (11)
-    9,  // 4: RSI -> REG_RSI (9)
-    8,  // 5: RDI -> REG_RDI (8)
-    10, // 6: RBP -> REG_RBP (10)
-    15, // 7: RSP -> REG_RSP (15)
-    0,  // 8: R8  -> REG_R8  (0)
-    1,  // 9: R9  -> REG_R9  (1)
-    2,  // 10: R10 -> REG_R10 (2)
-    3,  // 11: R11 -> REG_R11 (3)
-    4,  // 12: R12 -> REG_R12 (4)
-    5,  // 13: R13 -> REG_R13 (5)
-    6,  // 14: R14 -> REG_R14 (6)
-    7,  // 15: R15 -> REG_R15 (7)
-    16, // 16: RIP -> REG_RIP (16)
-];
 
 pub use reunwind_cabi_common::addr_space::{
     create_addr_space, destroy_addr_space, flush_cache, get_accessors, get_elf_filename_by_ip,
@@ -108,11 +77,6 @@ fn probe<T>(result: Result<T, UnwindError>) -> Result<Option<T>, UnwindError> {
     }
 }
 
-/// Offset of `uc_sigmask` inside Linux x86-64 `struct ucontext_t`
-/// (glibc `sysdeps/unix/sysv/linux/x86/sys/ucontext.h`, Linux `arch/x86/include/uapi/asm/ucontext.h`:
-/// `uc_flags`(8) + `uc_link`(8) + `uc_stack`(24) + `uc_mcontext`(256) = 296 bytes).
-pub const LINUX_UCONTEXT_SIGMASK_OFFSET: u64 = 296;
-
 /// Internal x86-64 cursor layout stored inside `UnwCursor::opaque`.
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
@@ -122,13 +86,13 @@ pub struct RemoteCursor {
     as_arg: *mut c_void,
     ip: u64,
     cfa: u64,
-    /// Non-zero when this cursor has stepped out of a Linux `rt_sigframe`; holds the
+    /// Non-zero when this cursor has stepped out of a signal frame; holds the
     /// address of the signal `ucontext_t` so `unw_resume` can restore `uc_sigmask`.
     sigcontext_addr: u64,
     use_prev_instr: u8,
     /// `1` when this frame was reached by stepping through a signal frame: a frame whose
     /// CIE carries the `S` augmentation (GCC `.eh_frame` extension; LSB Core 5.0 §10.6.1.1
-    /// lists the augmentation string) or a Linux `rt_sigframe` recognized by its trampoline.
+    /// lists the augmentation string) or a signal frame recognized by its trampoline.
     /// The frame's IP is then the interrupted instruction, not a return address.
     after_sigframe: u8,
     /// The zero IP is an indirect call's target: that of a fresh stopped frame or one a
@@ -338,7 +302,7 @@ pub unsafe fn init_remote(
 
 /// unw_init_local(3): only an ordinary local capture holds a return IP.
 /// A copied signal context still has all register saves, even when it
-/// lacks the live Linux frame needed for rt_sigreturn.
+/// lacks the live frame needed for sigreturn.
 pub(crate) enum Capture {
     Local,
     Remote,
@@ -523,7 +487,7 @@ pub unsafe fn set_reg(cursor: *mut UnwCursor, reg: c_int, val: UnwWord) -> c_int
     }
 }
 
-/// Return the saved Linux `rt_sigframe` `ucontext_t` address recorded if `cursor`
+/// Return the saved signal frame's `ucontext_t` address recorded if `cursor`
 /// stepped out of a signal frame (`0` otherwise).
 ///
 /// # Safety
@@ -704,7 +668,7 @@ pub unsafe fn get_save_loc(cursor: *mut UnwCursor, reg: c_int, locp: *mut UnwSav
 ///
 /// # Safety
 /// Same contract as [`get_save_loc`]. Cursors using the local address
-/// space must have been initialized with a live Linux ucontext.
+/// space must have been initialized with a live ucontext.
 pub unsafe fn get_save_loc_for_namespace(
     cursor: *mut UnwCursor,
     reg: c_int,
@@ -740,12 +704,12 @@ pub unsafe fn get_save_loc_for_namespace(
     let use_context = local_only && unsafe { (*c.as_ptr).is_local };
     let location = match location {
         RegLoc::Reg(source) if use_context => {
-            let Some(&index) = DWARF_TO_LINUX_GREG.get(source as usize) else {
+            let Some(&offset) = REG_OFFSETS.get(source as usize) else {
                 return UnwindError::BadReg.to_c_return();
             };
             // Local-only register saves live in the initial ucontext, even
             // when CFI has redirected a different register to this slot.
-            RegLoc::Mem(c.as_arg as u64 + LINUX_UCONTEXT_GREGS_OFFSET + index * 8)
+            RegLoc::Mem(c.as_arg as u64 + offset)
         }
         RegLoc::Val(sp) if reg == X86_64Regnum::Rsp as c_int => RegLoc::Mem(sp),
         other => other,
@@ -1057,7 +1021,7 @@ pub unsafe fn is_signal_frame(cursor: *mut UnwCursor) -> c_int {
     }
     // SAFETY: The initialized cursor retains its live accessor argument.
     match unsafe { AccessorMemory::from_addr_space(c.as_ptr, c.as_arg) } {
-        Ok(mem) => c_int::from(is_linux_rt_sigreturn(&mem, c.ip)),
+        Ok(mem) => c_int::from(context::trampoline_context(&mem, c.ip).is_some()),
         Err(_) => 0,
     }
 }
@@ -1190,6 +1154,13 @@ fn apply_cfi_step(
         loc => c.read_loc(loc)?,
     };
 
+    // The frame-pointer heuristics take the CFA of an interrupted frame for its stack pointer.
+    let new_cfa = if cfi.is_signal_frame && !context::SIGNAL_CFA_IS_SP {
+        c.read_loc(new_locs[X86_64Regnum::Rsp as usize])?
+    } else {
+        new_cfa
+    };
+
     // DEVIATION(null-call-recovery, unw_step man page): Distinguish an interrupted
     // zero RIP from a zero return address ending the walk. Report the frame at address
     // zero, and take its caller from the top of the stack in the next step.
@@ -1216,16 +1187,20 @@ fn apply_cfi_step(
         step_extended(c, cfi, unwind_data, &target_mem)?;
     }
 
-    // If stepping through a Linux signal trampoline (`'S'` augmentation), record the
-    // `ucontext_t` address (`%rsp` at entry to `__restore_rt`) so `unw_resume` can
-    // restore the pre-signal mask.
-    // Record the new signal frame's `ucontext_t`, or zero it when this frame's `%rsp`
-    // cannot be read, so `local_resume` never uses an older frame's address. Steps through
+    // If stepping through a signal trampoline (`'S'` augmentation), record the
+    // `ucontext_t` address so `unw_resume` can restore the pre-signal mask.
+    // Record the new signal frame's `ucontext_t`, or zero it when its address
+    // is unknown, so `local_resume` never uses an older frame's address. Steps through
     // ordinary frames leave the address untouched: resuming into a caller of the
-    // interrupted frame still returns through that frame's `rt_sigreturn`, which restores
+    // interrupted frame still returns through that frame's `sigreturn`, which restores
     // the pre-signal mask together with the target frame's registers.
     if cfi.is_signal_frame {
-        c.sigcontext_addr = c.read_loc(c.locs[X86_64Regnum::Rsp as usize]).unwrap_or(0);
+        let rip_slot = match new_locs[X86_64Regnum::Rip as usize] {
+            RegLoc::Mem(addr) => Some(addr),
+            _ => None,
+        };
+        let rsp = c.read_loc(c.locs[X86_64Regnum::Rsp as usize]).ok();
+        c.sigcontext_addr = context::unwound_context(rsp, rip_slot);
         c.saved_regs = u32::MAX;
     } else if c.saved_regs != u32::MAX {
         // Unspecified columns retain their incoming locations. Record
@@ -1285,49 +1260,16 @@ fn step_extended(
     Ok(())
 }
 
-/// Detect Linux x86-64 `__restore_rt` signal trampoline (`mov $15, %rax; syscall`).
-fn is_linux_rt_sigreturn(mem: &dyn MemoryAccess, ip: u64) -> bool {
-    if ip == 0 {
-        return false;
-    }
-    // DEVIATION(x86-64-restorer-syscall, sigreturn man page): Recognize
-    // both instruction boundaries of the Linux rt_sigreturn sequence.
-    // Why: At 7980a47f, a sample at syscall loses the interrupted frame
-    // if the restorer has no CFI. Require the complete preceding MOV.
-    let start = match mem.read_u8(ip) {
-        Ok(0x48) => ip,
-        Ok(0x0f) if mem.read_u8(ip.saturating_add(1)) == Ok(0x05) => {
-            let Some(start) = ip.checked_sub(7) else {
-                return false;
-            };
-            start
-        }
-        _ => return false,
-    };
-    LINUX_RT_SIGRETURN_INSNS
-        .iter()
-        .enumerate()
-        .all(|(offset, &byte)| {
-            start
-                .checked_add(offset as u64)
-                .is_some_and(|addr| mem.read_u8(addr) == Ok(byte))
-        })
-}
-
-/// Unwind through a Linux x86-64 `rt_sigframe` (`ucontext_t` at `rsp`) when `.eh_frame` lacks CFI.
-fn step_linux_rt_sigframe(c: &mut RemoteCursor) -> Result<bool, UnwindError> {
+/// Unwind through a signal frame (`ucontext_t` at `rsp + offset`) when `.eh_frame` lacks CFI.
+fn step_signal_frame(c: &mut RemoteCursor, offset: u64) -> Result<bool, UnwindError> {
     reunwind_core::FrameSource::Signal.note();
     let rsp = c.read_loc(c.locs[X86_64Regnum::Rsp as usize])?;
-    let gregs_base = rsp
-        .checked_add(LINUX_UCONTEXT_GREGS_OFFSET)
-        .ok_or(UnwindError::BadFrame)?;
+    let uc = rsp.checked_add(offset).ok_or(UnwindError::BadFrame)?;
 
     let mut new_locs = [RegLoc::Null; NUM_REGS];
-    for (dwarf_reg, &greg_idx) in DWARF_TO_LINUX_GREG.iter().enumerate() {
-        let addr = gregs_base
-            .checked_add(greg_idx * 8)
-            .ok_or(UnwindError::BadFrame)?;
-        new_locs[dwarf_reg] = RegLoc::Mem(addr);
+    for (slot, offset) in new_locs.iter_mut().zip(REG_OFFSETS) {
+        let addr = uc.checked_add(offset).ok_or(UnwindError::BadFrame)?;
+        *slot = RegLoc::Mem(addr);
     }
 
     let new_ip = c.read_loc(new_locs[X86_64Regnum::Rip as usize])?;
@@ -1344,7 +1286,7 @@ fn step_linux_rt_sigframe(c: &mut RemoteCursor) -> Result<bool, UnwindError> {
     c.extended.fill(RegLoc::Null);
     c.cfa = new_rsp;
     c.ip = new_ip;
-    c.sigcontext_addr = rsp;
+    c.sigcontext_addr = uc;
     c.saved_regs = u32::MAX;
     c.use_prev_instr = 0; // Interrupted instruction, NOT a post-call return address.
     c.after_sigframe = 1;
@@ -1384,7 +1326,7 @@ const DECODED_CALLEE_SAVED: [X86_64Regnum; 6] = [
 /// x86-64 `unw_step`, since perf's callchains are built from them:
 ///
 /// 0. the legacy vsyscall page ([`step_stack_return`]);
-/// 1. the Linux `rt_sigreturn` trampoline, restored from its `ucontext_t`;
+/// 1. the system's signal trampoline, restored from its `ucontext_t`;
 /// 2. a lazy-binding PLT entry, whose return address is at the top of the stack;
 /// 3. for the first frame or one a signal interrupted, its epilogue or prologue
 ///    ([`step_decoded_frame`]);
@@ -1408,10 +1350,10 @@ fn step_without_unwind_info(c: &mut RemoteCursor) -> Result<bool, UnwindError> {
     if VSYSCALL_PAGE.contains(&c.ip) {
         return step_stack_return(c, &mem);
     }
-    let sigreturn = is_linux_rt_sigreturn(&mem, c.ip);
+    let trampoline = context::trampoline_context(&mem, c.ip);
     mem.result()?;
-    if sigreturn {
-        return step_linux_rt_sigframe(c);
+    if let Some(offset) = trampoline {
+        return step_signal_frame(c, offset);
     }
     let plt = fallback::is_lazy_plt_entry(&mem, c.ip);
     mem.result()?;

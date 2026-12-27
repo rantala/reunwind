@@ -79,7 +79,13 @@ void *ru_longpath_local_addr(void) {
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __FreeBSD__
+#include <sys/param.h>
+#include <sys/sysctl.h>
+#include <sys/user.h>
+#else
 #include <sys/auxv.h>
+#endif
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -391,6 +397,13 @@ static void test_empty_and_failed_buffers(void) {
 
 /* ---- 3. Image paths longer than 1024 bytes ---- */
 
+#ifdef __FreeBSD__
+/* PATH_MAX is only 1024. */
+#define LONG_PATH 600
+#else
+#define LONG_PATH 1024
+#endif
+
 __attribute__((noinline))
 static void test_long_image_path(const char *so_path) {
     static char want[PATH_MAX];
@@ -401,7 +414,7 @@ static void test_long_image_path(const char *so_path) {
     const size_t small_len = 600;
     char *small = alloc_buffer(small_len);
     CHECK(realpath(so_path, want) != NULL);
-    CHECK(strlen(want) > 1024 && strlen(want) < PATH_MAX);
+    CHECK(strlen(want) > LONG_PATH && strlen(want) < PATH_MAX);
 
     void *handle = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
     CHECK(handle != NULL);
@@ -440,12 +453,20 @@ static void test_long_image_path(const char *so_path) {
           == -UNW_ENOMEM);
     CHECK(ei.image == NULL && ei.size == 0);
 
+#ifdef __FreeBSD__
+    strcpy(want_rooted, want);
+#else
     /* Like libunwind, the image is opened, and reported, through the process's root
        directory, so a buffer that fits only the bare pathname is too small. */
     CHECK(snprintf(want_rooted, sizeof(want_rooted), "/proc/%d/root%s", (int)pid, want)
           < (int)sizeof(want_rooted));
+#endif
     const size_t exact = strlen(want_rooted) + 1;
+#ifdef __FreeBSD__
+    const size_t capacities[] = {1, exact - 1, exact};
+#else
     const size_t capacities[] = {1, strlen(want) + 1, exact - 1, exact};
+#endif
     for (size_t i = 0; i < sizeof(capacities) / sizeof(capacities[0]); ++i) {
         size_t len = capacities[i];
         CHECK(len <= got_len);
@@ -500,7 +521,7 @@ static void test_failed_anonymous_image(void)
 
 __attribute__((noinline))
 static void test_long_path_debuglink(const char *so_path) {
-    CHECK(strlen(so_path) > 1024);
+    CHECK(strlen(so_path) > LONG_PATH);
     void *handle = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
     CHECK(handle != NULL);
     void *(*local_addr)(void) = (void *(*)(void))dlsym(handle, "ru_longpath_local_addr");
@@ -572,8 +593,25 @@ static void test_lld_image(const char *so_path, int sectionless) {
 
 /* ---- 6. The vDSO ---- */
 
+static uintptr_t vdso_base(void) {
+#ifdef __FreeBSD__
+    /* sysctl(3), KERN_PROC_AUXV: elf_aux_info(3) does not report AT_KPRELOAD. */
+    Elf_Auxinfo aux[AT_COUNT];
+    size_t size = sizeof(aux);
+    int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_AUXV, getpid()};
+    CHECK(sysctl(mib, 4, aux, &size, NULL, 0) == 0);
+    for (size_t i = 0; i < size / sizeof(*aux); i++) {
+        if (aux[i].a_type == AT_KPRELOAD)
+            return aux[i].a_un.a_val;
+    }
+    return 0;
+#else
+    return getauxval(AT_SYSINFO_EHDR);
+#endif
+}
+
 static const ElfW(Ehdr) *vdso_ehdr(void) {
-    const ElfW(Ehdr) *eh = (const ElfW(Ehdr) *)getauxval(AT_SYSINFO_EHDR);
+    const ElfW(Ehdr) *eh = (const ElfW(Ehdr) *)vdso_base();
     CHECK(eh != NULL && memcmp(eh->e_ident, ELFMAG, SELFMAG) == 0);
     return eh;
 }
@@ -688,7 +726,14 @@ static void test_vdso(void) {
     CHECK(strcmp(path, "[vdso]") == 0);
     free(path);
     CHECK(segbase == (uintptr_t)vdso_ehdr() && mapoff == 0);
-    CHECK(ei.image != NULL && ei.size > 0 && memcmp(ei.image, (const void *)segbase, ei.size) == 0);
+    size_t size = ei.size;
+#ifdef __FreeBSD__
+    /* The kernel keeps the changing clock data in the same page. */
+    const ElfW(Ehdr) *eh = vdso_ehdr();
+    size = eh->e_shoff + (size_t)eh->e_shnum * eh->e_shentsize;
+    CHECK(ei.size >= size);
+#endif
+    CHECK(ei.image != NULL && size > 0 && memcmp(ei.image, (const void *)segbase, size) == 0);
     munmap(ei.image, ei.size);
 }
 
@@ -756,8 +801,12 @@ static void test_ambiguous_path(const char *so_path) {
     char path[PATH_MAX + 32];
     CHECK(_Ux86_64_get_elf_image(unw_local_addr_space, &ei, getpid(), ip, NULL, NULL,
                                  path, sizeof(path), NULL) == 0);
+#ifdef __FreeBSD__
+    CHECK(strstr(path, "/libru-\n.so") != NULL);
+#else
     /* Preserve the procfs spelling while selecting the original image. */
     CHECK(strstr(path, "/libru-\\012.so") != NULL);
+#endif
     CHECK(memmem(ei.image, ei.size, "ru_longpath_probe", sizeof("ru_longpath_probe")) != NULL);
     CHECK(memmem(ei.image, ei.size, "ru_impostor_probe", sizeof("ru_impostor_probe")) == NULL);
     CHECK(munmap(ei.image, ei.size) == 0);
@@ -804,7 +853,7 @@ int main(int argc, char **argv) {
     test_minidebuginfo(argv[7]);
 #ifdef RU_TEST_MEMCHECK
     /* Valgrind can omit the vDSO from the guest auxiliary vector. */
-    if (!getauxval(AT_SYSINFO_EHDR)) {
+    if (!vdso_base()) {
         puts("SKIP: vDSO unavailable under Memcheck");
         puts("PASS: dynamic registration, empty buffers, long image paths, "
              "long-path debuglink, lld segment layout");

@@ -87,7 +87,7 @@ pub unsafe extern "C" fn _U_dyn_cancel(di: *mut UnwDynInfo) {
     unsafe { local::dyn_cancel(di) };
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text.x86_64_unw_backtrace")]
@@ -109,28 +109,32 @@ pub unsafe extern "C" fn unw_backtrace(_buffer: *mut *mut c_void, _size: c_int) 
 }
 
 // SAFETY: A positive size requires a writable buffer with that many entries.
-unsafe extern "C" fn walk_backtrace(buffer: *mut *mut c_void, size: c_int) -> c_int {
+//
+// FreeBSD's <execinfo.h> declares backtrace(3) with a size_t result, so fill the whole return
+// register. Callers that expect an int read its low half (AMD64 psABI §3.2.3).
+unsafe extern "C" fn walk_backtrace(buffer: *mut *mut c_void, size: c_int) -> isize {
     if buffer.is_null() || size <= 0 {
         return 0;
     }
     let mut uc = local::LocalUcontextBuf::zeroed();
-    // SAFETY: `uc` is 1024-byte aligned storage for Linux x86-64 `ucontext_t`; capturing
+    // SAFETY: `uc` is 1024-byte aligned storage for `ucontext_t`; capturing
     // inside this function ensures slot 0 is always the caller in both debug and release builds.
     if unsafe { local::getcontext_x86_64(uc.as_mut_ptr()) } != 0 {
         return 0;
     }
     // SAFETY: Caller provides `buffer` with `size` writable slots; `LOCAL_ADDR_SPACE_STORAGE` is static.
-    unsafe {
+    let count = unsafe {
         local::backtrace_skip_first(
             LOCAL_ADDR_SPACE_STORAGE.0.get(),
             buffer,
             size,
             uc.as_mut_ptr(),
         )
-    }
+    };
+    count as isize
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text.x86_64_unw_backtrace")]

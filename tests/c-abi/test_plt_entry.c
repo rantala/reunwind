@@ -11,8 +11,10 @@
 #include <libunwind.h>
 #include <string.h>
 
+#include "x86_64_context.h"
+
 static int implementation(void) { return 7; }
-static int (*resolve(void))(void) { return implementation; }
+__attribute__((used)) static int (*resolve(void))(void) { return implementation; }
 int selected(void) __attribute__((ifunc("resolve")));
 
 static int is_plt(unw_word_t ip)
@@ -20,7 +22,7 @@ static int is_plt(unw_word_t ip)
     unw_context_t context;
     unw_cursor_t cursor;
     assert(unw_getcontext(&context) == 0);
-    context.uc_mcontext.gregs[REG_RIP] = ip;
+    CONTEXT_REGS(&context)[REG_RIP] = ip;
     assert(unw_init_local(&cursor, &context) == 0);
     return unw_is_plt_entry(&cursor);
 }

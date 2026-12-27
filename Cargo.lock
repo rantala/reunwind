@@ -364,6 +364,7 @@ dependencies = [
 name = "reunwind-arch-x86_64"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "reunwind-cabi-common",
  "reunwind-core",
  "reunwind-dwarf",

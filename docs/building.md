@@ -110,22 +110,39 @@ CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
     -p libunwind-setjmp-cabi -- -D warnings
 ```
 
+### FreeBSD
+
+`libunwind.so.11` and `libunwind-x86_64.so.11` build for FreeBSD amd64.
+Always set `RUSTFLAGS=-Cforce-unwind-tables=yes`. Rust leaves the tables
+out on FreeBSD when panics abort, and a walk from `unw_backtrace` then stops
+in its first frame.
+
 [check-freebsd.sh](../scripts/check-freebsd.sh) lints the packages that
-already build for FreeBSD. It needs only the Rust target, because Clippy
-does not link. The C libraries do not support FreeBSD yet.
+build for FreeBSD. It needs only the Rust target, because Clippy does not
+link.
 
 ```sh
 rustup target add x86_64-unknown-freebsd
 ./scripts/check-freebsd.sh
 ```
 
-The [FreeBSD workflow](../.github/workflows/freebsd.yml) runs the tests of
-`reunwind-os` and the portable parsers in VMs, on FreeBSD 14.5 and 15.2
-amd64 and 15.2 arm64.
+[verify-freebsd.sh](../scripts/verify-freebsd.sh) builds the two amd64
+libraries and runs the C ABI fixtures that apply to FreeBSD. On a FreeBSD
+machine it needs Bash, Rust, xz and the libunwind submodule. On Linux,
+point it to a sysroot and to a FreeBSD machine or VM.
 
-To run the `reunwind-os` tests by hand, unpack `lib`, `usr/lib` and
-`usr/include` from the release's `base.txz` into a sysroot and cross-link
-the test binary with Clang and LLD. Copy it to a FreeBSD machine or VM and
+```sh
+FREEBSD_SYSROOT=/path/to/sysroot FREEBSD_RUNNER='ssh root@freebsd' \
+    ./scripts/verify-freebsd.sh
+```
+
+The [FreeBSD workflow](../.github/workflows/freebsd.yml) runs the Rust tests
+in VMs on FreeBSD 14.5 and 15.2 amd64 and 15.2 arm64, and the C fixtures on
+both amd64 versions.
+
+For the sysroot, unpack `lib`, `usr/lib` and `usr/include` from the
+release's `base.txz`. To run the `reunwind-os` tests by hand, cross-link the
+test binary with Clang and LLD. Copy it to a FreeBSD machine or VM and
 start it there.
 
 ```sh

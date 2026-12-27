@@ -37,6 +37,7 @@
 #include <string.h>
 
 #include "asan.h"
+#include "x86_64_context.h"
 
 #define CHECK(cond)                                                                       \
     do {                                                                                  \
@@ -157,7 +158,7 @@ static int change_unrelated(void *arg, void *data, size_t size,
 
 static void check_static_iteration(void) {
     unw_context_t uc = {0};
-    uc.uc_mcontext.gregs[REG_RIP] = (uintptr_t)ru_nofp_middle + 1;
+    CONTEXT_REGS(&uc)[REG_RIP] = (uintptr_t)ru_nofp_middle + 1;
     unw_cursor_t cursor;
     CHECK(unw_init_local(&cursor, &uc) == 0);
     int rows = 0;
@@ -215,7 +216,7 @@ static void check_iteration_cancellation(int cancel_at, int explicit_end) {
     };
     _U_dyn_register(&r.entry);
     unw_context_t uc = {0};
-    uc.uc_mcontext.gregs[REG_RIP] = r.entry.start_ip + 1;
+    CONTEXT_REGS(&uc)[REG_RIP] = r.entry.start_ip + 1;
     unw_cursor_t cursor;
     CHECK(unw_init_local(&cursor, &uc) == 0);
     int rc = unw_reg_states_iterate(&cursor, retire_after_row, &r);

@@ -138,15 +138,15 @@ fn host_memory_local_cache_clamps_to_page_boundary() {
 
     use reunwind_os::mmap_pool;
 
-    // Linux asm-generic/mman-common.h and POSIX sysconf(_SC_PAGESIZE).
+    // PROT_NONE is 0 on Linux and FreeBSD. <unistd.h> gives _SC_PAGESIZE.
     const PROT_NONE: c_int = 0;
-    const SC_PAGESIZE: c_int = 30;
+    const SC_PAGESIZE: c_int = if cfg!(target_os = "freebsd") { 47 } else { 30 };
     unsafe extern "C" {
         fn sysconf(name: c_int) -> c_long;
         fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
     }
 
-    // SAFETY: sysconf accepts the Linux page size selector.
+    // SAFETY: sysconf accepts the page size selector.
     let page = usize::try_from(unsafe { sysconf(SC_PAGESIZE) }).expect("positive page size");
     // Use the OS layer's libc::mmap so off_t has the target ABI's width.
     let base = mmap_pool::alloc_bytes(page * 2).expect("two anonymous pages");

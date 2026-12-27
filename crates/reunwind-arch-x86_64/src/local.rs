@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
 
-//! Local x86-64 Linux unwinding (`getcontext`, `setcontext`, `resume`, `init_local`,
+//! Local x86-64 unwinding (`getcontext`, `setcontext`, `resume`, `init_local`,
 //! `unw_backtrace`, dynamic JIT registry, and local accessors).
 
 use core::ffi::{c_char, c_int, c_void};
@@ -21,13 +21,16 @@ use crate::abi::{
     UnwAccessors, UnwAddrSpacePtr, UnwCursor, UnwDynInfo, UnwDynInfoList, UnwFpreg, UnwProcInfo,
     UnwTdepProcInfo, UnwWord,
 };
+#[cfg(target_arch = "x86_64")]
+use crate::context::sigreturn_x86_64;
+use crate::context::{self, REG_OFFSETS};
+#[cfg(target_arch = "x86_64")]
+pub use crate::context::{getcontext_x86_64, setcontext_x86_64};
 use crate::regs::X86_64Regnum;
-use crate::remote::{
-    self, DWARF_TO_LINUX_GREG, LINUX_UCONTEXT_GREGS_OFFSET, LINUX_UCONTEXT_SIGMASK_OFFSET,
-};
+use crate::remote;
 
-/// Size sufficient to hold Linux x86-64 `ucontext_t` (glibc `sizeof(ucontext_t) == 968`,
-/// musl `sizeof(ucontext_t) == 968`; rounded up to 1024 bytes, 16-byte aligned).
+/// Size sufficient to hold x86-64 `ucontext_t` (`sizeof(ucontext_t)` is 968 in glibc and musl
+/// and 880 on FreeBSD; rounded up to 1024 bytes, 16-byte aligned).
 #[repr(C, align(16))]
 #[derive(Copy, Clone, Debug)]
 pub struct LocalUcontextBuf([u8; 1024]);
@@ -45,10 +48,9 @@ impl LocalUcontextBuf {
     }
 }
 
-/// Compact context through the Linux mcontext fpregs pointer for local_resume.
+/// Compact context through the FPU controls or the pointer to them, for local_resume.
 #[repr(C, align(16))]
-struct ResumeUcontextBuf([u8; RESUME_BYTES]);
-const RESUME_BYTES: usize = LINUX_UCONTEXT_FPREGS_OFFSET as usize + 8;
+struct ResumeUcontextBuf([u8; context::RESUME_BYTES]);
 
 use reunwind_cabi_common::registry::{self, DynListState};
 pub use reunwind_cabi_common::registry::{dyn_cancel, dyn_info_list_addr, dyn_register};
@@ -417,133 +419,6 @@ unsafe fn find_dyn_proc_name(
     None
 }
 
-/// Capture the caller's general-purpose registers, stack pointer, return IP,
-/// x87 control word and MXCSR in a
-/// Linux x86-64 `ucontext_t` (`_Ux86_64_getcontext`, AMD64 psABI v1.0 §3.2.1 &
-/// Linux `arch/x86/include/uapi/asm/sigcontext.h`).
-///
-/// Offsets from `uc` (`%rdi`): `LINUX_UCONTEXT_GREGS_OFFSET` (40) + `REG_* * 8`:
-/// - `REG_R8`  (0)  -> `+40`
-/// - `REG_R9`  (1)  -> `+48`
-/// - `REG_R10` (2)  -> `+56`
-/// - `REG_R11` (3)  -> `+64`
-/// - `REG_R12` (4)  -> `+72`
-/// - `REG_R13` (5)  -> `+80`
-/// - `REG_R14` (6)  -> `+88`
-/// - `REG_R15` (7)  -> `+96`
-/// - `REG_RDI` (8)  -> `+104`
-/// - `REG_RSI` (9)  -> `+112`
-/// - `REG_RBP` (10) -> `+120`
-/// - `REG_RBX` (11) -> `+128`
-/// - `REG_RDX` (12) -> `+136`
-/// - `REG_RAX` (13) -> `+144`
-/// - `REG_RCX` (14) -> `+152`
-/// - `REG_RSP` (15) -> `+160` (caller's `%rsp` = `rsp + 8`)
-/// - `REG_RIP` (16) -> `+168` (return address at `[rsp]`)
-///
-/// As in glibc and musl `sys/ucontext.h`, `uc_mcontext.fpregs` points
-/// inside the original context. Only the two FP control slots are saved.
-///
-/// # Safety
-///
-/// `uc` must point to writable storage at least the size of Linux x86-64 `ucontext_t`.
-#[cfg(target_arch = "x86_64")]
-#[unsafe(naked)]
-pub unsafe extern "C" fn getcontext_x86_64(_uc: *mut c_void) -> c_int {
-    core::arch::naked_asm!(
-        "test rdi, rdi",
-        "jz 2f",
-        "mov [rdi + 40], r8",
-        "mov [rdi + 48], r9",
-        "mov [rdi + 56], r10",
-        "mov [rdi + 64], r11",
-        "mov [rdi + 72], r12",
-        "mov [rdi + 80], r13",
-        "mov [rdi + 88], r14",
-        "mov [rdi + 96], r15",
-        "mov [rdi + 104], rdi",
-        "mov [rdi + 112], rsi",
-        "mov [rdi + 120], rbp",
-        "mov [rdi + 128], rbx",
-        "mov [rdi + 136], rdx",
-        "mov qword ptr [rdi + 144], 0",
-        "mov [rdi + 152], rcx",
-        "lea rax, [rsp + 8]",
-        "mov [rdi + 160], rax",
-        "mov rax, [rsp]",
-        "mov [rdi + 168], rax",
-        // glibc and musl sys/ucontext.h: inline FP storage follows sigset_t.
-        // AMD64 psABI §3.2.1 and Intel SDM Vol. 2 FXSAVE (legacy region).
-        "lea rax, [rdi + 424]",
-        "mov [rdi + 224], rax",
-        "fnstcw [rax]",
-        "stmxcsr [rax + 24]",
-        "xor eax, eax",
-        "ret",
-        "2:",
-        "mov eax, -8",
-        "ret",
-    );
-}
-
-/// Restore general-purpose registers, stack pointer, instruction pointer
-/// and optional floating-point controls from a
-/// Linux x86-64 `ucontext_t` (`_Ux86_64_setcontext`, AMD64 psABI v1.0 §3.2.1 &
-/// Linux `arch/x86/include/uapi/asm/sigcontext.h`).
-///
-/// Returns `-UNW_EINVAL` (`-8`) only if `uc` is null; otherwise transfers control
-/// directly to `uc->uc_mcontext.gregs[REG_RIP]` and never returns to its caller.
-///
-/// # Safety
-///
-/// `uc` must be null or point to a valid Linux x86-64 `ucontext_t` whose saved `RSP`
-/// and `RIP` describe a live execution context with at least 8 bytes available below `RSP`.
-/// If non-null, `uc_mcontext.fpregs` must still point to readable, valid
-/// FXSAVE control slots for the x87 control word and MXCSR.
-#[cfg(target_arch = "x86_64")]
-#[unsafe(naked)]
-pub unsafe extern "C" fn setcontext_x86_64(_uc: *const c_void) -> c_int {
-    core::arch::naked_asm!(
-        "test rdi, rdi",
-        "jz 2f",
-        // Linux sigcontext_64.fpstate is optional. Restore the x87 control
-        // word and MXCSR at their FXSAVE offsets (AMD64 psABI §3.2.1).
-        "mov rax, [rdi + 224]",
-        "test rax, rax",
-        "jz 3f",
-        "fldcw [rax]",
-        "ldmxcsr [rax + 24]",
-        "3:",
-        "mov r8,  [rdi + 40]",
-        "mov r9,  [rdi + 48]",
-        "mov r10, [rdi + 56]",
-        "mov r11, [rdi + 64]",
-        "mov r12, [rdi + 72]",
-        "mov r13, [rdi + 80]",
-        "mov r14, [rdi + 88]",
-        "mov r15, [rdi + 96]",
-        "mov rsi, [rdi + 112]",
-        "mov rbp, [rdi + 120]",
-        "mov rbx, [rdi + 128]",
-        "mov rdx, [rdi + 136]",
-        "mov rax, [rdi + 144]",
-        // local_resume may keep uc on the stack we're about to abandon.
-        // Finish reading it before changing RSP. XMM0 and XMM1 are
-        // caller-saved (AMD64 psABI v1.0 §3.2.1, §3.2.3 Figure 3.4).
-        "movq xmm0, [rdi + 152]",
-        "movq xmm1, [rdi + 104]",
-        "mov rcx, [rdi + 168]",
-        "mov rsp, [rdi + 160]",
-        "push rcx",
-        "movq rcx, xmm0",
-        "movq rdi, xmm1",
-        "ret",
-        "2:",
-        "mov eax, -8",
-        "ret",
-    );
-}
-
 // SAFETY: The caller supplies live accessor arguments and writable output.
 unsafe fn find_phdr_proc_info(
     as_ptr: UnwAddrSpacePtr,
@@ -724,21 +599,16 @@ unsafe extern "C" fn local_access_reg(
     write: c_int,
     arg: *mut c_void,
 ) -> c_int {
-    if valp.is_null()
-        || arg.is_null()
-        || regnum < 0
-        || (regnum as usize) >= DWARF_TO_LINUX_GREG.len()
-    {
+    if valp.is_null() || arg.is_null() || regnum < 0 || (regnum as usize) >= REG_OFFSETS.len() {
         return UnwindError::BadReg.to_c_return();
     }
-    let greg_idx = DWARF_TO_LINUX_GREG[regnum as usize];
-    let byte_off = LINUX_UCONTEXT_GREGS_OFFSET + greg_idx * 8;
-    let slot = (arg as usize as u64).wrapping_add(byte_off) as usize as *mut UnwWord;
+    let slot =
+        (arg as usize as u64).wrapping_add(REG_OFFSETS[regnum as usize]) as usize as *mut UnwWord;
     if write != 0 {
-        // SAFETY: `arg` points to a valid `ucontext_t` and `byte_off` indexes `uc_mcontext.gregs`.
+        // SAFETY: `arg` points to a valid `ucontext_t`, which holds the register at this offset.
         unsafe { *slot = *valp };
     } else {
-        // SAFETY: `arg` points to a valid `ucontext_t` and `byte_off` indexes `uc_mcontext.gregs`.
+        // SAFETY: `arg` points to a valid `ucontext_t`, which holds the register at this offset.
         unsafe { *valp = *slot };
     }
     UnwindError::Success.to_c_return()
@@ -754,102 +624,47 @@ unsafe extern "C" fn local_access_fpreg(
     UnwindError::BadReg.to_c_return()
 }
 
-/// `__NR_rt_sigreturn` on x86-64 (Linux `arch/x86/entry/syscalls/syscall_64.tbl`).
-const SYS_RT_SIGRETURN: u32 = 15;
-
-/// `uc_mcontext.gregs` slots `unw_resume` sets: `REG_R8` (0) through `REG_RIP` (16), the
-/// registers in `DWARF_TO_LINUX_GREG` (glibc and musl `sys/ucontext.h`; Linux
-/// `struct sigcontext_64` field order). `REG_EFL` and the slots after it keep the values the
-/// kernel saved.
-const RESUME_GREGS: usize = 17;
-
-/// Offset of `uc_mcontext.fpregs`, the pointer to the saved FPU state, in Linux x86-64
-/// `ucontext_t`: `uc_mcontext` (40) + `gregs[NGREG = 23]` (glibc and musl `sys/ucontext.h`;
-/// `fpstate` in Linux `struct sigcontext_64`).
-const LINUX_UCONTEXT_FPREGS_OFFSET: u64 = LINUX_UCONTEXT_GREGS_OFFSET + 23 * 8;
-
-// Linux arch/x86/{include/asm/sigframe.h,kernel/signal.c}, get_sigframe:
-// below the aligned FPU save area the kernel reserves a pretcode word,
-// the kernel ucontext (one mask word) and 128-byte siginfo, rounds down
-// to 16 bytes, then subtracts the return word. The handler's uc follows
-// that word. A standalone capture or a copy lacks this relative layout.
-fn live_signal_context(uc: u64) -> bool {
-    const FP_OFFSET: u64 = (8 + LINUX_UCONTEXT_SIGMASK_OFFSET + 8 + 128).next_multiple_of(16);
-    let Some(fp) = uc.checked_add(FP_OFFSET) else {
-        return false;
-    };
-    // Both 8 and LINUX_UCONTEXT_FPREGS_OFFSET are < FP_OFFSET, so the
-    // checked_add above rules out overflow in the offsets below.
-    fp.is_multiple_of(64)
-        && mem_validate::read_u64(uc + 8) == Some(0) // uc_link
-        && mem_validate::read_u64(uc + LINUX_UCONTEXT_FPREGS_OFFSET) == Some(fp)
-}
-
-/// Size of the legacy `FXSAVE` area at the start of every x86-64 signal FPU state
-/// (Intel SDM Vol. 1 §10.5.1, 512 bytes).
-const FXSAVE_AREA_SIZE: usize = 512;
-
-/// Resume the context saved in a Linux x86-64 signal frame with `rt_sigreturn(2)`.
-///
-/// The kernel finds the frame from the stack pointer: when the handler returns into the
-/// signal trampoline, its return address (`pretcode`) has been popped and `%rsp` points at
-/// the frame's `ucontext_t` (Linux `struct rt_sigframe`, `sigreturn(2)`). From it the kernel
-/// restores the general-purpose registers, `%rip`, `%rflags`, the FPU state, the alternate
-/// signal stack, and the signal mask in one step, and only then delivers pending signals.
-///
-/// # Safety
-///
-/// `uc` must be the `ucontext_t` of a live signal frame of the calling thread, laid out as
-/// the kernel wrote it. The current stack is abandoned.
-#[cfg(target_arch = "x86_64")]
-#[unsafe(naked)]
-unsafe extern "C" fn sigreturn_x86_64(_uc: u64) -> ! {
-    core::arch::naked_asm!(
-        "mov rsp, rdi",
-        "mov eax, {nr}",
-        "syscall",
-        "ud2",
-        nr = const SYS_RT_SIGRETURN,
-    );
-}
+/// Range of the context that holds every register in [`REG_OFFSETS`].
+const REG_RANGE: core::ops::Range<u64> = {
+    let (mut start, mut end) = (u64::MAX, 0);
+    let mut reg = 0;
+    while reg < REG_OFFSETS.len() {
+        let offset = REG_OFFSETS[reg];
+        if offset < start {
+            start = offset;
+        }
+        if offset + 8 > end {
+            end = offset + 8;
+        }
+        reg += 1;
+    }
+    start..end
+};
 
 /// Store the target frame's registers into the signal frame's `ucontext_t` at `uc`, keeping
 /// the saved values of registers the cursor could not recover.
 ///
-/// Returns `false` unless the parts of the frame the kernel reads back (`uc_flags` through
-/// `uc_sigmask` and the start of the FPU state) are readable and the saved registers are
-/// writable. Do not switch to ordinary restoration on failure, as it uses the red zone.
+/// Returns `false` unless the parts of the frame the kernel reads back are readable and the
+/// saved registers are writable. Do not switch to ordinary restoration on failure, as it uses
+/// the red zone.
 // SAFETY: The caller must own the live signal context and permit register updates.
-unsafe fn prepare_sigreturn_frame(uc: u64, gregs: &[Option<UnwWord>; RESUME_GREGS]) -> bool {
-    let Some(gregs_addr) = uc.checked_add(LINUX_UCONTEXT_GREGS_OFFSET) else {
+unsafe fn prepare_sigreturn_frame(uc: u64, regs: &[Option<UnwWord>; REG_OFFSETS.len()]) -> bool {
+    let Some(start) = uc.checked_add(REG_RANGE.start) else {
         return false;
     };
-    // `uc_sigmask` holds the 8-byte kernel `sigset_t` on x86-64.
-    let ucontext_len = LINUX_UCONTEXT_SIGMASK_OFFSET + 8;
-    if !mem_validate::is_readable(uc, ucontext_len as usize) {
+    // The registers are not contiguous on every system. Write the rest back unchanged.
+    let mut saved = [0u8; (REG_RANGE.end - REG_RANGE.start) as usize];
+    if !context::is_restorable(uc) || !mem_validate::read(start, &mut saved) {
         return false;
     }
-    let Some(fpstate) = uc
-        .checked_add(LINUX_UCONTEXT_FPREGS_OFFSET)
-        .and_then(mem_validate::read_u64)
-    else {
-        return false;
-    };
-    if fpstate != 0 && !mem_validate::is_readable(fpstate, FXSAVE_AREA_SIZE) {
-        return false;
-    }
-
-    let mut saved = [[0u8; 8]; RESUME_GREGS];
-    if !mem_validate::read(gregs_addr, saved.as_flattened_mut()) {
-        return false;
-    }
-    for (slot, val) in saved.iter_mut().zip(gregs) {
+    for (val, offset) in regs.iter().zip(REG_OFFSETS) {
         if let Some(val) = val {
-            *slot = val.to_ne_bytes();
+            let at = (offset - REG_RANGE.start) as usize;
+            saved[at..at + 8].copy_from_slice(&val.to_ne_bytes());
         }
     }
     // SAFETY: The caller authorizes writes to this context's general registers.
-    unsafe { mem_validate::write(gregs_addr, saved.as_flattened()) }
+    unsafe { mem_validate::write(start, &saved) }
 }
 
 // SAFETY: The caller permits control transfer and modification of the live signal frame.
@@ -863,8 +678,7 @@ unsafe extern "C" fn local_resume(
         return UnwindError::Invalid.to_c_return();
     }
 
-    // Recover every general-purpose register plus RSP and RIP from `cursor`, indexed by
-    // Linux `REG_*` number.
+    // Recover every general-purpose register plus RSP and RIP from `cursor`.
     // DEVIATION(x86-resume-write-error, unw_resume man page): On x86-64 and
     // i386, return any failed register recovery or installation to the caller
     // without invoking resume or transferring control. Earlier remote writes
@@ -879,10 +693,6 @@ unsafe extern "C" fn local_resume(
         Ok(snapshot) => snapshot,
         Err(e) => return e.to_c_return(),
     };
-    let mut gregs: [Option<UnwWord>; RESUME_GREGS] = [None; RESUME_GREGS];
-    for (dwarf_reg, &greg_idx) in DWARF_TO_LINUX_GREG.iter().enumerate() {
-        gregs[greg_idx as usize] = snapshot[dwarf_reg];
-    }
 
     // After stepping through a signal frame, resume through that frame like the signal
     // trampoline does (`sigreturn(2)`): the kernel restores the registers and the signal mask
@@ -893,25 +703,22 @@ unsafe extern "C" fn local_resume(
     let sigctx = unsafe { remote::cursor_sigcontext_addr(cursor) };
     if sigctx != 0 {
         // SAFETY: The caller resumes its own live frame, with exclusive access to its context.
-        if !unsafe { prepare_sigreturn_frame(sigctx, &gregs) } {
+        if !unsafe { prepare_sigreturn_frame(sigctx, &snapshot) } {
             return UnwindError::BadFrame.to_c_return();
         }
         // SAFETY: The direct or walked signal frame now holds the target registers.
         unsafe { sigreturn_x86_64(sigctx) }
     }
 
-    let mut uc = ResumeUcontextBuf([0; RESUME_BYTES]);
-    for (idx, val) in gregs.iter().enumerate() {
-        let off = LINUX_UCONTEXT_GREGS_OFFSET as usize + idx * 8;
+    let mut uc = ResumeUcontextBuf([0; context::RESUME_BYTES]);
+    for (val, offset) in snapshot.iter().zip(REG_OFFSETS) {
+        let off = offset as usize;
         uc.0[off..off + 8].copy_from_slice(&val.unwrap_or(0).to_ne_bytes());
     }
     // Copy only the initialized FXSAVE controls. The captured context can
     // be on the stack we're about to leave (Intel SDM Vol. 2, FXSAVE).
     let mut controls = [0u8; 28];
-    let Some(fp) = (arg as u64)
-        .checked_add(LINUX_UCONTEXT_FPREGS_OFFSET)
-        .and_then(mem_validate::read_u64)
-    else {
+    let Some(fp) = context::fp_state(arg as u64) else {
         return UnwindError::BadFrame.to_c_return();
     };
     if fp != 0 {
@@ -922,8 +729,7 @@ unsafe extern "C" fn local_resume(
         {
             return UnwindError::BadFrame.to_c_return();
         }
-        uc.0[LINUX_UCONTEXT_FPREGS_OFFSET as usize..]
-            .copy_from_slice(&(controls.as_ptr() as usize).to_ne_bytes());
+        context::set_fp_controls(&mut uc.0, &controls);
     }
     // SAFETY: The GPRs and optional control slots stay live until the transfer.
     unsafe { setcontext_x86_64(uc.0.as_ptr().cast::<c_void>()) }
@@ -1050,7 +856,7 @@ pub unsafe fn init_local(
     // Why: Direct resume crashes on x86-64 or loses registers and the mask on s390x at commit 7980a47f.
     let capture = if flags == UnwInitLocal2Flags::SignalFrame as c_int {
         remote::Capture::Signal {
-            resume_context: if live_signal_context(uc as u64) {
+            resume_context: if context::live_signal_context(uc as u64) {
                 uc as u64
             } else {
                 0
@@ -1123,7 +929,7 @@ pub unsafe fn backtrace_local(
         return 0;
     }
     let mut uc = LocalUcontextBuf::zeroed();
-    // SAFETY: `uc` is 1024-byte aligned storage for Linux x86-64 `ucontext_t`.
+    // SAFETY: `uc` is 1024-byte aligned storage for `ucontext_t`.
     if unsafe { getcontext_x86_64(uc.as_mut_ptr()) } != 0 {
         return 0;
     }

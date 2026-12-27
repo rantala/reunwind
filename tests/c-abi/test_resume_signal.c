@@ -38,8 +38,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <ucontext.h>
 #include <unistd.h>
+
+#include "x86_64_context.h"
 
 #define CHECK(cond)                                                                    \
     do {                                                                               \
@@ -74,8 +75,8 @@ static volatile int sender_continued;
 
 static void on_usr1(int sig, siginfo_t *info, void *ctx) {
     const ucontext_t *kuc = ctx;
-    const uintptr_t intr_ip = (uintptr_t)kuc->uc_mcontext.gregs[REG_RIP];
-    const uintptr_t intr_sp = (uintptr_t)kuc->uc_mcontext.gregs[REG_RSP];
+    const uintptr_t intr_ip = (uintptr_t)CONTEXT_REGS(kuc)[REG_RIP];
+    const uintptr_t intr_sp = (uintptr_t)CONTEXT_REGS(kuc)[REG_RSP];
     unw_context_t uc;
     unw_cursor_t cursor;
     unw_word_t ip = 0, sp = 0;
@@ -126,8 +127,8 @@ static void on_usr2(int sig, siginfo_t *info, void *ctx) {
     (void)sig;
     (void)info;
     usr2_runs++;
-    usr2_interrupted_ip = (uintptr_t)kuc->uc_mcontext.gregs[REG_RIP];
-    usr2_interrupted_sp = (uintptr_t)kuc->uc_mcontext.gregs[REG_RSP];
+    usr2_interrupted_ip = (uintptr_t)CONTEXT_REGS(kuc)[REG_RIP];
+    usr2_interrupted_sp = (uintptr_t)CONTEXT_REGS(kuc)[REG_RSP];
     /* The mask to restore after this handler is the one the resumed code runs with. */
     usr2_mask_had_usr = sigismember(&kuc->uc_sigmask, SIGUSR1) == 1 ||
                         sigismember(&kuc->uc_sigmask, SIGUSR2) == 1;
@@ -244,13 +245,19 @@ static void on_trap(int signo, siginfo_t *info, void *ctx) {
         CHECK(unw_init_local2(&cursor, ctx, UNW_INIT_SIGNAL_FRAME) == 0);
     } else {
         CHECK(unw_getcontext(&uc) == 0 && unw_init_local(&cursor, &uc) == 0);
-        CHECK(unw_step(&cursor) == 1 && unw_is_signal_frame(&cursor) > 0);
+        CHECK(unw_step(&cursor) == 1);
+#ifdef __FreeBSD__
+        /* With threads, two frames of libthr call this handler. */
+        for (int i = 0; i < 2 && !unw_is_signal_frame(&cursor); ++i)
+            CHECK(unw_step(&cursor) == 1);
+#endif
+        CHECK(unw_is_signal_frame(&cursor) > 0);
         CHECK(unw_step(&cursor) == 1);
         const ucontext_t *interrupted = ctx;
         unw_save_loc_t loc;
         CHECK(unw_get_save_loc(&cursor, UNW_X86_64_RAX, &loc) == 0);
         CHECK(loc.type == UNW_SLT_MEMORY &&
-              loc.u.addr == (uintptr_t)&interrupted->uc_mcontext.gregs[REG_RAX]);
+              loc.u.addr == (uintptr_t)&CONTEXT_REGS(interrupted)[REG_RAX]);
     }
     __asm__ volatile ("pxor %%xmm0,%%xmm0" ::: "xmm0");
     unw_resume(&cursor);
@@ -352,12 +359,12 @@ static void handle_zero(int sig, siginfo_t *si, void *arg) {
     ucontext_t *uc = arg;
     unw_cursor_t cursor;
     unw_word_t ip, sp;
-    CHECK(sig == SIGSEGV && si->si_addr == NULL && uc->uc_mcontext.gregs[REG_RIP] == 0);
+    CHECK(sig == SIGSEGV && si->si_addr == NULL && CONTEXT_REGS(uc)[REG_RIP] == 0);
     CHECK(unw_init_local2(&cursor, uc, UNW_INIT_SIGNAL_FRAME) == 0);
     CHECK(unw_step(&cursor) == 1);
     CHECK(unw_get_reg(&cursor, UNW_REG_IP, &ip) == 0 && ip == (uintptr_t)after_zero);
     CHECK(unw_get_reg(&cursor, UNW_REG_SP, &sp) == 0);
-    CHECK(sp == (uintptr_t)uc->uc_mcontext.gregs[REG_RSP] + sizeof(ip));
+    CHECK(sp == (uintptr_t)CONTEXT_REGS(uc)[REG_RSP] + sizeof(ip));
 
     /* null-call-recovery: a walk from inside the handler crosses the trampoline. */
     unw_context_t here;
@@ -378,8 +385,8 @@ static void handle_zero(int sig, siginfo_t *si, void *arg) {
         unw_resume(&cursor);
         CHECK(0);
     }
-    uc->uc_mcontext.gregs[REG_RIP] = ip;
-    uc->uc_mcontext.gregs[REG_RSP] = sp;
+    CONTEXT_REGS(uc)[REG_RIP] = ip;
+    CONTEXT_REGS(uc)[REG_RSP] = sp;
 }
 
 static void check_null_call(void) {

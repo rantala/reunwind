@@ -27,6 +27,10 @@
 #include <string.h>
 #include <libunwind.h>
 
+#ifdef __x86_64__
+#include "x86_64_context.h"
+#endif
+
 static _Thread_local unsigned lookups;
 static _Thread_local int flush_on_lookup;
 
@@ -99,8 +103,8 @@ static unsigned second_pass_misses(unw_caching_policy_t policy)
             unw_cursor_t cursor;
             unw_word_t pc;
             assert(unw_getcontext(&ctx) == 0);
-            ctx.uc_mcontext.gregs[REG_RIP] = (greg_t)(sled + i);
-            ctx.uc_mcontext.gregs[REG_RSP] = (greg_t)stack;
+            CONTEXT_REGS(&ctx)[REG_RIP] = (greg_t)(sled + i);
+            CONTEXT_REGS(&ctx)[REG_RSP] = (greg_t)stack;
             assert(unw_init_local(&cursor, &ctx) == 0 && unw_step(&cursor) == 1);
             assert(unw_get_reg(&cursor, UNW_REG_IP, &pc) == 0 && pc == stack[0]);
         }

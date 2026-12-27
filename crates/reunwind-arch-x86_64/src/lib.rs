@@ -6,6 +6,9 @@
 
 pub mod abi;
 mod companion;
+#[cfg_attr(target_os = "freebsd", path = "context/freebsd.rs")]
+#[cfg_attr(not(target_os = "freebsd"), path = "context/linux.rs")]
+mod context;
 pub mod fallback;
 pub mod local;
 pub mod regs;

@@ -12,6 +12,7 @@
 
 #define _GNU_SOURCE
 #include <dirent.h>
+#include <fcntl.h>
 #include <libunwind.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -30,11 +31,17 @@ static int returned;
 
 static int open_descriptors(void) {
     int count = 0;
+#ifdef __FreeBSD__
+    /* fdescfs(5) lists only the standard descriptors by default. */
+    for (int fd = 0; fd < 1024; fd++)
+        count += fcntl(fd, F_GETFD) >= 0;
+#else
     DIR *dir = opendir("/proc/self/fd");
     CHECK(dir != NULL);
     while (readdir(dir) != NULL)
         count++;
     closedir(dir);
+#endif
     return count;
 }
 

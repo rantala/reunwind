@@ -412,7 +412,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "reads the test executable")]
     fn scans_only_for_a_missing_or_damaged_index() {
-        let image = std::fs::read("/proc/self/exe").unwrap();
+        let image = std::fs::read(std::env::current_exe().unwrap()).unwrap();
         let elf = NativeElf::parse(&image).unwrap();
         let range = elf.eh_frame_hdr_range().unwrap();
         let hdr = usize::try_from(range.file_offset).unwrap();
@@ -475,7 +475,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "reads the test executable")]
     fn a_short_index_is_scanned_once_and_target_errors_are_not_kept() {
-        let mut image = std::fs::read("/proc/self/exe").unwrap();
+        let mut image = std::fs::read(std::env::current_exe().unwrap()).unwrap();
         let (hdr, count) = {
             let elf = NativeElf::parse(&image).unwrap();
             let range = elf.eh_frame_hdr_range().unwrap();

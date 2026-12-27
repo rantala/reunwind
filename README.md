@@ -30,6 +30,10 @@ and setjmp companions. On x86-64 the generic backends can also unwind
 | LoongArch64 LP64D | [reunwind-arch-loongarch64](crates/reunwind-arch-loongarch64/README.md) | [libunwind-loongarch64.so.11](crates/libunwind-cabi-loongarch64/README.md) |
 | s390x | [reunwind-arch-s390x](crates/reunwind-arch-s390x/README.md) | [libunwind-s390x.so.11](crates/libunwind-cabi-s390x/README.md) |
 
+The local and generic x86-64 libraries also run on FreeBSD amd64. The
+[port](TODO.md#freebsd-support) of the companions and the other targets is
+in progress. See [building for FreeBSD](docs/building.md#freebsd).
+
 See [target scope](AGENTS.md#target-scope) for excluded architectures.
 
 ## Quick start
@@ -79,8 +83,7 @@ gotos.
   and [reunwind-elf](crates/reunwind-elf/README.md) supply memory access,
   call frame information, expressions and ELF lookups.
 - `reunwind-arch-<arch>` implements frame stepping. [reunwind-os](crates/reunwind-os/README.md)
-  provides runtime access on Linux and, for the [FreeBSD port](TODO.md#freebsd-support)
-  in progress, on FreeBSD. [reunwind-ptrace](crates/reunwind-ptrace/README.md)
+  provides runtime access on Linux and FreeBSD. [reunwind-ptrace](crates/reunwind-ptrace/README.md)
   describes kernel register layouts.
 - [libunwind-cabi](crates/libunwind-cabi/README.md) builds `libunwind.so.11`
   and `libunwind.a`. The `libunwind-cabi-<arch>` packages build the generic

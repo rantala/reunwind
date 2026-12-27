@@ -66,18 +66,12 @@ compatibility decisions.
         do not plan a kernel i386 backend. FreeBSD has no `loongarch64`
         or `s390x` port. `PT_*` in FreeBSD's `sys/sys/ptrace.h` does
         not match Linux `PTRACE_*` numbering.
-  - [ ] Port the x86-64 cursor and the C libraries. `reunwind-os` supports
-        both systems. Next are the machine context layout, the signal
-        frame and register restore in `reunwind-arch-x86_64`, then
-        `reunwind-cabi-common`, `libunwind-cabi` and `libunwind-cabi-x86_64`.
-        The other targets follow.
-  - [ ] Handle asymmetric signal trampolines: `amd64`
-        (`sys/amd64/amd64/sigtramp.S`) maps
-        `__vdso_sigcode` in an ELF shared-page VDSO with
-        `.cfi_signal_frame` `.eh_frame` (including high DWARF columns
-        49–59 for `%rflags`, segment registers and `%fs.base`/`%gs.base`),
-        whereas `arm64` and `riscv64` still emit raw `sigcode` bytes
-        without `.eh_frame` CFI. Recognize those with
+  - [ ] Port the arm64, armv7 and riscv64 cursors, as
+        `reunwind-arch-x86_64/src/context/freebsd.rs` does for amd64: the
+        machine context layout, the signal frame and register restore.
+        Then enable `libunwind-cabi` and the generic libraries there.
+  - [ ] Handle signal trampolines without CFI. `arm64` and `riscv64` still
+        emit raw `sigcode` bytes. Recognize those with
         `SignalTrampoline::query` rather than probing instructions at `PC`,
         and add their `sigframe` register offsets.
   - [ ] Look up local images on arm64, armv7 and riscv64 without

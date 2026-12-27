@@ -5,17 +5,18 @@ Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
 
 # reunwind-arch-x86_64
 
-Low-level local and callback-driven unwinding for little-endian x86-64 Linux.
+Low-level local and callback-driven unwinding for little-endian x86-64 Linux
+and FreeBSD.
 The `no_std` crate includes SysV AMD64 register numbers, libunwind cursor
 and callback layouts, instruction decoders, and native context capture.
 The `local` and `remote` modules back the x86-64 C ABI libraries.
 
-On x86-64 Linux, collect instruction pointers from the current thread by
+On x86-64 Linux or FreeBSD, collect instruction pointers from the current thread by
 pairing a local address space with its native accessors. Use static storage
 for the address space so its register-state cache stays off the thread stack.
 
 ```rust
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "linux", target_os = "freebsd"), target_arch = "x86_64"))]
 {
     use std::{ffi::c_void, ptr};
     use reunwind_arch_x86_64::{UNW_TDEP_CURSOR_LEN, UnwFpreg, local};

@@ -35,8 +35,9 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <time.h>
-#include <ucontext.h>
 #include <unistd.h>
+
+#include "x86_64_context.h"
 
 static unw_dyn_info_list_t list;
 
@@ -176,9 +177,9 @@ static unw_word_t step_from(const void *code)
     static unw_word_t stack[] = {0x1111, 0x2222};
     unw_context_t ctx;
     assert(getcontext(&ctx) == 0);
-    ctx.uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)code;
-    ctx.uc_mcontext.gregs[REG_RSP] = (greg_t)(uintptr_t)stack;
-    ctx.uc_mcontext.gregs[REG_RBP] = 0;
+    CONTEXT_REGS(&ctx)[REG_RIP] = (greg_t)(uintptr_t)code;
+    CONTEXT_REGS(&ctx)[REG_RSP] = (greg_t)(uintptr_t)stack;
+    CONTEXT_REGS(&ctx)[REG_RBP] = 0;
     unw_cursor_t cursor;
     assert(unw_init_local2(&cursor, &ctx, UNW_INIT_SIGNAL_FRAME) == 0);
     unw_word_t ip;

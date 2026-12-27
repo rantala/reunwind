@@ -52,8 +52,8 @@
  *      all 17 register values and save addresses against the kernel's ucontext_t. A context
  *      repeating both RIP and RSP fails on the first step, while a changed RSP permits
  *      progress (`x86-64-signal-no-progress`). A fresh or interrupted zero RIP is a null call
- *      with a caller, unlike a completed walk (`null-call-recovery`), and both rt_sigreturn
- *      restorer instructions are recognized (`x86-64-restorer-syscall`).
+ *      with a caller, unlike a completed walk (`null-call-recovery`), and each
+ *      instruction of the trampoline is recognized (`x86-64-restorer-syscall`).
  *  11. An S-augmented CIE uses RBP as its frame base while the RSP accessor fails. The
  *      recovered locations remain visible after unw_get_proc_info, and the next step retains
  *      a spill and drops a register marked undefined (`x86-64-scratch-saves`).
@@ -96,9 +96,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <ucontext.h>
 
 #include "asan.h"
+#include "x86_64_context.h"
+
+#ifdef __FreeBSD__
+/* getcontext(2) is a system call. Its context is inside libsys's stub, whose frame is gone
+   when the call returns. */
+#define capture_context unw_getcontext
+#else
+#define capture_context getcontext
+#endif
 
 extern int UNW_OBJ(dwarf_search_unwind_table)(
     unw_addr_space_t as,
@@ -376,11 +384,11 @@ static int remote_access_reg(
     if (write) {
         if (regnum == ctx->reject_reg)
             return -UNW_EREADONLYREG;
-        ctx->uc.uc_mcontext.gregs[greg_index[regnum]] = *valp;
+        CONTEXT_REGS(&ctx->uc)[greg_index[regnum]] = *valp;
     } else {
         if (ctx->reject_read_reg > 0 && regnum == ctx->reject_read_reg)
             return -UNW_EBADREG;
-        *valp = (unw_word_t)ctx->uc.uc_mcontext.gregs[greg_index[regnum]];
+        *valp = (unw_word_t)CONTEXT_REGS(&ctx->uc)[greg_index[regnum]];
     }
     return 0;
 }
@@ -404,8 +412,8 @@ static int remote_resume(unw_addr_space_t as, unw_cursor_t *cursor, void *arg) {
     unw_word_t ip, sp;
     assert(unw_get_reg(cursor, UNW_REG_IP, &ip) == 0);
     assert(unw_get_reg(cursor, UNW_REG_SP, &sp) == 0);
-    assert(ip == (unw_word_t)ctx->uc.uc_mcontext.gregs[REG_RIP]);
-    assert(sp == (unw_word_t)ctx->uc.uc_mcontext.gregs[REG_RSP]);
+    assert(ip == (unw_word_t)CONTEXT_REGS(&ctx->uc)[REG_RIP]);
+    assert(sp == (unw_word_t)CONTEXT_REGS(&ctx->uc)[REG_RSP]);
     ++ctx->resumed;
     return -UNW_ESTOPUNWIND;
 }
@@ -446,7 +454,7 @@ static unw_addr_space_t g_as = NULL;
 
 int64_t recover_register(int64_t regnum, int64_t height) {
     struct remote_ctx ctx = {0};
-    assert(getcontext(&ctx.uc) == 0);
+    assert(capture_context(&ctx.uc) == 0);
 
     unw_cursor_t cursor;
     assert(unw_init_remote(&cursor, g_as, &ctx) == 0);
@@ -466,7 +474,7 @@ int64_t recover_register(int64_t regnum, int64_t height) {
 
 int64_t register_is_recoverable(int64_t regnum, int64_t height) {
     struct remote_ctx ctx = {0};
-    assert(getcontext(&ctx.uc) == 0);
+    assert(capture_context(&ctx.uc) == 0);
 
     unw_cursor_t cursor;
     assert(unw_init_remote(&cursor, g_as, &ctx) == 0);
@@ -491,7 +499,7 @@ static int found_main = 0;
 __attribute__((noinline))
 static void unwind_current_stack_remote(void) {
     struct remote_ctx ctx = {0};
-    assert(getcontext(&ctx.uc) == 0);
+    assert(capture_context(&ctx.uc) == 0);
 
     /* Run twice to exercise both cache miss and RS cache hit paths, then flush. */
     for (int pass = 0; pass < 2; ++pass) {
@@ -587,9 +595,9 @@ __asm__(".text\n"
 static void check_signal_locations(void) {
     unw_word_t stack[] = {0x2468, (uintptr_t)(ordinary_row + 1), 0x2244};
     struct remote_ctx ctx = {0};
-    ctx.uc.uc_mcontext.gregs[REG_RIP] = (uintptr_t)(signal_row + 1);
-    ctx.uc.uc_mcontext.gregs[REG_RBP] = (uintptr_t)&stack[1];
-    ctx.uc.uc_mcontext.gregs[REG_RSP] = (uintptr_t)stack;
+    CONTEXT_REGS(&ctx.uc)[REG_RIP] = (uintptr_t)(signal_row + 1);
+    CONTEXT_REGS(&ctx.uc)[REG_RBP] = (uintptr_t)&stack[1];
+    CONTEXT_REGS(&ctx.uc)[REG_RSP] = (uintptr_t)stack;
     unw_cursor_t c;
     assert(unw_init_remote(&c, g_as, &ctx) == 0);
     ctx.deny_rsp = true;
@@ -607,32 +615,60 @@ static void check_signal_locations(void) {
     assert(loc.type == UNW_SLT_MEMORY && loc.u.addr == (uintptr_t)stack);
 }
 
+/* The signal frame at the trampoline's stack pointer. */
+struct signal_frame {
+#ifdef __FreeBSD__
+    /* struct sigframe in <machine/sigframe.h>. */
+    unw_word_t first, padding;
+    ucontext_t uc;
+#else
+    union {
+        unw_word_t first;
+        ucontext_t uc;
+    };
+#endif
+};
+
+/* The trampoline without CFI, and the offsets of its instructions. */
+#ifdef __FreeBSD__
+/* sys/amd64/amd64/sigtramp.S: lea 16(%rsp),%rdi; push $0; mov $417,%rax; syscall. */
+#define TRAMPOLINE 0x48, 0x8d, 0x7c, 0x24, 0x10, 0x6a, 0, 0x48, 0xc7, 0xc0, 0xa1, 0x01, 0, 0, 0x0f, 5
+#define TRAMPOLINE_INSNS {0, 5, 7, 14}
+/* The stack pointer moves at this offset. */
+#define TRAMPOLINE_PUSHED 7
+#else
+/* rt_sigreturn(2): mov $15,%rax; syscall. */
+#define TRAMPOLINE 0x48, 0xc7, 0xc0, 15, 0, 0, 0, 0x0f, 5
+#define TRAMPOLINE_INSNS {0, 7}
+#define TRAMPOLINE_PUSHED 16
+#endif
+
 /* x86-64-signal-no-progress: a corrupt ucontext points back to the same
  * trampoline and stack slot. The pinned reference stops with 0. */
 static void check_signal_progress(unw_word_t ip) {
     struct remote_ctx ctx = {.force_no_cfi = true};
-    ucontext_t saved = {0};
+    struct signal_frame saved = {0};
     const unw_word_t sp = (uintptr_t)&saved;
-    ctx.uc.uc_mcontext.gregs[REG_RIP] = ip;
-    ctx.uc.uc_mcontext.gregs[REG_RSP] = sp;
-    saved.uc_mcontext.gregs[REG_RIP] = ip;
-    saved.uc_mcontext.gregs[REG_RSP] = sp;
+    CONTEXT_REGS(&ctx.uc)[REG_RIP] = ip;
+    CONTEXT_REGS(&ctx.uc)[REG_RSP] = sp;
+    CONTEXT_REGS(&saved.uc)[REG_RIP] = ip;
+    CONTEXT_REGS(&saved.uc)[REG_RSP] = sp;
     unw_cursor_t cursor;
     assert(unw_init_remote(&cursor, g_as, &ctx) == 0);
     assert(unw_step(&cursor) == -UNW_EBADFRAME);
     assert(ctx.denied_cfi);
 
     /* A nested signal can return to the same instruction on another stack. */
-    saved.uc_mcontext.gregs[REG_RSP] = sp + sizeof(saved);
+    CONTEXT_REGS(&saved.uc)[REG_RSP] = sp + sizeof(saved);
     assert(unw_step(&cursor) == 1);
     unw_word_t value;
     assert(unw_get_reg(&cursor, UNW_REG_SP, &value) == 0 && value == sp + sizeof(saved));
 
     /* null-call-recovery: the caller is at the top of the interrupted stack. The pinned
      * fallback stops at the zero RIP. */
-    saved.uc_flags = ip;
-    saved.uc_mcontext.gregs[REG_RIP] = 0;
-    saved.uc_mcontext.gregs[REG_RSP] = sp;
+    saved.first = ip;
+    CONTEXT_REGS(&saved.uc)[REG_RIP] = 0;
+    CONTEXT_REGS(&saved.uc)[REG_RSP] = sp;
     assert(unw_init_remote(&cursor, g_as, &ctx) == 0);
     assert(unw_step(&cursor) == 1);
     assert(unw_get_reg(&cursor, UNW_REG_IP, &value) == 0 && value == 0);
@@ -640,42 +676,49 @@ static void check_signal_progress(unw_word_t ip) {
     assert(unw_get_reg(&cursor, UNW_REG_IP, &value) == 0 && value == ip);
 
     /* Without a return address the walk ends, and stays ended. */
-    saved.uc_flags = 0;
+    saved.first = 0;
     assert(unw_init_remote(&cursor, g_as, &ctx) == 0);
     assert(unw_step(&cursor) == 1);
     assert(unw_step(&cursor) == 0);
-    saved.uc_flags = ip;
+    saved.first = ip;
     assert(unw_step(&cursor) == 0);
 
-    ctx.uc.uc_mcontext.gregs[REG_RIP] = 0;
+    CONTEXT_REGS(&ctx.uc)[REG_RIP] = 0;
     assert(unw_init_remote(&cursor, g_as, &ctx) == 0);
     assert(unw_step(&cursor) == 1);
     assert(unw_get_reg(&cursor, UNW_REG_IP, &value) == 0 && value == ip);
     assert(unw_get_reg(&cursor, UNW_REG_SP, &value) == 0 && value == sp + sizeof(value));
 }
 
-/* x86-64-restorer-syscall, Linux rt_sigreturn(2). */
+/* x86-64-restorer-syscall. */
 static void check_restorer_boundaries(void) {
-    _Alignas(unw_word_t) uint8_t code[16] = {0x48, 0xc7, 0xc0, 15, 0, 0, 0, 0x0f, 5};
+    _Alignas(unw_word_t) uint8_t code[24] = {TRAMPOLINE};
+    static const int insns[] = TRAMPOLINE_INSNS;
+    const int count = sizeof(insns) / sizeof(*insns);
     struct remote_ctx ctx = {.force_no_cfi = true};
-    ucontext_t saved = {0};
-    ctx.uc.uc_mcontext.gregs[REG_RSP] = (uintptr_t)&saved;
-    saved.uc_mcontext.gregs[REG_RIP] = 0x1234;
-    saved.uc_mcontext.gregs[REG_RSP] = 0x5678;
-    for (int i = 0; i <= 7; ++i) {
+    struct {
+        unw_word_t pushed[2]; /* ucontext_t may be 16-byte aligned. */
+        struct signal_frame frame;
+    } stack = {0};
+    CONTEXT_REGS(&stack.frame.uc)[REG_RIP] = 0x1234;
+    CONTEXT_REGS(&stack.frame.uc)[REG_RSP] = 0x5678;
+    for (int i = 0, next = 0; i <= insns[count - 1]; ++i) {
         unw_cursor_t c;
-        ctx.uc.uc_mcontext.gregs[REG_RIP] = (uintptr_t)&code[i];
+        CONTEXT_REGS(&ctx.uc)[REG_RIP] = (uintptr_t)&code[i];
+        CONTEXT_REGS(&ctx.uc)[REG_RSP] =
+            i < TRAMPOLINE_PUSHED ? (uintptr_t)&stack.frame : (uintptr_t)&stack.pushed[1];
         assert(unw_init_remote(&c, g_as, &ctx) == 0);
-        if (i != 0 && i != 7) {
+        if (i != insns[next]) {
             assert(unw_is_signal_frame(&c) == 0);
             continue;
         }
+        ++next;
         assert(unw_is_signal_frame(&c) > 0 && unw_step(&c) == 1);
         unw_word_t word;
         assert(unw_get_reg(&c, UNW_REG_IP, &word) == 0 && word == 0x1234);
         assert(unw_get_reg(&c, UNW_REG_SP, &word) == 0 && word == 0x5678);
     }
-    code[3] = 14;
+    code[3] ^= 1;
     unw_cursor_t c;
     assert(unw_init_remote(&c, g_as, &ctx) == 0 && unw_is_signal_frame(&c) == 0);
 }
@@ -694,7 +737,7 @@ static void check_signal_step_without_cfi(struct remote_ctx *ctx, const unw_curs
     assert(unw_is_signal_frame(&cursor) > 0);
 
     for (int reg = 0; reg <= UNW_X86_64_RIP; ++reg) {
-        const greg_t *slot = &interrupted->uc_mcontext.gregs[greg_index[reg]];
+        const greg_t *slot = &CONTEXT_REGS(interrupted)[greg_index[reg]];
         unw_word_t value;
         unw_save_loc_t loc;
         assert(unw_get_reg(&cursor, reg, &value) == 0 && value == (unw_word_t)*slot);
@@ -708,7 +751,7 @@ static void sigusr1_handler(int signo, siginfo_t *si, void *ucontext) {
     (void)si;
 
     struct remote_ctx ctx = {0};
-    assert(getcontext(&ctx.uc) == 0);
+    assert(capture_context(&ctx.uc) == 0);
 
     unw_cursor_t cursor;
     assert(unw_init_remote(&cursor, g_as, &ctx) == 0);
@@ -769,7 +812,7 @@ static int g_rbp_found_caller = 0;
 RBP_FRAME
 int rbp_inner(void) {
     struct remote_ctx ctx = {.force_no_cfi = true};
-    assert(getcontext(&ctx.uc) == 0);
+    assert(capture_context(&ctx.uc) == 0);
 
     unw_flush_cache(g_as, 0, 0);
 
@@ -815,9 +858,9 @@ static void test_vsyscall_step(void) {
     poison_region(&fake_stack[1], sizeof(*fake_stack));
 
     struct remote_ctx ctx = {.force_no_cfi = true};
-    ctx.uc.uc_mcontext.gregs[REG_RIP] = (greg_t)0xffffffffff600400ULL; /* in the page */
-    ctx.uc.uc_mcontext.gregs[REG_RSP] = (greg_t)(uintptr_t)&fake_stack[0];
-    ctx.uc.uc_mcontext.gregs[REG_RBP] = 0;
+    CONTEXT_REGS(&ctx.uc)[REG_RIP] = (greg_t)0xffffffffff600400ULL; /* in the page */
+    CONTEXT_REGS(&ctx.uc)[REG_RSP] = (greg_t)(uintptr_t)&fake_stack[0];
+    CONTEXT_REGS(&ctx.uc)[REG_RBP] = 0;
 
     unw_flush_cache(g_as, 0, 0);
     unw_cursor_t cursor;
@@ -840,8 +883,8 @@ static void test_repeated_pop(void) {
     static const _Alignas(unw_word_t) uint8_t caller[16] = {[3] = 0xe8};
     unw_word_t stack[] = {0x1111, 0x2222, (uintptr_t)&caller[8]};
     struct remote_ctx ctx = {.force_no_cfi = true};
-    ctx.uc.uc_mcontext.gregs[REG_RIP] = (uintptr_t)epilogue;
-    ctx.uc.uc_mcontext.gregs[REG_RSP] = (uintptr_t)stack;
+    CONTEXT_REGS(&ctx.uc)[REG_RIP] = (uintptr_t)epilogue;
+    CONTEXT_REGS(&ctx.uc)[REG_RSP] = (uintptr_t)stack;
     unw_cursor_t c;
     assert(unw_init_remote(&c, g_as, &ctx) == 0);
     assert(unw_is_plt_entry(&c) == 0 && unw_step(&c) == 1);
@@ -863,8 +906,8 @@ static void test_leaf_fallbacks(void) {
     for (size_t i = 0; i < sizeof(entries) / sizeof(entries[0]); ++i) {
         unw_word_t slot = 0;
         struct remote_ctx ctx = {.force_no_cfi = true};
-        ctx.uc.uc_mcontext.gregs[REG_RIP] = (greg_t)entries[i];
-        ctx.uc.uc_mcontext.gregs[REG_RSP] = (greg_t)(uintptr_t)&slot;
+        CONTEXT_REGS(&ctx.uc)[REG_RIP] = (greg_t)entries[i];
+        CONTEXT_REGS(&ctx.uc)[REG_RSP] = (greg_t)(uintptr_t)&slot;
         unw_flush_cache(g_as, 0, 0);
         unw_cursor_t cursor;
         assert(unw_init_remote(&cursor, g_as, &ctx) == 0);
@@ -890,7 +933,7 @@ static void test_leaf_fallbacks(void) {
 
         /* Reject a wrapping caller SP before probing the invalid stack. */
         ctx.stop_at_lookup = 0;
-        ctx.uc.uc_mcontext.gregs[REG_RSP] = (greg_t)UINT64_MAX;
+        CONTEXT_REGS(&ctx.uc)[REG_RSP] = (greg_t)UINT64_MAX;
         assert(unw_init_remote(&cursor, g_as, &ctx) == 0);
         assert(unw_step(&cursor) == -UNW_EBADFRAME);
     }
@@ -898,7 +941,7 @@ static void test_leaf_fallbacks(void) {
 
 static void test_failed_cfi_step(void) {
     struct remote_ctx ctx = {0};
-    assert(getcontext(&ctx.uc) == 0);
+    assert(capture_context(&ctx.uc) == 0);
     unw_cursor_t cursor;
     assert(unw_init_remote(&cursor, g_as, &ctx) == 0);
 
@@ -925,7 +968,7 @@ static void test_failed_cfi_step(void) {
         else
             assert(loc.type == UNW_SLT_NONE);
         assert(unw_get_reg(&cursor, reg, &value) == 0);
-        assert(value == (unw_word_t)ctx.uc.uc_mcontext.gregs[greg_index[reg]]);
+        assert(value == (unw_word_t)CONTEXT_REGS(&ctx.uc)[greg_index[reg]]);
     }
 
     /* The walk ends, so that perf keeps the frames before the missing word. */
@@ -954,7 +997,7 @@ static int count_reg_state(void *token, void *data, size_t size, unw_word_t star
  * Both the step lookup and reg-state iteration reject it as unspecified. */
 static void test_positive_find_proc_info(void) {
     struct remote_ctx ctx = {.find_result = 1};
-    assert(getcontext(&ctx.uc) == 0);
+    assert(capture_context(&ctx.uc) == 0);
     unw_flush_cache(g_as, 0, 0);
     unw_cursor_t cursor;
     assert(unw_init_remote(&cursor, g_as, &ctx) == 0);
@@ -1078,7 +1121,7 @@ static void test_remote_jit(void) {
                  .format = UNW_INFO_FORMAT_REMOTE_TABLE,
                  .u.rti = {.segbase = JIT_FRAME, .table_len = 1, .table_data = JIT_TABLE}},
     };
-    t.ctx.uc.uc_mcontext.gregs[REG_RSP] = JIT_STACK;
+    CONTEXT_REGS(&t.ctx.uc)[REG_RSP] = JIT_STACK;
     unw_proc_info_t pi;
     unw_cursor_t cursor;
     const int policies[] = {UNW_CACHE_GLOBAL, UNW_CACHE_PER_THREAD, UNW_CACHE_NONE};
@@ -1086,7 +1129,7 @@ static void test_remote_jit(void) {
         assert(unw_set_caching_policy(as, policies[i]) == 0);
         t.queries = 0;
         for (int j = 0; j < 2; ++j) {
-            t.ctx.uc.uc_mcontext.gregs[REG_RIP] = JIT_CODE + 4 + j;
+            CONTEXT_REGS(&t.ctx.uc)[REG_RIP] = JIT_CODE + 4 + j;
             assert(unw_init_remote(&cursor, as, &t) == 0);
             assert(unw_step(&cursor) == 1);
             unw_word_t ip, sp;
@@ -1234,8 +1277,8 @@ static void test_remote_jit_names(void) {
                  .format = UNW_INFO_FORMAT_DYNAMIC,
                  .u.pi = {.name_ptr = JIT_NAME, .handler = 0x777, .flags = 2}},
     };
-    t.ctx.uc.uc_mcontext.gregs[REG_RSP] = JIT_STACK;
-    t.ctx.uc.uc_mcontext.gregs[REG_RIP] = JIT_CODE + 4;
+    CONTEXT_REGS(&t.ctx.uc)[REG_RSP] = JIT_STACK;
+    CONTEXT_REGS(&t.ctx.uc)[REG_RIP] = JIT_CODE + 4;
 
     /* remote-dyn-cursor-proc-info: include handler and flags by IP too. */
     unw_proc_info_t pi;
@@ -1499,7 +1542,7 @@ static void test_exception_args(unw_addr_space_t as) {
         .stack_word = 0x2244, .ctx.reject_reg = -1,
     };
     assert(p.section);
-    greg_t *regs = p.ctx.uc.uc_mcontext.gregs;
+    greg_t *regs = CONTEXT_REGS(&p.ctx.uc);
     regs[REG_RIP] = 0x1120;
     regs[REG_RSP] = 0x8000;
     regs[REG_RAX] = 5;
@@ -1544,8 +1587,8 @@ static void test_wide_row(unw_addr_space_t as) {
     wide.section = malloc(sizeof(expression_section));
     assert(wide.section);
     wide.stack_word = 0x2244;
-    wide.ctx.uc.uc_mcontext.gregs[REG_RIP] = 0x1120;
-    wide.ctx.uc.uc_mcontext.gregs[REG_RSP] = 0x8000;
+    CONTEXT_REGS(&wide.ctx.uc)[REG_RIP] = 0x1120;
+    CONTEXT_REGS(&wide.ctx.uc)[REG_RSP] = 0x8000;
     memset(wide_stack, 0xa5, sizeof(wide_stack));
     stack_t stack = {.ss_sp = wide_stack, .ss_size = sizeof(wide_stack)}, previous;
     struct sigaction action = {.sa_handler = step_wide_row, .sa_flags = SA_ONSTACK}, old;
@@ -1602,8 +1645,8 @@ static void test_expression_lifetime(void) {
         assert(unw_set_caching_policy(as, policies[i]) == 0);
         struct expression_provider p = {.section = malloc(sizeof(expression_section))};
         assert(p.section);
-        p.ctx.uc.uc_mcontext.gregs[REG_RIP] = 0x1120;
-        p.ctx.uc.uc_mcontext.gregs[REG_RSP] = 0x8000;
+        CONTEXT_REGS(&p.ctx.uc)[REG_RIP] = 0x1120;
+        CONTEXT_REGS(&p.ctx.uc)[REG_RSP] = 0x8000;
         unw_cursor_t cursor;
         for (unsigned pass = 1; pass <= 2; ++pass) {
             unw_word_t ip;
@@ -1660,8 +1703,8 @@ static void test_expression_lifetime(void) {
     test_exception_args(as);
     struct expression_provider bad = {.section = malloc(sizeof(expression_section)), .mode = LONG_ROW};
     assert(bad.section);
-    bad.ctx.uc.uc_mcontext.gregs[REG_RIP] = 0x1120;
-    bad.ctx.uc.uc_mcontext.gregs[REG_RSP] = 0x8000;
+    CONTEXT_REGS(&bad.ctx.uc)[REG_RIP] = 0x1120;
+    CONTEXT_REGS(&bad.ctx.uc)[REG_RSP] = 0x8000;
     unw_cursor_t invalid;
     uint8_t *unexpected = NULL;
     assert(!unw_init_remote(&invalid, as, &bad));
@@ -1690,8 +1733,8 @@ static void test_expression_lifetime(void) {
                 .bias = ranges[i].bias, .unknown_start = ranges[i].unknown_start,
             };
             assert(p.section);
-            p.ctx.uc.uc_mcontext.gregs[REG_RIP] = p.bias + 0x1120;
-            p.ctx.uc.uc_mcontext.gregs[REG_RSP] = 0x8000;
+            CONTEXT_REGS(&p.ctx.uc)[REG_RIP] = p.bias + 0x1120;
+            CONTEXT_REGS(&p.ctx.uc)[REG_RSP] = 0x8000;
             unw_word_t ip, expected = deref ? p.stack_word : p.bias + 0x1002;
             unw_cursor_t c;
             assert(!unw_init_remote(&c, as, &p) && unw_step(&c) == 1);
@@ -1740,14 +1783,14 @@ static void test_remote_cache_size_cap(void) {
     assert(unw_set_cache_size(as, 1, 0) == 0);
 
     struct jit_target t = {0};
-    t.ctx.uc.uc_mcontext.gregs[REG_RSP] = JIT_STACK;
+    CONTEXT_REGS(&t.ctx.uc)[REG_RSP] = JIT_STACK;
     const unw_word_t ip_a = JIT_CODE + 4;
     const unw_word_t ip_b = JIT_CODE + 5;
     unw_cursor_t cursor;
     unw_word_t caller;
 
     /* Warm ip_a into the single-slot cache. */
-    t.ctx.uc.uc_mcontext.gregs[REG_RIP] = ip_a;
+    CONTEXT_REGS(&t.ctx.uc)[REG_RIP] = ip_a;
     assert(unw_init_remote(&cursor, as, &t) == 0 && unw_step(&cursor) == 1);
     assert(unw_get_reg(&cursor, UNW_REG_IP, &caller) == 0 && caller == JIT_CALLER);
     assert(t.queries == 1);
@@ -1764,22 +1807,22 @@ static void test_remote_cache_size_cap(void) {
     /* Entry survives rejection, and ip_b still evicts ip_a because capacity stayed 1. */
     assert(unw_init_remote(&cursor, as, &t) == 0 && unw_step(&cursor) == 1);
     assert(t.queries == 1);
-    t.ctx.uc.uc_mcontext.gregs[REG_RIP] = ip_b;
+    CONTEXT_REGS(&t.ctx.uc)[REG_RIP] = ip_b;
     assert(unw_init_remote(&cursor, as, &t) == 0 && unw_step(&cursor) == 1);
     assert(t.queries == 2);
-    t.ctx.uc.uc_mcontext.gregs[REG_RIP] = ip_a;
+    CONTEXT_REGS(&t.ctx.uc)[REG_RIP] = ip_a;
     assert(unw_init_remote(&cursor, as, &t) == 0 && unw_step(&cursor) == 1);
     assert(t.queries == 3);
 
     /* Growing to the 128-slot maximum retains both distinct IPs together. */
     assert(unw_set_cache_size(as, 128, 0) == 0);
-    t.ctx.uc.uc_mcontext.gregs[REG_RIP] = ip_a;
+    CONTEXT_REGS(&t.ctx.uc)[REG_RIP] = ip_a;
     assert(unw_init_remote(&cursor, as, &t) == 0 && unw_step(&cursor) == 1);
     assert(t.queries == 4);
-    t.ctx.uc.uc_mcontext.gregs[REG_RIP] = ip_b;
+    CONTEXT_REGS(&t.ctx.uc)[REG_RIP] = ip_b;
     assert(unw_init_remote(&cursor, as, &t) == 0 && unw_step(&cursor) == 1);
     assert(t.queries == 5);
-    t.ctx.uc.uc_mcontext.gregs[REG_RIP] = ip_a;
+    CONTEXT_REGS(&t.ctx.uc)[REG_RIP] = ip_a;
     assert(unw_init_remote(&cursor, as, &t) == 0 && unw_step(&cursor) == 1);
     assert(t.queries == 5);
 
@@ -1804,20 +1847,20 @@ static void test_ip_writes(void) {
     unw_word_t entry = (uintptr_t)&code[16], caller = (uintptr_t)&code[32];
     unw_word_t stack[8] = {0, 0, (uintptr_t)&stack[6], caller};
     struct remote_ctx ctx = {.force_no_cfi = true, .reject_reg = UNW_REG_IP};
-    ctx.uc.uc_mcontext.gregs[REG_RIP] = entry;
-    ctx.uc.uc_mcontext.gregs[REG_RBP] = (uintptr_t)&stack[2];
-    ctx.uc.uc_mcontext.gregs[REG_RSP] = (uintptr_t)stack;
+    CONTEXT_REGS(&ctx.uc)[REG_RIP] = entry;
+    CONTEXT_REGS(&ctx.uc)[REG_RBP] = (uintptr_t)&stack[2];
+    CONTEXT_REGS(&ctx.uc)[REG_RSP] = (uintptr_t)stack;
     unw_cursor_t cursor;
     unw_flush_cache(g_as, 0, 0);
     assert(unw_init_remote(&cursor, g_as, &ctx) == 0);
     assert(unw_set_reg(&cursor, UNW_REG_IP, entry + 1) == -UNW_EREADONLYREG);
     check_ip(&cursor, entry, NULL);
-    assert((uintptr_t)ctx.uc.uc_mcontext.gregs[REG_RIP] == entry);
+    assert((uintptr_t)CONTEXT_REGS(&ctx.uc)[REG_RIP] == entry);
     ctx.reject_reg = -1;
     for (int i = 1; i <= 2; ++i) {
         assert(unw_set_reg(&cursor, UNW_REG_IP, entry + i) == 0);
         check_ip(&cursor, entry + i, NULL);
-        assert((uintptr_t)ctx.uc.uc_mcontext.gregs[REG_RIP] == entry + i);
+        assert((uintptr_t)CONTEXT_REGS(&ctx.uc)[REG_RIP] == entry + i);
     }
     /* x86-64-readonly-rsp: neither the bank nor the cursor may change. */
     const int stack_regs[] = {UNW_REG_SP, UNW_X86_64_CFA};
@@ -1827,7 +1870,7 @@ static void test_ip_writes(void) {
             unw_word_t value;
             assert(unw_set_reg(&cursor, stack_regs[i], 0x1230) == -UNW_EREADONLYREG);
             assert(unw_get_reg(&cursor, stack_regs[i], &value) == 0 && value == expected);
-            assert((uintptr_t)ctx.uc.uc_mcontext.gregs[REG_RSP] == (uintptr_t)stack);
+            assert((uintptr_t)CONTEXT_REGS(&ctx.uc)[REG_RSP] == (uintptr_t)stack);
         }
         if (!step)
             assert(unw_step(&cursor) == 1);
@@ -1839,7 +1882,7 @@ static void test_ip_writes(void) {
         assert(unw_set_reg(&cursor, UNW_REG_IP, caller + i) == 0);
         check_ip(&cursor, caller + i, &stack[3]);
     }
-    assert((uintptr_t)ctx.uc.uc_mcontext.gregs[REG_RIP] == entry + 2);
+    assert((uintptr_t)CONTEXT_REGS(&ctx.uc)[REG_RIP] == entry + 2);
 
     /* The frame record holds the caller's RBP and accepts a new value. */
     unw_save_loc_t loc;
@@ -1852,7 +1895,7 @@ static void test_ip_writes(void) {
 
     /* A failed indirect call also leaves a writable return word at RSP. */
     ctx.unreadable_addr = entry;
-    ctx.uc.uc_mcontext.gregs[REG_RIP] = entry;
+    CONTEXT_REGS(&ctx.uc)[REG_RIP] = entry;
     stack[0] = caller;
     ctx.writable_slot = &stack[0];
     assert(unw_init_remote(&cursor, g_as, &ctx) == 0);
@@ -1873,9 +1916,9 @@ static void test_resume_writes(void) {
         stack[2] = (uintptr_t)&stack[6];
         stack[3] = (uintptr_t)&code[32];
         struct remote_ctx ctx = {.force_no_cfi = true, .reject_reg = rejected[i]};
-        ctx.uc.uc_mcontext.gregs[REG_RIP] = (uintptr_t)&code[16];
-        ctx.uc.uc_mcontext.gregs[REG_RBP] = (uintptr_t)&stack[2];
-        ctx.uc.uc_mcontext.gregs[REG_RSP] = (uintptr_t)stack;
+        CONTEXT_REGS(&ctx.uc)[REG_RIP] = (uintptr_t)&code[16];
+        CONTEXT_REGS(&ctx.uc)[REG_RBP] = (uintptr_t)&stack[2];
+        CONTEXT_REGS(&ctx.uc)[REG_RSP] = (uintptr_t)stack;
         unw_cursor_t cursor;
         assert(unw_init_remote(&cursor, g_as, &ctx) == 0);
         assert(unw_step(&cursor) == 1);
@@ -1887,9 +1930,9 @@ static void test_resume_writes(void) {
             assert(unw_resume(&cursor) == -UNW_EBADREG && !ctx.resumed);
             ctx.reject_read_reg = 0;
             assert(unw_resume(&cursor) == -UNW_ESTOPUNWIND && ctx.resumed == 1);
-            assert((uintptr_t)ctx.uc.uc_mcontext.gregs[REG_RBP] == stack[2]);
-            assert((uintptr_t)ctx.uc.uc_mcontext.gregs[REG_RIP] == stack[3]);
-            assert((uintptr_t)ctx.uc.uc_mcontext.gregs[REG_RSP] == (uintptr_t)&stack[4]);
+            assert((uintptr_t)CONTEXT_REGS(&ctx.uc)[REG_RBP] == stack[2]);
+            assert((uintptr_t)CONTEXT_REGS(&ctx.uc)[REG_RIP] == stack[3]);
+            assert((uintptr_t)CONTEXT_REGS(&ctx.uc)[REG_RSP] == (uintptr_t)&stack[4]);
         }
     }
 }
@@ -1939,7 +1982,7 @@ static void test_fallback_stops(void) {
         [17] = 0x5b, 0xc3,                                    /* pop %rbx; ret */
         [33] = 0x90, 0x90,                                    /* nothing to decode */
         [49] = 0xff, 0x25, 0, 0, 0, 0, 0x68, 0, 0, 0, 0, 0xe9, /* lazy PLT entry */
-        [65] = 0x48, 0xc7, 0xc0, 0x0f, 0, 0, 0, 0x0f, 0x05,   /* rt_sigreturn */
+        [65] = TRAMPOLINE,
         [96] = 0xe8,                                          /* call; return at 101 */
     };
     const unw_word_t text = (uintptr_t)code, caller = text + 101;
@@ -1947,7 +1990,7 @@ static void test_fallback_stops(void) {
     greg_t *regs;
 #define FALLBACK_CTX(name, ip)                              \
     struct remote_ctx name = {.reject_reg = -1};            \
-    regs = name.uc.uc_mcontext.gregs;                       \
+    regs = CONTEXT_REGS(&name.uc);                          \
     regs[REG_RIP] = (greg_t)(ip);                           \
     regs[REG_RSP] = (uintptr_t)stack
 
@@ -1977,9 +2020,9 @@ static void test_fallback_stops(void) {
     FALLBACK_CTX(bad_call, 0x801);
     check_stops(&bad_call, caller);
 
-    ucontext_t interrupted = {0};
-    interrupted.uc_mcontext.gregs[REG_RIP] = (greg_t)caller;
-    interrupted.uc_mcontext.gregs[REG_RSP] = (uintptr_t)stack;
+    struct signal_frame interrupted = {0};
+    CONTEXT_REGS(&interrupted.uc)[REG_RIP] = (greg_t)caller;
+    CONTEXT_REGS(&interrupted.uc)[REG_RSP] = (uintptr_t)stack;
     FALLBACK_CTX(sigreturn, text + 65);
     regs[REG_RSP] = (uintptr_t)&interrupted;
     check_stops(&sigreturn, caller);
@@ -2024,8 +2067,8 @@ static void test_proc_info_cache_invalidation(void) {
         assert(unw_set_caching_policy(as, policies[i]) == 0);
         unw_flush_cache(as, 0, 0);
         struct lsda_provider p = {.lsda = 0x1000};
-        p.ctx.uc.uc_mcontext.gregs[REG_RIP] = 0x1120;
-        p.ctx.uc.uc_mcontext.gregs[REG_RSP] = 0x8000;
+        CONTEXT_REGS(&p.ctx.uc)[REG_RIP] = 0x1120;
+        CONTEXT_REGS(&p.ctx.uc)[REG_RSP] = 0x8000;
         unw_cursor_t cursor;
         unw_proc_info_t pi;
         assert(unw_init_remote(&cursor, as, &p) == 0);
@@ -2112,7 +2155,7 @@ int main(void) {
        test_aarch64_remote exercises the shared SysV trampoline with V0. */
     {
         struct remote_ctx ctx = {0};
-        assert(getcontext(&ctx.uc) == 0);
+        assert(capture_context(&ctx.uc) == 0);
         unw_cursor_t cursor;
         assert(unw_init_remote(&cursor, g_as, &ctx) == 0);
         unw_fpreg_t readback = 42.0L;
@@ -2139,7 +2182,7 @@ int main(void) {
             dlsym(h, "_ULx86_64_get_save_loc");
         assert(local_save);
         struct remote_ctx ctx = {0};
-        assert(getcontext(&ctx.uc) == 0);
+        assert(capture_context(&ctx.uc) == 0);
         unw_cursor_t cursor;
         unw_save_loc_t loc;
         assert(unw_init_remote(&cursor, g_as, &ctx) == 0);

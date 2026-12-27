@@ -532,7 +532,12 @@ static void *per_thread_worker(void *arg) {
         while (unw_step(&c) > 0 && steps < 32) {
             steps++;
         }
+#ifdef __FreeBSD__
+        /* The thread starts in libthr's thread_start(), without a clone() frame. */
+        assert(steps >= 1);
+#else
         assert(steps >= 2);
+#endif
     }
     return NULL;
 }

@@ -11,11 +11,18 @@ on:
       - '.github/workflows/freebsd.yml'
       - 'Cargo.lock'
       - 'Cargo.toml'
+      - 'crates/libunwind-cabi/**'
+      - 'crates/libunwind-cabi-x86_64/**'
+      - 'crates/reunwind-arch-x86_64/**'
+      - 'crates/reunwind-cabi-build/**'
+      - 'crates/reunwind-cabi-common/**'
+      - 'crates/reunwind-common-x86_64/**'
       - 'crates/reunwind-core/**'
       - 'crates/reunwind-dwarf/**'
       - 'crates/reunwind-elf/**'
       - 'crates/reunwind-os/**'
       - 'crates/reunwind-panic/**'
+      - 'scripts/verify-freebsd.sh'
   pull_request:
     paths: *paths
   workflow_dispatch:
@@ -40,6 +47,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          submodules: true
       - name: Start the VM
         uses: cross-platform-actions/action@db61eca8a6cb4d8310b1822dc596b86eac820d4e # v1.9.0
         with:
@@ -49,13 +57,19 @@ jobs:
       - name: Install Rust
         shell: cpa.sh {0} --sync-files none
         run: |
-          sudo pkg install -y rust
+          sudo pkg install -y bash rust
           freebsd-version -ku
           rustc -vV
-      # The other packages still depend on Linux, at least for their tests.
-      - name: Run the tests of the portable packages
+      - name: Run the Rust tests
         shell: cpa.sh {0} --sync-files runner-to-vm
         run: |
           export CARGO_TARGET_DIR=/tmp/target
           cargo test --locked --lib --test build_id --test elf64 --test phdr --test properties \
               -p reunwind-core -p reunwind-dwarf -p reunwind-elf -p reunwind-os -p reunwind-panic
+      - name: Verify the x86-64 libraries
+        if: matrix.architecture == 'x86-64'
+        shell: cpa.sh {0} --sync-files none
+        run: |
+          export CARGO_TARGET_DIR=/tmp/target
+          cargo test --locked --lib -p reunwind-arch-x86_64 -p reunwind-cabi-common
+          ./scripts/verify-freebsd.sh

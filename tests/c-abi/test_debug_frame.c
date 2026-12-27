@@ -165,7 +165,12 @@ __attribute__((noinline))
 static void via_debug_frame_signal(void) {
     want_asm = "debug_frame_signal_call";
     want_caller = "via_debug_frame_signal";
+#ifdef __clang__
+    /* LLVM's assembler leaves the "S" out of a .debug_frame CIE. */
+    want_signal = 0;
+#else
     want_signal = 1;
+#endif
     debug_frame_signal_call(check_frames);
     __asm__ __volatile__("" ::: "memory");
 }

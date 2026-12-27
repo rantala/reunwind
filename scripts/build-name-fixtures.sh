@@ -4,13 +4,15 @@
 
 # Sourced by the ABI and memory checks. Return the arguments for
 # test_name_lookup.c in NAME_FIXTURES, using the same DSOs in both runs.
+# usage: build_name_fixtures <directory> <source> [number of 200-byte path components]
 build_name_fixtures() {
-    local bin=$1 src=$2
+    local bin=$1 src=$2 depth=${3:-6}
     local segment dir long_so stripped_so lld_so
-    # A shared object whose path is longer than 1024 bytes, longer than any fixed path or
+    # By default, a shared object whose path is longer than 1024 bytes, longer than any fixed path or
     # /proc/self/maps line buffer short of PATH_MAX.
     segment="$(printf '%0200d' 0 | tr 0 d)"
-    dir="$bin/long-path/$segment/$segment/$segment/$segment/$segment/$segment"
+    dir=$bin/long-path
+    while ((depth-- > 0)); do dir+=/$segment; done
     mkdir -p "$dir"
     cc -std=c11 -Wall -Wextra -Werror -shared -fPIC -DRU_LONGPATH_PROBE_LIB \
         "$src" -o "$bin/libru-longpath.so"

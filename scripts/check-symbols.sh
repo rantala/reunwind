@@ -21,7 +21,7 @@ check_soname() {
     local lib="$1"
     local expected="$2"
     local actual
-    actual="$(readelf -d "$lib" | sed -n 's/.*(SONAME).*Library soname: \[\(.*\)\]/\1/p')"
+    actual="$(readelf -d "$lib" | sed -n '/SONAME/s/.*Library soname: \[\(.*\)\]/\1/p')"
     if [ "$actual" != "$expected" ]; then
         echo "ERROR: $lib SONAME mismatch: expected '$expected', got '$actual'" >&2
         exit 1

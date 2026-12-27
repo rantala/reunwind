@@ -7,10 +7,16 @@ cd "$(dirname "$0")/.."
 
 target=${FREEBSD_TARGET:-x86_64-unknown-freebsd}
 cargo clippy --locked --target "$target" --all-targets \
-    -p reunwind-os -- -D warnings
+    -p reunwind-core -p reunwind-dwarf -p reunwind-elf -p reunwind-os -p reunwind-panic \
+    -- -D warnings
+# Only amd64 has a cursor and C libraries.
+if [[ $target == x86_64-* ]]; then
+    cargo clippy --locked --target "$target" --all-targets \
+        -p reunwind-arch-x86_64 -p reunwind-cabi-build -p reunwind-cabi-common -p reunwind-common-x86_64 \
+        -p libunwind-cabi -p libunwind-cabi-x86_64 -- -D warnings
+fi
 # The tests of these packages still depend on Linux.
 cargo clippy --locked --target "$target" \
-    -p reunwind-core -p reunwind-dwarf -p reunwind-elf -p reunwind-panic \
     -p reunwind-arch-aarch64 -p reunwind-arch-arm -p reunwind-arch-loongarch64 \
     -p reunwind-arch-riscv -p reunwind-arch-s390x -p reunwind-arch-x86 \
     -- -D warnings

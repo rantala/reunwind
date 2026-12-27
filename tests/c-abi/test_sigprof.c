@@ -29,16 +29,22 @@
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/time.h>
-#include <ucontext.h>
 #include <unistd.h>
 
 #include "test_alloc.h"
+#include "x86_64_context.h"
 
 /* Read by the allocator interposer. During the threaded test the other
  * thread stays inside the iterator callback until the handler returns. */
 volatile sig_atomic_t sigprof_active;
 static volatile sig_atomic_t sampled;
 static void **frames;
+#ifdef __FreeBSD__
+/* libthr holds back a signal that arrives in one of its critical sections, and calls the
+ * handler later with a context from getcontext(2). The IP in that context is the same as in
+ * any other from this call, and is in no frame of the stack. */
+static unw_word_t deferred_pc;
+#endif
 
 static void profile(int sig, siginfo_t *info, void *ctx)
 {
@@ -47,11 +53,19 @@ static void profile(int sig, siginfo_t *info, void *ctx)
     int saved_errno = errno;
     sigprof_active = 1;
     const ucontext_t *interrupted = ctx;
-    unw_word_t pc = interrupted->uc_mcontext.gregs[REG_RIP];
-    unw_word_t sp = interrupted->uc_mcontext.gregs[REG_RSP];
+    unw_word_t pc = CONTEXT_REGS(interrupted)[REG_RIP];
+    unw_word_t sp = CONTEXT_REGS(interrupted)[REG_RSP];
     int count = unw_backtrace(frames, 12);
     if (count <= 0)
         _exit(10);
+#ifdef __FreeBSD__
+    if (pc == deferred_pc) {
+        sampled = 1;
+        sigprof_active = 0;
+        errno = saved_errno;
+        return;
+    }
+#endif
     int i;
     for (i = 0; i < count; i++)
         if ((uintptr_t)frames[i] == pc)
@@ -87,9 +101,15 @@ static void allocate(void)
     free((void *)bytes);
 }
 
+#ifdef __FreeBSD__
+#define LIBM "libm.so.5"
+#else
+#define LIBM "libm.so.6"
+#endif
+
 static void load_library(void)
 {
-    void *handle = dlopen("libm.so.6", RTLD_NOW | RTLD_LOCAL);
+    void *handle = dlopen(LIBM, RTLD_NOW | RTLD_LOCAL);
     assert(handle);
     assert(dlclose(handle) == 0);
 }
@@ -237,6 +257,11 @@ int main(int argc, char **argv)
         check_unlinked(argv[1]);
 #ifdef EXTENDED_SECTIONS
     return 0;
+#endif
+#ifdef __FreeBSD__
+    ucontext_t uc;
+    assert(getcontext(&uc) == 0);
+    deferred_pc = CONTEXT_REGS(&uc)[REG_RIP];
 #endif
     frames = test_alloc(12 * sizeof(*frames));
     struct sigaction previous;

@@ -3,7 +3,7 @@
 
 # libunwind-cabi-x86_64
 
-Generic x86-64 libunwind C ABI. Build on x86-64 Linux.
+Generic x86-64 libunwind C ABI. Build on x86-64 Linux or FreeBSD.
 The public C interface is declared in `libunwind-x86_64.h`,
 included in this package's `include/` directory.
 
@@ -11,6 +11,7 @@ included in this package's `include/` directory.
 
 From an unpacked package, build with
 `CARGO_PROFILE_RELEASE_PANIC=abort cargo build --release`.
+On FreeBSD, also set `RUSTFLAGS=-Cforce-unwind-tables=yes`.
 For a cross-build, install the `x86_64-unknown-linux-gnu` Rust target and
 configure its Linux C linker. Cargo emits `libunwind_x86_64.so` and
 `libunwind_x86_64.a`. Install the shared object as `libunwind-x86_64.so.11`

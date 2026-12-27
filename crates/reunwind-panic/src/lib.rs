@@ -70,7 +70,11 @@ fn panic_handler(_info: &PanicInfo<'_>) -> ! {
     }
 }
 
-#[cfg(all(not(test), target_os = "linux", target_arch = "arm"))]
+#[cfg(all(
+    not(test),
+    any(target_os = "linux", target_os = "freebsd"),
+    target_arch = "arm"
+))]
 // SAFETY: Even with panic=abort, libgcc can visit a compiler-builtins
 // frame during a virtual backtrace. Decline the frame with _URC_FAILURE
 // (EHABI32, "Language-independent unwinding types and functions"). AAPCS32
@@ -87,7 +91,7 @@ core::arch::global_asm!(
 
 #[cfg(all(
     not(test),
-    target_os = "linux",
+    any(target_os = "linux", target_os = "freebsd"),
     any(target_arch = "x86", target_arch = "x86_64")
 ))]
 // SAFETY: Reachable only if a panic tries to unwind, which panic=abort precludes;
@@ -101,7 +105,11 @@ core::arch::global_asm!(
     ".size rust_eh_personality, .-rust_eh_personality",
 );
 
-#[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
+#[cfg(all(
+    not(test),
+    any(target_os = "linux", target_os = "freebsd"),
+    target_arch = "aarch64"
+))]
 // SAFETY: Reachable only if a panic tries to unwind, which panic=abort precludes;
 // the trap never returns, so any calling-convention mismatch is moot.
 core::arch::global_asm!(
@@ -113,7 +121,11 @@ core::arch::global_asm!(
     ".size rust_eh_personality, .-rust_eh_personality",
 );
 
-#[cfg(all(not(test), target_os = "linux", target_arch = "riscv64"))]
+#[cfg(all(
+    not(test),
+    any(target_os = "linux", target_os = "freebsd"),
+    target_arch = "riscv64"
+))]
 // SAFETY: Reachable only if a panic tries to unwind, which panic=abort precludes;
 // the trap never returns, so any calling-convention mismatch is moot.
 core::arch::global_asm!(
@@ -125,7 +137,11 @@ core::arch::global_asm!(
     ".size rust_eh_personality, .-rust_eh_personality",
 );
 
-#[cfg(all(not(test), target_os = "linux", target_arch = "s390x"))]
+#[cfg(all(
+    not(test),
+    any(target_os = "linux", target_os = "freebsd"),
+    target_arch = "s390x"
+))]
 // SAFETY: Reachable only if a panic tries to unwind, which panic=abort precludes;
 // the trap never returns, so any calling-convention mismatch is moot.
 core::arch::global_asm!(
@@ -139,7 +155,11 @@ core::arch::global_asm!(
 
 // SAFETY: Reachable only if a panic tries to unwind, which panic=abort precludes;
 // the trap never returns, so any calling-convention mismatch is moot.
-#[cfg(all(not(test), target_os = "linux", target_arch = "loongarch64"))]
+#[cfg(all(
+    not(test),
+    any(target_os = "linux", target_os = "freebsd"),
+    target_arch = "loongarch64"
+))]
 core::arch::global_asm!(
     ".weak rust_eh_personality",
     ".hidden rust_eh_personality",

@@ -82,7 +82,7 @@ FreeBSD has no `process_vm_readv`, so memory accesses always go through a
 private pipe, and `write(2)` reports an unreadable source with `EFAULT`.
 Mappings come from the `KERN_PROC_VMMAP` sysctl instead of `/proc`. The
 kernel knows no name for a file that left its name cache. If that file is
-the executable, lookup asks for its path separately. There is no build-ID
+the executable, lookup asks for its name separately. There is no build-ID
 query, so nothing replaces the image of a deleted shared object.
 
 The vDSO starts inside the kernel's shared page, after other data.

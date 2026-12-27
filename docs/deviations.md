@@ -520,6 +520,14 @@ A frame stopped at any instruction of a restorer or at its syscall landing pad i
 
 Code: `crates/reunwind-arch-x86/src/linux.rs`
 
+## `x86-64-restorer-syscall` (sigreturn man page)
+
+Recognize both instruction boundaries of the Linux rt_sigreturn sequence.
+
+**Why:** At 7980a47f, a sample at syscall loses the interrupted frame if the restorer has no CFI. Require the complete preceding MOV.
+
+Code: `crates/reunwind-arch-x86_64/src/context/linux.rs`
+
 ## `x86-64-last-pop` (unw_step man page)
 
 The last executed pop determines the caller's save slot (Intel SDM Vol. 2, POP).
@@ -589,14 +597,6 @@ Code: `crates/reunwind-arch-x86_64/src/remote.rs`
 Return the offset of the cursor's IP with a truncated procedure name too.
 
 **Why:** The pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) looks up a return address at the call, one byte lower, and leaves that offset uncorrected on `-UNW_ENOMEM`. SAFETY: The caller supplies a writable word at a non-null `offp`.
-
-Code: `crates/reunwind-arch-x86_64/src/remote.rs`
-
-## `x86-64-restorer-syscall` (sigreturn man page)
-
-Recognize both instruction boundaries of the Linux rt_sigreturn sequence.
-
-**Why:** At 7980a47f, a sample at syscall loses the interrupted frame if the restorer has no CFI. Require the complete preceding MOV.
 
 Code: `crates/reunwind-arch-x86_64/src/remote.rs`
 

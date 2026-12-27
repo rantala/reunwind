@@ -55,7 +55,8 @@ fn is_native(architecture: Architecture, target_arch: &str) -> bool {
 
 /// Whether the generic crate has code for a build target. The crate roots are gated the same
 /// way: a remote backend runs on x86-64, and a native one on its own architecture and byte
-/// order. Anything else would leave an empty `no_std` library without a panic handler.
+/// order. On FreeBSD, only the x86-64 backend is ported. Anything else would leave an empty
+/// `no_std` library without a panic handler.
 fn is_supported(architecture: Architecture, os: &str, arch: &str, endian: &str) -> bool {
     let (native_arch, _) = architecture.names();
     let native_endian = if architecture == Architecture::S390x {
@@ -63,7 +64,11 @@ fn is_supported(architecture: Architecture, os: &str, arch: &str, endian: &str) 
     } else {
         "little"
     };
-    os == "linux" && (arch == "x86_64" || (arch == native_arch && endian == native_endian))
+    match os {
+        "linux" => arch == "x86_64" || (arch == native_arch && endian == native_endian),
+        "freebsd" => architecture == Architecture::X86_64 && arch == "x86_64",
+        _ => false,
+    }
 }
 
 /// Whether a linker command names a C compiler driver rather than a bare
@@ -401,8 +406,13 @@ pub fn link_generic_library(architecture: Architecture) {
     let (os, target_arch, endian) = (cfg("OS"), cfg("ARCH"), cfg("ENDIAN"));
     let (native_arch, abi_arch) = architecture.names();
     if !is_supported(architecture, &os, &target_arch, &endian) {
+        let freebsd = if architecture == Architecture::X86_64 {
+            " or FreeBSD on x86_64"
+        } else {
+            ""
+        };
         println!(
-            "cargo::error=libunwind-{abi_arch} supports Linux on {native_arch} and x86_64, \
+            "cargo::error=libunwind-{abi_arch} supports Linux on {native_arch} and x86_64{freebsd}, \
              not {endian}-endian {target_arch} on {os}"
         );
         return;
@@ -555,6 +565,8 @@ mod tests {
         assert!(!is_supported(S390x, "linux", "arm", "little"));
         assert!(!is_supported(Aarch64, "linux", "aarch64", "big"));
         assert!(!is_supported(X86_64, "linux", "aarch64", "little"));
+        assert!(is_supported(X86_64, "freebsd", "x86_64", "little"));
+        assert!(!is_supported(Aarch64, "freebsd", "aarch64", "little"));
         assert!(!is_supported(X86_64, "macos", "x86_64", "little"));
     }
 

@@ -30,10 +30,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <ucontext.h>
 #include <libunwind.h>
 
 #include "asan.h"
+#include "x86_64_context.h"
 
 /* Compile-time ABI layout assertions matching libunwind HEAD on Linux x86_64. */
 _Static_assert(UNW_VERSION_MAJOR == 1, "UNW_VERSION_MAJOR");
@@ -128,9 +128,9 @@ __asm__(".text\n"
 
 /* x86-64-scratch-saves: the pin hides even explicit saves. */
 static void check_scratch(unw_context_t *ctx, unw_addr_space_t remote) {
-    unw_word_t stack[] = {0x2468, ctx->uc_mcontext.gregs[REG_RIP]};
+    unw_word_t stack[] = {0x2468, CONTEXT_REGS(ctx)[REG_RIP]};
     unw_context_t copy = *ctx;
-    greg_t *regs = copy.uc_mcontext.gregs;
+    greg_t *regs = CONTEXT_REGS(&copy);
     regs[REG_RIP] = (uintptr_t)(scratch_frame + 1);
     regs[REG_RSP] = (uintptr_t)&stack[1];
     regs[REG_R12] = 0x1234;
@@ -184,7 +184,7 @@ static void check_locations(unw_context_t *ctx) {
         }
 #ifdef UNW_LOCAL_ONLY
         assert(loc.type == UNW_SLT_MEMORY);
-        assert(loc.u.addr == (uintptr_t)&ctx->uc_mcontext.gregs[indices[reg]]);
+        assert(loc.u.addr == (uintptr_t)&CONTEXT_REGS(ctx)[indices[reg]]);
 #else
         assert(loc.type == UNW_SLT_REG && loc.u.regnum == reg);
 #endif
@@ -213,8 +213,8 @@ int main(void) {
 
     unw_cursor_t cursor;
     unw_context_t ctx = {0};
-    ctx.uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)main;
-    ctx.uc_mcontext.gregs[REG_RSP] = (greg_t)(uintptr_t)&ctx;
+    CONTEXT_REGS(&ctx)[REG_RIP] = (greg_t)(uintptr_t)main;
+    CONTEXT_REGS(&ctx)[REG_RSP] = (greg_t)(uintptr_t)&ctx;
     check_locations(&ctx);
     check_scratch(&ctx, NULL);
 #ifdef UNW_LOCAL_ONLY
@@ -229,7 +229,7 @@ int main(void) {
 #endif
     unw_word_t ip;
     assert(unw_get_reg(&cursor, UNW_REG_IP, &ip) == 0);
-    assert(ip == (unw_word_t)ctx.uc_mcontext.gregs[REG_RIP]);
+    assert(ip == (unw_word_t)CONTEXT_REGS(&ctx)[REG_RIP]);
     unw_save_loc_t none = {.type = UNW_SLT_REG};
     assert(unw_get_save_loc(&cursor, 998, &none) == 0 && none.type == UNW_SLT_NONE);
 #ifndef UNW_LOCAL_ONLY
@@ -257,9 +257,9 @@ int main(void) {
 #ifndef RU_TEST_ASAN
     /* unw_backtrace(3): backtrace is an alias, not a separate wrapper.
      * The ASan runtime intercepts the name, so C code finds its wrapper. */
-    int (*volatile alias)(void **, int) = backtrace;
+    __typeof__(backtrace) *volatile alias = backtrace;
     int (*volatile target)(void **, int) = unw_backtrace;
-    assert(alias == target);
+    assert((uintptr_t)alias == (uintptr_t)target);
 #endif
     int n_unw = unw_backtrace(bt, 16);
     assert(n_unw >= 1);

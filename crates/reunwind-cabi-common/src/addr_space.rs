@@ -453,6 +453,20 @@ pub fn lookup_error(rc: c_int) -> UnwindError {
     UnwindError::from_c_code(rc).unwrap_or(UnwindError::Unspecified)
 }
 
+/// Convert the error of a floating-point register read for a DWARF register rule.
+pub fn fp_rule_error(error: UnwindError) -> UnwindError {
+    // DEVIATION(step-without-fp-registers, unw_step man page): Return 0 from unw_step when
+    // access_fpreg refuses a register that a rule names with -UNW_EINVAL. Linux perf's callback
+    // always does. perf drops every frame of a walk that ends with an error.
+    // Why: The pinned AArch64 dwarf_step (commit 7980a47f) fails for a return address in a vector
+    // register, and unw_step passes the error on. On Arm, unw_step goes on to its fallbacks and
+    // returns 0 when they fail.
+    match error {
+        UnwindError::Invalid => UnwindError::NoFpRegisters,
+        error => error,
+    }
+}
+
 /// Convert an accessor's status. unw_create_addr_space(3): only zero is success.
 pub fn accessor_result(rc: c_int) -> Result<(), UnwindError> {
     if rc == 0 {
@@ -668,6 +682,10 @@ mod tests {
 
         let step = |error| crate::step_trace::traced("test", &mut (), |()| 0, |()| Err(error));
         assert_eq!(step(UnwindError::OutsideSample), Ok(false));
+        let refused = fp_rule_error(UnwindError::Invalid);
+        assert_eq!(step(refused), Ok(false));
+        assert_eq!(refused.to_c_return(), UnwindError::Invalid.to_c_return());
+        assert_eq!(fp_rule_error(UnwindError::BadReg), UnwindError::BadReg);
         assert_eq!(
             step(UnwindError::Unspecified),
             Err(UnwindError::Unspecified)

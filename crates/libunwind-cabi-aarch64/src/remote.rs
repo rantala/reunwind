@@ -9,7 +9,7 @@ use core::ffi::{c_char, c_int, c_void};
 use core::ptr;
 
 use reunwind_arch_aarch64::{Cursor, LR, PC, PSTATE, SP, VG};
-use reunwind_cabi_common::addr_space::{self, AccessorMemory};
+use reunwind_cabi_common::addr_space::{self, AccessorMemory, fp_rule_error};
 use reunwind_cabi_common::dwarf;
 use reunwind_common_aarch64::{
     CURSOR_WORDS, UnwAccessors, UnwAddrSpacePtr, UnwCursor, UnwFpreg, UnwProcInfo,
@@ -115,7 +115,8 @@ impl RegisterReader for Target {
         let reg = c_int::try_from(reg).map_err(|_| UnwindError::BadReg)?;
         if (V0..=V31).contains(&reg) {
             let mut low = [0; 8];
-            low.copy_from_slice(&self.live_vector(reg)?.0[..8]);
+            let vector = self.live_vector(reg).map_err(fp_rule_error)?;
+            low.copy_from_slice(&vector.0[..8]);
             return Ok(u64::from_le_bytes(low));
         }
         let mut value = 0;

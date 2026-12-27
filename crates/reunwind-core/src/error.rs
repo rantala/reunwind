@@ -38,6 +38,10 @@ pub enum UnwindError {
     /// recorded stack and mappings. It ends a walk without an error. The C API has no code for
     /// it and gets `UNW_EUNSPEC`.
     OutsideSample = 11,
+    /// A client without floating-point registers refused to read one that a register rule names.
+    /// It ends a walk without an error. The C API gets `UNW_EINVAL`, the status that Linux perf's
+    /// callback returned.
+    NoFpRegisters = 12,
 }
 
 impl UnwindError {
@@ -46,6 +50,7 @@ impl UnwindError {
     pub const fn to_c_return(self) -> c_int {
         match self {
             Self::OutsideSample => Self::Unspecified.to_c_return(),
+            Self::NoFpRegisters => Self::Invalid.to_c_return(),
             error => -(error as c_int),
         }
     }
@@ -104,7 +109,7 @@ impl UnwindError {
             Self::StopUnwind => c"stop unwinding",
             Self::InvalidIp => c"invalid IP",
             Self::BadFrame => c"bad frame",
-            Self::Invalid => c"unsupported operation or bad value",
+            Self::Invalid | Self::NoFpRegisters => c"unsupported operation or bad value",
             Self::BadVersion => c"unwind info has unsupported version",
             Self::NoInfo => c"no unwind info found",
         }

@@ -279,9 +279,9 @@ impl VfpRegisters {
                 // A missing FP accessor gives BadReg. Linux perf's Arm accessor
                 // reports unsupported reads as Invalid. Preserve other errors.
                 match word.read(memory, registers) {
-                    Err(UnwindError::BadReg | UnwindError::Invalid) if !required => {
-                        Ok(RegisterLocation::Null)
-                    }
+                    Err(
+                        UnwindError::BadReg | UnwindError::Invalid | UnwindError::NoFpRegisters,
+                    ) if !required => Ok(RegisterLocation::Null),
                     result => result.map(RegisterLocation::Val),
                 }
             }

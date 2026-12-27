@@ -20,7 +20,7 @@ use crate::{
 use reunwind_arch_arm::ehabi::IndexEntry;
 use reunwind_arch_arm::{Cursor, PC, SP};
 use reunwind_cabi_common::abi;
-use reunwind_cabi_common::addr_space::{self, accessor_result, lookup_error};
+use reunwind_cabi_common::addr_space::{self, accessor_result, fp_rule_error, lookup_error};
 use reunwind_cabi_common::dwarf;
 use reunwind_core::{MemoryAccess, UnwDynInfoFormat, UnwSaveLocType, UnwindError};
 use reunwind_dwarf::{CfiRegState, RegisterLocation, RegisterReader, evaluate_cfi};
@@ -150,7 +150,7 @@ impl RegisterReader for Target {
             let mut fp = UnwFpreg::default();
             // SAFETY: The FP accessor receives writable long double storage.
             let rc = unsafe { self.fpreg(reg, &mut fp, 0) };
-            accessor_result(rc)?;
+            accessor_result(rc).map_err(fp_rule_error)?;
             // A DWARF word rule reads the raw Arm payload from the start of the buffer,
             // using the same layout as a D register saved in memory.
             #[cfg(target_arch = "arm")]

@@ -17,8 +17,8 @@
      (`arm-remote-dwarf-step`).
    - With no FP accessor or with perf's -UNW_EINVAL response, a rule saving r0 in
      S0 leaves r0 unavailable and the walk continues. A rule saving LR in S0
-     returns the accessor error (-UNW_EBADREG without an accessor) and preserves
-     the cursor.
+     ends the walk with 0 (`step-without-fp-registers`), or fails with
+     -UNW_EBADREG without an accessor, and preserves the cursor.
    - Positive integer and FP accessor errors are rejected during capture, direct
      reads and recovery of a saved PC.
    - In the unstepped frame, live D15 round-trips the host value and reports slot
@@ -289,13 +289,14 @@ static void check_unavailable_fp(unw_accessors_t accessors)
 
     f.regs[UNW_REG_IP] = CODE + 0x21;
     assert(unw_init_remote(&cursor, as, &f) == 0);
-    int expected = accessors.access_fpreg ? -UNW_EINVAL : -UNW_EBADREG;
+    /* step-without-fp-registers: perf keeps the frames before this one. */
+    int expected = accessors.access_fpreg ? 0 : -UNW_EBADREG;
     assert(unw_step(&cursor) == expected);
     if (accessors.access_fpreg) {
         unw_fpreg_t value;
         f.unsupported_fp = UNW_EINVAL;
         assert(unw_get_fpreg(&cursor, UNW_ARM_D0, &value) == -UNW_EINVAL);
-        assert(unw_step(&cursor) == -UNW_EINVAL);
+        assert(unw_step(&cursor) == 0);
     }
     assert(unw_get_reg(&cursor, UNW_REG_IP, &word) == 0 && word == CODE + 0x21);
     assert(unw_get_reg(&cursor, UNW_REG_SP, &word) == 0 && word == STACK);

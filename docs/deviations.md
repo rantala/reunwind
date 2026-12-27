@@ -640,6 +640,14 @@ Return 0 from unw_step when find_proc_info returns -EINVAL. That is no libunwind
 
 Code: `crates/reunwind-cabi-common/src/addr_space.rs`
 
+## `step-without-fp-registers` (unw_step man page)
+
+Return 0 from unw_step when access_fpreg refuses a register that a rule names with -UNW_EINVAL. Linux perf's callback always does. perf drops every frame of a walk that ends with an error.
+
+**Why:** The pinned AArch64 dwarf_step ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) fails for a return address in a vector register, and unw_step passes the error on. On Arm, unw_step goes on to its fallbacks and returns 0 when they fail.
+
+Code: `crates/reunwind-cabi-common/src/addr_space.rs`
+
 ## `fixed-rs-cache-capacity` (unw_set_cache_size man page)
 
 Reject cache size requests above the fixed 128-slot pool with `-UNW_ENOMEM` without changing the active slot count or flushing existing entries. libunwind grows its heap-backed cache on demand (for example, `test-flush-cache.c` requests 1023 slots).

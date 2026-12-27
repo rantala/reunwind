@@ -31,7 +31,8 @@
    - ELR_mode is rejected as an LR source even when Linux PSTATE is available
      (`aarch64-elr-mode`).
    - X30 and X19 saved in V0 and V1 are recovered, and an X19 edit through V1
-     keeps its upper lane (`aarch64-simd-sources`).
+     keeps its upper lane (`aarch64-simd-sources`). A client that refuses V0
+     ends the walk (`step-without-fp-registers`).
    - On x86-64 a valid V0 write passes through the shared x86-64 long double
      trampoline, and all ten payload bytes are compared.
 
@@ -155,6 +156,7 @@ struct fixture {
     unw_word_t stack[2];
     unsigned char frame_data[sizeof(eh_frame)];
     unw_fpreg_t fpreg[32];
+    int fpreg_result; /* unless 0, access_fpreg returns it */
     /* Linux arm64 UAPI asm/sigcontext.h: FPSIMD header, vregs, terminator. */
     unw_word_t fpsimd[2 + 32 * 2 + 2];
     unw_word_t spill[3];
@@ -272,6 +274,8 @@ static int access_fpreg(unw_addr_space_t as, unw_regnum_t reg, unw_fpreg_t *valu
 {
     struct fixture *fixture = arg;
     (void)as;
+    if (fixture->fpreg_result)
+        return fixture->fpreg_result;
     if (reg < UNW_AARCH64_V0 || reg > UNW_AARCH64_V31)
         return -UNW_EBADREG;
     if (write && fixture->reject_write == reg)
@@ -818,6 +822,27 @@ static void check_simd_sources(unw_addr_space_t as)
     unw_flush_cache(as, 0, 0);
 }
 
+static void check_refused_vector(unw_addr_space_t as, bool pinned)
+{
+    struct fixture f = {
+        .regs = {[UNW_AARCH64_PC] = STOPPED_PC, [UNW_AARCH64_SP] = STACK_ADDR,
+                 [UNW_AARCH64_X29] = STACK_ADDR},
+        .fpreg_result = -UNW_EINVAL,
+    };
+    /* step-without-fp-registers: with X30 in V0, the walk ends when the client
+       has no vector registers. */
+    const unsigned char rule[] = {0x09, 30, 64, 0};
+    memcpy(f.frame_data, eh_frame, sizeof(eh_frame));
+    memcpy(f.frame_data + FDE_NOP_OFFSET - 4, rule, sizeof(rule));
+    unw_cursor_t c;
+    unw_flush_cache(as, 0, 0);
+    assert(unw_init_remote(&c, as, &f) == 0);
+    /* aarch64-simd-sources: the reference never asks for V0. */
+    assert(unw_step(&c) == (pinned ? -UNW_EBADREG : 0));
+    assert(reg_value(&c, UNW_REG_IP) == STOPPED_PC);
+    unw_flush_cache(as, 0, 0);
+}
+
 /* Exact even with Memcheck's binary64 emulation of x87 arithmetic. */
 static const unw_fpreg_t vector_edit = 0x1.123456789abcdp+10L;
 #ifdef __x86_64__
@@ -1099,6 +1124,7 @@ int main(int argc, char **argv)
         check_simd_sources(as);
     }
     check_elr_source(as, pinned);
+    check_refused_vector(as, pinned);
     check_plt_and_register_writes(as);
     check_apply_state(as);
     unw_destroy_addr_space(as);

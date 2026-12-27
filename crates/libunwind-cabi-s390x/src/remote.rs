@@ -7,7 +7,7 @@ use core::ffi::{c_char, c_int, c_void};
 use core::ptr;
 
 use reunwind_arch_s390x::{CFA, Cursor, PC, SP};
-use reunwind_cabi_common::addr_space::{self, AccessorMemory, accessor_result};
+use reunwind_cabi_common::addr_space::{self, AccessorMemory, accessor_result, fp_rule_error};
 use reunwind_cabi_common::dwarf;
 use reunwind_common_s390x::{
     CURSOR_WORDS, UnwAccessors, UnwAddrSpacePtr, UnwCursor, UnwFpreg, UnwProcInfo,
@@ -94,7 +94,13 @@ impl RegisterReader for Target {
         // `read_dwarf_reg` is DWARF-keyed; the accessor ABI uses public numbering.
         let public = reunwind_arch_s390x::public_reg(reg).ok_or(UnwindError::BadReg)?;
         let reg = c_int::try_from(public).map_err(|_| UnwindError::BadReg)?;
-        self.read_public_reg(reg)
+        self.read_public_reg(reg).map_err(|error| {
+            if is_fpreg(reg) {
+                fp_rule_error(error)
+            } else {
+                error
+            }
+        })
     }
 }
 

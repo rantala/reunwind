@@ -424,6 +424,17 @@ pub unsafe fn get_elf_filename_by_ip<const N: usize, W: CAbiWord, F: Copy>(
     unsafe { f(as_ptr, ip, buf, len, offp, arg) }
 }
 
+/// Convert the failing status of a memory read that left `word`.
+///
+/// unw_create_addr_space(3): only zero is success. Linux perf (`tools/perf/util/unwind-libunwind.c`)
+/// clears the word and returns 1 for an address outside the recorded stack and files.
+pub fn read_error(rc: c_int, word: u64, default: UnwindError) -> UnwindError {
+    if rc == 1 && word == 0 {
+        return UnwindError::ShortRead;
+    }
+    UnwindError::from_c_code(rc).unwrap_or(default)
+}
+
 /// Convert an accessor's status. unw_create_addr_space(3): only zero is success.
 pub fn accessor_result(rc: c_int) -> Result<(), UnwindError> {
     if rc == 0 {
@@ -491,14 +502,13 @@ impl<const N: usize, W: CAbiWord, F: Copy> AccessorMemory<N, W, F> {
         if W::MAX_ADDRESS < u64::MAX && addr > W::MAX_ADDRESS - Self::WORD_MASK {
             return Err(UnwindError::Invalid);
         }
-        let mut word = W::default();
+        let mut word = W::from_u64(W::MAX_ADDRESS);
         // SAFETY: Invokes caller-supplied `access_mem` callback with a valid writable pointer.
         let rc =
             unsafe { (self.access_mem)(self.as_ptr, W::from_u64(addr), &mut word, 0, self.arg) };
-        // unw_create_addr_space(3): only zero is success. Linux perf returns
-        // 1 and clears the word on a short DSO read. Never cache that word.
+        // Never cache the word of a short read.
         if rc != 0 {
-            Err(UnwindError::from_c_code(rc).unwrap_or(UnwindError::Unspecified))
+            Err(read_error(rc, word.into(), UnwindError::Unspecified))
         } else {
             Ok(word.into())
         }
@@ -611,6 +621,35 @@ impl<const N: usize, W: CAbiWord, F: Copy> MemoryAccess for AccessorMemory<N, W,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_short_perf_read_ends_the_walk() {
+        assert_eq!(
+            read_error(1, 0, UnwindError::Invalid),
+            UnwindError::ShortRead
+        );
+        // The callback left the word alone, or reports another error.
+        assert_eq!(
+            read_error(1, 5, UnwindError::Invalid),
+            UnwindError::Unspecified
+        );
+        assert_eq!(
+            read_error(-1, 0, UnwindError::Invalid),
+            UnwindError::Unspecified
+        );
+        assert_eq!(
+            read_error(99, 0, UnwindError::Invalid),
+            UnwindError::Invalid
+        );
+        assert_eq!(UnwindError::ShortRead.to_c_return(), -1);
+
+        let step = |error| crate::step_trace::traced("test", &mut (), |()| 0, |()| Err(error));
+        assert_eq!(step(UnwindError::ShortRead), Ok(false));
+        assert_eq!(
+            step(UnwindError::Unspecified),
+            Err(UnwindError::Unspecified)
+        );
+    }
 
     #[test]
     fn failed_word_reads_never_retry_at_byte_addresses() {

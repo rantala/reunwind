@@ -17,6 +17,12 @@ pub fn traced<C>(
     pc: impl Fn(&C) -> u64,
     step: impl FnOnce(&mut C) -> Result<bool, UnwindError>,
 ) -> Result<bool, UnwindError> {
+    // A sampled stack is often shorter than the whole stack. perf drops every frame of a walk
+    // that ends with an error, so end it at the last frame that the sample describes.
+    let step = |cursor: &mut C| match step(cursor) {
+        Err(UnwindError::ShortRead) => Ok(false),
+        result => result,
+    };
     #[cfg(unwind_step_trace)]
     {
         let from = pc(cursor);

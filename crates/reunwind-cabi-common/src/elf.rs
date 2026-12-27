@@ -246,10 +246,10 @@ mod tests {
         let mut dst = [0xa5; 4];
         // SAFETY: The address space and status outlive both readers.
         let memory = unsafe { AccessorMemory::from_addr_space(space, arg).unwrap() };
-        assert_eq!(memory.read_u8(0x1000), Err(UnwindError::Unspecified));
+        assert_eq!(memory.read_u8(0x1000), Err(UnwindError::ShortRead));
         assert_eq!(
             memory.read_bytes(0x1000, &mut dst),
-            Err(UnwindError::Unspecified)
+            Err(UnwindError::ShortRead)
         );
         assert_eq!(dst, [0xa5; 4]);
         status.set(0);

@@ -34,7 +34,8 @@
  *      and the unavailable ordinary register rejects both writes.
  *   7. A find_proc_info provider returning 1 is rejected by both the step lookup and
  *      unw_reg_states_iterate, leaving the cursor unchanged. A failed saved-RA read leaves
- *      the cursor unchanged and a retry succeeds.
+ *      the cursor unchanged and a retry succeeds. A perf short read of the saved RA ends the
+ *      walk instead of failing it.
  *   8. A JIT table supplied through get_dyn_info_list_addr while find_proc_info returns
  *      -UNW_ENOINFO: all three cache policies, a flush from inside the callback,
  *      cancellation, a generation change during lookup, an unreadable entry, single- and
@@ -231,6 +232,8 @@ static int phdr_cb(struct dl_phdr_info *info, size_t size, void *data) {
 struct remote_ctx {
     ucontext_t uc;
     unw_word_t unreadable_addr;
+    /* Clear the unreadable word and return 1, as perf does outside the sample. */
+    bool short_read;
     unw_word_t *writable_slot;
     unw_word_t stop_at_lookup;
     bool force_no_cfi;
@@ -323,6 +326,10 @@ static int remote_access_mem(
     if (write && ctx->writable_slot && addr == (uintptr_t)ctx->writable_slot) {
         *ctx->writable_slot = *valp;
         return 0;
+    }
+    if (ctx->short_read && addr == ctx->unreadable_addr) {
+        *valp = 0;
+        return 1;
     }
     if (write || addr < 0x1000 || addr == ctx->unreadable_addr)
         return -UNW_EINVAL;
@@ -921,9 +928,15 @@ static void test_failed_cfi_step(void) {
         assert(value == (unw_word_t)ctx.uc.uc_mcontext.gregs[greg_index[reg]]);
     }
 
+    /* The walk ends, so that perf keeps the frames before the missing word. */
+    unw_word_t before, ip, expected_ip;
+    ctx.short_read = true;
+    assert(unw_get_reg(&cursor, UNW_REG_IP, &before) == 0);
+    assert(unw_step(&cursor) == 0);
+    assert(unw_get_reg(&cursor, UNW_REG_IP, &ip) == 0 && ip == before);
+
     ctx.unreadable_addr = 0;
     assert(unw_step(&cursor) == 1);
-    unw_word_t ip, expected_ip;
     assert(unw_get_reg(&cursor, UNW_REG_IP, &ip) == 0);
     assert(unw_get_reg(&caller, UNW_REG_IP, &expected_ip) == 0 && ip == expected_ip);
 }

@@ -250,11 +250,15 @@ impl RemoteCursor {
             }
             RegLoc::Mem(addr) => {
                 let f = acc.access_mem.ok_or(UnwindError::Invalid)?;
-                let mut val: UnwWord = 0;
+                let mut val = UnwWord::MAX;
                 // SAFETY: Valid writable pointer passed to `access_mem`.
                 let rc = unsafe { f(self.as_ptr, addr, &mut val, 0, self.as_arg) };
                 if rc != 0 {
-                    Err(UnwindError::from_c_code(rc).unwrap_or(UnwindError::Invalid))
+                    Err(reunwind_cabi_common::addr_space::read_error(
+                        rc,
+                        val,
+                        UnwindError::Invalid,
+                    ))
                 } else {
                     Ok(val)
                 }

@@ -5,7 +5,15 @@
 #![doc = include_str!("../README.md")]
 
 #[cfg(not(any(
-    all(target_os = "freebsd", target_arch = "x86_64"),
+    all(
+        target_os = "freebsd",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "riscv64",
+            target_arch = "x86_64"
+        )
+    ),
     all(
         target_os = "linux",
         any(
@@ -26,18 +34,20 @@ extern crate reunwind_panic;
 
 pub use reunwind_native_debug::DEBUG_LEVEL;
 
-#[cfg(all(
-    target_arch = "x86_64",
-    any(target_env = "musl", target_os = "freebsd")
-))]
-#[cfg_attr(target_env = "musl", path = "musl.rs")]
-#[cfg_attr(target_os = "freebsd", path = "freebsd.rs")]
-mod buffer;
-#[cfg(all(
-    target_arch = "x86_64",
-    any(target_env = "musl", target_os = "freebsd")
+#[cfg(target_os = "freebsd")]
+mod freebsd;
+#[cfg(any(
+    target_os = "freebsd",
+    all(target_arch = "x86_64", target_env = "musl")
 ))]
 mod jump;
+#[cfg(any(
+    target_os = "freebsd",
+    all(target_arch = "x86_64", target_env = "musl")
+))]
+mod machine;
+#[cfg(all(target_arch = "x86_64", target_env = "musl"))]
+mod musl;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 macro_rules! trap {

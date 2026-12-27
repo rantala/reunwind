@@ -75,8 +75,8 @@ must still return the same ID. Both fallbacks are uncached.
 
 ## FreeBSD
 
-The [port](https://github.com/rantala/rust-unwind/blob/master/TODO.md#freebsd-support)
-is in progress. CI runs the tests of this crate on FreeBSD amd64 and arm64.
+The crate supports amd64, arm64, riscv64 and armv7. CI runs its tests on FreeBSD
+amd64 and arm64.
 
 FreeBSD has no `process_vm_readv`, so memory accesses always go through a
 private pipe, and `write(2)` reports an unreadable source with `EFAULT`.

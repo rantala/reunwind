@@ -53,23 +53,6 @@ AArch64, Arm and LoongArch64 backends, and the five remaining
 `x86_64`). See [intended behaviour](docs/intended-behaviour.md) for settled
 compatibility decisions.
 
-## FreeBSD support
-
-- [ ] Add FreeBSD support after the Linux milestones. Keep the shared
-      cursor and address-space APIs usable on both systems. Isolate
-      process memory and mapping access, register capture, and signal-frame
-      layouts in the OS backends so the DWARF and ELF code can be reused.
-  - [ ] Scope FreeBSD support to userland targets the tree still ships
-        (`amd64`, `arm64`, `armv7`, `riscv64`, and any remaining 32-bit
-        compat userspace). FreeBSD removed the i386 **kernel** in
-        `d7deefe` (December 2026) but keeps limited `sys/i386` headers;
-        do not plan a kernel i386 backend. FreeBSD has no `loongarch64`
-        or `s390x` port. `PT_*` in FreeBSD's `sys/sys/ptrace.h` does
-        not match Linux `PTRACE_*` numbering.
-  - [ ] Give `libunwind-setjmp` working jump functions on arm64,
-        riscv64 and armv7, as
-        `libunwind-setjmp-cabi/src/freebsd.rs` does for amd64.
-
 ## Linux ptrace and coredump backends
 
 ### Verified native ports

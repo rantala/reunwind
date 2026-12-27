@@ -38,6 +38,13 @@
 /* Interrupt code that has unwind information, unlike raise in musl. */
 #define TRAP() __asm__ volatile("ud2")
 #define TRAP_SIGNAL SIGILL
+#elif defined(__FreeBSD__)
+#define TRAP() __builtin_trap()
+#if defined(__riscv) || defined(__thumb__)
+#define TRAP_SIGNAL SIGILL
+#else
+#define TRAP_SIGNAL SIGTRAP
+#endif
 #else
 #define TRAP() raise(SIGUSR2)
 #define TRAP_SIGNAL SIGUSR2
@@ -66,7 +73,10 @@ static void test_values(void)
     static const int values[] = {0, 1, -1, 42, INT32_MIN};
     for (volatile unsigned i = 0; i < sizeof(values) / sizeof(*values); ++i)
         for (volatile int underscore = 0; underscore < 2; ++underscore) {
-            int got = setjmp(plain);
+            int got;
+            /* On FreeBSD, _longjmp needs a buffer from _setjmp except on x86-64. */
+            if (underscore) got = _setjmp(plain);
+            else got = setjmp(plain);
             if (!got) {
                 descend((int)i * 7, values[i], underscore);
                 CHECK(!"longjmp returned");
@@ -80,6 +90,12 @@ NOINLINE static unsigned preserved(unsigned a, unsigned b, unsigned c, unsigned 
 {
     if (!setjmp(plain)) descend(9, 1, 0);
     return a + 2 * b + 3 * c + 5 * d + 7 * e + 11 * f;
+}
+
+NOINLINE static double preserved_double(double a, double b, double c, double d)
+{
+    if (!setjmp(plain)) descend(9, 1, 0);
+    return a + 2 * b + 3 * c + 5 * d;
 }
 
 /* The stack pointer at the second call is below the one that setjmp saved. */
@@ -136,7 +152,7 @@ static void test_masks(void)
     CHECK(!pthread_sigmask(SIG_SETMASK, &none, NULL));
 }
 
-#ifdef __FreeBSD__
+#if defined(__FreeBSD__) && defined(__x86_64__)
 static void set_rounding(unsigned mode)
 {
     unsigned short x87;
@@ -271,10 +287,11 @@ int main(void)
 {
     test_values();
     CHECK(preserved(1, 2, 3, 4, 5, 6) == 1 + 4 + 9 + 20 + 35 + 66);
+    CHECK(preserved_double(1, 2, 3, 4) == 1 + 4 + 9 + 20);
     extended_frame(100);
     extended_frame(5000);
     test_masks();
-#ifdef __FreeBSD__
+#if defined(__FreeBSD__) && defined(__x86_64__)
     test_rounding();
 #endif
     test_handlers();

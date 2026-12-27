@@ -472,10 +472,7 @@ pub fn link_companion_library(companion: &str) {
             arch.as_str(),
             "x86_64" | "x86" | "aarch64" | "arm" | "riscv64" | "s390x" | "loongarch64"
         ),
-        "freebsd" => {
-            arch == "x86_64"
-                || (matches!(arch.as_str(), "aarch64" | "arm" | "riscv64") && companion != "setjmp")
-        }
+        "freebsd" => matches!(arch.as_str(), "x86_64" | "aarch64" | "arm" | "riscv64"),
         _ => false,
     };
     if !supported {

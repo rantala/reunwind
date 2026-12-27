@@ -5,8 +5,7 @@
 
 Build `libunwind-setjmp.so.0` and its static archive for x86-64, AArch64,
 RV64 LP64D, Armv7 hard-float, i386, s390x and LoongArch64 Linux and for
-FreeBSD amd64. Programs
-include `<setjmp.h>` and link with
+FreeBSD amd64, arm64, riscv64 and armv7. Programs include `<setjmp.h>` and link with
 `pkg-config --libs libunwind-setjmp` from the staged pkg-config directory.
 
 What the library does depends on the C library. libunwind has the same split.
@@ -20,6 +19,10 @@ What the library does depends on the C library. libunwind has the same split.
   `siglongjmp`. `setjmp` and `sigsetjmp` come from musl.
 - **FreeBSD amd64:** as on x86-64 musl, but with FreeBSD's own functions for
   `setjmp`, `_setjmp` and `sigsetjmp`.
+- **FreeBSD arm64, riscv64 and armv7:** the library also defines `setjmp`,
+  `_setjmp` and `sigsetjmp`, which fill in the same buffers as those in
+  FreeBSD's libc. In `libc.a` they share object files with `longjmp`, so a
+  static program could not take only one of them from there.
 - **musl on other targets:** as with glibc, programs use the C library's
   functions.
 
@@ -35,7 +38,9 @@ between need unwind information. Build C code with
 release mode with Rust 1.88, or for FreeBSD, using `RUSTFLAGS=-Cforce-unwind-tables=yes`.
 
 On FreeBSD, `longjmp` first calls `longjmperror`, which programs can define,
-as longjmp(3) specifies.
+as longjmp(3) specifies. Its buffers on arm64, riscv64 and armv7 record which
+function filled them in. As in libc, `longjmp` accepts only a buffer from
+`setjmp`, and `_longjmp` only one from `_setjmp`.
 
 `_longjmp` keeps the signal mask. `longjmp` keeps it on musl and restores it on
 FreeBSD, as the C libraries do. `siglongjmp` restores the mask

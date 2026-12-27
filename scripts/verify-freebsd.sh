@@ -24,18 +24,16 @@ arch=${target%%-*}
 clang_target=$target
 cargo=(cargo)
 cargo_args=()
+packages=(-plibunwind-{ptrace,coredump,setjmp}-cabi)
 case $arch in
-    x86_64) packages=(-plibunwind-{ptrace,coredump,setjmp}-cabi) ;;
-    aarch64) packages=(-plibunwind-{ptrace,coredump}-cabi) ;;
+    x86_64 | aarch64) ;;
     riscv64gc)
-        packages=(-plibunwind-{ptrace,coredump}-cabi)
         arch=riscv
         clang_target=riscv64-unknown-freebsd
         cargo=(cargo +nightly)
         cargo_args=(-Zbuild-std=core,alloc)
         ;;
     armv7)
-        packages=(-plibunwind-{ptrace,coredump}-cabi)
         arch=arm
         # LLD needs the Arm EABI version of the target.
         clang_target=armv7-unknown-freebsd-gnueabihf
@@ -90,13 +88,13 @@ for soname in "${sonames[@]}"; do
 done
 if [[ $arch == x86_64 ]]; then
     scripts/check-symbols.sh "$stage/lib/libunwind.so.11" "$stage/lib/libunwind-x86_64.so.11"
-    scripts/check-symbols.sh --setjmp-freebsd "$stage/lib/libunwind-setjmp.so.0"
 else
     scripts/check-symbols.sh "--$arch-native" "$stage/lib/libunwind.so.11"
     scripts/check-symbols.sh "--$arch-native-generic" "$stage/lib/libunwind-$arch.so.11"
 fi
 scripts/check-symbols.sh "--ptrace-$arch" "$stage/lib/libunwind-ptrace.so.0"
 scripts/check-symbols.sh "--coredump-$arch" "$stage/lib/libunwind-coredump.so.0"
+scripts/check-symbols.sh "--setjmp-freebsd-$arch" "$stage/lib/libunwind-setjmp.so.0"
 
 # Also used by build-name-fixtures.sh.
 cc() {
@@ -184,14 +182,6 @@ x86_64_fixtures() {
     fixture test-name-lookup-local "${names[@]}" -- $tests/test_name_lookup.c "${local_shared[@]}"
     fixture test-name-lookup-generic "${names[@]}" -- $tests/test_name_lookup.c "${shared[@]}"
     fixture test-name-lookup-generic-static "${names[@]}" -- $tests/test_name_lookup.c "${static[@]}"
-
-    for opt in -O0 -O2; do
-        setjmp=("$opt" -DUNWIND_LONGJMP $tests/test_setjmp.c)
-        fixture "test-setjmp$opt" -- "${setjmp[@]}" -L"$stage/lib" -lunwind-setjmp "${local_shared[@]:1}"
-        fixture "test-setjmp-static$opt" -- "${setjmp[@]}" "$stage/lib/libunwind-setjmp.a" "$stage/lib/libunwind.a"
-    done
-    fixture upstream-test-setjmp -- -w -I"$stage/upstream-test-include" $upstream/test-setjmp.c \
-        -L"$stage/lib" -lunwind-setjmp "${local_shared[@]:1}"
 
     ptrace_sources=($tests/test_ptrace.c $tests/x86_64_ptrace_frames.S)
     backend=(-O2 -DPTRACE_BACKEND_TEST "${ptrace_sources[@]}" $tests/x86_64_ptrace_accessors.c)
@@ -323,6 +313,27 @@ arm_fixtures() {
         $tests/arm_ptrace_frames.S "$stage/lib/libunwind-ptrace.a" "${static[@]}"
 }
 
+setjmp_fixtures() {
+    local opt setjmp isa isas=("")
+    if [[ $arch == arm ]]; then isas=(-marm -mthumb); fi
+    for opt in -O0 -O2; do
+        for isa in "${isas[@]}"; do
+            # shellcheck disable=SC2206 # An empty instruction set is no argument.
+            setjmp=($opt $isa -funwind-tables -DUNWIND_LONGJMP $tests/test_setjmp.c)
+            fixture "test-setjmp$opt$isa" -- "${setjmp[@]}" -L"$stage/lib" -lunwind-setjmp "${local_shared[@]:1}"
+            fixture "test-setjmp-static$opt$isa" -- "${setjmp[@]}" "$stage/lib/libunwind-setjmp.a" \
+                "${static[@]:1}"
+            # Every object comes from an archive, so this also shows that libc.a fits in.
+            pie=(-static)
+            fixture "test-setjmp-full-static$opt$isa" -- "${setjmp[@]}" "$stage/lib/libunwind-setjmp.a" \
+                "${static[@]:1}"
+            pie=(-fPIE -pie)
+        done
+    done
+    fixture upstream-test-setjmp -- -w -funwind-tables -I"$stage/upstream-test-include" \
+        $upstream/test-setjmp.c -L"$stage/lib" -lunwind-setjmp "${local_shared[@]:1}"
+}
+
 core_fixtures() {
     compile core-frames -O1 $tests/coredump_frames.c
     compile core-walk -O2 $tests/test_coredump.c -L"$stage/lib" -lunwind-coredump "${shared[@]}"
@@ -346,6 +357,7 @@ RUN
 }
 
 "${arch}_fixtures"
+setjmp_fixtures
 core_fixtures
 
 if [[ -n ${FREEBSD_RUNNER:-} ]]; then

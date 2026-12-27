@@ -255,8 +255,10 @@ libunwind-setjmp(3) describes them. The pinned library has none either. glibc
 2.4 and later encrypt the addresses in `jmp_buf`, so another `longjmp` cannot
 read a buffer from glibc's `setjmp`. Replacing both would break
 `pthread_cleanup_push`: its C macro calls `__sigsetjmp`, and glibc jumps to that
-buffer itself. On x86-64 musl and FreeBSD amd64 the library defines `longjmp`,
-`_longjmp` and `siglongjmp`.
+buffer itself. On x86-64 musl and FreeBSD the library defines `longjmp`,
+`_longjmp` and `siglongjmp`. On FreeBSD arm64, riscv64 and armv7 it also defines
+`setjmp`, `_setjmp` and `sigsetjmp`, because static programs would otherwise get
+a second `longjmp` from the same object files of `libc.a`.
 
 `_UI_longjmp_cont` and `_UI_siglongjmp_cont` are internal landing points of
 libunwind. The ABI baselines of x86-64, i386 and AArch64 list them, so we export

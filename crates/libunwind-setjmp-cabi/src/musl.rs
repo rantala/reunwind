@@ -5,7 +5,7 @@
 
 use core::ffi::c_int;
 
-use crate::jump::jump_function;
+use crate::machine::jump_function;
 
 /// The part of musl's `jmp_buf` that `setjmp` writes: `__jmp_buf` in `<bits/setjmp.h>`.
 ///
@@ -14,13 +14,13 @@ use crate::jump::jump_function;
 #[repr(C)]
 pub struct JumpBuffer {
     preserved: [u64; 6],
-    sp: u64,
-    pc: u64,
+    sp: usize,
+    pc: usize,
 }
 
 impl JumpBuffer {
     /// The stack pointer of the function that called `setjmp`.
-    pub fn caller_sp(&self) -> u64 {
+    pub fn caller_sp(&self) -> usize {
         self.sp
     }
 }

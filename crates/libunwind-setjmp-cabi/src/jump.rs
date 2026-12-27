@@ -7,26 +7,20 @@
 use core::ffi::{c_int, c_void};
 use core::mem::MaybeUninit;
 
-use crate::buffer::{JumpBuffer, stale_frame};
+#[cfg(target_os = "freebsd")]
+use crate::freebsd::{JumpBuffer, stale_frame};
+use crate::machine::{CURSOR_WORDS, STACK_POINTER, get_reg, getcontext, init_local, step};
+#[cfg(target_env = "musl")]
+use crate::musl::{JumpBuffer, stale_frame};
 
-/// `unw_context_t`, which is the C library's `ucontext_t`: 936 bytes on x86-64 musl
-/// and 880 on FreeBSD amd64.
+/// `unw_context_t`: 192 bytes on Arm, and elsewhere the C library's `ucontext_t`, which is
+/// smaller than 1024 bytes on x86-64 musl and FreeBSD.
 #[repr(C, align(16))]
-struct Context([u64; 128]);
+struct Context([usize; 128]);
 
-/// `unw_cursor_t`: `UNW_TDEP_CURSOR_LEN` words in `<libunwind-x86_64.h>`.
+/// `unw_cursor_t`.
 #[repr(C, align(16))]
-struct Cursor([u64; 127]);
-
-/// `UNW_X86_64_RSP` in `<libunwind-x86_64.h>`.
-const UNW_X86_64_RSP: c_int = 7;
-
-unsafe extern "C" {
-    fn _Ux86_64_getcontext(context: *mut c_void) -> c_int;
-    fn _ULx86_64_init_local(cursor: *mut c_void, context: *mut c_void) -> c_int;
-    fn _ULx86_64_step(cursor: *mut c_void) -> c_int;
-    fn _ULx86_64_get_reg(cursor: *mut c_void, reg: c_int, value: *mut u64) -> c_int;
-}
+struct Cursor([usize; CURSOR_WORDS]);
 
 #[link(name = "c")]
 unsafe extern "C" {
@@ -37,10 +31,10 @@ unsafe extern "C" {
 ///
 /// # Safety
 /// `cursor` must be an initialized libunwind cursor.
-unsafe fn stack_pointer(cursor: *mut c_void) -> Option<u64> {
+unsafe fn stack_pointer(cursor: *mut c_void) -> Option<usize> {
     let mut sp = 0;
     // SAFETY: The caller supplies a valid cursor, and `sp` is a writable word.
-    (unsafe { _ULx86_64_get_reg(cursor, UNW_X86_64_RSP, &raw mut sp) } == 0).then_some(sp)
+    (unsafe { get_reg(cursor, STACK_POINTER, &raw mut sp) } == 0).then_some(sp)
 }
 
 /// Unwind this thread until the frame whose stack area contains `target`.
@@ -53,14 +47,15 @@ unsafe fn stack_pointer(cursor: *mut c_void) -> Option<u64> {
 /// function can have moved its stack pointer down since, for example with `alloca`. A handler
 /// on an alternate stack does not match: its range starts above the target or ends at the
 /// interrupted stack pointer, which is not above the target of a live frame.
-fn frame_is_active(target: u64, jumper: u64) -> bool {
-    let mut context = MaybeUninit::<Context>::uninit();
+fn frame_is_active(target: usize, jumper: usize) -> bool {
+    // Not every `getcontext` writes the floating-point state and the pointers to it.
+    let mut context = MaybeUninit::<Context>::zeroed();
     let context = context.as_mut_ptr().cast::<c_void>();
     let mut cursor = MaybeUninit::<Cursor>::uninit();
     let cursor = cursor.as_mut_ptr().cast::<c_void>();
     // SAFETY: Both buffers have the size and alignment of the C types. This function's frame
     // stays live while the cursor refers to the captured context.
-    if unsafe { _Ux86_64_getcontext(context) != 0 || _ULx86_64_init_local(cursor, context) != 0 } {
+    if unsafe { getcontext(context) != 0 || init_local(cursor, context) != 0 } {
         return false;
     }
     // SAFETY: `init_local` succeeded.
@@ -69,7 +64,7 @@ fn frame_is_active(target: u64, jumper: u64) -> bool {
     };
     let mut found_jumper = false;
     // SAFETY: The cursor stays valid between steps.
-    while unsafe { _ULx86_64_step(cursor) } > 0 {
+    while unsafe { step(cursor) } > 0 {
         // SAFETY: The step succeeded, so the cursor describes the caller.
         let Some(caller) = (unsafe { stack_pointer(cursor) }) else {
             return false;
@@ -99,7 +94,7 @@ fn frame_is_active(target: u64, jumper: u64) -> bool {
 pub unsafe extern "C" fn jump(
     env: *const JumpBuffer,
     value: c_int,
-    jumper: u64,
+    jumper: usize,
     finish: unsafe extern "C" fn(*const JumpBuffer, c_int) -> !,
 ) -> ! {
     // SAFETY: The caller supplies a filled buffer. `finish` runs only for an active frame.
@@ -110,24 +105,3 @@ pub unsafe extern "C" fn jump(
         finish(env, value)
     }
 }
-
-/// Define a function that adds its caller's stack pointer (RDX) and the function after `=>`
-/// (RCX) as arguments and continues in [`jump`]. The tail jump leaves no frame, so it needs no
-/// unwind information.
-macro_rules! jump_function {
-    ($(#[$doc:meta])* $name:ident => $finish:ident) => {
-        $(#[$doc])*
-        #[unsafe(no_mangle)]
-        #[unsafe(naked)]
-        pub unsafe extern "C" fn $name(env: *const JumpBuffer, value: c_int) -> ! {
-            core::arch::naked_asm!(
-                "lea rdx, [rsp + 8]",
-                "lea rcx, [rip + {finish}]",
-                "jmp {jump}",
-                finish = sym $finish,
-                jump = sym crate::jump::jump,
-            )
-        }
-    };
-}
-pub(crate) use jump_function;

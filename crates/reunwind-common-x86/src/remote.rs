@@ -310,7 +310,8 @@ impl RemoteCursor {
                     let space = &*target.as_ptr;
                     // DEVIATION(dyn-registration-flushes-cache, _U_dyn_cancel man page): Invalidate
                     // cached DWARF rows when the shared JIT list changes.
-                    space.rs_cache.sync_dyn_list(&space.dyn_list_key, state);
+                    crate::UnwAddrSpace::cache(target.as_ptr)
+                        .sync_dyn_list(&space.dyn_list_key, state);
                     skip_registered = state.cancels_silently();
                 }
             }

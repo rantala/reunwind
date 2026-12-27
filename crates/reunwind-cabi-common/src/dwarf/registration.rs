@@ -394,7 +394,11 @@ unsafe fn remote_dyn_entry<const N: usize, W: CAbiWord, F: Copy>(
         let Some(get) = space.accessors.get_dyn_info_list_addr else {
             return Ok(None);
         };
-        (get, &space.caching_policy, &space.rs_cache)
+        (
+            get,
+            &space.caching_policy,
+            crate::abi::UnwAddrSpace::cache(as_ptr),
+        )
     };
     // DEVIATION(fallback-stop-unwind, unw_create_addr_space man page): Propagate
     // -UNW_ESTOPUNWIND from dynamic-list address, list/entry memory reads, and

@@ -104,9 +104,8 @@ done
 # local space only loses the foreign cache flush, and a Rust generic
 # library on libunwind's local base hands that base its own local space
 # (foreign-addr-space). The fixture asserts the bindings through dladdr
-# so a silently re-bound run cannot pass. libunwind's local flush given
-# the Rust generic local space (local-first on the Rust generic library)
-# still reads it through libunwind's layout, so that order is not run.
+# so a silently re-bound run cannot pass. verify-mixed-flush.sh checks
+# what libunwind's flush does to a Rust address space.
 ref="${REF_AARCH64_NATIVE_LIBDIR:-}"
 if [[ -n "$ref" && -f "$ref/libunwind.so.11" && -f "$ref/libunwind-aarch64.so.11" ]]; then
     mixed_a="$stage/mixed-pinned-generic"
@@ -132,12 +131,15 @@ if [[ -n "$ref" && -f "$ref/libunwind.so.11" && -f "$ref/libunwind-aarch64.so.11
         "$stage/bin/test-aarch64-mixed-cache-generic-first" "${generic_first[@]}" rust-local
     "$qemu" -L "$sysroot" -E LD_LIBRARY_PATH="$mixed_b/lib" \
         "$stage/bin/test-aarch64-mixed-cache-generic-first" "${generic_first[@]}" rust-generic
+    "$qemu" -L "$sysroot" -E LD_LIBRARY_PATH="$mixed_b/lib" \
+        "$stage/bin/test-aarch64-mixed-cache-local-first" "${local_first[@]}" rust-generic
     for libdir in "$stage/lib" "$ref"; do
         "$qemu" -L "$sysroot" -E LD_LIBRARY_PATH="$libdir" \
             "$stage/bin/test-aarch64-mixed-cache-local-first" "${local_first[@]}"
         "$qemu" -L "$sysroot" -E LD_LIBRARY_PATH="$libdir" \
             "$stage/bin/test-aarch64-mixed-cache-generic-first" "${generic_first[@]}"
     done
+    CC="$cc" scripts/verify-mixed-flush.sh aarch64 "$stage" "$ref" "$qemu" -L "$sysroot"
 else
     echo "SKIP: mixed AArch64 cache and table checks (need both libraries in REF_AARCH64_NATIVE_LIBDIR)"
 fi

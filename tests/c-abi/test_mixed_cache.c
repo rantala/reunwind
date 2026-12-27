@@ -7,7 +7,7 @@
  * incompatible private address-space layouts). The verifier runs the
  * fixture with libunwind's generic library beside the Rust local library
  * in both link orders, with the Rust generic library on libunwind's local
- * base linked generic-first, and on both matched pairs in both orders.
+ * base in both orders, and on both matched pairs in both orders.
  *
  * - The Rust local setter rejects libunwind's generic local space
  *   (foreign-addr-space). List callbacks on a remote space expose the

@@ -350,6 +350,8 @@ pub unsafe fn init_remote(
     // local-first Rust flush cannot invalidate a libunwind generic cache.
     // A Rust generic library gives a foreign base its own local space and
     // searches its remote spaces itself.
+    // libunwind's flush does work on this library's spaces, which reserve
+    // zeroed storage where it writes.
     // Why: unw_create_addr_space(3) publishes only unw_accessors_t; every
     // later field is private, so a mixed install pairing libunwind's local
     // and generic libraries with this library's would otherwise read cache

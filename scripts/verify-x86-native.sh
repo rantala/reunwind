@@ -62,6 +62,7 @@ if [[ -n "$ref" ]]; then
     mkdir -p "$mixed"
     ln -sfn "$libdir/libunwind-x86.so.11" "$mixed/libunwind-x86.so.11"
     ln -sfn "$ref/libunwind.so.11" "$mixed/libunwind.so.11"
+    CC="$cc" scripts/verify-mixed-flush.sh x86 "$stage" "$ref" "$qemu" -L "$sysroot"
 else
     echo "SKIP: mixed i386 library checks (REF_X86_NATIVE_LIBDIR unset)"
 fi

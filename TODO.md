@@ -114,13 +114,8 @@ access, three recovered frames and a second stop after resume.
       and avoid assumptions about the owner's private layout or lifetime.
       [The mixed cache fixture](tests/c-abi/test_mixed_cache.c) counts list
       address fetches before and after each library's flush. Once fixed,
-      require a fresh lookup in both link orders.
-- [ ] Linked local-first beside libunwind's local library, the Rust
-      generic library loses `unw_flush_cache` to libunwind, which then
-      writes into the Rust generic local space through its private layout.
-      Hand libunwind its own local space there, for example as the generic
-      `unw_local_addr_space`, and run [the mixed cache fixture](scripts/verify-aarch64-native.sh#L92)
-      in that order too.
+      require a fresh lookup in both link orders and remove the limit from
+      [Mixing with libunwind](docs/native-targets.md#mixing-with-libunwind).
 - [ ] **Multi-process `UNW_CACHE_GLOBAL` isolation for `strace -f -k`.**
       strace's `src/unwind-libunwind.c` creates one global
       `unw_addr_space_t` with `UNW_CACHE_GLOBAL` and passes per-tracee

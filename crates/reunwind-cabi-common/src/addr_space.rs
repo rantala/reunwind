@@ -96,14 +96,15 @@ pub unsafe fn flush_cache<const N: usize, W: CAbiWord, F: Copy>(
     //
     // SAFETY: The caller passes a valid address space. Flush only this
     // implementation's own cache. With local-first symbol binding there
-    // may be no route to the foreign owner's flush (see TODO.md).
+    // may be no route to the foreign owner's flush (docs/native-targets.md,
+    // "Mixing with libunwind").
     if !unsafe { UnwAddrSpace::is_own(as_ptr) } {
         return;
     }
     // SAFETY: Only the `rs_cache` field is borrowed,
     // shared; `RsCache::flush` just advances an atomic epoch, so it never blocks, even from a
     // signal handler that interrupted a cache lookup on this thread.
-    let cache = unsafe { &(*as_ptr).rs_cache };
+    let cache = unsafe { UnwAddrSpace::cache(as_ptr) };
     cache.flush(lo.into(), hi.into());
 }
 
@@ -153,7 +154,7 @@ pub unsafe fn set_cache_size<const N: usize, W: CAbiWord, F: Copy>(
     }
     // SAFETY: `as_ptr` is this implementation's own space. Only the `rs_cache` field is
     // borrowed, shared, and `RsCache` mutates solely through atomics and shard-locked cells.
-    let cache = unsafe { &(*as_ptr).rs_cache };
+    let cache = unsafe { UnwAddrSpace::cache(as_ptr) };
     match cache.set_size(size) {
         Ok(()) => UnwindError::Success.to_c_return(),
         Err(e) => e.to_c_return(),
@@ -179,7 +180,7 @@ pub unsafe fn set_iterate_phdr_function<const N: usize, W: CAbiWord, F: Copy>(
     }
     let pointer = func.map_or(core::ptr::null_mut(), |f| f as *mut ());
     // SAFETY: Borrow only the synchronized fields of the caller's live address space.
-    let (hook, cache) = unsafe { (&(*as_ptr).iterate_phdr_func, &(*as_ptr).rs_cache) };
+    let (hook, cache) = unsafe { (&(*as_ptr).iterate_phdr_func, UnwAddrSpace::cache(as_ptr)) };
     if hook.swap(pointer, Ordering::AcqRel) != pointer {
         cache.flush(0, 0);
     }
@@ -240,7 +241,7 @@ pub unsafe fn set_caching_policy<const N: usize, W: CAbiWord, F: Copy>(
     // SAFETY: `as_ptr` is this implementation's own space. Only the atomic
     // `caching_policy` and the internally synchronized `rs_cache` fields are borrowed, shared,
     // so threads unwinding through `as_ptr` concurrently never alias a `&mut`.
-    let (cur_policy, cache) = unsafe { (&(*as_ptr).caching_policy, &(*as_ptr).rs_cache) };
+    let (cur_policy, cache) = unsafe { (&(*as_ptr).caching_policy, UnwAddrSpace::cache(as_ptr)) };
     // Store the policy before flushing: `fetch_frame_cfi` snapshots the epoch before reading
     // the policy, so a lookup that read the old policy started under the old epoch and its
     // insert is discarded.
@@ -914,14 +915,13 @@ mod tests {
         use crate::cache::RS_CACHE_ENTRIES;
         use reunwind_dwarf::CfiRegState;
 
-        let mut spaces = [
-            UnwAddrSpace::<1, UnwWord, UnwFpreg>::new_local(UnwAccessors::empty()),
-            UnwAddrSpace::<1, UnwWord, UnwFpreg>::new_remote(
-                UnwAccessors::empty(),
-                ByteOrder::Little,
-            ),
+        // Build one space at a time: two of them overflow a test thread's stack.
+        let builders: [fn() -> UnwAddrSpace<1, UnwWord, UnwFpreg>; 2] = [
+            || UnwAddrSpace::new_local(UnwAccessors::empty()),
+            || UnwAddrSpace::new_remote(UnwAccessors::empty(), ByteOrder::Little),
         ];
-        for space in &mut spaces {
+        for build in builders {
+            let space = &mut build();
             // SAFETY: `space` is a live address space for the duration of this loop.
             unsafe {
                 assert_eq!(set_cache_size(space, 16, 0), 0);
@@ -957,6 +957,41 @@ mod tests {
                 assert!(space.rs_cache.get(0x2000).is_none());
                 assert_eq!(set_cache_size(space, RS_CACHE_ENTRIES, 0), 0);
             }
+        }
+    }
+
+    #[test]
+    fn a_foreign_flush_invalidates_the_cache_and_reaches_no_live_field() {
+        // Stand in for libunwind's unw_flush_cache(3) (foreign-addr-space): add
+        // one to a word after the tag, and find a null list head at any later
+        // offset up to FOREIGN_FLUSH_BYTES.
+        use crate::abi::FOREIGN_FLUSH_BYTES;
+        use core::sync::atomic::AtomicU32;
+        use reunwind_dwarf::CfiRegState;
+        type Space = UnwAddrSpace<1, UnwWord, UnwFpreg>;
+
+        let start = core::mem::offset_of!(Space, owner_magic) + size_of::<u64>();
+        let mut space = Space::new_remote(UnwAccessors::empty(), ByteOrder::Little);
+        let as_ptr: *mut Space = &raw mut space;
+        // SAFETY: All fields admit zero (integers, null pointer, POD extra).
+        let pi: UnwProcInfo = unsafe { core::mem::zeroed() };
+        let row = CfiRegState::new(16, 8, false);
+        // SAFETY: `space` is live, and the foreign range belongs to it.
+        unsafe {
+            for word in 0..8 {
+                for _ in 0..2 {
+                    let cache = UnwAddrSpace::cache(as_ptr);
+                    cache.insert(cache.epoch(), 0x2000, &pi, &row);
+                    assert!(UnwAddrSpace::cache(as_ptr).get(0x2000).is_some());
+                    let counter = as_ptr.byte_add(start + 4 * word).cast::<AtomicU32>();
+                    (*counter).fetch_add(1, Ordering::SeqCst);
+                    assert!(UnwAddrSpace::cache(as_ptr).get(0x2000).is_none());
+                }
+            }
+            let list = as_ptr.byte_add(start + 32).cast::<u8>();
+            let list = core::slice::from_raw_parts(list, FOREIGN_FLUSH_BYTES - start - 32);
+            assert!(list.iter().all(|byte| *byte == 0));
+            assert!(UnwAddrSpace::is_own(as_ptr));
         }
     }
 

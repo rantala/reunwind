@@ -3,8 +3,9 @@
 
 //! Common libunwind layouts parameterized by the target word and cursor length.
 
+use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_void};
-use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64};
+use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering, fence};
 
 use reunwind_core::{
     ByteOrder, ElfDynInfo, UnwCachingPolicy, UnwDynInfo as CoreDynInfo,
@@ -80,6 +81,45 @@ impl CAbiWord for u64 {
 /// bytes on Arm, none elsewhere). `"RUASPC01"` in ASCII.
 pub const ADDR_SPACE_MAGIC: u64 = u64::from_le_bytes(*b"RUASPC01");
 
+/// Bytes after the accessor table and the tag of an address space that this
+/// library leaves to a foreign `unw_flush_cache(3)`.
+///
+/// The local and the generic library both export `unw_flush_cache`, so in a mixed
+/// install libunwind's copy can receive a space that this library created. It
+/// increments a counter shortly after the accessor table, clears the word or
+/// two behind that, then frees and clears a list whose head follows its cache.
+/// The head is at most 118,488 bytes in, on AArch64
+/// ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)).
+/// `scripts/verify-mixed-flush.sh` tests this against real libraries.
+pub const FOREIGN_FLUSH_BYTES: usize = 128 * 1024;
+
+/// Words after [`UnwAddrSpace::owner_magic`] that can hold the foreign counter.
+const FOREIGN_COUNTER_WORDS: usize = 8;
+
+/// Storage that only a foreign `unw_flush_cache(3)` writes ([`FOREIGN_FLUSH_BYTES`]).
+///
+/// It starts out zeroed, so that a foreign flush finds an empty list. The
+/// counter lands in `counters`, whose sum therefore changes with every flush.
+#[repr(C)]
+#[derive(Debug)]
+struct ForeignFlush {
+    counters: [AtomicU32; FOREIGN_COUNTER_WORDS],
+    rest: UnsafeCell<[u8; FOREIGN_FLUSH_BYTES]>,
+}
+
+impl ForeignFlush {
+    /// Return a value that differs after each foreign flush.
+    #[inline]
+    fn count(&self) -> u64 {
+        let words = self.counters.iter();
+        let count = words.fold(0, |sum, word| sum + u64::from(word.load(Ordering::Relaxed)));
+        // What the flushing thread changed before its flush is visible to a
+        // lookup that sees the new count.
+        fence(Ordering::Acquire);
+        count
+    }
+}
+
 /// Opaque address space object (`struct unw_addr_space`).
 #[repr(C)]
 #[derive(Debug)]
@@ -93,6 +133,9 @@ pub struct UnwAddrSpace<const N: usize, W: CAbiWord = UnwWord, F: Copy = UnwFpre
     /// `unw_create_addr_space(3)`), so ownership must be established here
     /// before any later, private field is interpreted.
     pub owner_magic: u64,
+    foreign_flush: ForeignFlush,
+    /// [`ForeignFlush::count`] when `rs_cache` was last flushed for it.
+    foreign_flush_seen: AtomicU64,
     /// Raw `unw_caching_policy_t` (`c_int`); atomic because `unw_set_caching_policy` may run
     /// while other threads unwind through the same address space.
     pub caching_policy: AtomicI32,
@@ -102,7 +145,8 @@ pub struct UnwAddrSpace<const N: usize, W: CAbiWord = UnwWord, F: Copy = UnwFpre
     #[cfg(target_arch = "arm")]
     pub arm_unwind_method: Option<&'static AtomicI32>,
     pub(crate) iterate_phdr_func: AtomicPtr<()>,
-    pub rs_cache: RsCache,
+    /// Use [`Self::cache`] to reach the cache of a live space.
+    pub(crate) rs_cache: RsCache,
     /// Key of the process's dynamic unwind info list ([`crate::registry::DynListState`]) when
     /// `rs_cache` was last known to match it. Local address spaces flush their cache when the
     /// key changes, since `_U_dyn_register(3)` and `_U_dyn_cancel(3)` change which unwind info
@@ -116,6 +160,11 @@ impl<const N: usize, W: CAbiWord, F: Copy> UnwAddrSpace<N, W, F> {
         Self {
             accessors,
             owner_magic: ADDR_SPACE_MAGIC,
+            foreign_flush: ForeignFlush {
+                counters: [const { AtomicU32::new(0) }; FOREIGN_COUNTER_WORDS],
+                rest: UnsafeCell::new([0; FOREIGN_FLUSH_BYTES]),
+            },
+            foreign_flush_seen: AtomicU64::new(0),
             caching_policy: AtomicI32::new(UnwCachingPolicy::Global as c_int),
             byte_order: ByteOrder::NATIVE,
             is_local: true,
@@ -136,22 +185,23 @@ impl<const N: usize, W: CAbiWord, F: Copy> UnwAddrSpace<N, W, F> {
         accessors: UnwAccessors<N, W, F>,
         byte_order: ByteOrder,
     ) -> Self {
-        let mut space = core::mem::MaybeUninit::uninit();
-        // SAFETY: The slot is exclusive and init_remote_at initializes every field.
+        let mut space = core::mem::MaybeUninit::zeroed();
+        // SAFETY: The slot is exclusive and zeroed. init_remote_at initializes the rest.
         unsafe {
             Self::init_remote_at(space.as_mut_ptr(), accessors, byte_order);
             space.assume_init()
         }
     }
 
-    // SAFETY: dst must be exclusive, aligned storage for one address space.
+    // SAFETY: dst must be exclusive, aligned and zeroed storage for one address space.
     pub(crate) const unsafe fn init_remote_at(
         dst: *mut Self,
         accessors: UnwAccessors<N, W, F>,
         byte_order: ByteOrder,
     ) {
-        // SAFETY: Initialize every field of the unpublished address space through raw
-        // pointers. The cache gets its own disjoint, correctly aligned storage.
+        // SAFETY: Initialize the fields of the unpublished address space through raw
+        // pointers. The cache gets its own disjoint, correctly aligned storage. The
+        // foreign flush fields stay zeroed, which leaves their pages unused.
         unsafe {
             (&raw mut (*dst).accessors).write(accessors);
             (&raw mut (*dst).owner_magic).write(ADDR_SPACE_MAGIC);
@@ -164,6 +214,35 @@ impl<const N: usize, W: CAbiWord, F: Copy> UnwAddrSpace<N, W, F> {
             RsCache::init_at(&raw mut (*dst).rs_cache);
             (&raw mut (*dst).dyn_list_key).write(AtomicU64::new(0));
         }
+    }
+
+    /// Borrow the register-state cache, flushed if a foreign `unw_flush_cache(3)`
+    /// ran on this space since the last call. This never blocks.
+    ///
+    /// Call it once per lookup, before reading unwind info: a later foreign flush
+    /// invalidates what the lookup caches when the next lookup calls this.
+    ///
+    /// # Safety
+    /// `as_ptr` must point to a live space that this implementation created.
+    #[inline]
+    pub unsafe fn cache<'a>(as_ptr: *const Self) -> &'a RsCache {
+        // DEVIATION(foreign-addr-space, unw_create_addr_space man page): Keep
+        // zeroed storage where libunwind's unw_flush_cache writes, and treat a
+        // write there as a flush.
+        // Why: Both the local and the generic library export the function, so
+        // link order can hand libunwind a space that this library created.
+        //
+        // SAFETY: The caller guarantees a live space of this layout. Borrow only
+        // synchronized fields.
+        let (foreign, seen, cache) = unsafe {
+            (
+                &(*as_ptr).foreign_flush,
+                &(*as_ptr).foreign_flush_seen,
+                &(*as_ptr).rs_cache,
+            )
+        };
+        cache.sync_foreign_flush(seen, foreign.count());
+        cache
     }
 
     /// Whether `as_ptr` names a space this implementation created.

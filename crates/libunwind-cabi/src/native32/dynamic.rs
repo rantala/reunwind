@@ -8,9 +8,13 @@ use core::ffi::{c_int, c_void};
 use core::ptr;
 use reunwind_cabi_common::registry;
 #[cfg(target_arch = "arm")]
-use reunwind_common_arm::{UnwAddrSpacePtr, UnwDynInfo, UnwProcInfo, UnwTdepProcInfo};
+use reunwind_common_arm::{
+    UnwAddrSpace, UnwAddrSpacePtr, UnwDynInfo, UnwProcInfo, UnwTdepProcInfo,
+};
 #[cfg(target_arch = "x86")]
-use reunwind_common_x86::{UnwAddrSpacePtr, UnwDynInfo, UnwProcInfo, UnwTdepProcInfo};
+use reunwind_common_x86::{
+    UnwAddrSpace, UnwAddrSpacePtr, UnwDynInfo, UnwProcInfo, UnwTdepProcInfo,
+};
 use reunwind_core::{UnwDynInfoFormat, UnwDynOperation, UnwindError};
 
 #[unsafe(no_mangle)]
@@ -36,7 +40,7 @@ pub unsafe extern "C" fn _U_dyn_register(di: *mut UnwDynInfo) {
     // Its DWARF-based ports do not call the validation routine on this path.
 
     // SAFETY: The process's local space owns this synchronized cache.
-    unsafe { (*address_space::local_space()).rs_cache.flush(0, 0) };
+    unsafe { UnwAddrSpace::cache(address_space::local_space()).flush(0, 0) };
 }
 
 // SAFETY: The caller owns a previously registered descriptor, or passes null.
@@ -50,7 +54,7 @@ pub unsafe extern "C" fn _U_dyn_cancel(di: *mut UnwDynInfo) {
     // may still describe the cancelled registration.
 
     // SAFETY: The process's local space owns this synchronized cache.
-    unsafe { (*address_space::local_space()).rs_cache.flush(0, 0) };
+    unsafe { UnwAddrSpace::cache(address_space::local_space()).flush(0, 0) };
 }
 
 // SAFETY: The accessor caller provides one writable word.

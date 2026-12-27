@@ -1016,7 +1016,7 @@ pub unsafe fn with_located_cfi<const N: usize, W: CAbiWord, F: Copy, R>(
         return Err(UnwindError::Invalid);
     }
     // SAFETY: `as_ptr` is this implementation's own space.
-    let (policy, cache) = unsafe { (&(*as_ptr).caching_policy, &(*as_ptr).rs_cache) };
+    let (policy, cache) = unsafe { (&(*as_ptr).caching_policy, UnwAddrSpace::cache(as_ptr)) };
     // unw_create_addr_space(3) requires the same pi pointer for find and put.
     let mut release = None;
     let mut pi = UnwProcInfo {

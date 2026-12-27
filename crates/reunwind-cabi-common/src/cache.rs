@@ -278,6 +278,11 @@ impl RsCache {
         publish_state(seen, state.key(), || self.flush(0, 0));
     }
 
+    /// Flush once `count`, the number of flushes by a foreign library, moves on.
+    pub(crate) fn sync_foreign_flush(&self, seen: &AtomicU64, count: u64) {
+        publish_state(seen, count, || self.flush(0, 0));
+    }
+
     /// Create an empty register-state cache for crate-internal static
     /// storage. Runtime address spaces initialize their embedded cache in
     /// place with [`Self::init_at`], so all 128 slots stay off the stack.

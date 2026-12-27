@@ -498,8 +498,12 @@ impl RemoteCursor {
         let cache_key = (mode << UnwWord::BITS) | u64::from(ip);
         // SAFETY: The cursor's address space is live. These fields only use atomic or shard-locked
         // mutation and are shared with other cursors.
-        let (policy, cache) =
-            unsafe { (&(*target.as_ptr).caching_policy, &(*target.as_ptr).rs_cache) };
+        let (policy, cache) = unsafe {
+            (
+                &(*target.as_ptr).caching_policy,
+                crate::UnwAddrSpace::cache(target.as_ptr),
+            )
+        };
         #[allow(unused_mut, reason = "only a native local cursor shares the list")]
         let mut skip_registered = false;
         #[cfg(target_arch = "arm")]

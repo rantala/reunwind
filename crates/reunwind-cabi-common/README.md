@@ -58,6 +58,12 @@ time directly in the anonymous mapping. By-value remote-space and cache
 construction is crate-internal, so runtime callers cannot put the entire
 cache on their stack.
 
+The space also reserves zeroed storage where libunwind's `unw_flush_cache`
+writes, because link order can hand that function a space of this library.
+Read the cache through `UnwAddrSpace::cache`, which treats such a write as a
+flush. The storage adds 128 KiB to each space. Remote spaces never touch
+those pages.
+
 For table-based JIT registrations, `get_dyn_info_list_addr` supplies the
 address of the target's list. The unwinder reads entries through
 `access_mem` using the target's word size and byte order. With caching

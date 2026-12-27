@@ -1126,7 +1126,12 @@ fn with_frame_cfi<R>(
     let skip_registered = is_local && {
         let state = crate::local::dyn_list_state();
         // SAFETY: `c.as_ptr` is valid; these fields are internally synchronized.
-        let (seen, cache) = unsafe { (&(*c.as_ptr).dyn_list_key, &(*c.as_ptr).rs_cache) };
+        let (seen, cache) = unsafe {
+            (
+                &(*c.as_ptr).dyn_list_key,
+                crate::UnwAddrSpace::cache(c.as_ptr),
+            )
+        };
         cache.sync_dyn_list(seen, state);
         state.cancels_silently()
     };

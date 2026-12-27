@@ -56,6 +56,11 @@ run_guest() {
     shift
     "$qemu" -L "$sysroot" -E LD_LIBRARY_PATH="$libs" "$@"
 }
+if [[ -n "$ref" ]]; then
+    CC="$cc" scripts/verify-mixed-flush.sh s390x "$stage" "$ref" "$qemu" -L "$sysroot"
+else
+    echo "SKIP: mixed s390x cache flushes (REF_S390X_NATIVE_LIBDIR unset)"
+fi
 for variant in local generic; do
     for name in s390x_native s390x_signal native64_proc_info native_reg_state native_cache native_dynamic; do
         fixture="$stage/bin/$variant-$name"

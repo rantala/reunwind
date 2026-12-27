@@ -108,13 +108,10 @@ Set `REF_AARCH64_NATIVE_LIBDIR` to a pinned upstream GNU AArch64 build to
 compare backtrace frame addresses relative to their loaded ELF objects and
 run the same C fixtures against it. The setting also runs the
 [mixed cache fixture](../tests/c-abi/test_mixed_cache.c) with each Rust
-library beside the other libunwind library, in both link orders except the
-Rust generic library linked after libunwind's local library (see
-[TODO.md](../TODO.md#shared-c-abi)). The fixture checks remote range and
-host table searches with the Rust generic library. With the Rust local
-library it verifies that a foreign cache resize fails. Linking that
-library first still leaves libunwind's generic cache intact on flush.
-Link the generic library first for mixed installations.
+library beside the other libunwind library, in both link orders. The fixture
+checks remote range and host table searches with the Rust generic library.
+With the Rust local library it verifies that a foreign cache resize fails.
+See [Mixing with libunwind](#mixing-with-libunwind).
 
 ### Armv7 hard-float
 
@@ -262,6 +259,33 @@ See also the [open tooling items](../TODO.md#tooling-and-environment).
 - `verify-aarch64-asan.sh` takes `AARCH64_ASAN_RUNTIME` and rejects a GCC
   14–16 cross `libasan.a` whose writable `real_strcat` object is in `.text`.
   See [Native AArch64 ASan](building.md#native-aarch64-asan).
+
+## Mixing with libunwind
+
+A process can load the local library from libunwind and the generic library
+from this project, or the reverse. Both libraries export `unw_flush_cache`,
+and the one that comes first in link order receives every call.
+
+| `unw_flush_cache` comes from | Address space created by libunwind | Address space created by this project |
+| --- | --- | --- |
+| libunwind | Flushed | Flushed |
+| This project | **Not flushed** | Flushed |
+
+**Link the library that comes from libunwind first**, for example
+`-lunwind-x86_64 -lunwind` when only the generic library is libunwind's. In the
+other order the Rust flush recognizes the foreign address space and leaves it
+alone. libunwind then keeps its cached rows and dynamic list address after a
+`dlclose()` or a JIT update.
+
+One case fails in both orders. With libunwind's local library and the Rust
+generic library on AArch64, RV64, LoongArch64 and s390x, local cursors use
+libunwind's own cache. Flushing the generic library's `unw_local_addr_space`
+does not reach it, because libunwind exports no function that does.
+
+[verify-mixed-flush.sh](../scripts/verify-mixed-flush.sh) runs the
+[mixed flush fixture](../tests/c-abi/test_mixed_flush.c) in the orders that
+work. The native verifiers call it when their `REF_*_NATIVE_LIBDIR` is set, and
+`verify-phase0.sh` when `REF_PTRACE_LIBDIR` is.
 
 ## Reference comparisons
 

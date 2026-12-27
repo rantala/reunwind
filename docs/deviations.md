@@ -42,7 +42,7 @@ Code: `crates/libunwind-cabi-aarch64/src/remote.rs`
 
 ## `foreign-addr-space` (unw_create_addr_space man page)
 
-Interpret only the public accessor table of another implementation's address space. Reject cursor initialization and private cache, memory and iterator operations with -UNW_EINVAL or a no-op. In particular a local-first Rust flush cannot invalidate a libunwind generic cache. A Rust generic library gives a foreign base its own local space and searches its remote spaces itself.
+Interpret only the public accessor table of another implementation's address space. Reject cursor initialization and private cache, memory and iterator operations with -UNW_EINVAL or a no-op. In particular a local-first Rust flush cannot invalidate a libunwind generic cache. A Rust generic library gives a foreign base its own local space and searches its remote spaces itself. libunwind's flush does work on this library's spaces, which reserve zeroed storage where it writes.
 
 **Why:** unw_create_addr_space(3) publishes only unw_accessors_t; every later field is private, so a mixed install pairing libunwind's local and generic libraries with this library's would otherwise read cache pointers from unrelated bytes.
 

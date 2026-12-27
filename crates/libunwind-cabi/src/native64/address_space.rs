@@ -73,7 +73,7 @@ pub(super) fn flush_local() {
     // Its DWARF-based ports do not call the validation routine on this path.
 
     // SAFETY: LOCAL owns the synchronized cache for the lifetime of the process.
-    unsafe { (*LOCAL.as_ptr()).rs_cache.flush(0, 0) };
+    unsafe { UnwAddrSpace::cache(LOCAL.as_ptr()).flush(0, 0) };
 }
 
 // SAFETY: The cursor's native local address space remains live throughout the call.
@@ -84,7 +84,7 @@ pub(super) unsafe fn step(
     // SAFETY: Borrow only synchronized fields. No cache lock spans an accessor callback.
     let (cache, policy, seen) = unsafe {
         (
-            &(*space).rs_cache,
+            UnwAddrSpace::cache(space),
             &(*space).caching_policy,
             &(*space).dyn_list_key,
         )

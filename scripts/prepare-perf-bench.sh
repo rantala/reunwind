@@ -8,7 +8,8 @@ usage() {
     cat <<'EOF'
 Usage: scripts/prepare-perf-bench.sh --output DIR [options] -- PERF.DATA...
   --linux DIR           Linux checkout with both perf unwinders (default ../linux)
-  --workloads DIR       Workload checkout for revision metadata (default ../perf-backtrace-test-progs)
+  --workloads DIR       Workload checkout for revision metadata
+                        (default vendor/perf-backtrace-test-progs)
   --make-arg ARG        Extra perf make argument (repeatable)
   --jobs N              Parallel build jobs (default nproc)
   --perf FILE           Use an existing dual-backend perf executable
@@ -24,7 +25,7 @@ EOF
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 linux="$root/../linux"
-workloads="$root/../perf-backtrace-test-progs"
+workloads="$root/vendor/perf-backtrace-test-progs"
 jobs=$(nproc)
 out='' perf='' pinned='' rust=''
 make_args=()

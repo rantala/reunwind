@@ -21,7 +21,9 @@ comparison used the same saved stacks, registers and release binaries on
 both sides. The releases were 16.04, 18.04, 20.04, 22.04, 24.04, 25.10,
 26.04, 26.10 and devel (27.04).
 
-Use the [Ubuntu matrix runner](../scripts/perf-ubuntu-matrix.sh) with
+The [Ubuntu matrix runner](../scripts/perf-ubuntu-matrix.sh) builds the
+workloads from the `vendor/perf-backtrace-test-progs` submodule. Set `PROGS`
+to the absolute path of another checkout to use that instead. Run it with
 `KEEP=1` to retain the captures and their root filesystems. Replay each
 capture with `perf script --ns -F tid,time,ip,sym,symoff,dso`. Compare
 the ordered frames for each TID and timestamp, preserving the order of

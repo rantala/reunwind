@@ -272,7 +272,7 @@ kernels and retain the existing paths where the interfaces are unavailable.
 
 ## Container support for perf
 
-The [Ubuntu replay matrix](scripts/perf-ubuntu-matrix.sh#L307) records host
+The [Ubuntu replay matrix](scripts/perf-ubuntu-matrix.sh#L301) records host
 processes launched with a copied rootfs's loader. Extend coverage to live
 workloads in distinct PID and mount namespaces.
 

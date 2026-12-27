@@ -77,7 +77,8 @@ def loaded_libraries(perf, libdir):
 
 
 def revision(directory):
-    if not directory.is_dir():
+    # In an uninitialized submodule, git would report the commit of the parent repository.
+    if not (directory / ".git").exists():
         return None
     result = subprocess.run(["git", "-C", directory, "rev-parse", "HEAD"],
                             capture_output=True, text=True)

@@ -92,6 +92,9 @@ gotos.
 - The [verification scripts](scripts/) stage the [public headers](include/)
   and [pkg-config files](pkgconfig/) and verify the ABI against the
   [pinned submodule](vendor/libunwind/).
+- [perf-backtrace-test-progs](https://github.com/rantala/perf-backtrace-test-progs),
+  a submodule in `vendor/`, holds the workloads for the perf comparisons.
+  Builds and tests do not need it.
 
 ## Documentation
 

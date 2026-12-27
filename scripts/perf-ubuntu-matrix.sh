@@ -12,8 +12,8 @@
 #
 #   build    Install gcc, g++, clang, make and, where the archive has them, lld, mold,
 #            gold, Go and Rust in an ubuntu:<release> container, cached as the image
-#            ru-perf-matrix:<release>. Build the ../perf-backtrace-test-progs
-#            workloads that this toolchain can compile. Copy only the programs and the
+#            ru-perf-matrix:<release>. Build the workloads in
+#            $PROGS that this toolchain can compile. Copy only the programs and the
 #            shared objects they load (found with ldd, plus libgcc_s) to
 #            $OUT/<release>/rootfs. Absolute symbolic links in the copy are rewritten
 #            to stay inside it.
@@ -48,7 +48,8 @@
 #   REF_LIB   directory with the reference libunwind.so.11 (default /tmp/perfdiff/ref-lib)
 #   RUST_LIB  directory with reunwind's libunwind.so.11
 #             (default ${CARGO_TARGET_DIR:-target}/abi-stage/lib from verify-phase0.sh)
-#   PROGS     perf-backtrace-test-progs checkout (default: next to the main checkout)
+#   PROGS     perf-backtrace-test-progs checkout, as an absolute path
+#             (default: the submodule vendor/perf-backtrace-test-progs)
 #   STEPS     default "build record compare"
 #   PROGRAMS  only these programs (default: everything the release can build)
 #   ROUNDS FREQ STACK EVENT MMAP_PAGES   recording parameters (defaults 1, 499, 65528,
@@ -63,19 +64,12 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SELF="$ROOT/scripts/$(basename "$0")"
 
-# The test programs live next to the main checkout, also when this runs from a worktree.
-default_progs() {
-    local common
-    common=$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || common=$ROOT/.git
-    echo "$(dirname "$(dirname "$common")")/perf-backtrace-test-progs"
-}
-
 export RELEASES=${RELEASES:-16.04 18.04 20.04 22.04 24.04 25.10 26.04 26.10 devel}
 export OUT=${OUT:-/tmp/ru-ubuntu-matrix}
 export PERF=${PERF:-/tmp/perf-reunwind-build/perf}
 export REF_LIB=${REF_LIB:-/tmp/perfdiff/ref-lib}
 export RUST_LIB=${RUST_LIB:-${CARGO_TARGET_DIR:-$ROOT/target}/abi-stage/lib}
-export PROGS=${PROGS:-$(default_progs)}
+export PROGS=${PROGS:-$ROOT/vendor/perf-backtrace-test-progs}
 export STEPS=${STEPS:-build record compare}
 export PROGRAMS=${PROGRAMS:-}
 export ROUNDS=${ROUNDS:-1}
@@ -414,7 +408,11 @@ for tool in docker readelf python3; do
         exit 1
     }
 done
-for f in "$PERF" "$REF_LIB/libunwind.so.11" "$RUST_LIB/libunwind.so.11" "$PROGS/Makefile"; do
+if [ ! -e "$PROGS/Makefile" ]; then
+    echo "ERROR: no test programs in $PROGS. Run git submodule update --init --recursive or set PROGS." >&2
+    exit 1
+fi
+for f in "$PERF" "$REF_LIB/libunwind.so.11" "$RUST_LIB/libunwind.so.11"; do
     [ -e "$f" ] || {
         echo "ERROR: $f not found" >&2
         exit 1

@@ -209,7 +209,10 @@ make -C ../linux/tools/perf O=/tmp/perf-reunwind-build LIBUNWIND=1 LIBUNWIND_DIR
 LD_LIBRARY_PATH="$PWD/target/abi-stage/lib" /tmp/perf-reunwind-build/perf test dwarf
 ```
 
-Use `../perf-backtrace-test-progs` for differential workloads. See
+Use the `vendor/perf-backtrace-test-progs` submodule for differential workloads.
+Set `PROGS` for `perf-ubuntu-matrix.sh` or `--workloads` for
+`prepare-perf-bench.sh` to use another checkout. Commit workload changes in
+that repository first, then move the submodule to the pushed commit. See
 [native Linux targets](docs/native-targets.md) for prerequisites and
 reference library settings. The [perf replay guide](docs/perf-replay.md)
 covers recording and comparison commands. Run the relevant scripts in

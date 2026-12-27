@@ -11,27 +11,33 @@
 # order, and then what is no longer needed is pruned:
 #
 #   build    Install gcc, g++, clang, make and, where the archive has them, lld, mold,
-#            gold, Go and Rust in an ubuntu:<release> container, cached as the image
+#            gold, Go, Rust, musl-gcc and the 32-bit libraries in an ubuntu:<release>
+#            container, cached as the image
 #            ru-perf-matrix:<release>. Build the workloads in
 #            $PROGS that this toolchain can compile. Copy only the programs and the
 #            shared objects they load (found with ldd, plus libgcc_s) to
-#            $OUT/<release>/rootfs. Absolute symbolic links in the copy are rewritten
-#            to stay inside it.
+#            $OUT/<release>/rootfs. Absolute symbolic links in the copy are made
+#            relative, so that they stay inside it.
 #   record   Record each program on the host with `perf record --call-graph dwarf`.
 #            Dynamic programs start through the release's own dynamic loader with
-#            LD_LIBRARY_PATH in the rootfs. The release's libc, libstdc++, libgcc_s
+#            LD_LIBRARY_PATH in the rootfs. A copy of the loader beside the programs
+#            lets those that search next to /proc/self/exe find their plugins. The
+#            release's libc, libstdc++, libgcc_s
 #            and their CFI are what perf unwinds, and perf sees host paths for every
 #            DSO. perf itself starts through the host's loader with --library-path,
 #            so that the workload inherits LD_LIBRARY_PATH without an intermediate
 #            process. Older perf builds can then replay these recordings without
 #            picking a stale libc mapping left by an exec in a wrapper such as env
 #            or sh. The summary flags any sample that reaches a C or C++ runtime
-#            outside the rootfs.
+#            outside the rootfs. Build IDs are not recorded: to find them, perf
+#            would unwind every sample with libdw, which elfutils 0.190 does not
+#            survive for cfi-edge:deref_size.
 #   compare  Report every recording with unwind.style=libunwind and the pinned
 #            upstream libunwind ($REF_LIB) and reunwind ($RUST_LIB), and compare
 #            the callchains sample by sample. With LIBDW=1 (default), also run
 #            tools/compare.py with the reference library, which compares libunwind
-#            with libdw on the same perf.data.
+#            with libdw on the same perf.data. A program:scenario entry also gets
+#            that scenario's expected callchain checked with both libraries.
 #   prune    (always, unless KEEP=1) Delete the recordings and reports of programs
 #            whose callchains match, and the rootfs once no recording needs it.
 #
@@ -51,12 +57,15 @@
 #   PROGS     perf-backtrace-test-progs checkout, as an absolute path
 #             (default: the submodule vendor/perf-backtrace-test-progs)
 #   STEPS     default "build record compare"
-#   PROGRAMS  only these programs (default: everything the release can build)
+#   PROGRAMS  only these entries, each a program or program:scenario
+#             (default: everything the release can build)
+#   SCENARIO_ROUNDS  rounds for the program:scenario entries (default 40)
 #   ROUNDS FREQ STACK EVENT MMAP_PAGES   recording parameters (defaults 1, 499, 65528,
 #             cycles:u, 512; perf's default 129 pages lose samples with 64 KiB stack dumps)
 #   JOBS      parallel reports in the compare step (default 1)
 #   BUILD_CPUS  CPUs for the build container (default 4)
-#   REBUILD=1   rebuild the rootfs even if it exists
+#   REBUILD=1   rebuild the rootfs even if it exists. Remove an image cached before
+#               this script gained a toolchain package, or its programs are missing.
 #   LIBDW=0     skip tools/compare.py
 #   KEEP=1      keep every recording, report, and rootfs
 set -euo pipefail
@@ -73,6 +82,7 @@ export PROGS=${PROGS:-$ROOT/vendor/perf-backtrace-test-progs}
 export STEPS=${STEPS:-build record compare}
 export PROGRAMS=${PROGRAMS:-}
 export ROUNDS=${ROUNDS:-1}
+export SCENARIO_ROUNDS=${SCENARIO_ROUNDS:-40}
 export FREQ=${FREQ:-499}
 export STACK=${STACK:-65528}
 export EVENT=${EVENT:-cycles:u}
@@ -89,14 +99,20 @@ renice -n 19 -p $$ >/dev/null 2>&1 || true
 ionice -c 3 -p $$ >/dev/null 2>&1 || true
 
 # Programs built in every release where the toolchain manages, grouped into sets for
-# the summary. dynamic-corner is left out: it finds its plugins next to
-# /proc/self/exe, which is the dynamic loader when started through it.
+# the summary. A name after a colon is the scenario to record instead of the program's
+# default workload. Scenarios that need breakpoint events are left out. Programs that execute another image are left out, because the new
+# image would start with the host's loader.
 C_PROGS="c-gcc-O0 c-gcc-O1 c-gcc-O2 c-gcc-O3 c-gcc-Os c-gcc-Og
 c-clang-O0 c-clang-O1 c-clang-O2 c-clang-O3 c-clang-Os c-clang-Oz
 c-gcc-O2-fp c-gcc-O2-nopie c-gcc-O2-debugframe c-gcc-O2-debugframe-split
 c-gcc-O2-debugframe-gz c-gcc-O2-fp-nocfi c-gcc-O2-lto c-clang-O2-lto
 c-gcc-O2-gold c-gcc-O2-lld c-gcc-O2-mold c-gcc-O2-debugframe-mold
-c-gcc-O2-no-eh-frame-hdr c-gcc-O2-stripped c-clang-O2-gas c-clang-O2-lld"
+c-gcc-O2-no-eh-frame-hdr c-gcc-O2-stripped c-clang-O2-gas c-clang-O2-lld
+c-clang-O2-bbsections c-gcc-O2-minidebuginfo c-gcc-O2-align8-buildid
+c-gcc-O2-debugframe-zlib-gnu c-gcc-O2-debugframe-zstd c-gcc-O2-debugframe-dwarf4
+c-gcc-O2-debugframe-dwarf5 c-gcc-O2-debugframe-mold-objcopy c-gcc-O2-sectionless-bfd
+c-gcc-O2-cfi-exe c-gcc-O2-cfi-dso c-gcc-O2-base-exe c-gcc-O2-base-dso
+c-gcc-O2:c_signal c-gcc-O2:c_pthread c-gcc-O2:c_pthreads c-gcc-O2:c_shlib"
 STATIC_PROGS="c-gcc-O2-static c-gcc-O2-static-mold c-gcc-O2-static-pie c-gcc-O2-static-hdr-bfd"
 CORNER_PROGS="corner-gcc-O0 corner-gcc-O1 corner-gcc-O2 corner-gcc-O3 corner-gcc-Os corner-gcc-Og
 corner-clang-O0 corner-clang-O1 corner-clang-O2 corner-clang-O3 corner-clang-Os corner-clang-Oz
@@ -106,13 +122,59 @@ CPP_PROGS="cpp-gcc-O0 cpp-gcc-O1 cpp-gcc-O2 cpp-gcc-O3 cpp-gcc-Os
 cpp-clang-O0 cpp-clang-O1 cpp-clang-O2 cpp-clang-O3 cpp-clang-Os pthread-cancel"
 RUST_PROGS="rust-debug rust-opt1 rust-release rust-opts rust-lto rust-release-fp"
 GO_PROGS="go go-noopt gocgo"
-MISC_PROGS="fault-entry splitstack-gcc splitstack-gcc-control"
+MISC_PROGS="fault-entry splitstack-gcc splitstack-gcc-control dynamic-corner cfi-cycle
+frame-sframe-mixed frame-sframe-only
+dynamic-corner:jit_fp dynamic-corner:jit_nofp dynamic-corner:plain_dso inlines-cpp:cpp_inlines
+noncontig-dso:noncontig_dso dso-reuse:dso_reuse cache-stress:cache_stress
+ifunc-lazy:ifunc_lazy ifunc-lazy:ifunc_eager second-rx-segment:second_rx second-rx-control:second_rx
+sig-nested:sig_nested sig-nested:swapcontext sig-nested:siglongjmp sig-nested:siglongjmp_same
+libgcc-unwind:unwind_backtrace libgcc-unwind:unwind_search fallback-edge:sa_restorer
+fp-stride-limit:mixed_cfi fp-stride-over:mixed_cfi fp-stride-control:mixed_cfi
+fp-altstack:fp_altstack fp-altstack-control:fp_altstack noreturn-end:noreturn_end"
+# Hand-written call frame information: encodings, expressions and damaged indexes.
+CFI_PROGS="cfi-edge:signal_entry cfi-edge:reg_ra cfi-edge:val_offset cfi-edge:deref_size
+cfi-edge:def_cfa_after_expr cfi-edge:deep_state cfi-edge:fde_boundary cfi-edge:stack_dump
+cfi-edge:stack_dump_short
+cfi-edge-debugframe:signal_entry cfi-edge-debugframe:reg_ra cfi-edge-debugframe:val_offset
+cfi-edge-debugframe:deref_size cfi-edge-debugframe:def_cfa_after_expr cfi-edge-debugframe:deep_state
+cfi-expr-edge:expr_bra cfi-expr-edge:expr_addr cfi-expr-edge:cfa_exotic
+cfi-expr-edge-split:expr_bra cfi-expr-edge-split:expr_addr cfi-expr-edge-split:cfa_exotic
+cfi-reg-expr:expr_rip cfi-reg-expr:val_expr_rip cfi-reg-expr:val_expr_reg
+cfi-reg-expr:val_expr_reg_opreg cfi-reg-expr:reg_chain
+cfi-encoding-edge:restore cfi-encoding-edge:loop_ok cfi-encoding-edge:skip_end
+cfi-encoding-edge:steps_over cfi-encoding-edge:stack_mid cfi-encoding-edge:stack_over
+cfi-encoding-edge:eh_aug cfi-encoding-edge:zpr_uleb cfi-encoding-edge:sdata2
+cfi-encoding-edge:aligned cfi-encoding-edge:expr_mod cfi-encoding-edge:div_zero
+cfi-encoding-edge:mod_zero cfi-encoding-edge:code_align cfi-encoding-edge:ra_column
+cfi-encoding-edge:data_align cfi-encoding-edge:cie_v3 cfi-encoding-edge:extended
+cfi-encoding-edge:unaligned_cfa
+cfi-register-swap:reg_swap cfi-register-stack:reg_swap cfi-setloc-debugframe:setloc_debugframe
+cfi-sized-aug:sized_aug cfi-dwarf64:mixed_cfi
+cfi-bridge-control:mixed_cfi cfi-bridge-fp:mixed_cfi cfi-bridge-frameless:mixed_cfi
+cfi-debug-bridge-eh:mixed_cfi cfi-debug-bridge-both:mixed_cfi cfi-debug-bridge-hole:mixed_cfi
+cfi-debug-bridge-side:mixed_cfi
+fde-nested:fde_nested fde-nested:fde_nested_tail fde-nested-control:fde_nested
+fde-nested-control:fde_nested_tail fde-nested-nohdr-inner:fde_nested
+fde-nested-nohdr-inner:fde_nested_tail fde-nested-nohdr-outer:fde_nested
+fde-nested-nohdr-outer:fde_nested_tail fde-overlap:fde_overlap fde-zero-range:mixed_cfi
+eh-hdr-control:mixed_cfi eh-hdr-unsorted:mixed_cfi eh-hdr-short:mixed_cfi eh-hdr-long:mixed_cfi
+eh-hdr-version:mixed_cfi eh-hdr-pcrel:mixed_cfi eh-hdr-datarel:mixed_cfi
+eh-split-phdr-control:mixed_cfi eh-split-phdr-sstrip:mixed_cfi eh-omit-table:mixed_cfi
+frame-lld-near:frame_lld frame-lld-wide:frame_lld frame-lld-far:frame_lld"
+M32_PROGS="c-gcc-O2-m32 c-clang-O2-m32 c-gcc-O2-fp-m32 c-gcc-O2-debugframe-m32
+c-gcc-O2-debugframe-split-m32 c-gcc-O2-debugframe-gz-m32
+corner-gcc-O2-m32 corner-clang-O2-m32 corner-gcc-O2-fp-m32
+c-gcc-O2-m32:c_signal c-gcc-O2-m32:c_shlib
+edge-m32:ebp_zero_outer edge-m32:pc_thunk edge-m32:pc_thunk_nocfi edge-m32:vdso_syscall
+datarel-m32:datarel datarel-m32:pcrel"
+MUSL_PROGS="c-musl-O2 c-musl-O2:c_signal c-musl-O2:c_pthread c-musl-O2:c_shlib"
 export ALL_PROGS
-ALL_PROGS=$(echo $C_PROGS $STATIC_PROGS $CORNER_PROGS $CPP_PROGS $RUST_PROGS $GO_PROGS $MISC_PROGS)
+ALL_PROGS=$(echo $C_PROGS $STATIC_PROGS $CORNER_PROGS $CPP_PROGS $RUST_PROGS $GO_PROGS $MISC_PROGS \
+    $CFI_PROGS $M32_PROGS $MUSL_PROGS)
 
 program_set() {
     local p=$1 set
-    for set in C STATIC CORNER CPP RUST GO MISC; do
+    for set in C STATIC CORNER CPP RUST GO MISC CFI M32 MUSL; do
         local list="${set}_PROGS"
         case " $(echo ${!list}) " in *" $p "*)
             echo "$set" | tr 'A-Z' 'a-z'
@@ -134,7 +196,8 @@ if ! apt-get update; then
     apt-get update || exit 1
 fi
 apt-get install -y --no-install-recommends gcc g++ clang make binutils libc6-dev || exit 1
-for p in lld mold binutils-gold golang-go rustc cargo; do
+for p in lld mold binutils-gold golang-go rustc cargo gcc-multilib g++-multilib musl-tools llvm \
+    python3 xz-utils zstd; do
     apt-get install -y --no-install-recommends "$p" || echo "optional package $p unavailable"
 done
 apt-get clean
@@ -161,13 +224,21 @@ done
 exec go "\$@"
 EOF
 chmod +x build/go
+# musl-gcc links without the .eh_frame_hdr index that gcc on Alpine asks for.
+cat >build/musl-gcc <<EOF
+#!/bin/sh
+exec musl-gcc "\$@" -Wl,--eh-frame-hdr
+EOF
+chmod +x build/musl-gcc
+files=$(for p in $PROGRAMS_TO_BUILD; do echo ${p%%:*}; done | sort -u)
 targets=""
-for p in $PROGRAMS_TO_BUILD; do targets="$targets bin/$p"; done
-nice -n 19 make -k -j"$(nproc)" GO=/work/build/go $targets >build/make.log 2>&1
+for p in $files; do targets="$targets bin/$p"; done
+nice -n 19 make -k -j"$(nproc)" GO=/work/build/go MUSL_CC=/work/build/musl-gcc \
+    $targets >build/make.log 2>&1
 # Without C++20 coroutines, build the C++ workload without its coroutine scenario.
 sed -e "/#include <coroutine>/d" -e "/^struct Task {/,/^int main/{/^int main/!d}" \
     -e "/scenario_coroutine();/d" src/cpp/workload.cpp >build/workload-nocoro.cpp
-for p in $PROGRAMS_TO_BUILD; do
+for p in $files; do
     case $p in cpp-*) ;; *) continue ;; esac
     [ -x bin/$p ] && continue
     cxx=g++
@@ -182,7 +253,7 @@ for p in $PROGRAMS_TO_BUILD; do
     done
 done
 for p in $PROGRAMS_TO_BUILD; do
-    [ -x bin/$p ] && echo $p
+    [ -x bin/${p%%:*} ] && echo $p
 done >programs.txt
 {
     echo "release: $(. /etc/os-release && echo "$VERSION_ID $VERSION_CODENAME")"
@@ -203,9 +274,12 @@ libs=$({
     done
     ldconfig -p | awk "\$1 == \"libgcc_s.so.1\" && /x86-64/ { print \$NF }"
 } | sort -u)
+loaders=$(for p in $files; do
+    readelf -l bin/$p 2>/dev/null | sed -n "s/.*Requesting program interpreter: \(.*\)]\$/\1/p"
+done | sort -u)
 # Stage each file and every symbolic link on the way to it, with canonical directories,
 # plus the directory links of merged-/usr releases.
-for f in /lib64/ld-linux-x86-64.so.2 $libs; do
+for f in /lib64/ld-linux-x86-64.so.2 $loaders $libs; do
     n=0
     while [ $n -lt 16 ]; do
         echo "$(readlink -f "$(dirname "$f")")/$(basename "$f")"
@@ -215,12 +289,15 @@ for f in /lib64/ld-linux-x86-64.so.2 $libs; do
         n=$((n + 1))
     done
 done >build/stage.list
-for d in /lib /lib64 /bin; do [ -L $d ] && echo $d; done >>build/stage.list
+for d in /lib /lib32 /lib64 /bin; do [ -L $d ] && echo $d; done >>build/stage.list
 for f in $libs; do readlink -f "$(dirname "$f")"; done | awk "!seen[\$0]++" >libdirs.txt
 mkdir -p /stage/work
 cp -a bin programs.txt toolchain.txt libdirs.txt build/make.log /stage/work/
 [ -f build/notes.txt ] && cp build/notes.txt /stage/work/
 sort -u build/stage.list | tar -cf - -T - 2>/dev/null | tar -C /stage -xf -
+find /stage -type l -lname "/*" | while read -r link; do
+    ln -sfnr "/stage$(readlink "$link")" "$link"
+done
 '
 
 ensure_image() {
@@ -246,15 +323,6 @@ remove_tree() {
     fi
 }
 
-# Keep the absolute symbolic links of a rootfs inside it.
-fix_rootfs() {
-    local root=$1 link target
-    while IFS= read -r -d '' link; do
-        target=$(readlink "$link")
-        ln -sfn "$root$target" "$link"
-    done < <(find "$root" -type l -lname '/*' -print0)
-}
-
 build_release() {
     local rel=$1 dir=$OUT/$1 ctr=ru-perf-matrix-build-$1 progs f
     mkdir -p "$dir"
@@ -273,7 +341,6 @@ build_release() {
     mkdir -p "$dir/rootfs"
     docker cp "$ctr:/stage" - | tar -x -C "$dir/rootfs" --no-same-owner --strip-components=1
     docker rm "$ctr" >/dev/null
-    fix_rootfs "$dir/rootfs"
     # Keep the build description beside the rootfs, which pruning may remove.
     for f in programs.txt toolchain.txt make.log notes.txt; do
         [ ! -f "$dir/rootfs/work/$f" ] || cp "$dir/rootfs/work/$f" "$dir/$f"
@@ -299,10 +366,11 @@ release_libpath() {
 }
 
 record_one() {
-    local rel=$1 p=$2 root=$OUT/$1/rootfs dir=$OUT/$1 bin loader libpath= workload status
-    bin=$root/work/bin/$p
+    local rel=$1 p=${2/:/.} root=$OUT/$1/rootfs dir=$OUT/$1 bin loader beside libpath= workload status
+    bin=$root/work/bin/${2%%:*}
     mkdir -p "$dir/data"
     workload=("$bin" "$ROUNDS")
+    [[ $2 != *:* ]] || workload=("$bin" "$SCENARIO_ROUNDS" "${2#*:}")
     if [ -n "$(interp "$bin")" ]; then
         loader=$(readlink -f "$root$(interp "$bin")")
         case $loader in "$root"/*) ;; *)
@@ -312,19 +380,21 @@ record_one() {
             ;;
         esac
         libpath=$(release_libpath "$rel")
-        workload=("$loader" "${workload[@]}")
+        beside=$root/work/bin/$(basename "$loader")
+        [ -e "$beside" ] || cp "$loader" "$beside"
+        workload=("$beside" "${workload[@]}")
     fi
     # The workload inherits LD_LIBRARY_PATH, which unlike --library-path also survives
     # corner's fork+execv; perf gets its libunwind through --library-path instead.
     status=0
     LD_LIBRARY_PATH=$libpath "$PERF_LOADER" --library-path "$REF_LIB" "$PERF" record -q \
-        --no-buildid-cache -m "$MMAP_PAGES" -e "$EVENT" -F "$FREQ" --call-graph "dwarf,$STACK" \
+        --no-buildid -m "$MMAP_PAGES" -e "$EVENT" -F "$FREQ" --call-graph "dwarf,$STACK" \
         -o "$dir/data/$p.data" -- "${workload[@]}" >/dev/null 2>"$dir/data/$p.rec.err" || status=$?
     echo "$status" >"$dir/data/$p.rec.status"
 }
 
 compare_one() {
-    local rel=$1 p=$2 dir=$OUT/$1 lib name status
+    local rel=$1 p=${2/:/.} dir=$OUT/$1 lib name status
     local data=$dir/data/$p.data cmp=$dir/cmp
     mkdir -p "$cmp"
     [ -s "$data" ] || return 0
@@ -338,7 +408,7 @@ compare_one() {
     done
     diff "$cmp/$p.ref.txt" "$cmp/$p.rust.txt" |
         "$ROOT/scripts/annotate-unwind-steps.sh" "$cmp/$p.rust.err" >"$cmp/$p.diff" || true
-    python3 -I - "$rel" "$p" "$(program_set "$p")" "$cmp" "$OUT/$rel/rootfs" \
+    python3 -I - "$rel" "$p" "$(program_set "$2")" "$cmp" "$OUT/$rel/rootfs" \
         "$(cat "$dir/data/$p.rec.status" 2>/dev/null || echo 0)" >"$cmp/$p.summary" <<'PY'
 import os
 import re
@@ -368,6 +438,14 @@ for chain in ref:
 print(rel, prog, pset, n, differ, srec, status["ref"], status["rust"], len(foreign),
       ",".join(sorted(foreign)) or "-")
 PY
+    if [[ $2 == *:* ]]; then
+        for name in ref rust; do
+            lib=$REF_LIB
+            [ "$name" = rust ] && lib=$RUST_LIB
+            LD_LIBRARY_PATH=$lib python3 -I "$PROGS/tools/compare.py" --perf "$PERF" \
+                --scenario "${2#*:}" "$data" >"$cmp/$p.$name.chain" 2>&1 || true
+        done
+    fi
     if [ "$LIBDW" != 0 ]; then
         mkdir -p "$dir/libdw"
         LD_LIBRARY_PATH=$REF_LIB python3 -I "$PROGS/tools/compare.py" --perf "$PERF" "$data" \
@@ -472,8 +550,8 @@ case " $STEPS " in *" compare "*) ;; *) exit 0 ;; esac
 summary=$OUT/summary.txt
 for rel in $RELEASES; do
     programs_of "$rel" | while read -r p; do
-        cat "$OUT/$rel/cmp/$p.summary" 2>/dev/null ||
-            echo "$rel $p $(program_set "$p") 0 0 norecord - - 0 -"
+        cat "$OUT/$rel/cmp/${p/:/.}.summary" 2>/dev/null ||
+            echo "$rel ${p/:/.} $(program_set "$p") 0 0 norecord - - 0 -"
     done
 done >"$OUT/summary.raw"
 python3 -I - "$OUT/summary.raw" "$OUT" >"$summary" <<'PY'
@@ -500,14 +578,31 @@ for (rel, pset), (progs, n, differ, pdiff) in table.items():
 print()
 print("Programs with differing samples, a failed recording or report (exit status),")
 print("or runtime DSOs outside the rootfs:")
-print(f"{'release':8} {'program':28} {'samples':>7} {'differ':>6} record ref rust foreign")
+print(f"{'release':8} {'program':42} {'samples':>7} {'differ':>6} record ref rust foreign")
 for rel, prog, n, differ, srec, sref, srust, foreign in bad:
-    print(f"{rel:8} {prog:28} {n:>7} {differ:>6} {srec:>6} {sref:>3} {srust:>4} {foreign}")
+    print(f"{rel:8} {prog:42} {n:>7} {differ:>6} {srec:>6} {sref:>3} {srust:>4} {foreign}")
+
+# The expected callchain of each scenario, from the first libunwind line that
+# tools/compare.py prints: "3/4 chains matched", or a count for each expected frame.
+print()
+print("Expected callchains (tools/compare.py --scenario):")
+print(f"{'release':8} {'program.scenario':42} reference | reunwind")
+for rel, prog, *_ in rows:
+    found = []
+    for name in ("ref", "rust"):
+        path = os.path.join(out, rel, "cmp", f"{prog}.{name}.chain")
+        if not os.path.exists(path):
+            continue
+        with open(path, errors="replace") as f:
+            hits = [line.split("libunwind:", 1)[1].strip() for line in f if "libunwind:" in line]
+        found.append(hits[0].replace(" chains matched", "") if hits else "no result")
+    if found:
+        print(f"{rel:8} {prog:42} {' | '.join(found)}")
 
 # libunwind (reference library) vs libdw: the tools/compare.py summary row.
 print()
 print("libunwind vs libdw (tools/compare.py, reference library):")
-print(f"{'release':8} {'program':28} samples same lu<dw dw<lu diverge complete(lu/dw)")
+print(f"{'release':8} {'program':42} samples same lu<dw dw<lu diverge complete(lu/dw)")
 for rel, prog, *_ in rows:
     path = os.path.join(out, rel, "libdw", f"{prog}.txt")
     row = "-"
@@ -517,6 +612,6 @@ for rel, prog, *_ in rows:
             if fields and fields[0] == prog and len(fields) >= 8:
                 row = " ".join(fields[1:6]) + " " + "".join(fields[6:8])
                 break
-    print(f"{rel:8} {prog:28} {row}")
+    print(f"{rel:8} {prog:42} {row}")
 PY
 cat "$summary"

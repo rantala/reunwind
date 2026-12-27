@@ -194,40 +194,15 @@ kernels and retain the existing paths where the interfaces are unavailable.
 
 ## Perf compatibility
 
-- [ ] Replay the Go recordings (`bin/go`, `bin/go-noopt`, `bin/gocgo`) and
-      `c-gcc-O2-debugframe-gz` of `perf-backtrace-test-progs` against
-      `libdw`. Their zlib `.debug_frame` used to be skipped, so the chains
-      stopped at `runtime.main`.
-- [ ] Extend the [Ubuntu replay matrix](docs/perf-ubuntu-replay.md) to
-      32-bit, musl, SFrame, MiniDebugInfo and the remaining toolchain-only
-      cases, plus `dynamic-corner`.
-- [ ] **Wire the December 2026 `perf-backtrace-test-progs` fixtures
-      into verification.** The workload programs added there since
-      the last replay (`eh-hdr-*`, `cfi-encoding-edge`,
-      `cfi-reg-expr`, `apx-edge`, `shstk-edge`, `uprobe-workload`,
-      `edge-aarch64-sme`, `edge-armhf-ehabi`, `edge-s390x-frames`,
-      `edge-riscv64-zicfiss` and the new `edge-m32` scenarios) are in
-      no program set in
-      [perf-ubuntu-matrix.sh](scripts/perf-ubuntu-matrix.sh) and not
-      in [coverage](docs/test-coverage.md), and the matrix records
-      each program once without a scenario argument while these
-      fixtures select cases through `SCENARIO=` in the workloads'
-      own `tools/run.sh`. Add per-scenario recordings (or replay the
-      recordings under the workloads' `data/` through
-      [diff-remote-perf.sh](scripts/diff-remote-perf.sh) and the
-      native verifiers), and judge chain correctness against
-      `compare.py`'s default ground-truth chains: treat the
-      workloads' `--expect-current` lists (`KNOWN_DIVERGENCES`,
-      `EMPTY_CHAIN_DIVERGENCES`) as upstream libunwind/libdw bugs to
-      recheck against DWARF 5 and the LSB, never as expected
-      reunwind output. The ppc64le `savegpr` and RV32 `c_jal`
-      fixtures stay out: [target scope](AGENTS.md#target-scope)
-      leaves PPC64 unimplemented and excludes RV32.
-  - [ ] Include the x86-64 expression cases in regular perf replay.
-        On perf 7.4.rc5, `stack_mid` reached `main` for 255/255 samples
-        with reunwind and 0/255 with pinned libunwind
-        ([dwarf-expression-stack](docs/deviations.md#dwarf-expression-stack-dwarf-5-251)).
-        Both libraries reached `main` on all 254 `steps_over` samples.
+- [ ] **Record the remaining `perf-backtrace-test-progs` fixtures.**
+      `apx-edge` needs a processor with APX, `shstk-edge` one with CET, and
+      `edge-riscv64-zicfiss` one with Zicfiss. `edge-armhf-ehabi` and
+      `edge-s390x-frames` need recordings from their own kernels. Judge the
+      callchains by `compare.py`'s expected chains. Its `--expect-current`
+      lists describe upstream libunwind and libdw bugs, never the expected
+      reunwind output. The ppc64le `savegpr` and RV32 `c_jal` fixtures
+      stay out: [target scope](AGENTS.md#target-scope) leaves PPC64
+      unimplemented and excludes RV32.
   - [ ] Record `edge-aarch64-sme` (`sme_vg`) with distinct streaming
         and non-streaming vector lengths. Replay the same perf sample
         against both libraries and verify `spin → sme_switch →

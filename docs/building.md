@@ -37,7 +37,8 @@ Paths below are relative to `CARGO_TARGET_DIR`, which defaults to `target`.
 
 The full suite needs LLD, pkg-config, Python 3 and permission to trace a
 child process. Install GDB for core captures and libabigail tools for ABI
-XML comparisons. Check the log for skipped tests. The
+XML comparisons. The comparisons pass with libabigail 2.4 and 3.1, which
+write different ABIXML formats. Check the log for skipped tests. The
 [companion tests](native-targets.md#ptrace-and-coredump) support additional
 options, including `REF_PTRACE_LIBDIR` and `REF_COREDUMP_LIBDIR`.
 Setting `REF_PTRACE_LIBDIR` also runs the x86-64 generic library against

@@ -222,11 +222,6 @@ and, under QEMU, on all six foreign targets with the workarounds in
       `TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF` and is unaffected by
       `#211`, so avoid wrapping-buffer `InflateState` mode for any
       streaming `.debug_frame` inflation until upgraded.
-- [ ] Align ABI verification tools with libabigail `master` (3.2-dev).
-      Distributions may still ship `abidw`/`abidiff` 2.9.0 while
-      [building.md](docs/building.md) expects libabigail tools for ABI
-      matrices. Build 3.x from source or document the skew
-      when reading `abidiff` logs.
 
 ## Rust and Clippy checks
 

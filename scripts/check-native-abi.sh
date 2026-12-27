@@ -60,8 +60,16 @@ abidw "$input" --no-show-locs --no-comp-dir-path --no-corpus-path \
 # Older libabigail spells EM_RISCV numerically (ELF gABI, e_machine = 243).
 sed -i "1s/architecture='elf-unknown-arch-value-243'/architecture='elf-riscv'/" "$output"
 diff -u <(abi_exports "$baseline") <(abi_exports "$output")
+# The major version of the ABIXML format.
+abi_format() { sed -n "1s/.*<abi-corpus version='\([0-9]*\)\..*/\1/p" "$1"; }
 if command -v abidiff >/dev/null; then
-    abidiff "$baseline" "$output"
+    # libabigail 3 writes format 3. It reads libunwind's baselines in format 2, but compares
+    # them only with an ELF file.
+    if [[ $(abi_format "$baseline") == "$(abi_format "$output")" ]]; then
+        abidiff "$baseline" "$output"
+    else
+        abidiff "$baseline" "$input"
+    fi
 else
     echo "SKIP: abidiff unavailable; compared SONAME and defined exports"
 fi

@@ -796,7 +796,8 @@ if command -v abidw >/dev/null 2>&1; then
         --out-file "$STAGE/libunwind-x86_64.abi"
     abi_symbols() {
         grep -E "soname=|<elf-symbol " "$1" | grep -v "is-defined='no'" |
-            sed -e "s/version='[^']*'/version='*'/" -e "s/ alias='[^']*'//g"
+            sed -e "s/version='[^']*'/version='*'/" -e "s/ alias='[^']*'//g" \
+                -e "s/ tracking-non-reachable-types='yes'//"
     }
     for lib in libunwind libunwind-x86_64; do
         # The checked-in upstream XML uses Meson's x86-64 default. Enabling

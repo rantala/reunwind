@@ -23,12 +23,14 @@ if [[ $(uname -s) != FreeBSD ]]; then
     : "${FREEBSD_RUNNER:?set it to a command that runs a shell command on FreeBSD}"
     compiler=(clang --target=x86_64-unknown-freebsd "--sysroot=$FREEBSD_SYSROOT" -fuse-ld=lld)
     export CARGO_TARGET_X86_64_UNKNOWN_FREEBSD_LINKER=clang
+    export CC_x86_64_unknown_freebsd="${compiler[*]}"
     for flag in "${compiler[@]:1}"; do rustflags+=" -Clink-arg=$flag"; done
 fi
 export CARGO_TARGET_X86_64_UNKNOWN_FREEBSD_RUSTFLAGS="$rustflags${RUSTFLAGS:+ $RUSTFLAGS}"
 unset RUSTFLAGS
 
-cargo build --locked --target "$target" "${cargo_args[@]}" -p libunwind-cabi -p libunwind-cabi-x86_64
+cargo build --locked --target "$target" "${cargo_args[@]}" -p libunwind-cabi -p libunwind-cabi-x86_64 \
+    -p libunwind-ptrace-cabi -p libunwind-coredump-cabi
 
 stage=$target_dir/freebsd-stage
 rm -rf "$stage"
@@ -36,13 +38,17 @@ mkdir -p "$stage/lib" "$stage/include" "$stage/bin"
 scripts/stage-headers.sh "$stage/include"
 mkdir "$stage/upstream-test-include"
 cp vendor/libunwind/include/compiler.h "$stage/upstream-test-include/"
-for name in libunwind:libunwind libunwind_x86_64:libunwind-x86_64; do
-    built=$target_dir/$target/$profile/${name%:*}
-    cp "$built.so" "$stage/lib/${name#*:}.so.11"
-    ln -s "${name#*:}.so.11" "$stage/lib/${name#*:}.so"
-    cp "$built.a" "$stage/lib/${name#*:}.a"
+for soname in libunwind.so.11 libunwind-x86_64.so.11 libunwind-ptrace.so.0 \
+    libunwind-coredump.so.0; do
+    name=${soname%.so.*}
+    built=$target_dir/$target/$profile/${name//-/_}
+    cp "$built.so" "$stage/lib/$soname"
+    ln -s "$soname" "$stage/lib/$name.so"
+    cp "$built.a" "$stage/lib/$name.a"
 done
 scripts/check-symbols.sh "$stage/lib/libunwind.so.11" "$stage/lib/libunwind-x86_64.so.11"
+scripts/check-symbols.sh --ptrace "$stage/lib/libunwind-ptrace.so.0"
+scripts/check-symbols.sh --coredump "$stage/lib/libunwind-coredump.so.0"
 
 # Also used by build-name-fixtures.sh.
 cc() {
@@ -57,6 +63,11 @@ RUN
 # As on Linux, position-independent programs do not resolve library functions to their own
 # PLT entries.
 pie=(-fPIE -pie)
+# Build a program. usage: compile <name> <arguments of cc>
+compile() {
+    cc -std=c11 -g -Wall -Wextra -Werror "${pie[@]}" -fno-optimize-sibling-calls \
+        -fasynchronous-unwind-tables -pthread -I"$stage/include" "${@:2}" -o "$stage/bin/$1"
+}
 # Build a fixture and add it to the run. usage: fixture <name> <arguments of the program> -- <arguments of cc>
 fixture() {
     local name=$1 args=()
@@ -66,8 +77,7 @@ fixture() {
         shift
     done
     shift
-    cc -std=c11 -g -Wall -Wextra -Werror "${pie[@]}" -fno-optimize-sibling-calls \
-        -fasynchronous-unwind-tables -pthread -I"$stage/include" "$@" -o "$stage/bin/$name"
+    compile "$name" "$@"
     printf '%q ' timeout 300 "./$name" "${args[@]}" >>"$stage/run.sh"
     echo >>"$stage/run.sh"
 }
@@ -122,6 +132,38 @@ names=("${NAME_FIXTURES[@]/#"$stage/bin"/.}")
 fixture test-name-lookup-local "${names[@]}" -- $tests/test_name_lookup.c "${local_shared[@]}"
 fixture test-name-lookup-generic "${names[@]}" -- $tests/test_name_lookup.c "${shared[@]}"
 fixture test-name-lookup-generic-static "${names[@]}" -- $tests/test_name_lookup.c "${static[@]}"
+
+ptrace_sources=($tests/test_ptrace.c $tests/x86_64_ptrace_frames.S)
+backend=(-O2 -DPTRACE_BACKEND_TEST "${ptrace_sources[@]}" $tests/x86_64_ptrace_accessors.c)
+companion=(-L"$stage/lib" -lunwind-ptrace "${shared[@]}")
+fixture ptrace-native -- -O2 -DPTRACE_NATIVE_COMPANION "${ptrace_sources[@]}" "${companion[@]}"
+fixture ptrace-shared -- "${backend[@]}" "${companion[@]}"
+fixture ptrace-debug-frame -- -DPTRACE_DEBUG_FRAME "${backend[@]}" "${companion[@]}"
+fixture ptrace-static -- "${backend[@]}" "$stage/lib/libunwind-ptrace.a" "${static[@]}"
+echo 'export PTRACE_TEST_DEBUG_FILE=$PWD/ptrace.debug' >>"$stage/run.sh"
+fixture ptrace-debuglink -- -DPTRACE_TEST_DEBUGLINK "${backend[@]}" "${companion[@]}"
+objcopy --only-keep-debug "$stage/bin/ptrace-debuglink" "$stage/bin/ptrace.debug"
+objcopy --strip-all --add-gnu-debuglink="$stage/bin/ptrace.debug" "$stage/bin/ptrace-debuglink"
+
+compile core-frames -O1 $tests/coredump_frames.c
+compile core-walk -O2 $tests/test_coredump.c -L"$stage/lib" -lunwind-coredump "${shared[@]}"
+compile core-walk-static -O2 $tests/test_coredump.c "$stage/lib/libunwind-coredump.a" "${static[@]}"
+cat >>"$stage/run.sh" <<'RUN'
+if [ "$(sysctl -n kern.corefile)" != %N.core ]; then
+    echo "ERROR: kern.corefile must have its default value, %N.core" >&2
+    exit 1
+fi
+ulimit -c unlimited
+for mode in "" signal; do
+    rm -f core-frames.core
+    ./core-frames $mode || true
+    timeout 300 ./core-walk core-frames.core >walk.txt || { cat walk.txt; exit 1; }
+    cat walk.txt
+    grep -q signal=1 walk.txt || [ -z "$mode" ]
+    timeout 300 ./core-walk-static core-frames.core >walk-static.txt
+    cmp walk.txt walk-static.txt
+done
+RUN
 
 if [[ -n ${FREEBSD_RUNNER:-} ]]; then
     # shellcheck disable=SC2016 # Expanded on the other machine.

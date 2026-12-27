@@ -56,9 +56,10 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/ptrace.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#include "test_ptrace.h"
 
 /* The public register numbers come from the target libunwind header.
    On AArch64 the cursor IP aliases X30, but the live kernel PC is separate. */
@@ -440,13 +441,14 @@ static void check_native_registers(unw_addr_space_t as, void *ui)
 
 #ifdef PTRACE_NATIVE_COMPANION
 #include <link.h>
-#include <sys/auxv.h>
+
+#include "vdso.h"
 
 /* The forked child has the vDSO at the same address. Name its first function
    in both processes. No file backs it, so its image comes from memory. */
 static void check_vdso_name(unw_addr_space_t as, void *ui)
 {
-    const char *base = (const char *)getauxval(AT_SYSINFO_EHDR);
+    const char *base = (const char *)vdso_base();
     if (!base) {
         puts("SKIP: no vDSO");
         return;

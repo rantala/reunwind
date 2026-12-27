@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
 
-//! Extended components of an x86 XSAVE image from Linux.
+//! Extended components of an x86 XSAVE image from Linux or FreeBSD.
 //!
 //! The kernel reports the standard format, in which the offset of each component is a
 //! property of the CPU (Intel SDM Vol. 1 §13.4.3). A core file describes the offsets of the
@@ -9,7 +9,7 @@
 
 use reunwind_core::ByteOrder;
 
-/// Linux UAPI linux/elf.h, extended state of one thread.
+/// Linux UAPI linux/elf.h and FreeBSD `<sys/elf_common.h>`, extended state of one thread.
 pub const NT_X86_XSTATE: u32 = 0x202;
 /// Linux UAPI linux/elf.h, component layout for the whole core (Linux 6.12).
 pub const NT_X86_XSAVE_LAYOUT: u32 = 0x205;
@@ -17,8 +17,9 @@ pub const NT_X86_XSAVE_LAYOUT: u32 = 0x205;
 /// Intel SDM Vol. 1 §§13.4.1–13.4.2: the legacy region and the XSAVE header precede every
 /// extended component.
 const EXTENDED_REGION: usize = 512 + 64;
-/// Linux arch/x86/include/asm/user.h, `struct user_xstateregs`: the first software word
-/// of the legacy region holds the enabled components.
+/// Linux arch/x86/include/asm/user.h, `struct user_xstateregs`, and `X86_XSTATE_XCR0_OFFSET`
+/// in FreeBSD's `<x86/fpu.h>`: the first software word of the legacy region holds the
+/// enabled components.
 const ENABLED: usize = 464;
 /// Intel SDM Vol. 1 §13.4.2: components that are not in their initial state.
 const XSTATE_BV: usize = 512;
@@ -48,6 +49,29 @@ impl Component {
             size: order.u32(record, 4)? as usize,
             offset: order.u32(record, 8)? as usize,
         })
+    }
+
+    /// Find a component of this machine. A traced process has the same layout.
+    #[cfg(target_arch = "x86_64")]
+    pub fn from_cpu(number: u32) -> Option<Self> {
+        use core::arch::x86_64::__cpuid_count;
+
+        const XSAVE_LEAF: u32 = 0xd;
+        // Intel SDM Vol. 1 §13.2: sub-leaf i of leaf 0DH gives the size and the
+        // standard-format offset of component i, or zeros.
+        #[allow(unused_unsafe)] // The intrinsic is unsafe in Rust 1.88 and safe in newer releases.
+        // SAFETY: Every x86-64 processor has CPUID.
+        unsafe {
+            if __cpuid_count(0, 0).eax < XSAVE_LEAF {
+                return None;
+            }
+            let leaf = __cpuid_count(XSAVE_LEAF, number);
+            Some(Self {
+                number,
+                offset: leaf.ebx as usize,
+                size: leaf.eax as usize,
+            })
+        }
     }
 
     /// End of the component, if it lies in the extended region.

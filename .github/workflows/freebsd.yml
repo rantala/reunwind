@@ -13,6 +13,8 @@ on:
       - 'Cargo.toml'
       - 'crates/libunwind-cabi/**'
       - 'crates/libunwind-cabi-x86_64/**'
+      - 'crates/libunwind-coredump-cabi/**'
+      - 'crates/libunwind-ptrace-cabi/**'
       - 'crates/reunwind-arch-x86_64/**'
       - 'crates/reunwind-cabi-build/**'
       - 'crates/reunwind-cabi-common/**'
@@ -22,6 +24,7 @@ on:
       - 'crates/reunwind-elf/**'
       - 'crates/reunwind-os/**'
       - 'crates/reunwind-panic/**'
+      - 'crates/reunwind-ptrace/**'
       - 'scripts/verify-freebsd.sh'
   pull_request:
     paths: *paths
@@ -71,5 +74,5 @@ jobs:
         shell: cpa.sh {0} --sync-files none
         run: |
           export CARGO_TARGET_DIR=/tmp/target
-          cargo test --locked --lib -p reunwind-arch-x86_64 -p reunwind-cabi-common
+          cargo test --locked --lib -p reunwind-arch-x86_64 -p reunwind-cabi-common -p reunwind-ptrace
           ./scripts/verify-freebsd.sh

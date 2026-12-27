@@ -3,7 +3,7 @@
 
 [package]
 name = "reunwind-ptrace"
-description = "Linux stopped-thread register and image access for reunwind"
+description = "Linux and FreeBSD stopped-thread register and image access for reunwind"
 version.workspace = true
 edition.workspace = true
 repository.workspace = true

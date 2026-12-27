@@ -78,10 +78,8 @@ compatibility decisions.
         `dl_iterate_phdr`. The runtime linker takes its locks for writing
         there, so a signal handler can deadlock. amd64 already reads the
         live program headers through `KERN_PROC_VMMAP`.
-  - [ ] Add ptrace and coredump backends. Read registers with
-        `PT_GETREGSET` (`42`) and reuse the ELF `NT_*` register parsers.
-        Take mappings from `vmmap`, which decodes both the
-        `KERN_PROC_VMMAP` sysctl and `NT_PROCSTAT_VMMAP` (`10`) core notes.
+  - [ ] Port `libunwind-setjmp` to amd64. It needs the `jmp_buf` layout of
+        FreeBSD's libc.
 
 ## Linux ptrace and coredump backends
 

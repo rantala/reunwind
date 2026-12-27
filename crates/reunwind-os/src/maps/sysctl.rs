@@ -215,7 +215,7 @@ pub(super) fn find_header(
     inspect: &mut dyn FnMut(u64, u64) -> bool,
 ) -> Option<()> {
     with_process_mappings(resolve_pid(-1), |maps| {
-        let current = maps.clone().find(ip).ok()??;
+        let current = maps.find(ip).ok()??;
         let current = describe(&current, &mut []);
         if (current.file, current.segbase, current.end, current.mapoff)
             != (code.file, code.segbase, code.end, code.mapoff)

@@ -4,33 +4,27 @@
 #![no_std]
 #![doc = include_str!("../README.md")]
 
-#[cfg(not(all(
-    target_os = "linux",
-    any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "riscv64",
-        target_arch = "s390x",
-        target_arch = "x86",
-        target_arch = "x86_64",
-        target_arch = "loongarch64"
-    )
+#[cfg(not(any(
+    all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "riscv64",
+            target_arch = "s390x",
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "loongarch64"
+        )
+    ),
+    all(target_os = "freebsd", target_arch = "x86_64")
 )))]
-compile_error!("libunwind-ptrace-cabi requires a supported native Linux target");
+compile_error!("libunwind-ptrace-cabi requires a supported native Linux or FreeBSD target");
 
 #[cfg(not(test))]
 extern crate reunwind_panic;
 
-#[cfg(all(
-    target_os = "linux",
-    any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "riscv64",
-        target_arch = "s390x",
-        target_arch = "x86",
-        target_arch = "x86_64",
-        target_arch = "loongarch64"
-    )
-))]
-mod linux;
+mod accessors;
+#[cfg_attr(target_os = "linux", path = "linux.rs")]
+#[cfg_attr(target_os = "freebsd", path = "freebsd.rs")]
+mod system;

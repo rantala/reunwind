@@ -4,7 +4,8 @@
 # libunwind-coredump-cabi
 
 Unwind threads from a native GNU/Linux core file on x86-64, AArch64,
-RV64 LP64D, Armv7 hard-float, i386, s390x or LoongArch64. Include
+RV64 LP64D, Armv7 hard-float, i386, s390x or LoongArch64, or from a native
+FreeBSD amd64 core file. Include
 `<sys/types.h>` and `<libunwind-coredump.h>`
 and use `pkg-config --cflags --libs libunwind-coredump` with the staged
 pkg-config directory to compile and link a C reader.

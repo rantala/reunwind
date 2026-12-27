@@ -85,6 +85,8 @@ native checks that several target verifiers build.
 | [test_mixed_flush.c](../tests/c-abi/test_mixed_flush.c) | Every target: `unw_flush_cache` from one implementation on a space of the other, with a full cache, for remote and local spaces. | [`foreign-addr-space`](deviations.md#foreign-addr-space-unw_create_addr_space-man-page) |
 | [test_musl_signal.c](../tests/c-abi/test_musl_signal.c) | x86-64 static musl name lookup under the VM lock, alternate stack usage and errno. | — |
 | [test_musl_shared.c](../tests/c-abi/test_musl_shared.c) | Shared x86-64 libunwind on dynamic musl: walks from a signal handler through a shared library to main, with and without `.eh_frame_hdr`, `unw_init_local2`, both backtrace functions and `unw_resume`. | — |
+| [x86_64_context.h](../tests/c-abi/x86_64_context.h) | General registers of the Linux and FreeBSD x86-64 `ucontext_t` by index. | — |
+| [vdso.h](../tests/c-abi/vdso.h) | Address of the vDSO on Linux and FreeBSD. | — |
 | [test_name_lookup.c](../tests/c-abi/test_name_lookup.c) | Sectionless GNU and SysV hash lookup. x86-64 local/generic name and filename lookups: JIT names, empty buffers, long paths, debuglink, lld, vDSO and remote word-read errors, failed anonymous image copies, newline path, MiniDebugInfo. | [`empty-name-buffer`](deviations.md#empty-name-buffer-unw_get_proc_name_by_ip-man-page), [`elf-image-short-path`](deviations.md#elf-image-short-path-unw_get_elf_filename_by_ip-man-page) |
 | [test_jit_cancel.c](../tests/c-abi/test_jit_cancel.c) | x86-64 local/generic: `_U_dyn_cancel` blocks until an in-progress JIT name copy completes. | — |
 | [test_jit_standalone.c](../tests/c-abi/test_jit_standalone.c) | Generic x86-64 static and shared builds check JIT list parity, names, tables and cached rows across paused updates, and rejection of libunwind's local space. | [`foreign-addr-space`](deviations.md#foreign-addr-space-unw_create_addr_space-man-page), [`dyn-registration-flushes-cache`](deviations.md#dyn-registration-flushes-cache-_u_dyn_cancel-man-page) |
@@ -217,6 +219,7 @@ stopped children and crashing processes for each target.
 | [ptrace_batch.c](../tests/c-abi/ptrace_batch.c) | x86-64 --batch experiment: four-window process_vm_readv access_mem versus _UPT_access_mem walks, timing, guard-page partial reads. | — |
 | [ptrace_windows.h](../tests/c-abi/ptrace_windows.h) | Four bounded read windows shared by the shallow and deep ptrace experiments. | — |
 | [ptrace_batch.h](../tests/c-abi/ptrace_batch.h) | Prototypes shared by test_ptrace.c and the ptrace_batch.c batch experiment. | — |
+| [test_ptrace.h](../tests/c-abi/test_ptrace.h) | The ptrace requests of test_ptrace.c on Linux and FreeBSD. | — |
 | [procmap_query.h](../tests/c-abi/procmap_query.h) | Linux mapping and build-ID query layout for fixtures using older sysroots. | — |
 | [ptrace_procmap.c](../tests/c-abi/ptrace_procmap.c) | x86-64 --procmaps experiment: /proc maps+libdw versus PROCMAP_QUERY mapping/build-ID lookup during walks; exits 77 without the ioctl. | — |
 | [test_coredump.c](../tests/c-abi/test_coredump.c) | _UCD walk of a two-thread coredump_frames.c core; --sparse/--initial modes; handle-owned split-debug image. | — |

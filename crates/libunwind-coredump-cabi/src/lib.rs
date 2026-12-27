@@ -4,22 +4,27 @@
 #![no_std]
 #![allow(clippy::useless_conversion, irrefutable_let_patterns)] // Native unw_word_t varies by target.
 #![doc = include_str!("../README.md")]
-#[cfg(not(all(
-    target_os = "linux",
-    any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        target_arch = "riscv64",
-        target_arch = "arm",
-        target_arch = "x86",
-        target_arch = "s390x",
-        target_arch = "loongarch64"
-    )
+#[cfg(not(any(
+    all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "arm",
+            target_arch = "x86",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
+    ),
+    all(target_os = "freebsd", target_arch = "x86_64")
 )))]
-compile_error!("unsupported native Linux coredump target");
+compile_error!("unsupported native coredump target");
 #[cfg(not(test))]
 extern crate reunwind_panic;
 mod list;
+#[cfg_attr(target_os = "linux", path = "linux.rs")]
+#[cfg_attr(target_os = "freebsd", path = "freebsd.rs")]
 mod target;
 
 use core::{
@@ -40,7 +45,7 @@ use reunwind_elf::Elf32File as NativeElf;
 use reunwind_elf::Elf64File as NativeElf;
 use reunwind_elf::{
     PT_LOAD, PT_NOTE,
-    corefile::{CoreFile, FileMapping, FileMappings, NT_FILE, NT_PRSTATUS, Note},
+    corefile::{CoreFile, FileMapping, NT_PRSTATUS, Note},
 };
 #[cfg(target_pointer_width = "64")]
 use reunwind_os::maps::open_separate_debuginfo as open_debug;
@@ -97,7 +102,7 @@ struct Handle<'a> {
     target: TargetHandle,
     core: CoreFile<'a>,
     threads: Threads<'a>,
-    files: List<FileMappings<'a>, 32>,
+    files: List<target::Mappings<'a>, 32>,
     // The lower bound excludes any higher-priority interval preceding the lookup.
     last_files: [Cell<Option<(u64, FileMapping<'a>)>>; 4],
     next_file: Cell<usize>,
@@ -227,10 +232,14 @@ impl<'a> Handle<'a> {
                 path: CStr::from_bytes_until_nul(&image.path).ok()?,
             });
         }
-        let (seg, bytes) = self.core.dumped_segment(ip)?;
+        let (segment, bytes) = self.core.dumped_segment(ip)?;
+        let image = (segment.address, bytes);
+        #[cfg(target_os = "freebsd")]
+        let image = target::vdso(&self.core, ip).unwrap_or(image);
+        let (start, bytes) = image;
         Some(Module {
             elf: NativeElf::parse(bytes)?,
-            start: Word::try_from(seg.address).ok()?,
+            start: Word::try_from(start).ok()?,
             offset: 0,
             path: c"",
             debug: None,
@@ -257,8 +266,6 @@ impl<'a> Handle<'a> {
     }
 }
 
-// Linux elfcore.h: pr_cursig follows elf_siginfo. The width of the signal
-// masks and four timeval fields determines the offsets of pr_pid and pr_reg.
 fn collect_threads<'a>(
     notes: impl Iterator<Item = Option<Note<'a>>>,
     order: ByteOrder,
@@ -280,7 +287,7 @@ fn collect_threads<'a>(
             }
             continue;
         };
-        if note.owner == b"CORE\0" && note.kind == NT_PRSTATUS {
+        if note.owner == target::OWNER && note.kind == NT_PRSTATUS {
             if let Some(thread) = current.take() {
                 save(thread)?;
             }
@@ -292,15 +299,10 @@ fn collect_threads<'a>(
             let Some(status) = note.data.get(..target::STATUS_SIZE) else {
                 continue;
             };
-            let (pid, regs) = if size_of::<Word>() == 8 {
-                (32, 112)
-            } else {
-                (24, 72)
-            };
             current = Some(Thread {
-                pid: order.u32(status, pid)? as i32,
-                signal: i32::from(order.u16(status, 12)?),
-                general: status.get(regs..regs + target::REG_SIZE)?,
+                pid: order.u32(status, target::PID)? as i32,
+                signal: target::signal(order, status)?,
+                general: status.get(target::REGS..target::REGS + target::REG_SIZE)?,
                 fp: &[],
                 #[cfg(target_arch = "riscv64")]
                 vlenb: None,
@@ -317,14 +319,14 @@ fn collect_threads<'a>(
             });
         } else if let Some(thread) = current.as_mut() {
             match (note.owner, note.kind) {
-                // Linux fs/binfmt_elf.c emits each regset after its PRSTATUS.
+                // Both kernels emit each regset after its PRSTATUS.
                 #[cfg(target_arch = "riscv64")]
                 (b"LINUX\0", riscv_vector::NT_RISCV_VECTOR) => {
                     thread.vlenb = riscv_vector::core_vlenb(order, note.data);
                 }
                 // linux/elf.h: NT_PRFPREG is associated with the preceding PRSTATUS.
                 #[cfg(not(target_arch = "arm"))]
-                (b"CORE\0", 2) => thread.fp = note.data,
+                (target::OWNER, 2) => thread.fp = note.data,
                 #[cfg(target_arch = "arm")]
                 (b"LINUX\0", 0x400) => thread.fp = note.data, // NT_ARM_VFP
                 // DEVIATION(x86-companion-xmm, unw_create_addr_space man page): Read i386
@@ -336,15 +338,15 @@ fn collect_threads<'a>(
                 // Linux exposes XMM state separately from the legacy x87 register set
                 // (linux/elf.h, NN_PRXFPREG and NT_PRXFPREG).
                 #[cfg(target_arch = "x86")]
-                (b"LINUX\0", native::NT_PRXFPREG) => thread.xfp = note.data,
+                (target::ARCH_OWNER, native::NT_PRXFPREG) => thread.xfp = note.data,
                 // DEVIATION(x86-core-xstate, libunwind-coredump man page): Accept
                 // the thread's XSAVE note, or else its FXSAVE note, for registers
                 // missing from the legacy x87 note.
                 // Why: The pin (commit 7980a47f) loses FP data on GDB's XSTATE-only dumps.
                 #[cfg(target_arch = "x86")]
-                (b"LINUX\0", xsave::NT_X86_XSTATE) => thread.xstate = note.data,
+                (target::ARCH_OWNER, xsave::NT_X86_XSTATE) => thread.xstate = note.data,
                 #[cfg(target_arch = "x86_64")]
-                (b"LINUX\0", xsave::NT_X86_XSTATE) => thread.xstate = note.data,
+                (target::ARCH_OWNER, xsave::NT_X86_XSTATE) => thread.xstate = note.data,
                 #[cfg(target_arch = "aarch64")]
                 (b"LINUX\0", 0x405) => thread.sve = note.data, // NT_ARM_SVE
                 #[cfg(target_arch = "aarch64")]
@@ -365,17 +367,12 @@ fn collect_threads<'a>(
     })
 }
 fn collect_files<'a>(
+    core: &CoreFile<'a>,
     notes: impl Iterator<Item = Note<'a>>,
-    width: usize,
-    order: ByteOrder,
-) -> Option<List<FileMappings<'a>, 32>> {
+) -> Option<List<target::Mappings<'a>, 32>> {
     let list = List::new();
-    for n in notes.filter(|n| n.owner == b"CORE\0" && n.kind == NT_FILE) {
-        if let Some(maps) = FileMappings::parse(n.data, width, order)
-            && !maps.is_empty()
-        {
-            list.push(maps)?;
-        }
+    for maps in notes.filter_map(|note| target::mappings(core, &note)) {
+        list.push(maps)?;
     }
     Some(list)
 }
@@ -405,13 +402,13 @@ pub unsafe extern "C" fn _UCD_create(filename: *const c_char) -> *mut c_void {
     let Some(threads) = collect_threads(core.note_records(), core.order) else {
         return ptr::null_mut();
     };
-    let Some(files) = collect_files(core.notes(), core.word_size, core.order) else {
+    let Some(files) = collect_files(&core, core.notes()) else {
         return ptr::null_mut();
     };
     #[cfg(target_arch = "x86_64")]
     let xsave_layout = core
         .notes()
-        .find(|n| n.owner == b"LINUX\0" && n.kind == xsave::NT_X86_XSAVE_LAYOUT)
+        .find(|n| n.owner == target::ARCH_OWNER && n.kind == xsave::NT_X86_XSAVE_LAYOUT)
         .map_or(&[][..], |n| n.data);
     let Some(h) = mmap_pool::alloc_zeroed::<Handle<'_>>() else {
         return ptr::null_mut();
@@ -506,11 +503,13 @@ pub unsafe extern "C" fn _UCD_add_backing_file_at_vaddr(
         return INVALID;
     };
     let (addr, offset) = (u64::from(addr), u64::from(offset));
-    let Some(seg) = h
+    let segment = h
         .core
         .segments()
-        .find(|s| s.kind == PT_LOAD && s.contains(addr))
-    else {
+        .find(|s| s.kind == PT_LOAD && s.contains(addr));
+    #[cfg(target_os = "freebsd")]
+    let segment = segment.or_else(|| target::segment(&h.core, addr));
+    let Some(seg) = segment else {
         return NO_INFO;
     };
     if path.is_null() || offset.checked_add(seg.mem_size).is_none() {
@@ -852,7 +851,7 @@ unsafe fn reload(arg: *mut c_void, headers: *const CorePhdr, count: u32, threads
         h.threads = threads;
         h.thread_area = Some(selection);
     } else {
-        let Some(list) = collect_files(records.flatten(), h.core.word_size, h.core.order) else {
+        let Some(list) = collect_files(&h.core, records.flatten()) else {
             return INVALID;
         };
         if list.iter().next().is_none() {

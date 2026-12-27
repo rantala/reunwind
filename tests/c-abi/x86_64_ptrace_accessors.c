@@ -7,10 +7,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/auxv.h>
 #include <sys/types.h>
 
 #include "test_alloc.h"
+#include "vdso.h"
 
 extern const char ptrace_first_stop[], ptrace_middle_return[], ptrace_leaf[];
 
@@ -24,11 +24,11 @@ static int refuse_memory(unw_addr_space_t as, unw_word_t addr, unw_word_t *value
 }
 
 /* The vDSO has no file, so its image comes from the caller's access_mem.
-   A forked child keeps the parent's vDSO address (getauxval(3)). A stop
+   A forked child keeps the parent's vDSO address. A stop
    reaches the caller, and any other refusal means the image is missing. */
 static void check_image_stop(void *ui)
 {
-    const unw_word_t vdso = getauxval(AT_SYSINFO_EHDR);
+    const unw_word_t vdso = vdso_base();
     if (!vdso)
         return;
     unw_accessors_t accessors = _UPT_accessors;

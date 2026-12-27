@@ -460,12 +460,15 @@ pub fn link_companion_library(companion: &str) {
     println!("cargo::rerun-if-changed=build.rs");
     let os = env::var("CARGO_CFG_TARGET_OS").expect("Cargo target OS");
     let arch = env::var("CARGO_CFG_TARGET_ARCH").expect("Cargo target architecture");
-    if os != "linux"
-        || !matches!(
+    let supported = match os.as_str() {
+        "linux" => matches!(
             arch.as_str(),
             "x86_64" | "x86" | "aarch64" | "arm" | "riscv64" | "s390x" | "loongarch64"
-        )
-    {
+        ),
+        "freebsd" => arch == "x86_64" && matches!(companion, "ptrace" | "coredump"),
+        _ => false,
+    };
+    if !supported {
         println!("cargo::error=libunwind-{companion} does not support {arch} on {os}");
         return;
     }

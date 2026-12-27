@@ -3,7 +3,8 @@
 
 # libunwind-ptrace-cabi
 
-The native Linux `libunwind-ptrace.so.0` and static archive provide
+The native `libunwind-ptrace.so.0` and static archive for Linux and for
+FreeBSD amd64 provide
 `_UPT_accessors` for unwinding a stopped thread. The caller owns attach,
 wait and detach. Create one handle per thread with `_UPT_create(tid)` and
 release it with `_UPT_destroy`. Link the staged libraries with
@@ -28,6 +29,10 @@ Handles for different processes can share an address space with caching on.
 Its cached rows belong to the handle that they were looked up for. Flush the
 address space when a process changes its own mappings.
 [Difference from libunwind](../../docs/deviations.md#companion-cache-per-handle-unw_init_remote-man-page)
+
+On FreeBSD, build with `RUSTFLAGS=-Cforce-unwind-tables=yes`. Mappings come
+from the `KERN_PROC_VMMAP` sysctl and memory goes through `PT_IO`. The rest
+of this page describes Linux.
 
 Linux 6.11 and later support a direct mapping query.
 On older kernels the companion reads `/proc/<tid>/maps`.

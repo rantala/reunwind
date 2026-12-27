@@ -174,7 +174,7 @@ Resolve DWARF column 7202 from the selected thread's NT_RISCV_VECTOR note or ptr
 
 **Why:** The pinned libunwind register set ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) ends at PC and has no offset for the read-only vector length CSR.
 
-Code: `crates/libunwind-coredump-cabi/src/lib.rs`, `crates/libunwind-ptrace-cabi/src/linux.rs`
+Code: `crates/libunwind-coredump-cabi/src/lib.rs`, `crates/libunwind-ptrace-cabi/src/accessors.rs`
 
 ## `x86-64-companion-extended` (AMD64 psABI §3.6.2)
 
@@ -182,7 +182,7 @@ Give our cursors the opmask and APX registers of the thread's XSAVE note under p
 
 **Why:** The pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) ends its register set at RIP, so a walk stops at a frame with its CFA or return address in such a register.
 
-Code: `crates/libunwind-coredump-cabi/src/lib.rs`, `crates/libunwind-ptrace-cabi/src/linux.rs`, `crates/reunwind-arch-x86_64/src/remote.rs`
+Code: `crates/libunwind-coredump-cabi/src/lib.rs`, `crates/libunwind-ptrace-cabi/src/accessors.rs`, `crates/reunwind-arch-x86_64/src/remote.rs`
 
 ## `x86-fp-controls` (unw_create_addr_space man page)
 

@@ -112,7 +112,8 @@ CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
 
 ### FreeBSD
 
-`libunwind.so.11` and `libunwind-x86_64.so.11` build for FreeBSD amd64.
+The local and generic x86-64 libraries and the ptrace and coredump
+companions build for FreeBSD amd64.
 Always set `RUSTFLAGS=-Cforce-unwind-tables=yes`. Rust leaves the tables
 out on FreeBSD when panics abort, and a walk from `unw_backtrace` then stops
 in its first frame.
@@ -126,7 +127,7 @@ rustup target add x86_64-unknown-freebsd
 ./scripts/check-freebsd.sh
 ```
 
-[verify-freebsd.sh](../scripts/verify-freebsd.sh) builds the two amd64
+[verify-freebsd.sh](../scripts/verify-freebsd.sh) builds these
 libraries and runs the C ABI fixtures that apply to FreeBSD. On a FreeBSD
 machine it needs Bash, Rust, xz and the libunwind submodule. On Linux,
 point it to a sysroot and to a FreeBSD machine or VM.

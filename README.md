@@ -5,7 +5,7 @@
 
 reunwind is a clean-room Rust implementation of
 [libunwind](https://github.com/libunwind/libunwind). Walk the current
-thread, inspect a stopped Linux process or core dump, or replay a
+thread, inspect a stopped process or core dump, or replay a
 `perf` recording from another architecture.
 
 The project targets drop-in C API and binary ABI compatibility with
@@ -30,9 +30,9 @@ and setjmp companions. On x86-64 the generic backends can also unwind
 | LoongArch64 LP64D | [reunwind-arch-loongarch64](crates/reunwind-arch-loongarch64/README.md) | [libunwind-loongarch64.so.11](crates/libunwind-cabi-loongarch64/README.md) |
 | s390x | [reunwind-arch-s390x](crates/reunwind-arch-s390x/README.md) | [libunwind-s390x.so.11](crates/libunwind-cabi-s390x/README.md) |
 
-The local and generic x86-64 libraries also run on FreeBSD amd64. The
-[port](TODO.md#freebsd-support) of the companions and the other targets is
-in progress. See [building for FreeBSD](docs/building.md#freebsd).
+The local and generic x86-64 libraries and the ptrace and coredump
+companions also run on FreeBSD amd64. The [port](TODO.md#freebsd-support) of
+the other targets is in progress. See [building for FreeBSD](docs/building.md#freebsd).
 
 See [target scope](AGENTS.md#target-scope) for excluded architectures.
 

@@ -71,7 +71,7 @@ pub struct VmEntry<'a> {
 /// The kernel shortens each record to its path and stores the resulting
 /// length in `kve_structsize`. A zero length ends the list. A corrupt record
 /// yields one error and ends the iteration.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct VmEntries<'a> {
     bytes: &'a [u8],
     order: ByteOrder,
@@ -364,8 +364,8 @@ mod tests {
             assert_eq!(entries, [text, stack]);
 
             let maps = VmEntries::new(&bytes, order);
-            assert_eq!(maps.clone().find(0x20_1000), Ok(Some(text)));
-            assert_eq!(maps.clone().find(0x20_3000), Ok(None));
+            assert_eq!(maps.find(0x20_1000), Ok(Some(text)));
+            assert_eq!(maps.find(0x20_3000), Ok(None));
             assert_eq!(maps.find(0x7fff_7fff), Ok(Some(stack)));
         }
     }

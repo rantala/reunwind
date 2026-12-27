@@ -13,7 +13,8 @@ cargo clippy --locked --target "$target" --all-targets \
 if [[ $target == x86_64-* ]]; then
     cargo clippy --locked --target "$target" --all-targets \
         -p reunwind-arch-x86_64 -p reunwind-cabi-build -p reunwind-cabi-common -p reunwind-common-x86_64 \
-        -p libunwind-cabi -p libunwind-cabi-x86_64 -- -D warnings
+        -p libunwind-cabi -p libunwind-cabi-x86_64 -p reunwind-ptrace -p reunwind-native-debug \
+        -p libunwind-ptrace-cabi -p libunwind-coredump-cabi -- -D warnings
 fi
 # The tests of these packages still depend on Linux.
 cargo clippy --locked --target "$target" \

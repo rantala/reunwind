@@ -9,7 +9,7 @@ use reunwind_elf::corefile::{CoreFile, FileMappings, NT_FILE, Note};
 /// Owner of the generic notes.
 pub const OWNER: &[u8] = b"CORE\0";
 /// Owner of the notes with architecture-specific register sets.
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))]
 pub const ARCH_OWNER: &[u8] = b"LINUX\0";
 
 /// File mappings that one note describes.

@@ -210,11 +210,11 @@ Code: `crates/libunwind-coredump-cabi/src/lib.rs`
 
 ## `aarch64-ptrace-sve-writes` (unw_create_addr_space man page)
 
-Update V registers, FPSR and FPCR in the active SVE or streaming SVE state. The pinned ptrace library rejects V writes with `-UNW_EBADREG` and reports success for FPSR and FPCR without changing those fields.
+Update the active SVE state too. There is none if the regset holds only the FPSIMD registers.
 
-**Why:** Upstream introduced AArch64 regset access in [commit 0314ff85](https://github.com/libunwind/libunwind/commit/0314ff85). A fixed FPSIMD write can discard extended state (Linux arm64 sve.rst §7). Updating the full active regset preserves upper lanes, predicates and FFR.
+**Why:** `set_fpregs` in sys/arm64/arm64/exec_machdep.c changes only the FPSIMD copy, and the kernel restores a thread with SVE state from the other one.
 
-Code: `crates/libunwind-ptrace-cabi/src/linux.rs`, `crates/reunwind-ptrace/src/native/aarch64.rs`, `crates/reunwind-ptrace/src/sve.rs`
+Code: `crates/libunwind-ptrace-cabi/src/freebsd.rs`, `crates/libunwind-ptrace-cabi/src/linux.rs`, `crates/reunwind-ptrace/src/native/aarch64.rs`, `crates/reunwind-ptrace/src/sve.rs`
 
 ## `arm-ptrace-instruction-set` (AAPCS32 §6.3)
 

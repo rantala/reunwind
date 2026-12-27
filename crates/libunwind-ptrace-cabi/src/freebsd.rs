@@ -6,9 +6,14 @@
 use core::ffi::{c_char, c_int, c_void};
 use core::ptr;
 use reunwind_cabi_common::companion::Word;
+#[cfg(target_arch = "x86_64")]
 use reunwind_cabi_common::x86_64_extended::ExtendedRegister;
 use reunwind_core::UnwindError;
-use reunwind_ptrace_backend::{Register, native, xsave};
+#[cfg(target_arch = "aarch64")]
+use reunwind_ptrace_backend::sve;
+#[cfg(target_arch = "x86_64")]
+use reunwind_ptrace_backend::xsave;
+use reunwind_ptrace_backend::{NT_PRSTATUS, Register, STATUS_REGS, STATUS_SIZE, native};
 
 use crate::accessors::{Handle, INVALID};
 
@@ -17,6 +22,17 @@ const PT_IO: c_int = 12;
 
 const PIOD_READ_D: c_int = 1;
 const PIOD_WRITE_D: c_int = 2;
+
+/// Size of `struct fpreg` (`<machine/reg.h>`) on arm64. amd64 has no slots in it.
+const FPREG_SIZE: usize = 528;
+const MAX_REGSET: usize = if STATUS_SIZE > FPREG_SIZE {
+    STATUS_SIZE
+} else {
+    FPREG_SIZE
+};
+/// `<sys/elf_common.h>`.
+#[cfg(target_arch = "aarch64")]
+const NT_ARM_SVE: usize = 0x405;
 
 /// `struct ptrace_io_desc`.
 #[repr(C)]
@@ -113,6 +129,24 @@ pub(crate) unsafe fn transfer(
         return INVALID;
     }
     let bad = UnwindError::BadReg.to_c_return();
+    // DWARF register VG (AADWARF64 §4.1): the vector length in 64-bit granules.
+    #[cfg(target_arch = "aarch64")]
+    if !fp && reg == 46 {
+        if write != 0 {
+            return UnwindError::ReadOnlyReg.to_c_return();
+        }
+        // SAFETY: arg is a live handle.
+        let pid = unsafe { (*arg.cast::<Handle>()).pid };
+        let mut state = [0; sve::CAPACITY];
+        let granules = read_sve(pid, &mut state)
+            .and_then(|state| sve::vector_granules(reunwind_core::ByteOrder::NATIVE, state, &[]));
+        let Some(granules) = granules else {
+            return bad;
+        };
+        // SAFETY: An integer accessor supplies a writable word.
+        unsafe { value.cast::<u64>().write_unaligned(granules) };
+        return 0;
+    }
     let Some(Register::Slot(slot)) = native::register(reg, fp) else {
         return bad;
     };
@@ -121,15 +155,19 @@ pub(crate) unsafe fn transfer(
     }
     // SAFETY: arg is a live handle.
     let pid = unsafe { (*arg.cast::<Handle>()).pid };
-    // An i386 tracee has a smaller status, so the kernel refuses this length.
-    let mut status = [0u8; native::STATUS_SIZE];
-    let (base, len) = (status.as_mut_ptr(), status.len());
+    // The status of a 32-bit tracee is smaller, so the kernel refuses this length.
+    let mut state = [0u8; MAX_REGSET];
+    let (len, start) = if slot.note == NT_PRSTATUS {
+        (STATUS_SIZE, STATUS_REGS + slot.offset)
+    } else {
+        (FPREG_SIZE, slot.offset)
+    };
+    let base = state.as_mut_ptr();
     // SAFETY: base holds len writable bytes.
     if unsafe { regset(libc::PT_GETREGSET, pid, slot.note, base, len) } != Some(len) {
         return bad;
     }
-    let start = native::STATUS_REGS + slot.offset;
-    let Some(field) = status.get_mut(start..start + slot.size) else {
+    let Some(field) = state.get_mut(start..start + slot.size) else {
         return bad;
     };
     if write == 0 {
@@ -142,7 +180,11 @@ pub(crate) unsafe fn transfer(
     }
     // SAFETY: the C accessor supplies capacity initialized bytes.
     field.copy_from_slice(unsafe { core::slice::from_raw_parts(value, field.len()) });
-    let base = status.as_mut_ptr();
+    #[cfg(target_arch = "aarch64")]
+    if slot.note == reunwind_ptrace_backend::NT_PRFPREG && write_sve(pid, &slot, field).is_err() {
+        return bad;
+    }
+    let base = state.as_mut_ptr();
     // SAFETY: base holds the len bytes that the kernel supplied.
     if unsafe { regset(libc::PT_SETREGSET, pid, slot.note, base, len) }.is_some() {
         0
@@ -151,7 +193,62 @@ pub(crate) unsafe fn transfer(
     }
 }
 
+/// Instruction address mask of pointer authentication.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn read_instruction_mask(pid: c_int) -> Option<u64> {
+    let mut masks = [0u8; native::ADDR_MASK_SIZE];
+    let (note, base, len) = (native::NT_ARM_ADDR_MASK, masks.as_mut_ptr(), masks.len());
+    // SAFETY: base holds len writable bytes.
+    unsafe { regset(libc::PT_GETREGSET, pid, note as usize, base, len) }?;
+    native::code_mask(reunwind_core::ByteOrder::NATIVE, &masks)
+}
+
+/// Read the SVE regset, or none on a CPU without SVE. Its size varies with the state of
+/// the thread.
+#[cfg(target_arch = "aarch64")]
+fn read_sve(pid: c_int, state: &mut [u8]) -> Option<&mut [u8]> {
+    // SAFETY: Without a buffer, the kernel only reports the size.
+    let size = unsafe { regset(libc::PT_GETREGSET, pid, NT_ARM_SVE, ptr::null_mut(), 0) }?;
+    let state = state.get_mut(..size)?;
+    // SAFETY: state holds size writable bytes.
+    unsafe {
+        regset(
+            libc::PT_GETREGSET,
+            pid,
+            NT_ARM_SVE,
+            state.as_mut_ptr(),
+            size,
+        )
+    }?;
+    Some(state)
+}
+
+/// Update the scalable registers behind an FPSIMD slot.
+#[cfg(target_arch = "aarch64")]
+fn write_sve(
+    pid: c_int,
+    slot: &reunwind_ptrace_backend::Slot,
+    value: &[u8],
+) -> Result<(), UnwindError> {
+    let mut state = [0; sve::CAPACITY];
+    let Some(state) = read_sve(pid, &mut state) else {
+        return Ok(());
+    };
+    // DEVIATION(aarch64-ptrace-sve-writes, unw_create_addr_space man page): Update the active
+    // SVE state too. There is none if the regset holds only the FPSIMD registers.
+    // Why: `set_fpregs` in sys/arm64/arm64/exec_machdep.c changes only the FPSIMD copy, and
+    // the kernel restores a thread with SVE state from the other one.
+    if sve::update(state, false, slot, value)?.is_none() {
+        return Ok(());
+    }
+    let (base, len) = (state.as_mut_ptr(), state.len());
+    // SAFETY: base holds the len bytes that the kernel supplied.
+    unsafe { regset(libc::PT_SETREGSET, pid, NT_ARM_SVE, base, len) }.ok_or(UnwindError::BadReg)?;
+    Ok(())
+}
+
 /// Read an opmask or APX register from the tracee's XSAVE regset.
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn read_extended(pid: c_int, register: ExtendedRegister) -> Option<u64> {
     let note = xsave::NT_X86_XSTATE as usize;
     // SAFETY: Without a buffer, the kernel only reports the size.

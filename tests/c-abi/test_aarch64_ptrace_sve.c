@@ -11,7 +11,7 @@
      between Z storage and the native-endian FPSIMD value;
    - verifies the active VG. */
 
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include <assert.h>
 #include <libunwind-ptrace.h>
 #include <signal.h>
@@ -19,24 +19,79 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/auxv.h>
-#include <sys/ptrace.h>
-#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#include <asm/ptrace.h>
 #include <elf.h>
+
+#include "aarch64_context.h"
+#include "test_ptrace.h"
+
+#ifdef __FreeBSD__
+#include <machine/reg.h>
+
+/* <machine/reg.h>, struct svereg_header, and sve_store() in sys/arm64/arm64/vfp.c. */
+#define user_sve_header svereg_header
+#define size sve_size
+#define flags sve_flags
+#define vl sve_vec_len
+#define __SVE_VQ_BYTES 16
+#define SVE_PT_REGS_SVE SVEREG_FLAG_SVE
+#define SVE_PT_SVE_ZREGS_OFFSET 16
+#define SVE_PT_SVE_ZREGS_SIZE(vq) (32 * 16 * (vq))
+#define SVE_PT_SVE_ZREG_OFFSET(vq, n) (16 + (n) * 16 * (vq))
+#define SVE_PT_SVE_PREGS_OFFSET(vq) (16 + SVE_PT_SVE_ZREGS_SIZE(vq))
+#define SVE_PT_SVE_PREGS_SIZE(vq) (16 * 2 * (vq))
+#define SVE_PT_SVE_FFR_OFFSET(vq) (SVE_PT_SVE_PREGS_OFFSET(vq) + SVE_PT_SVE_PREGS_SIZE(vq))
+#define SVE_PT_SVE_FFR_SIZE(vq) (2 * (vq))
+#define SVE_PT_SVE_FPSR_OFFSET(vq) (SVE_PT_SVE_FFR_OFFSET(vq) + SVE_PT_SVE_FFR_SIZE(vq))
+#define SVE_PT_SVE_FPCR_OFFSET(vq) (SVE_PT_SVE_FPSR_OFFSET(vq) + 4)
+#define SVE_PT_SIZE(vq, flags) (SVE_PT_SVE_FPSR_OFFSET(vq) + 16)
+#define HWCAP_SVE (1 << 22) /* <machine/elf.h> */
+#else
+#include <asm/ptrace.h>
+#endif
 
 #ifndef NT_ARM_SSVE
 #define NT_ARM_SSVE 0x40b /* Linux UAPI linux/elf.h */
 #endif
+
+static void read_header(pid_t pid, int note, struct user_sve_header *header)
+{
+    struct iovec io = {header, sizeof(*header)};
+#ifdef __FreeBSD__
+    /* Only the full size is accepted. */
+    static unsigned char state[16 * 1024];
+    io.iov_base = NULL;
+    assert(ptrace_regset(0, pid, note, &io) == 0 && io.iov_len <= sizeof(state));
+    io.iov_base = state;
+    assert(ptrace_regset(0, pid, note, &io) == 0);
+    memcpy(header, state, sizeof(*header));
+    assert(header->sve_flags == SVEREG_FLAG_SVE);
+#else
+    assert(ptrace_regset(0, pid, note, &io) == 0);
+    assert(io.iov_len == sizeof(*header));
+    header->vl = header->max_vl;
+#endif
+}
+
+/* Stop the child. FreeBSD transfers scalable state only once the thread has some. */
+static void stop(int sve)
+{
+#ifdef __FreeBSD__
+    if (sve)
+        __asm__ volatile (".arch_extension sve\n\tptrue p0.b\n\tbrk #0" ::: "p0");
+#else
+    (void)sve;
+    raise(SIGSTOP);
+#endif
+}
 
 static void check_state(pid_t pid, int note, const void *expected, size_t size)
 {
     unsigned char *actual = calloc(1, size);
     assert(actual);
     struct iovec io = {actual, size};
-    assert(ptrace(PTRACE_GETREGSET, pid, note, &io) == 0);
+    assert(ptrace_regset(0, pid, note, &io) == 0);
     assert(io.iov_len == size);
     assert(memcmp(expected, actual, size) == 0);
     free(actual);
@@ -47,10 +102,7 @@ static void check_state(pid_t pid, int note, const void *expected, size_t size)
 static void exercise(pid_t pid, void *ui, int note)
 {
     struct user_sve_header header;
-    struct iovec io = {&header, sizeof(header)};
-    assert(ptrace(PTRACE_GETREGSET, pid, note, &io) == 0);
-    assert(io.iov_len == sizeof(header));
-    header.vl = header.max_vl;
+    read_header(pid, note, &header);
     unsigned vq = header.vl / __SVE_VQ_BYTES;
     header.flags = SVE_PT_REGS_SVE;
     header.size = SVE_PT_SIZE(vq, header.flags);
@@ -61,8 +113,8 @@ static void exercise(pid_t pid, void *ui, int note)
     memset(state + SVE_PT_SVE_PREGS_OFFSET(vq), 0x33, SVE_PT_SVE_PREGS_SIZE(vq));
     if (note == NT_ARM_SVE)
         memset(state + SVE_PT_SVE_FFR_OFFSET(vq), 0xff, SVE_PT_SVE_FFR_SIZE(vq));
-    io = (struct iovec){state, header.size};
-    assert(ptrace(PTRACE_SETREGSET, pid, note, &io) == 0);
+    struct iovec io = {state, header.size};
+    assert(ptrace_regset(1, pid, note, &io) == 0);
     check_state(pid, note, state, header.size);
     /* AAPCS64 VG uses the active bank even when the other is inactive. */
     unw_word_t vg;
@@ -103,8 +155,12 @@ static void exercise(pid_t pid, void *ui, int note)
 
 int main(void)
 {
-    int sve = getauxval(AT_HWCAP) & HWCAP_SVE;
-    int sme = getauxval(AT_HWCAP2) & HWCAP2_SME;
+    int sve = (hardware_capabilities() & HWCAP_SVE) != 0;
+#ifdef __FreeBSD__
+    int sme = 0; /* The kernel does not support it. */
+#else
+    int sme = (getauxval(AT_HWCAP2) & HWCAP2_SME) != 0;
+#endif
     if (!sve && !sme) {
         puts("SKIP: no SVE or SME");
         return 0;
@@ -113,7 +169,7 @@ int main(void)
     assert(pid >= 0);
     if (!pid) {
         assert(ptrace(PTRACE_TRACEME, 0, NULL, NULL) == 0);
-        raise(SIGSTOP);
+        stop(sve);
         _exit(0);
     }
     int status;
@@ -125,7 +181,7 @@ int main(void)
     if (sme)
         exercise(pid, ui, NT_ARM_SSVE);
     _UPT_destroy(ui);
-    assert(kill(pid, SIGKILL) == 0);
+    assert(ptrace(PTRACE_CONT, pid, NULL, (void *)(uintptr_t)SIGKILL) == 0);
     assert(waitpid(pid, &status, 0) == pid && WIFSIGNALED(status));
     return 0;
 }

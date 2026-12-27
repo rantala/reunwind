@@ -20,7 +20,7 @@ target=${FREEBSD_TARGET:-${host:-x86_64}-unknown-freebsd}
 arch=${target%%-*}
 case $arch in
     x86_64) packages=(-plibunwind-{ptrace,coredump,setjmp}-cabi) ;;
-    aarch64) packages=() ;;
+    aarch64) packages=(-plibunwind-{ptrace,coredump}-cabi) ;;
     *)
         echo "ERROR: No fixtures for $target" >&2
         exit 1
@@ -54,10 +54,8 @@ mkdir -p "$stage/lib" "$stage/include" "$stage/bin"
 scripts/stage-headers.sh "$stage/include"
 mkdir "$stage/upstream-test-include"
 cp vendor/libunwind/include/compiler.h "$stage/upstream-test-include/"
-sonames=(libunwind.so.11 "libunwind-$arch.so.11")
-if [[ $arch == x86_64 ]]; then
-    sonames+=(libunwind-ptrace.so.0 libunwind-coredump.so.0 libunwind-setjmp.so.0)
-fi
+sonames=(libunwind.so.11 "libunwind-$arch.so.11" libunwind-ptrace.so.0 libunwind-coredump.so.0)
+if [[ $arch == x86_64 ]]; then sonames+=(libunwind-setjmp.so.0); fi
 for soname in "${sonames[@]}"; do
     name=${soname%.so.*}
     built=$target_dir/$target/$profile/${name//-/_}
@@ -67,13 +65,13 @@ for soname in "${sonames[@]}"; do
 done
 if [[ $arch == x86_64 ]]; then
     scripts/check-symbols.sh "$stage/lib/libunwind.so.11" "$stage/lib/libunwind-x86_64.so.11"
-    scripts/check-symbols.sh --ptrace "$stage/lib/libunwind-ptrace.so.0"
-    scripts/check-symbols.sh --coredump "$stage/lib/libunwind-coredump.so.0"
     scripts/check-symbols.sh --setjmp-freebsd "$stage/lib/libunwind-setjmp.so.0"
 else
     scripts/check-symbols.sh "--$arch-native" "$stage/lib/libunwind.so.11"
     scripts/check-symbols.sh "--$arch-native-generic" "$stage/lib/libunwind-$arch.so.11"
 fi
+scripts/check-symbols.sh "--ptrace-$arch" "$stage/lib/libunwind-ptrace.so.0"
+scripts/check-symbols.sh "--coredump-$arch" "$stage/lib/libunwind-coredump.so.0"
 
 # Also used by build-name-fixtures.sh.
 cc() {
@@ -179,26 +177,6 @@ x86_64_fixtures() {
     fixture ptrace-debuglink -- -DPTRACE_TEST_DEBUGLINK "${backend[@]}" "${companion[@]}"
     objcopy --only-keep-debug "$stage/bin/ptrace-debuglink" "$stage/bin/ptrace.debug"
     objcopy --strip-all --add-gnu-debuglink="$stage/bin/ptrace.debug" "$stage/bin/ptrace-debuglink"
-
-    compile core-frames -O1 $tests/coredump_frames.c
-    compile core-walk -O2 $tests/test_coredump.c -L"$stage/lib" -lunwind-coredump "${shared[@]}"
-    compile core-walk-static -O2 $tests/test_coredump.c "$stage/lib/libunwind-coredump.a" "${static[@]}"
-    cat >>"$stage/run.sh" <<'RUN'
-if [ "$(sysctl -n kern.corefile)" != %N.core ]; then
-    echo "ERROR: kern.corefile must have its default value, %N.core" >&2
-    exit 1
-fi
-ulimit -c unlimited
-for mode in "" signal; do
-    rm -f core-frames.core
-    ./core-frames $mode || true
-    timeout 300 ./core-walk core-frames.core >walk.txt || { cat walk.txt; exit 1; }
-    cat walk.txt
-    grep -q signal=1 walk.txt || [ -z "$mode" ]
-    timeout 300 ./core-walk-static core-frames.core >walk-static.txt
-    cmp walk.txt walk-static.txt
-done
-RUN
 }
 
 aarch64_fixtures() {
@@ -231,9 +209,39 @@ aarch64_fixtures() {
     done
     fixture upstream-lr-fallback -- "${opt[@]}" -w -I"$stage/upstream-test-include" -I$upstream \
         $upstream/aarch64-test-lr-fallback.c $upstream/aarch64-test-lr-fallback-asm.S "${local_shared[@]}"
+    for name in "" -DPTRACE_SIGNED_RA; do
+        fixture "ptrace-native$name" -- -O2 -DPTRACE_NATIVE_COMPANION $name $tests/test_ptrace.c \
+            $tests/aarch64_ptrace_frames.S -L"$stage/lib" -lunwind-ptrace "${shared[@]}"
+    done
+    fixture ptrace-static -- -O2 -DPTRACE_NATIVE_COMPANION $tests/test_ptrace.c \
+        $tests/aarch64_ptrace_frames.S "$stage/lib/libunwind-ptrace.a" "${static[@]}"
+    fixture ptrace-sve -- -O2 $tests/test_aarch64_ptrace_sve.c -L"$stage/lib" -lunwind-ptrace "${shared[@]}"
+}
+
+core_fixtures() {
+    compile core-frames -O1 $tests/coredump_frames.c
+    compile core-walk -O2 $tests/test_coredump.c -L"$stage/lib" -lunwind-coredump "${shared[@]}"
+    compile core-walk-static -O2 $tests/test_coredump.c "$stage/lib/libunwind-coredump.a" "${static[@]}"
+    cat >>"$stage/run.sh" <<'RUN'
+if [ "$(sysctl -n kern.corefile)" != %N.core ]; then
+    echo "ERROR: kern.corefile must have its default value, %N.core" >&2
+    exit 1
+fi
+ulimit -c unlimited
+for mode in "" signal; do
+    rm -f core-frames.core
+    ./core-frames $mode || true
+    timeout 300 ./core-walk core-frames.core >walk.txt || { cat walk.txt; exit 1; }
+    cat walk.txt
+    grep -q signal=1 walk.txt || [ -z "$mode" ]
+    timeout 300 ./core-walk-static core-frames.core >walk-static.txt
+    cmp walk.txt walk-static.txt
+done
+RUN
 }
 
 "${arch}_fixtures"
+core_fixtures
 
 if [[ -n ${FREEBSD_RUNNER:-} ]]; then
     # shellcheck disable=SC2016 # Expanded on the other machine.

@@ -17,7 +17,10 @@
             target_arch = "loongarch64"
         )
     ),
-    all(target_os = "freebsd", target_arch = "x86_64")
+    all(
+        target_os = "freebsd",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
 )))]
 compile_error!("unsupported native coredump target");
 #[cfg(not(test))]
@@ -348,11 +351,13 @@ fn collect_threads<'a>(
                 #[cfg(target_arch = "x86_64")]
                 (target::ARCH_OWNER, xsave::NT_X86_XSTATE) => thread.xstate = note.data,
                 #[cfg(target_arch = "aarch64")]
-                (b"LINUX\0", 0x405) => thread.sve = note.data, // NT_ARM_SVE
+                (target::ARCH_OWNER, 0x405) => thread.sve = note.data, // NT_ARM_SVE
                 #[cfg(target_arch = "aarch64")]
-                (b"LINUX\0", 0x406) => thread.pac_mask = order.u64(note.data, 8).unwrap_or(0), // NT_ARM_PAC_MASK.insn_mask
+                (target::ARCH_OWNER, native::NT_ARM_ADDR_MASK) => {
+                    thread.pac_mask = native::code_mask(order, note.data).unwrap_or(0);
+                }
                 #[cfg(target_arch = "aarch64")]
-                (b"LINUX\0", 0x40b) => thread.ssve = note.data, // NT_ARM_SSVE
+                (target::ARCH_OWNER, 0x40b) => thread.ssve = note.data, // NT_ARM_SSVE
                 _ => {}
             }
         }

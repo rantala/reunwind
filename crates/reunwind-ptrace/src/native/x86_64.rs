@@ -26,11 +26,3 @@ pub const GREG_SIZE: usize = 216;
 /// Size of FreeBSD's `struct reg`.
 #[cfg(target_os = "freebsd")]
 pub const GREG_SIZE: usize = 176;
-
-/// Size of FreeBSD's `prstatus_t` (`<sys/procfs.h>`), which both `PT_GETREGSET` and core
-/// files hold under `NT_PRSTATUS`.
-#[cfg(target_os = "freebsd")]
-pub const STATUS_SIZE: usize = STATUS_REGS + GREG_SIZE;
-/// Offset of `pr_reg`.
-#[cfg(target_os = "freebsd")]
-pub const STATUS_REGS: usize = 48;

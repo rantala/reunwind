@@ -7,6 +7,17 @@
 
 #include <sys/types.h>
 #include <sys/ptrace.h>
+#include <sys/uio.h>
+
+/* Transfer a register set of the stopped process. */
+static inline int ptrace_regset(int write, pid_t pid, int note, struct iovec *io)
+{
+#ifdef __FreeBSD__
+    return ptrace(write ? PT_SETREGSET : PT_GETREGSET, pid, (caddr_t)io, note);
+#else
+    return (int)ptrace(write ? PTRACE_SETREGSET : PTRACE_GETREGSET, pid, (void *)(long)note, io);
+#endif
+}
 
 #ifdef __FreeBSD__
 #define PTRACE_TRACEME PT_TRACE_ME

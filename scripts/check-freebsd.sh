@@ -18,7 +18,8 @@ fi
 if [[ $target == aarch64-* ]]; then
     cargo clippy --locked --target "$target" --all-targets \
         -p reunwind-arch-aarch64 -p reunwind-cabi-build -p reunwind-cabi-common -p reunwind-common-aarch64 \
-        -p libunwind-cabi -p libunwind-cabi-aarch64 -- -D warnings
+        -p libunwind-cabi -p libunwind-cabi-aarch64 -p reunwind-ptrace -p reunwind-native-debug \
+        -p libunwind-ptrace-cabi -p libunwind-coredump-cabi -- -D warnings
 fi
 # The tests of these packages still depend on Linux.
 cargo clippy --locked --target "$target" \

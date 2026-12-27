@@ -12,13 +12,17 @@ use reunwind_ptrace_backend::native;
 pub const OWNER: &[u8] = b"FreeBSD\0";
 pub const ARCH_OWNER: &[u8] = OWNER;
 
-/// ELF gABI `EM_X86_64`.
-pub const MACHINE: u16 = 62;
+/// ELF gABI `EM_X86_64` and `EM_AARCH64`.
+pub const MACHINE: u16 = if cfg!(target_arch = "x86_64") {
+    62
+} else {
+    183
+};
 // `prstatus_t` in <sys/procfs.h>. pr_pid holds the thread ID.
-pub const STATUS_SIZE: usize = native::STATUS_SIZE;
+pub const STATUS_SIZE: usize = reunwind_ptrace_backend::STATUS_SIZE;
 pub const REG_SIZE: usize = native::GREG_SIZE;
 pub const PID: usize = 40;
-pub const REGS: usize = native::STATUS_REGS;
+pub const REGS: usize = reunwind_ptrace_backend::STATUS_REGS;
 const SIGNAL: usize = 36;
 
 pub fn signal(order: ByteOrder, status: &[u8]) -> Option<i32> {

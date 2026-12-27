@@ -5,7 +5,13 @@
    itself SIGTRAP twice. X19 holds 0x1111, 0x2222 and 0x3333 from outer to leaf.
    PTRACE_SIGNED_RA signs LR; PTRACE_NATIVE_COMPANION adds a stop in the middle. */
 
+#ifdef __FreeBSD__
+#include <sys/syscall.h>
+#define __NR_getpid SYS_getpid
+#define __NR_kill SYS_kill
+#else
 #include <asm/unistd.h>
+#endif
 
 /* AAPCS64 §6.1 and §6.4: preserve X19 and keep SP 16-byte aligned.
    AADWARF64, “Call frame instructions”: negate the RA signing state where LR is signed. */
@@ -46,13 +52,13 @@ begin_frame ptrace_outer, 0x1111
 ptrace_outer_return:
     end_frame ptrace_outer
 
-/* Linux AArch64 syscall ABI: send SIGTRAP to this single-threaded child.
+/* Linux and FreeBSD AArch64 syscall ABI: send SIGTRAP to this single-threaded child.
    The saved PC is the instruction following SVC, so suppressing the signal
    on PTRACE_CONT or PTRACE_DETACH advances without rewriting the PC. */
 .macro trap_self stop
     mov x8, #__NR_getpid
     svc #0
-    mov x1, #5      /* SIGTRAP, Linux UAPI asm-generic/signal.h */
+    mov x1, #5      /* SIGTRAP on both systems */
     mov x8, #__NR_kill
     svc #0
     .globl \stop

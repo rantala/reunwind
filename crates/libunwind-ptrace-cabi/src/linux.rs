@@ -55,23 +55,25 @@ pub(crate) fn resume(pid: c_int) -> c_int {
 /// Instruction address mask of pointer authentication.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn read_instruction_mask(pid: c_int) -> Option<u64> {
-    // Linux arm64 pointer-authentication.rst: NT_ARM_PAC_MASK returns data_mask then insn_mask.
-    const NT_ARM_PAC_MASK: usize = 0x406;
-    let mut masks = [0u64; 2];
+    // Linux arm64 pointer-authentication.rst.
+    let mut masks = [0u8; native::ADDR_MASK_SIZE];
     let mut io = libc::iovec {
         iov_base: masks.as_mut_ptr().cast(),
-        iov_len: size_of_val(&masks),
+        iov_len: masks.len(),
     };
     // SAFETY: io describes both masks.
     let rc = unsafe {
         libc::ptrace(
             libc::PTRACE_GETREGSET as _,
             pid,
-            NT_ARM_PAC_MASK,
+            native::NT_ARM_ADDR_MASK as usize,
             &raw mut io,
         )
     };
-    (rc == 0 && io.iov_len == size_of_val(&masks)).then_some(masks[1])
+    if rc != 0 || io.iov_len != masks.len() {
+        return None;
+    }
+    native::code_mask(reunwind_core::ByteOrder::NATIVE, &masks)
 }
 
 #[cfg(target_arch = "riscv64")]

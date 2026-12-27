@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
 
-//! Linux arm64 sve.rst §7 and UAPI asm/ptrace.h, user_sve_header and SVE_PT_*.
+//! Linux arm64 sve.rst §7 and UAPI asm/ptrace.h, user_sve_header and SVE_PT_*. FreeBSD has the
+//! same header, `struct svereg_header` in `<machine/reg.h>`.
 
 use reunwind_core::ByteOrder;
 
@@ -27,8 +28,13 @@ const fn after_ffr(vl: usize) -> usize {
 }
 
 const fn fpsr_offset(vl: usize) -> usize {
-    // SVE_PT_SVE_FPSR_OFFSET follows Z0..31, P0..15 and FFR, rounded up.
-    after_ffr(vl).next_multiple_of(QUAD)
+    // SVE_PT_SVE_FPSR_OFFSET follows Z0..31, P0..15 and FFR, rounded up. FreeBSD does not
+    // round it (sys/arm64/arm64/vfp.c, sve_store).
+    if cfg!(target_os = "freebsd") {
+        after_ffr(vl)
+    } else {
+        after_ffr(vl).next_multiple_of(QUAD)
+    }
 }
 
 struct SveHeader {
@@ -187,6 +193,10 @@ mod tests {
     use super::*;
     use crate::NT_PRFPREG;
 
+    /// Offset of FPSR and size of the regset with 128-bit vectors: 576 and 592 on Linux.
+    const STATUS: usize = fpsr_offset(16);
+    const SHORT: usize = STATUS + QUAD;
+
     const V0: Slot = Slot {
         note: NT_PRFPREG,
         offset: 0,
@@ -218,7 +228,7 @@ mod tests {
             };
             let vg = |s: &[u8], ss: &[u8]| vector_granules(order, s, ss);
             let inactive = header(16, 16, VL_INHERIT);
-            let ssve = header(592, 16, REGS_SVE);
+            let ssve = header(SHORT as u32, 16, REGS_SVE);
             for vl in [16, 32, 64, 256] {
                 let sve = header((fpsr_offset(vl) + QUAD) as u32, vl as u16, REGS_SVE);
                 assert_eq!(vg(&sve, &inactive), Some((vl / 8) as u64));
@@ -231,7 +241,7 @@ mod tests {
             for bad in [
                 header(16, 16, 1),
                 header(17, 16, 0),
-                header(592, 32, 1),
+                header(SHORT as u32, 32, 1),
                 header(544, 0, 0),
                 header(544, 24, 0),
                 header(544, 272, 0),
@@ -296,7 +306,7 @@ mod tests {
 
     #[test]
     fn rejects_non_fpsimd_slots_and_incorrect_widths() {
-        let mut bytes = regset(592, 16, REGS_SVE);
+        let mut bytes = regset(SHORT as u32, 16, REGS_SVE);
         let before = bytes;
         for (note, offset, size, len) in [
             (1, 0, 16, 16),
@@ -324,7 +334,7 @@ mod tests {
             size: 4,
         };
         for order in [ByteOrder::Little, ByteOrder::Big] {
-            let mut data = regset(592, 16, REGS_SVE);
+            let mut data = regset(SHORT as u32, 16, REGS_SVE);
             if order != ByteOrder::NATIVE {
                 for range in [0..4, 4..8, 8..10, 10..12, 12..14] {
                     data[range].reverse();
@@ -337,7 +347,7 @@ mod tests {
                 word.to_le_bytes()
             };
             let start = slot.value_offset(order, 8).unwrap();
-            data[576..580].copy_from_slice(&source[start..start + 4]);
+            data[STATUS..STATUS + 4].copy_from_slice(&source[start..start + 4]);
             let field = core_fpsimd(order, &data, &[], &slot).unwrap();
             assert_eq!(order.unsigned(&field[..4]), Some(0x0123_4567));
             let mut out = [0u8; 8];
@@ -353,7 +363,7 @@ mod tests {
                 },
                 1
             );
-            assert_eq!(core_fpsimd(order, &data[..591], &[], &V0), None);
+            assert_eq!(core_fpsimd(order, &data[..SHORT - 1], &[], &V0), None);
         }
     }
 
@@ -379,7 +389,7 @@ mod tests {
     #[test]
     fn short_vectors_align_status_after_ffr_and_keep_vl_inherit() {
         // Linux SVE_PT_SIZE(1, SVE_PT_REGS_SVE) and SVE_PT_SVE_FPCR_OFFSET(1).
-        let mut bytes = regset(592, 16, REGS_SVE | VL_INHERIT);
+        let mut bytes = regset(SHORT as u32, 16, REGS_SVE | VL_INHERIT);
         let fpcr = Slot {
             note: NT_PRFPREG,
             offset: 516,
@@ -387,10 +397,10 @@ mod tests {
         };
         let mut expected = bytes;
         let value = [1, 2, 3, 4];
-        expected[580..584].copy_from_slice(&value);
+        expected[STATUS + 4..STATUS + 8].copy_from_slice(&value);
         assert_eq!(
             update_from_fpsimd(&mut bytes, false, &fpcr, &value, true),
-            Ok(Some(592))
+            Ok(Some(SHORT))
         );
         assert_eq!(bytes, expected);
     }

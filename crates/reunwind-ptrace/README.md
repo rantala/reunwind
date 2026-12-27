@@ -5,7 +5,7 @@
 
 The native register layouts translate public libunwind register numbers
 to Linux register-set slots for x86-64, AArch64, RV64, Armv7, i386, s390x
-and LoongArch64, and to FreeBSD's on amd64. The ptrace companion uses these layouts with the bytes
+and LoongArch64, and to FreeBSD's on amd64 and arm64. The ptrace companion uses these layouts with the bytes
 returned by `PTRACE_GETREGSET`, limited to the kernel's output `iov_len`.
 The coredump companion uses them with the selected thread's ELF notes.
 

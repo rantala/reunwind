@@ -78,6 +78,14 @@ impl GeneralRegset {
 #[cfg_attr(target_arch = "loongarch64", path = "native/loongarch64.rs")]
 pub mod native;
 
+/// Size of FreeBSD's `prstatus_t` (`<sys/procfs.h>`), which both `PT_GETREGSET` and core
+/// files hold under `NT_PRSTATUS`.
+#[cfg(target_os = "freebsd")]
+pub const STATUS_SIZE: usize = STATUS_REGS + native::GREG_SIZE;
+/// Offset of `pr_reg`.
+#[cfg(target_os = "freebsd")]
+pub const STATUS_REGS: usize = 48;
+
 // A slot describes only the bytes the public register occupies in its kernel note.
 #[derive(Debug)]
 pub struct Slot {

@@ -4,7 +4,7 @@
 # libunwind-ptrace-cabi
 
 The native `libunwind-ptrace.so.0` and static archive for Linux and for
-FreeBSD amd64 provide
+FreeBSD amd64 and arm64 provide
 `_UPT_accessors` for unwinding a stopped thread. The caller owns attach,
 wait and detach. Create one handle per thread with `_UPT_create(tid)` and
 release it with `_UPT_destroy`. Link the staged libraries with

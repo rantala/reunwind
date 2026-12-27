@@ -436,6 +436,23 @@ pub fn read_error(rc: c_int, word: u64, default: UnwindError) -> UnwindError {
     UnwindError::from_c_code(rc).unwrap_or(default)
 }
 
+/// `errno(3)` value that Linux perf's callbacks return negated. It is no libunwind error code.
+const EINVAL: c_int = 22;
+
+/// Convert the failing status of an `access_reg` callback.
+pub fn register_error(rc: c_int) -> UnwindError {
+    // DEVIATION(step-without-sampled-register, unw_step man page): Return 0 from unw_step when
+    // access_reg returns -EINVAL for a register that the walk needs. Linux perf does so for a
+    // register that is not in the recording. perf record leaves out VG, for example, on an SVE
+    // machine without a hardware cycle counter. perf drops every frame of a walk that ends with
+    // an error.
+    // Why: The pinned AArch64 unw_step (commit 7980a47f) returns the callback's status.
+    if rc == -EINVAL {
+        return UnwindError::RegisterNotSampled;
+    }
+    UnwindError::from_c_code(rc).unwrap_or(UnwindError::BadReg)
+}
+
 /// Convert the failing status of a `find_proc_info` callback.
 pub fn lookup_error(rc: c_int) -> UnwindError {
     // DEVIATION(step-into-unmapped-code, unw_step man page): Return 0 from unw_step when
@@ -446,7 +463,6 @@ pub fn lookup_error(rc: c_int) -> UnwindError {
     // lookup of a return address is for the byte before.
     // Why: The pinned dwarf_step (commit 7980a47f) returns every lookup error, and unw_step
     // only handles -UNW_ENOINFO.
-    const EINVAL: c_int = 22;
     if rc == -EINVAL {
         return UnwindError::OutsideSample;
     }
@@ -679,9 +695,14 @@ mod tests {
         assert_eq!(lookup_error(-10), UnwindError::NoInfo);
         assert_eq!(lookup_error(-8), UnwindError::Invalid);
         assert_eq!(lookup_error(1), UnwindError::Unspecified);
+        assert_eq!(register_error(-22), UnwindError::RegisterNotSampled);
+        assert_eq!(register_error(-22).to_c_return(), -3);
+        assert_eq!(register_error(-5), UnwindError::StopUnwind);
+        assert_eq!(register_error(99), UnwindError::BadReg);
 
         let step = |error| crate::step_trace::traced("test", &mut (), |()| 0, |()| Err(error));
         assert_eq!(step(UnwindError::OutsideSample), Ok(false));
+        assert_eq!(step(register_error(-22)), Ok(false));
         let refused = fp_rule_error(UnwindError::Invalid);
         assert_eq!(step(refused), Ok(false));
         assert_eq!(refused.to_c_return(), UnwindError::Invalid.to_c_return());

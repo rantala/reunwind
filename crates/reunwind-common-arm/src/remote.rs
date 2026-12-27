@@ -20,7 +20,9 @@ use crate::{
 use reunwind_arch_arm::ehabi::IndexEntry;
 use reunwind_arch_arm::{Cursor, PC, SP};
 use reunwind_cabi_common::abi;
-use reunwind_cabi_common::addr_space::{self, accessor_result, fp_rule_error, lookup_error};
+use reunwind_cabi_common::addr_space::{
+    self, accessor_result, fp_rule_error, lookup_error, register_error,
+};
 use reunwind_cabi_common::dwarf;
 use reunwind_core::{MemoryAccess, UnwDynInfoFormat, UnwSaveLocType, UnwindError};
 use reunwind_dwarf::{CfiRegState, RegisterLocation, RegisterReader, evaluate_cfi};
@@ -163,9 +165,10 @@ impl RegisterReader for Target {
             }
         }
         let mut value = 0;
-        let rc = self.register(reg, &mut value, 0);
-        accessor_result(rc)?;
-        Ok(u64::from(value))
+        match self.register(reg, &mut value, 0) {
+            0 => Ok(u64::from(value)),
+            rc => Err(register_error(rc)),
+        }
     }
 }
 

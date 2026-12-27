@@ -8,7 +8,9 @@ use core::ptr;
 
 use reunwind_arch_riscv::regnum::{UNW_RISCV_F31, UNW_RISCV_PC, UNW_RISCV_X0};
 use reunwind_arch_riscv::{Cursor, PC, SP};
-use reunwind_cabi_common::addr_space::{self, AccessorMemory, accessor_result, fp_rule_error};
+use reunwind_cabi_common::addr_space::{
+    self, AccessorMemory, accessor_result, fp_rule_error, register_error,
+};
 use reunwind_cabi_common::dwarf;
 use reunwind_common_riscv::{
     CURSOR_WORDS, UnwAccessors, UnwAddrSpacePtr, UnwCursor, UnwFpreg, UnwProcInfo,
@@ -149,7 +151,7 @@ impl RegisterReader for Target {
         let rc = self.register(reg, &mut value, 0);
         // unw_create_addr_space(3): only zero is success for accessor calls.
         if rc != 0 {
-            Err(UnwindError::from_c_code(rc).unwrap_or(UnwindError::BadReg))
+            Err(register_error(rc))
         } else {
             Ok(value)
         }

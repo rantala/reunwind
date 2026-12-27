@@ -42,6 +42,9 @@ pub enum UnwindError {
     /// It ends a walk without an error. The C API gets `UNW_EINVAL`, the status that Linux perf's
     /// callback returned.
     NoFpRegisters = 12,
+    /// `access_reg` has no value for a register, which is how Linux perf reports one that the
+    /// recording lacks. It ends a walk without an error. The C API gets `UNW_EBADREG`.
+    RegisterNotSampled = 13,
 }
 
 impl UnwindError {
@@ -51,6 +54,7 @@ impl UnwindError {
         match self {
             Self::OutsideSample => Self::Unspecified.to_c_return(),
             Self::NoFpRegisters => Self::Invalid.to_c_return(),
+            Self::RegisterNotSampled => Self::BadReg.to_c_return(),
             error => -(error as c_int),
         }
     }
@@ -104,7 +108,7 @@ impl UnwindError {
             Self::Success => c"no error",
             Self::Unspecified | Self::OutsideSample => c"unspecified (general) error",
             Self::NoMem => c"out of memory",
-            Self::BadReg => c"bad register number",
+            Self::BadReg | Self::RegisterNotSampled => c"bad register number",
             Self::ReadOnlyReg => c"attempt to write read-only register",
             Self::StopUnwind => c"stop unwinding",
             Self::InvalidIp => c"invalid IP",

@@ -67,7 +67,7 @@ impl Target {
         let mut value = 0;
         let rc = self.register(reg, &mut value, 0);
         if rc != 0 {
-            Err(UnwindError::from_c_code(rc).unwrap_or(UnwindError::BadReg))
+            Err(reunwind_cabi_common::addr_space::register_error(rc))
         } else {
             Ok(value)
         }

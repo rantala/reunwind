@@ -9,7 +9,7 @@ use core::ffi::{c_char, c_int, c_void};
 use core::ptr;
 
 use reunwind_arch_aarch64::{Cursor, LR, PC, PSTATE, SP, VG};
-use reunwind_cabi_common::addr_space::{self, AccessorMemory, fp_rule_error};
+use reunwind_cabi_common::addr_space::{self, AccessorMemory, fp_rule_error, register_error};
 use reunwind_cabi_common::dwarf;
 use reunwind_common_aarch64::{
     CURSOR_WORDS, UnwAccessors, UnwAddrSpacePtr, UnwCursor, UnwFpreg, UnwProcInfo,
@@ -120,9 +120,10 @@ impl RegisterReader for Target {
             return Ok(u64::from_le_bytes(low));
         }
         let mut value = 0;
-        let rc = self.register(reg, &mut value, 0);
-        accessor_result(rc)?;
-        Ok(value)
+        match self.register(reg, &mut value, 0) {
+            0 => Ok(value),
+            rc => Err(register_error(rc)),
+        }
     }
 }
 

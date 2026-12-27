@@ -632,6 +632,14 @@ Name remote registrations of every format, and fall back to the get_proc_name ac
 
 Code: `crates/reunwind-cabi-common/src/addr_space.rs`, `crates/reunwind-cabi-common/src/dwarf/registration.rs`
 
+## `step-without-sampled-register` (unw_step man page)
+
+Return 0 from unw_step when access_reg returns -EINVAL for a register that the walk needs. Linux perf does so for a register that is not in the recording. perf record leaves out VG, for example, on an SVE machine without a hardware cycle counter. perf drops every frame of a walk that ends with an error.
+
+**Why:** The pinned AArch64 unw_step ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) returns the callback's status.
+
+Code: `crates/reunwind-cabi-common/src/addr_space.rs`
+
 ## `step-into-unmapped-code` (unw_step man page)
 
 Return 0 from unw_step when find_proc_info returns -EINVAL. That is no libunwind error code. Linux perf uses it for an address in no recorded mapping. libunwind returns it from unw_step, and perf then drops the frames before it too. perf sees it for the caller of a function with a pending uretprobe: the return address is the first byte of the `[uprobes]` mapping, and the lookup of a return address is for the byte before.

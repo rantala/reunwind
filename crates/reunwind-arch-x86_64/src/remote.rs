@@ -259,7 +259,7 @@ impl RemoteCursor {
                 // (`libunwind` man page, `unw_create_addr_space(3)`); any non-zero
                 // return leaves `val` undefined.
                 if rc != 0 {
-                    Err(UnwindError::from_c_code(rc).unwrap_or(UnwindError::BadReg))
+                    Err(reunwind_cabi_common::addr_space::register_error(rc))
                 } else {
                     Ok(val)
                 }

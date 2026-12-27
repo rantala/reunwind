@@ -31,8 +31,9 @@
    - ELR_mode is rejected as an LR source even when Linux PSTATE is available
      (`aarch64-elr-mode`).
    - X30 and X19 saved in V0 and V1 are recovered, and an X19 edit through V1
-     keeps its upper lane (`aarch64-simd-sources`). A client that refuses V0
-     ends the walk (`step-without-fp-registers`).
+     keeps its upper lane (`aarch64-simd-sources`). A client without
+     V0 or X19 ends the walk (`step-without-fp-registers`,
+     `step-without-sampled-register`).
    - On x86-64 a valid V0 write passes through the shared x86-64 long double
      trampoline, and all ten payload bytes are compared.
 
@@ -156,6 +157,7 @@ struct fixture {
     unw_word_t stack[2];
     unsigned char frame_data[sizeof(eh_frame)];
     unw_fpreg_t fpreg[32];
+    int missing_reg; /* unless 0, access_reg has no such register */
     int fpreg_result; /* unless 0, access_fpreg returns it */
     /* Linux arm64 UAPI asm/sigcontext.h: FPSIMD header, vregs, terminator. */
     unw_word_t fpsimd[2 + 32 * 2 + 2];
@@ -259,6 +261,8 @@ static int access_reg(unw_addr_space_t as, unw_regnum_t reg, unw_word_t *value,
     }
     if (reg < 0 || reg > UNW_AARCH64_PSTATE)
         return -UNW_EBADREG;
+    if (fixture->missing_reg && reg == fixture->missing_reg)
+        return -22; /* perf's -EINVAL */
     if (write) {
         if (fixture->reject_write && reg == fixture->reject_write)
             return -UNW_EREADONLYREG;
@@ -822,24 +826,36 @@ static void check_simd_sources(unw_addr_space_t as)
     unw_flush_cache(as, 0, 0);
 }
 
-static void check_refused_vector(unw_addr_space_t as, bool pinned)
+static void check_missing_registers(unw_addr_space_t as, bool pinned)
 {
-    struct fixture f = {
-        .regs = {[UNW_AARCH64_PC] = STOPPED_PC, [UNW_AARCH64_SP] = STACK_ADDR,
-                 [UNW_AARCH64_X29] = STACK_ADDR},
-        .fpreg_result = -UNW_EINVAL,
+    /* The caller's X30 is in a register that the client does not have, as in a
+       perf recording. The walk ends there, without an error. */
+    static const struct {
+        unsigned char column;
+        int pinned_result;
+    } sources[] = {
+        /* step-without-fp-registers, V0. The reference never asks for it
+           (aarch64-simd-sources). */
+        {64, -UNW_EBADREG},
+        /* step-without-sampled-register, X19 */
+        {19, -22},
     };
-    /* step-without-fp-registers: with X30 in V0, the walk ends when the client
-       has no vector registers. */
-    const unsigned char rule[] = {0x09, 30, 64, 0};
-    memcpy(f.frame_data, eh_frame, sizeof(eh_frame));
-    memcpy(f.frame_data + FDE_NOP_OFFSET - 4, rule, sizeof(rule));
-    unw_cursor_t c;
-    unw_flush_cache(as, 0, 0);
-    assert(unw_init_remote(&c, as, &f) == 0);
-    /* aarch64-simd-sources: the reference never asks for V0. */
-    assert(unw_step(&c) == (pinned ? -UNW_EBADREG : 0));
-    assert(reg_value(&c, UNW_REG_IP) == STOPPED_PC);
+    for (size_t i = 0; i < sizeof(sources) / sizeof(*sources); ++i) {
+        struct fixture f = {
+            .regs = {[UNW_AARCH64_PC] = STOPPED_PC, [UNW_AARCH64_SP] = STACK_ADDR,
+                     [UNW_AARCH64_X29] = STACK_ADDR},
+            .fpreg_result = -UNW_EINVAL,
+            .missing_reg = UNW_AARCH64_X19,
+        };
+        const unsigned char rule[] = {0x09, 30, sources[i].column, 0};
+        memcpy(f.frame_data, eh_frame, sizeof(eh_frame));
+        memcpy(f.frame_data + FDE_NOP_OFFSET - 4, rule, sizeof(rule));
+        unw_cursor_t c;
+        unw_flush_cache(as, 0, 0);
+        assert(unw_init_remote(&c, as, &f) == 0);
+        assert(unw_step(&c) == (pinned ? sources[i].pinned_result : 0));
+        assert(reg_value(&c, UNW_REG_IP) == STOPPED_PC);
+    }
     unw_flush_cache(as, 0, 0);
 }
 
@@ -1124,7 +1140,7 @@ int main(int argc, char **argv)
         check_simd_sources(as);
     }
     check_elr_source(as, pinned);
-    check_refused_vector(as, pinned);
+    check_missing_registers(as, pinned);
     check_plt_and_register_writes(as);
     check_apply_state(as);
     unw_destroy_addr_space(as);

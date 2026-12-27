@@ -7,7 +7,7 @@ use core::ffi::{c_char, c_int, c_void};
 use core::ptr;
 
 use reunwind_arch_loongarch64::{CFA, Cursor, PC, RA, SP};
-use reunwind_cabi_common::addr_space::{self, AccessorMemory, accessor_result};
+use reunwind_cabi_common::addr_space::{self, AccessorMemory, accessor_result, register_error};
 use reunwind_cabi_common::dwarf;
 use reunwind_common_loongarch64::{
     CURSOR_WORDS, UnwAccessors, UnwAddrSpacePtr, UnwCursor, UnwFpreg, UnwProcInfo,
@@ -97,7 +97,7 @@ impl RegisterReader for Target {
         let rc = self.register(reg, &mut value, 0);
         // unw_create_addr_space(3): only zero is success for accessor calls.
         if rc != 0 {
-            Err(UnwindError::from_c_code(rc).unwrap_or(UnwindError::BadReg))
+            Err(register_error(rc))
         } else {
             Ok(value)
         }

@@ -632,6 +632,14 @@ Name remote registrations of every format, and fall back to the get_proc_name ac
 
 Code: `crates/reunwind-cabi-common/src/addr_space.rs`, `crates/reunwind-cabi-common/src/dwarf/registration.rs`
 
+## `step-into-unmapped-code` (unw_step man page)
+
+Return 0 from unw_step when find_proc_info returns -EINVAL. That is no libunwind error code. Linux perf uses it for an address in no recorded mapping. libunwind returns it from unw_step, and perf then drops the frames before it too. perf sees it for the caller of a function with a pending uretprobe: the return address is the first byte of the `[uprobes]` mapping, and the lookup of a return address is for the byte before.
+
+**Why:** The pinned dwarf_step ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) returns every lookup error, and unw_step only handles -UNW_ENOINFO.
+
+Code: `crates/reunwind-cabi-common/src/addr_space.rs`
+
 ## `fixed-rs-cache-capacity` (unw_set_cache_size man page)
 
 Reject cache size requests above the fixed 128-slot pool with `-UNW_ENOMEM` without changing the active slot count or flushing existing entries. libunwind grows its heap-backed cache on demand (for example, `test-flush-cache.c` requests 1023 slots).

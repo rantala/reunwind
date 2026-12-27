@@ -20,7 +20,7 @@ pub fn traced<C>(
     // A sampled stack is often shorter than the whole stack. perf drops every frame of a walk
     // that ends with an error, so end it at the last frame that the sample describes.
     let step = |cursor: &mut C| match step(cursor) {
-        Err(UnwindError::ShortRead) => Ok(false),
+        Err(UnwindError::OutsideSample) => Ok(false),
         result => result,
     };
     #[cfg(unwind_step_trace)]

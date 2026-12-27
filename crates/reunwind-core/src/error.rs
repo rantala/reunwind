@@ -34,9 +34,10 @@ pub enum UnwindError {
     BadVersion = 9,
     /// No unwind info found (`UNW_ENOINFO = 10`, `libunwind(3)`).
     NoInfo = 10,
-    /// A memory accessor cleared the word and returned 1, which is how Linux perf reports an
-    /// address outside the sample. The C API has no code for it and gets `UNW_EUNSPEC`.
-    ShortRead = 11,
+    /// A callback has no data for an address, which is how Linux perf reports one outside the
+    /// recorded stack and mappings. It ends a walk without an error. The C API has no code for
+    /// it and gets `UNW_EUNSPEC`.
+    OutsideSample = 11,
 }
 
 impl UnwindError {
@@ -44,7 +45,7 @@ impl UnwindError {
     #[inline]
     pub const fn to_c_return(self) -> c_int {
         match self {
-            Self::ShortRead => Self::Unspecified.to_c_return(),
+            Self::OutsideSample => Self::Unspecified.to_c_return(),
             error => -(error as c_int),
         }
     }
@@ -96,7 +97,7 @@ impl UnwindError {
     pub const fn as_cstr(self) -> &'static CStr {
         match self {
             Self::Success => c"no error",
-            Self::Unspecified | Self::ShortRead => c"unspecified (general) error",
+            Self::Unspecified | Self::OutsideSample => c"unspecified (general) error",
             Self::NoMem => c"out of memory",
             Self::BadReg => c"bad register number",
             Self::ReadOnlyReg => c"attempt to write read-only register",

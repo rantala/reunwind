@@ -431,9 +431,26 @@ pub unsafe fn get_elf_filename_by_ip<const N: usize, W: CAbiWord, F: Copy>(
 /// clears the word and returns 1 for an address outside the recorded stack and files.
 pub fn read_error(rc: c_int, word: u64, default: UnwindError) -> UnwindError {
     if rc == 1 && word == 0 {
-        return UnwindError::ShortRead;
+        return UnwindError::OutsideSample;
     }
     UnwindError::from_c_code(rc).unwrap_or(default)
+}
+
+/// Convert the failing status of a `find_proc_info` callback.
+pub fn lookup_error(rc: c_int) -> UnwindError {
+    // DEVIATION(step-into-unmapped-code, unw_step man page): Return 0 from unw_step when
+    // find_proc_info returns -EINVAL. That is no libunwind error code. Linux perf uses it for
+    // an address in no recorded mapping. libunwind returns it from unw_step, and perf then
+    // drops the frames before it too. perf sees it for the caller of a function with a pending
+    // uretprobe: the return address is the first byte of the `[uprobes]` mapping, and the
+    // lookup of a return address is for the byte before.
+    // Why: The pinned dwarf_step (commit 7980a47f) returns every lookup error, and unw_step
+    // only handles -UNW_ENOINFO.
+    const EINVAL: c_int = 22;
+    if rc == -EINVAL {
+        return UnwindError::OutsideSample;
+    }
+    UnwindError::from_c_code(rc).unwrap_or(UnwindError::Unspecified)
 }
 
 /// Convert an accessor's status. unw_create_addr_space(3): only zero is success.
@@ -627,7 +644,7 @@ mod tests {
     fn a_short_perf_read_ends_the_walk() {
         assert_eq!(
             read_error(1, 0, UnwindError::Invalid),
-            UnwindError::ShortRead
+            UnwindError::OutsideSample
         );
         // The callback left the word alone, or reports another error.
         assert_eq!(
@@ -642,10 +659,15 @@ mod tests {
             read_error(99, 0, UnwindError::Invalid),
             UnwindError::Invalid
         );
-        assert_eq!(UnwindError::ShortRead.to_c_return(), -1);
+        assert_eq!(UnwindError::OutsideSample.to_c_return(), -1);
+        // perf's -EINVAL for an address in no mapping, and libunwind's own codes.
+        assert_eq!(lookup_error(-22), UnwindError::OutsideSample);
+        assert_eq!(lookup_error(-10), UnwindError::NoInfo);
+        assert_eq!(lookup_error(-8), UnwindError::Invalid);
+        assert_eq!(lookup_error(1), UnwindError::Unspecified);
 
         let step = |error| crate::step_trace::traced("test", &mut (), |()| 0, |()| Err(error));
-        assert_eq!(step(UnwindError::ShortRead), Ok(false));
+        assert_eq!(step(UnwindError::OutsideSample), Ok(false));
         assert_eq!(
             step(UnwindError::Unspecified),
             Err(UnwindError::Unspecified)

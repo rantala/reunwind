@@ -23,7 +23,7 @@ use crate::abi::{
     CAbiWord, UnwAddrSpace, UnwAddrSpacePtr, UnwDynInfo, UnwElfDynInfo, UnwProcInfo,
     UnwRegStatesCallback, UnwTdepProcInfo, UnwWord,
 };
-use crate::addr_space::AccessorMemory;
+use crate::addr_space::{AccessorMemory, lookup_error};
 
 mod registration;
 #[cfg(any(target_arch = "arm", target_arch = "x86"))]
@@ -1057,7 +1057,7 @@ pub unsafe fn with_located_cfi<const N: usize, W: CAbiWord, F: Copy, R>(
             let rc = unsafe { find(as_ptr, ip, &mut pi, 1, arg) };
             // unw_create_addr_space(3): only zero is success, as for access_mem reads.
             if rc != 0 {
-                return Err(UnwindError::from_c_code(rc).unwrap_or(UnwindError::Unspecified));
+                return Err(lookup_error(rc));
             }
             release = acc.put_unwind_info;
         }

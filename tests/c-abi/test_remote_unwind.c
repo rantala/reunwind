@@ -34,8 +34,8 @@
  *      and the unavailable ordinary register rejects both writes.
  *   7. A find_proc_info provider returning 1 is rejected by both the step lookup and
  *      unw_reg_states_iterate, leaving the cursor unchanged. A failed saved-RA read leaves
- *      the cursor unchanged and a retry succeeds. A perf short read of the saved RA ends the
- *      walk instead of failing it.
+ *      the cursor unchanged and a retry succeeds. A perf short read of the saved RA, or
+ *      perf's -EINVAL for an address in no mapping, ends the walk instead of failing it.
  *   8. A JIT table supplied through get_dyn_info_list_addr while find_proc_info returns
  *      -UNW_ENOINFO: all three cache policies, a flush from inside the callback,
  *      cancellation, a generation change during lookup, an unreadable entry, single- and
@@ -240,7 +240,7 @@ struct remote_ctx {
     bool denied_cfi;
     bool deny_rsp;
     bool denied_rsp;
-    bool positive_find;
+    int find_result; /* unless 0, find_proc_info returns it and fills nothing */
     int reject_reg;
     int reject_read_reg;
     int resumed;
@@ -268,8 +268,8 @@ static int remote_find_proc_info(
     void *arg
 ) {
     struct remote_ctx *ctx = arg;
-    if (ctx->positive_find)
-        return 1; /* Only zero is success; like perf's short access_mem read. */
+    if (ctx->find_result)
+        return ctx->find_result;
     if (ctx->stop_at_lookup) {
         assert(ip == ctx->stop_at_lookup);
         return -UNW_ESTOPUNWIND;
@@ -953,7 +953,7 @@ static int count_reg_state(void *token, void *data, size_t size, unw_word_t star
 /* A find_proc_info provider returning 1 has not filled the proc info.
  * Both the step lookup and reg-state iteration reject it as unspecified. */
 static void test_positive_find_proc_info(void) {
-    struct remote_ctx ctx = {.positive_find = true};
+    struct remote_ctx ctx = {.find_result = 1};
     assert(getcontext(&ctx.uc) == 0);
     unw_flush_cache(g_as, 0, 0);
     unw_cursor_t cursor;
@@ -966,6 +966,11 @@ static void test_positive_find_proc_info(void) {
     int count = 0;
     assert(unw_reg_states_iterate(&cursor, count_reg_state, &count) == -UNW_EUNSPEC);
     assert(count == 0);
+
+    /* perf returns -EINVAL for an address in no mapping. The walk ends there. */
+    ctx.find_result = -22;
+    assert(unw_step(&cursor) == 0);
+    assert(unw_get_reg(&cursor, UNW_REG_IP, &after) == 0 && after == ip);
 }
 
 /* Synthetic target addresses. None of these are host pointers. */

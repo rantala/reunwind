@@ -20,7 +20,7 @@ use crate::{
 use reunwind_arch_arm::ehabi::IndexEntry;
 use reunwind_arch_arm::{Cursor, PC, SP};
 use reunwind_cabi_common::abi;
-use reunwind_cabi_common::addr_space::{self, accessor_result};
+use reunwind_cabi_common::addr_space::{self, accessor_result, lookup_error};
 use reunwind_cabi_common::dwarf;
 use reunwind_core::{MemoryAccess, UnwDynInfoFormat, UnwSaveLocType, UnwindError};
 use reunwind_dwarf::{CfiRegState, RegisterLocation, RegisterReader, evaluate_cfi};
@@ -125,7 +125,9 @@ impl Target {
         };
         // SAFETY: The callback receives its own argument and a writable procedure record.
         let rc = unsafe { find(self.as_ptr, ip, &mut pi, need, self.arg) };
-        accessor_result(rc)?;
+        if rc != 0 {
+            return Err(lookup_error(rc));
+        }
         let result = action(&pi);
         // DEVIATION(arm-metadata-storage, unw_create_addr_space man page): Pair
         // each successful unwind storage request with a release after use.

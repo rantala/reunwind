@@ -22,7 +22,7 @@ reunwind-cabi-build.workspace = true
 
 [dependencies]
 reunwind-core.workspace = true
-reunwind-os-linux.workspace = true
+reunwind-os.workspace = true
 reunwind-panic.workspace = true
 
 [target.'cfg(target_arch = "x86")'.dependencies]

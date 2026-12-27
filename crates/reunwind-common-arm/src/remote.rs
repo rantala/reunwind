@@ -835,7 +835,7 @@ pub unsafe extern "C" fn set_fpreg_by_ptr(
             // SAFETY: The native caller passes the address of its by-value C long double.
             let bytes = unsafe { value.read().to_bits().to_ne_bytes() };
             // SAFETY: The caller owns the live save slot and permits this register update.
-            if unsafe { reunwind_os_linux::mem_validate::write(address, &bytes) } {
+            if unsafe { reunwind_os::mem_validate::write(address, &bytes) } {
                 0
             } else {
                 UnwindError::BadReg.to_c_return()

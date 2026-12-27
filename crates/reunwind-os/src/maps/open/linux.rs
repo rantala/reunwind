@@ -1,38 +1,18 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
 
-//! File descriptors for ELF images and core backing files.
+//! `openat2(2)` lookups and the files of a pidfd.
 
 use core::ffi::{CStr, c_int};
 
-use crate::errno::{ErrnoGuard, errno};
+use super::{FLAGS, Fd};
 use crate::sys;
 
 // Linux UAPI linux/openat2.h: the first openat2-only flag lives above
 // the int-sized flags accepted by open(2).
 const OPENAT2_REGULAR: u64 = 1 << 32;
-// open(2), fifo(7): on older kernels do not block waiting for a writer
-// or acquire a controlling terminal before fstat64 checks the file type.
-const FLAGS: c_int = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY;
-
-pub(super) struct Fd(c_int);
-
-impl Drop for Fd {
-    fn drop(&mut self) {
-        // SAFETY: Each successful open transfers one descriptor to this owner.
-        unsafe { sys::close(self.0) };
-    }
-}
 
 impl Fd {
-    pub(super) fn raw(&self) -> c_int {
-        self.0
-    }
-
-    fn from_result(fd: c_int) -> Result<Self, c_int> {
-        if fd < 0 { Err(errno()) } else { Ok(Self(fd)) }
-    }
-
     fn openat2(dir: c_int, path: &CStr, flags: u64, resolve: u64) -> Result<Self, c_int> {
         // Linux UAPI linux/openat2.h, struct open_how: flags, mode, resolve.
         // No O_CREAT or O_TMPFILE, so mode must be zero.
@@ -51,12 +31,7 @@ impl Fd {
         Self::from_result(fd as c_int)
     }
 
-    pub(super) fn open(path: &CStr) -> Option<Self> {
-        let _errno = ErrnoGuard::save();
-        Self::regular(libc::AT_FDCWD, path, 0, path)
-    }
-
-    fn regular(dir: c_int, path: &CStr, resolve: u64, fallback: &CStr) -> Option<Self> {
+    pub(super) fn regular(dir: c_int, path: &CStr, resolve: u64, fallback: &CStr) -> Option<Self> {
         match Self::openat2(dir, path, FLAGS as u64 | OPENAT2_REGULAR, resolve) {
             Ok(fd) => Some(fd),
             // openat2(2), seccomp(2): missing syscall, unknown flag or
@@ -77,7 +52,7 @@ const PIDFD_GET_ROOT: u32 = 0xff0e;
 
 /// The task and root belong to one lookup. A tracee can exec or change
 /// root before the next stop even if its pidfd remains live.
-pub(super) struct TaskFiles {
+pub(in crate::maps) struct TaskFiles {
     pidfd: Fd,
     root: Fd,
 }
@@ -90,7 +65,7 @@ impl TaskFiles {
         Fd::from_result(fd).ok()
     }
 
-    pub(super) fn for_tid(tid: c_int) -> Option<Self> {
+    pub(in crate::maps) fn for_tid(tid: c_int) -> Option<Self> {
         // Linux UAPI linux/pidfd.h: PIDFD_THREAD accepts nonleaders, as
         // required by ptrace(2), which identifies a single thread by TID.
         const PIDFD_THREAD: c_int = libc::O_EXCL;
@@ -101,7 +76,7 @@ impl TaskFiles {
         Some(Self { pidfd, root })
     }
 
-    pub(super) fn open(&self, proc_path: &CStr, prefix: usize) -> Option<Fd> {
+    pub(in crate::maps) fn open(&self, proc_path: &CStr, prefix: usize) -> Option<Fd> {
         // openat2(2): absolute symlinks must restart at the tracee root.
         // Strip /proc/<tid>/root only for the descriptor-relative lookup.
         // An unavailable syscall must never expose the bare name to open.
@@ -114,7 +89,7 @@ impl TaskFiles {
         )
     }
 
-    pub(super) fn executable(&self) -> Option<Fd> {
+    pub(in crate::maps) fn executable(&self) -> Option<Fd> {
         let exe = Self::path(&self.pidfd, PIDFD_GET_EXE)?;
         // Linux UAPI asm-generic/fcntl.h: reopen the O_PATH descriptor
         // itself, even when the executable's directory entry is gone.

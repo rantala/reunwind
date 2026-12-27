@@ -6,7 +6,7 @@
 use core::ffi::{c_char, c_int, c_ulong, c_void};
 
 use reunwind_core::{ElfImage, MemoryAccess, UnwindError};
-use reunwind_os_linux::maps::{
+use reunwind_os::maps::{
     MapMatch, MappedElf, PATH_MAX, PROC_ROOT_MAX, find_mapping_for_ip, find_mapping_for_ip_raw,
     memory_image_limit, memory_image_mapoff, open_mapping_file, proc_root_dir,
 };
@@ -19,10 +19,10 @@ use crate::abi::{CAbiWord, UnwAddrSpacePtr};
 /// SAFETY: A non-null `path` must be writable for the 15 bytes of [`SELF_EXE_PATH`] and its
 /// terminator, whatever the length of the executable's own pathname.
 ///
-/// [`SELF_EXE_PATH`]: reunwind_os_linux::maps::SELF_EXE_PATH
+/// [`SELF_EXE_PATH`]: reunwind_os::maps::SELF_EXE_PATH
 pub unsafe fn get_exe_image_path(path: *mut c_char) {
     if !path.is_null() {
-        let source = reunwind_os_linux::maps::SELF_EXE_PATH;
+        let source = reunwind_os::maps::SELF_EXE_PATH;
         // SAFETY: The caller supplies sufficient writable storage distinct from the static path.
         unsafe {
             core::ptr::copy_nonoverlapping(source.as_ptr(), path, source.to_bytes_with_nul().len())

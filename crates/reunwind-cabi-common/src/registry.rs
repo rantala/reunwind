@@ -6,7 +6,7 @@ use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering, fence};
 use reunwind_core::{UnwDynInfoFormat, UnwindError};
-use reunwind_os_linux::mem_validate;
+use reunwind_os::mem_validate;
 
 // libunwind-dynamic.h uses native unw_word_t fields in registered tables.
 #[cfg(target_pointer_width = "64")]

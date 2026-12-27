@@ -19,4 +19,4 @@ workspace = true
 
 [dev-dependencies]
 reunwind-elf.workspace = true
-reunwind-os-linux.workspace = true
+reunwind-os.workspace = true

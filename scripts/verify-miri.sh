@@ -23,14 +23,12 @@ cargo +nightly miri test --locked -p reunwind-cabi-common --lib "$@" \
 
 cargo +nightly miri test --locked -p libunwind-cabi-riscv --lib "$@"
 
-# Select Linux tests that need neither live process mappings nor memory probes.
-cargo +nightly miri test --locked -p reunwind-os-linux --lib "$@" \
-    maps::tests::scanner_ maps::tests::parses_proc_maps_line maps::tests::vdso_limit \
+# Select tests that need neither live process mappings nor memory probes.
+cargo +nightly miri test --locked -p reunwind-os --lib "$@" \
+    maps::procfs::tests::scanner_ maps::procfs::tests::parses_proc_maps_line \
+    maps::tests::vdso_limit vmmap:: sigtramp:: \
     mmap_pool::tests:: local_dwarf::negative_load_bias \
     phdr::tests::empty_reads phdr::tests::hdr_reader phdr::tests::search_cb
-
-# The memory tests need the kernel to check addresses.
-cargo +nightly miri test --locked -p reunwind-os-freebsd --lib "$@" vmmap:: sigtramp::
 
 cargo +nightly miri test --locked --lib --tests \
     -p 'reunwind-arch-*' -p 'reunwind-common-*' -p reunwind-ptrace "$@"

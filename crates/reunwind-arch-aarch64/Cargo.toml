@@ -19,4 +19,4 @@ workspace = true
 
 [target.'cfg(all(target_arch = "aarch64", target_os = "linux"))'.dependencies]
 reunwind-elf.workspace = true
-reunwind-os-linux.workspace = true
+reunwind-os.workspace = true

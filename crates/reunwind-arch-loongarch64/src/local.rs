@@ -6,8 +6,8 @@
 use crate::{CFA, Cursor, PC, RA, SP};
 use reunwind_core::{MemoryAccess, UnwindError};
 use reunwind_dwarf::{CfiRegState, RegisterLocation, RegisterReader};
-use reunwind_os_linux::local_dwarf::{LocalMemory, with_proc_symbol};
-use reunwind_os_linux::mem_validate;
+use reunwind_os::local_dwarf::{LocalMemory, with_proc_symbol};
+use reunwind_os::mem_validate;
 
 use crate::linux::register_slot;
 pub use crate::linux::{MCONTEXT, SIGINFO_BYTES};

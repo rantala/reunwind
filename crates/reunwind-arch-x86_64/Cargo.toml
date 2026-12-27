@@ -15,7 +15,7 @@ reunwind-cabi-common.workspace = true
 reunwind-core.workspace = true
 reunwind-dwarf.workspace = true
 reunwind-elf.workspace = true
-reunwind-os-linux.workspace = true
+reunwind-os.workspace = true
 
 [lints]
 workspace = true

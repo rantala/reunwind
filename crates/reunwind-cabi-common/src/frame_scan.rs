@@ -19,7 +19,7 @@ use reunwind_dwarf::eh_frame::{parse_fde, visit_section_fdes};
 use reunwind_dwarf::pe::{DW_EH_PE_DATAREL, DW_EH_PE_SDATA4, DW_EH_PE_SDATA8};
 use reunwind_dwarf::{PointerBases, parse_eh_frame_hdr};
 use reunwind_elf::ElfRange;
-use reunwind_os_linux::mmap_pool;
+use reunwind_os::mmap_pool;
 
 use crate::abi::UnwProcInfo;
 use crate::dwarf::{NativeElf, NativeWord, write_table_proc_info};

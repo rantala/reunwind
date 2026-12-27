@@ -14,7 +14,7 @@ on:
       - 'crates/reunwind-core/**'
       - 'crates/reunwind-dwarf/**'
       - 'crates/reunwind-elf/**'
-      - 'crates/reunwind-os-freebsd/**'
+      - 'crates/reunwind-os/**'
       - 'crates/reunwind-panic/**'
   pull_request:
     paths: *paths
@@ -52,10 +52,10 @@ jobs:
           sudo pkg install -y rust
           freebsd-version -ku
           rustc -vV
-      # The other packages need reunwind-os-linux, at least for their tests.
+      # The other packages still depend on Linux, at least for their tests.
       - name: Run the tests of the portable packages
         shell: cpa.sh {0} --sync-files runner-to-vm
         run: |
           export CARGO_TARGET_DIR=/tmp/target
-          cargo test --locked --lib --test build_id --test elf64 --test properties \
-              -p reunwind-core -p reunwind-dwarf -p reunwind-elf -p reunwind-os-freebsd -p reunwind-panic
+          cargo test --locked --lib --test build_id --test elf64 --test phdr --test properties \
+              -p reunwind-core -p reunwind-dwarf -p reunwind-elf -p reunwind-os -p reunwind-panic

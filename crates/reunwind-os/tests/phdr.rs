@@ -4,13 +4,37 @@
 //! Local lookup without the loader lock or a pathname to the original file.
 
 #![cfg(test)]
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#![cfg(target_arch = "x86_64")]
 
 use reunwind_elf::{ELF64_EHDR_SIZE, ELF64_PHDR_SIZE, PT_GNU_EH_FRAME, PT_LOAD};
-use reunwind_os_linux::phdr::find_eh_frame_hdr_for_ip;
+use reunwind_os::phdr::find_eh_frame_hdr_for_ip;
 use std::fs::File;
 use std::io::Write;
-use std::os::fd::FromRawFd;
+use std::os::fd::AsRawFd;
+
+/// Create a file without a name.
+#[cfg(target_os = "linux")]
+fn unnamed_file() -> File {
+    // SAFETY: memfd_create(2) receives a terminated name and valid flags.
+    let fd = unsafe { libc::memfd_create(c"phdr".as_ptr(), libc::MFD_CLOEXEC) };
+    assert!(fd >= 0);
+    // SAFETY: The newly created descriptor is owned only by this File.
+    unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) }
+}
+
+/// Create a file without a name. A mapping of a FreeBSD memfd has no file identity.
+#[cfg(target_os = "freebsd")]
+fn unnamed_file() -> File {
+    let mut name = *b"/tmp/unwind-phdr.XXXXXX\0";
+    // SAFETY: mkstemp(3) replaces the X characters of a terminated, writable template.
+    let fd = unsafe { libc::mkstemp(name.as_mut_ptr().cast()) };
+    assert!(fd >= 0);
+    // SAFETY: `name` is the terminated name of the file created above, which this File owns.
+    unsafe {
+        assert_eq!(libc::unlink(name.as_ptr().cast()), 0);
+        std::os::fd::FromRawFd::from_raw_fd(fd)
+    }
+}
 
 #[test]
 fn live_headers_below_the_link_address() {
@@ -19,12 +43,8 @@ fn live_headers_below_the_link_address() {
     const EH: usize = ELF64_EHDR_SIZE + 2 * ELF64_PHDR_SIZE;
     let mut bytes = [0u8; EH + 12];
     // A separate file mapping gives the public lookup a discoverable
-    // offset-zero header in /proc/self/maps without using the loader.
-    // SAFETY: memfd_create(2) receives a terminated name and valid flags.
-    let fd = unsafe { libc::memfd_create(c"phdr".as_ptr(), libc::MFD_CLOEXEC) };
-    assert!(fd >= 0);
-    // SAFETY: The newly created descriptor is owned only by this File.
-    let mut file = unsafe { File::from_raw_fd(fd) };
+    // offset-zero header without using the loader.
+    let mut file = unnamed_file();
     file.set_len(bytes.len() as u64).unwrap();
     // SAFETY: The file spans the entire read-only mapping. MAP_SHARED
     // makes the headers written below visible at this address.
@@ -34,7 +54,7 @@ fn live_headers_below_the_link_address() {
             bytes.len(),
             libc::PROT_READ,
             libc::MAP_SHARED,
-            fd,
+            file.as_raw_fd(),
             0,
         )
     };
@@ -100,11 +120,7 @@ fn split_image_with_code_on_both_sides_of_the_header() {
     // LSB Core 5.0 §10.6.2. One datarel sdata4 pair, pcrel sdata4 pointer.
     bytes[EH..EH + 4].copy_from_slice(&[1, 0x1b, 3, 0x3b]);
     bytes[EH + 8] = 1;
-    // SAFETY: memfd_create(2) takes a static terminated name.
-    let fd = unsafe { libc::memfd_create(c"split".as_ptr(), libc::MFD_CLOEXEC) };
-    assert!(fd >= 0);
-    // SAFETY: The new descriptor has a single owner.
-    let mut file = unsafe { File::from_raw_fd(fd) };
+    let mut file = unnamed_file();
     file.set_len(2 * page).unwrap();
     file.write_all(&bytes).unwrap();
     let len = 6 * page as usize;
@@ -133,7 +149,7 @@ fn split_image_with_code_on_both_sides_of_the_header() {
                 page as usize,
                 prot,
                 libc::MAP_PRIVATE | libc::MAP_FIXED,
-                fd,
+                file.as_raw_fd(),
                 if code { page as libc::off_t } else { 0 },
             )
         };

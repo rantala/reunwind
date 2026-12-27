@@ -321,9 +321,9 @@ pub fn proc_fde_in_eh_frame_header(
 /// Sample VL in the initializing thread before it starts walking.
 #[cfg(target_arch = "aarch64")]
 pub fn live_vector_granule() -> Option<u64> {
-    // SAFETY: Linux arm64 elf_hwcaps.rst specifies HWCAP_SVE in AT_HWCAP.
-    // getauxval reads the process auxiliary vector.
-    if unsafe { libc::getauxval(libc::AT_HWCAP) } & libc::HWCAP_SVE == 0 {
+    // Linux arm64 elf_hwcaps.rst and FreeBSD arm64 <machine/elf.h> agree on this bit.
+    const HWCAP_SVE: core::ffi::c_ulong = 1 << 22;
+    if crate::sys::hwcap() & HWCAP_SVE == 0 {
         return None;
     }
     let bytes: u64;
@@ -594,13 +594,12 @@ mod eh_hdr_tests {
     }
 }
 
-/// The RISC-V Linux ELF HWCAP advertises V only when vector state
+/// The RISC-V ELF HWCAP of Linux advertises V only when vector state
 /// is enabled for userspace (asm/hwcap.h, riscv_get_elf_hwcap).
 #[cfg(target_arch = "riscv64")]
 pub fn vector_enabled() -> bool {
-    const ISA_V: libc::c_ulong = 1 << (b'V' - b'A');
-    // SAFETY: AT_HWCAP is part of the process's immutable auxiliary vector.
-    unsafe { libc::getauxval(libc::AT_HWCAP) & ISA_V != 0 }
+    const ISA_V: core::ffi::c_ulong = 1 << (b'V' - b'A');
+    crate::sys::hwcap() & ISA_V != 0
 }
 
 #[cfg(all(test, not(target_arch = "riscv64")))]
@@ -638,7 +637,7 @@ mod tests {
         // The link-time address is below a usual bias but inside this small one.
         let relocated = if verbatim { link } else { 0x7000_0000 + link };
         assert_eq!(gp(0x7000_0000, link), relocated);
-        let small = if verbatim || cfg!(not(target_env = "musl")) {
+        let small = if verbatim || cfg!(not(any(target_env = "musl", target_os = "freebsd"))) {
             link
         } else {
             bias + link

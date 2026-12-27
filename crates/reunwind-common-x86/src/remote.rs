@@ -30,7 +30,7 @@ use reunwind_cabi_common::dwarf;
 use reunwind_core::{MemoryAccess, UnwDynInfoFormat, UnwSaveLocType, UnwindError};
 use reunwind_dwarf::{CfiRegState, RegisterLocation, RegisterReader};
 #[cfg(target_arch = "x86")]
-use reunwind_os_linux::mem_validate;
+use reunwind_os::mem_validate;
 
 // Internal marker to distinguish an initialized i386 cursor in the C buffer.
 const CURSOR_MAGIC: u32 = u32::from_le_bytes(*b"RUX8");

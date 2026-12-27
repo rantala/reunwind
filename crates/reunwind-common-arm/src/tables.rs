@@ -23,7 +23,7 @@ use reunwind_dwarf::{
     FdeInfo, PointerBases, TableFormat, parse_fde, search_unwind_table_sized_with,
 };
 use reunwind_elf::Elf32File;
-use reunwind_os_linux::maps::MappedElf;
+use reunwind_os::maps::MappedElf;
 
 use super::{METHOD_DWARF, METHOD_EXIDX};
 

@@ -84,7 +84,7 @@ A dash means the crate is built only into the C libraries.
 | `reunwind-core` | 282 / 364 (77.5%) | 289 / 364 (79.4%) |
 | `reunwind-dwarf` | 2,559 / 2,926 (87.5%) | 2,565 / 2,926 (87.7%) |
 | `reunwind-elf` | 1,259 / 1,430 (88.0%) | 1,312 / 1,430 (91.7%) |
-| `reunwind-os-linux` | 1,597 / 1,952 (81.8%) | 1,718 / 1,952 (88.0%) |
+| `reunwind-os` | 1,597 / 1,952 (81.8%) | 1,718 / 1,952 (88.0%) |
 | `reunwind-panic` | — | 0 / 2 (0.0%) |
 | `reunwind-ptrace` | 328 / 335 (97.9%) | 328 / 335 (97.9%) |
 | `elf-unwind-audit` | 1,050 / 4,307 (24.4%) | 1,050 / 4,307 (24.4%) |

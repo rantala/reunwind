@@ -78,7 +78,7 @@ pub unsafe fn replace_foreign_fde<const N: usize, W: CAbiWord, F: Copy>(
         (*pi).unwind_info = core::ptr::null_mut();
         (*pi).unwind_info_size = 0;
     }
-    let object = reunwind_os_linux::phdr::find_segment_for_ip(ip.into(), reunwind_elf::PT_LOAD);
+    let object = reunwind_os::phdr::find_segment_for_ip(ip.into(), reunwind_elf::PT_LOAD);
     let Some(object) = object else {
         return UnwindError::NoInfo.to_c_return();
     };

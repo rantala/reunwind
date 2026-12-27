@@ -10,7 +10,7 @@ use reunwind_dwarf::pe::{DW_EH_PE_DATAREL, DW_EH_PE_SDATA4, DW_EH_PE_SDATA8};
 use reunwind_dwarf::{
     FdeInfo, PointerBases, TableFormat, find_fde_in_eh_frame_hdr, parse_eh_frame_hdr,
 };
-use reunwind_os_linux::maps::MappedElf;
+use reunwind_os::maps::MappedElf;
 
 use crate::abi::UnwAddrSpacePtr;
 

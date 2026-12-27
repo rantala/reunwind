@@ -15,7 +15,7 @@ use reunwind_cabi_common::frame_scan::FrameIndexCheck;
 #[cfg(target_arch = "x86_64")]
 use reunwind_cabi_common::x86_64_extended::ExtendedRegister;
 use reunwind_core::{ElfImage, UnwindError};
-use reunwind_os_linux::{
+use reunwind_os::{
     maps::{self, MapFileId, MapMatch, MappedElf, PATH_MAX},
     mmap_pool,
 };

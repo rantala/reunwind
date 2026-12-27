@@ -43,10 +43,10 @@ use reunwind_elf::{
     corefile::{CoreFile, FileMapping, FileMappings, NT_FILE, NT_PRSTATUS, Note},
 };
 #[cfg(target_pointer_width = "64")]
-use reunwind_os_linux::maps::open_separate_debuginfo as open_debug;
+use reunwind_os::maps::open_separate_debuginfo as open_debug;
 #[cfg(target_pointer_width = "32")]
-use reunwind_os_linux::maps::open_separate_debuginfo32 as open_debug;
-use reunwind_os_linux::{
+use reunwind_os::maps::open_separate_debuginfo32 as open_debug;
+use reunwind_os::{
     maps::{self, MappedElf, PATH_MAX},
     mmap_pool,
 };

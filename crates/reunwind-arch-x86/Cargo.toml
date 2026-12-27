@@ -18,4 +18,4 @@ reunwind-dwarf.workspace = true
 workspace = true
 
 [dev-dependencies]
-reunwind-os-linux.workspace = true
+reunwind-os.workspace = true

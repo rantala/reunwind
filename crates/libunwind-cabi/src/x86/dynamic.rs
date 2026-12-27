@@ -5,7 +5,7 @@ use super::metadata;
 use core::ffi::c_int;
 use reunwind_common_x86::UnwProcInfo;
 use reunwind_core::UnwindError;
-use reunwind_os_linux::{mem_validate::LocalMemory, phdr::RawIteratePhdrFunc};
+use reunwind_os::{mem_validate::LocalMemory, phdr::RawIteratePhdrFunc};
 
 #[path = "../native32/dynamic.rs"]
 mod registration;

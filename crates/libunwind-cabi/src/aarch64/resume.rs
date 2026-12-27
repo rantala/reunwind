@@ -6,7 +6,7 @@ use core::ffi::c_int;
 use reunwind_arch_aarch64::local::LocalCursor;
 use reunwind_arch_aarch64::{FP, LR, PC, SP};
 use reunwind_core::UnwindError;
-use reunwind_os_linux::mem_validate;
+use reunwind_os::mem_validate;
 
 // Arm Architecture Reference Manual, A64 instructions, and AAPCS64 §6.4.5.
 const INSTRUCTION_ALIGNMENT: u64 = 4;

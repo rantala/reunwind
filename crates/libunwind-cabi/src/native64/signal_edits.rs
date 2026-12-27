@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
 
-use reunwind_os_linux::mem_validate;
+use reunwind_os::mem_validate;
 
 // Read all source values before changing the frame. DW_CFA_register can
 // exchange two registers whose original values are both in the kernel frame.

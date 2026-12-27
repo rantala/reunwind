@@ -10,7 +10,7 @@ use core::ptr;
 use reunwind_cabi_common::registry;
 use reunwind_core::{UNW_PI_FLAG_DEBUG_FRAME, UnwDynInfoFormat, UnwDynOperation, UnwindError};
 use reunwind_dwarf::{FdeInfo, PointerBases};
-use reunwind_os_linux::local_dwarf::{LocalMemory, find_proc_fde_with_bases};
+use reunwind_os::local_dwarf::{LocalMemory, find_proc_fde_with_bases};
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _U_dyn_info_list_addr() -> u64 {
@@ -117,7 +117,7 @@ fn read_registration(di: &UnwDynInfo, ip: u64, need: c_int) -> Result<Match, Unw
 pub(super) fn lookup(
     ip: u64,
     need: c_int,
-    hook: Option<reunwind_os_linux::phdr::RawIteratePhdrFunc>,
+    hook: Option<reunwind_os::phdr::RawIteratePhdrFunc>,
 ) -> Result<Option<Registration>, UnwindError> {
     // Every other step still needs the ELF tables while a writer holds the list, and a
     // signal handler cannot wait for the thread it interrupted. Treat contention as a

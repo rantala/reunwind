@@ -3,7 +3,8 @@
 
 //! Remote-only fallback after all identity-checked opens have failed.
 
-use super::{MapMatch, MappedElf, open_build_id_debug_elf, query_mapping_id};
+use super::procfs::query_mapping_id;
+use super::{MapMatch, MappedElf, open_build_id_debug_elf};
 use reunwind_elf::{PF_X, PT_LOAD};
 
 fn same_vma(a: &MapMatch, b: &MapMatch) -> bool {

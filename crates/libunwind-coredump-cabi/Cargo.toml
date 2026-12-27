@@ -26,7 +26,7 @@ reunwind-core.workspace = true
 reunwind-cabi-common.workspace = true
 reunwind-elf.workspace = true
 reunwind-ptrace.workspace = true
-reunwind-os-linux.workspace = true
+reunwind-os.workspace = true
 reunwind-panic.workspace = true
 reunwind-native-debug.workspace = true
 

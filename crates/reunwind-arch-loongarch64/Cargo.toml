@@ -18,4 +18,4 @@ reunwind-dwarf.workspace = true
 workspace = true
 
 [target.'cfg(all(target_arch = "loongarch64", target_os = "linux"))'.dependencies]
-reunwind-os-linux.workspace = true
+reunwind-os.workspace = true

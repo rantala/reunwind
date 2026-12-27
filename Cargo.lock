@@ -105,7 +105,7 @@ dependencies = [
  "reunwind-core",
  "reunwind-dwarf",
  "reunwind-elf",
- "reunwind-os-linux",
+ "reunwind-os",
  "reunwind-panic",
 ]
 
@@ -191,7 +191,7 @@ dependencies = [
  "reunwind-cabi-build",
  "reunwind-common-x86_64",
  "reunwind-core",
- "reunwind-os-linux",
+ "reunwind-os",
  "reunwind-panic",
 ]
 
@@ -204,7 +204,7 @@ dependencies = [
  "reunwind-core",
  "reunwind-elf",
  "reunwind-native-debug",
- "reunwind-os-linux",
+ "reunwind-os",
  "reunwind-panic",
  "reunwind-ptrace",
 ]
@@ -218,7 +218,7 @@ dependencies = [
  "reunwind-cabi-common",
  "reunwind-core",
  "reunwind-native-debug",
- "reunwind-os-linux",
+ "reunwind-os",
  "reunwind-panic",
  "reunwind-ptrace",
 ]
@@ -310,7 +310,7 @@ dependencies = [
  "reunwind-core",
  "reunwind-dwarf",
  "reunwind-elf",
- "reunwind-os-linux",
+ "reunwind-os",
 ]
 
 [[package]]
@@ -320,7 +320,7 @@ dependencies = [
  "reunwind-core",
  "reunwind-dwarf",
  "reunwind-elf",
- "reunwind-os-linux",
+ "reunwind-os",
 ]
 
 [[package]]
@@ -329,7 +329,7 @@ version = "0.1.0"
 dependencies = [
  "reunwind-core",
  "reunwind-dwarf",
- "reunwind-os-linux",
+ "reunwind-os",
 ]
 
 [[package]]
@@ -339,7 +339,7 @@ dependencies = [
  "reunwind-core",
  "reunwind-dwarf",
  "reunwind-elf",
- "reunwind-os-linux",
+ "reunwind-os",
 ]
 
 [[package]]
@@ -348,7 +348,7 @@ version = "0.1.0"
 dependencies = [
  "reunwind-core",
  "reunwind-dwarf",
- "reunwind-os-linux",
+ "reunwind-os",
 ]
 
 [[package]]
@@ -357,7 +357,7 @@ version = "0.1.0"
 dependencies = [
  "reunwind-core",
  "reunwind-dwarf",
- "reunwind-os-linux",
+ "reunwind-os",
 ]
 
 [[package]]
@@ -368,7 +368,7 @@ dependencies = [
  "reunwind-core",
  "reunwind-dwarf",
  "reunwind-elf",
- "reunwind-os-linux",
+ "reunwind-os",
 ]
 
 [[package]]
@@ -384,7 +384,7 @@ dependencies = [
  "reunwind-core",
  "reunwind-dwarf",
  "reunwind-elf",
- "reunwind-os-linux",
+ "reunwind-os",
  "zstd-zero",
 ]
 
@@ -407,7 +407,7 @@ dependencies = [
  "reunwind-dwarf",
  "reunwind-elf",
  "reunwind-native-debug",
- "reunwind-os-linux",
+ "reunwind-os",
 ]
 
 [[package]]
@@ -447,7 +447,7 @@ dependencies = [
  "reunwind-core",
  "reunwind-dwarf",
  "reunwind-native-debug",
- "reunwind-os-linux",
+ "reunwind-os",
 ]
 
 [[package]]
@@ -487,15 +487,7 @@ name = "reunwind-native-debug"
 version = "0.1.0"
 
 [[package]]
-name = "reunwind-os-freebsd"
-version = "0.1.0"
-dependencies = [
- "libc",
- "reunwind-core",
-]
-
-[[package]]
-name = "reunwind-os-linux"
+name = "reunwind-os"
 version = "0.1.0"
 dependencies = [
  "libc",

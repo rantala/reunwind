@@ -12,7 +12,7 @@ use reunwind_common_arm::{UnwDynInfo, UnwElfDynInfo, UnwProcInfo};
 use reunwind_common_x86::{UnwDynInfo, UnwElfDynInfo, UnwProcInfo};
 use reunwind_core::{MemoryAccess, UnwDynInfoFormat, UnwindError};
 use reunwind_elf::Elf32File;
-use reunwind_os_linux::maps;
+use reunwind_os::maps;
 
 fn debug_info(di: &UnwDynInfo, ip: u32, need: c_int) -> Option<Result<UnwProcInfo, UnwindError>> {
     debug_frame::lookup(di, u64::from(ip)).map(|result| {

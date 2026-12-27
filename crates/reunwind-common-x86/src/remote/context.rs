@@ -9,7 +9,7 @@ use reunwind_arch_x86::{
     DWARF_TO_UNW, EAX, ECX, EDX, EIP, ESP, RegisterLocation, linux::greg_offset,
 };
 use reunwind_core::UnwindError;
-use reunwind_os_linux::mem_validate;
+use reunwind_os::mem_validate;
 
 use super::RemoteCursor;
 

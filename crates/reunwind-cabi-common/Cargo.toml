@@ -16,7 +16,7 @@ zstd-zero.workspace = true
 reunwind-core.workspace = true
 reunwind-dwarf.workspace = true
 reunwind-elf.workspace = true
-reunwind-os-linux.workspace = true
+reunwind-os.workspace = true
 
 # docs/building.md, "Step trace"
 [target.'cfg(unwind_step_trace)'.dependencies]

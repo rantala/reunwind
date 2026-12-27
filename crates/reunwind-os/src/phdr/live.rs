@@ -207,9 +207,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn vdso_uses_its_own_offset_zero_mapping() {
-        // SAFETY: getauxval(3) reads the immutable auxiliary vector.
-        let base = unsafe { libc::getauxval(libc::AT_SYSINFO_EHDR) };
-        if base != 0 {
+        if let Some(base) = maps::vdso_address() {
             let segment = super::super::find_segment_for_ip(base, PT_GNU_EH_FRAME);
             // A static musl program has no link map entry for the vDSO.
             if segment.is_some() || cfg!(not(target_env = "musl")) {

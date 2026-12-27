@@ -11,7 +11,7 @@ use reunwind_cabi_common::{addr_space, dwarf32};
 use reunwind_common_arm::{UnwAddrSpacePtr, UnwDynInfo, UnwElfDynInfo, UnwProcInfo, UnwWord};
 use reunwind_core::{UnwDynInfoFormat, UnwindError};
 
-use reunwind_os_linux::{mem_validate::LocalMemory, phdr};
+use reunwind_os::{mem_validate::LocalMemory, phdr};
 
 #[path = "../native32/elf.rs"]
 mod elf32;

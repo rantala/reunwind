@@ -2,8 +2,8 @@
 # Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
 
 [package]
-name = "reunwind-os-linux"
-description = "Linux platform integration (dl_iterate_phdr, memory validation, signal frames) for reunwind"
+name = "reunwind-os"
+description = "Linux and FreeBSD platform integration (memory validation, process mappings, loaded ELF images) for reunwind"
 version.workspace = true
 edition.workspace = true
 repository.workspace = true

@@ -17,7 +17,7 @@ use reunwind_dwarf::{
     search_remote_unwind_table, search_unwind_table_sized_with,
 };
 use reunwind_elf::Elf64File;
-use reunwind_os_linux::{maps::MappedElf, mem_validate};
+use reunwind_os::{maps::MappedElf, mem_validate};
 
 use crate::abi::{
     CAbiWord, UnwAddrSpace, UnwAddrSpacePtr, UnwDynInfo, UnwElfDynInfo, UnwProcInfo,
@@ -591,7 +591,7 @@ pub unsafe fn dwarf_find_unwind_table<const N: usize, F: Copy>(
         if name.is_empty() {
             return None;
         }
-        reunwind_os_linux::maps::open_separate_debuginfo(name, &elf)
+        reunwind_os::maps::open_separate_debuginfo(name, &elf)
             .and_then(|debug| crate::debug_frame::kept_section(&debug))
             .or_else(|| crate::decoded::embedded_debug_frame(elf.gnu_debugdata()?))
     });

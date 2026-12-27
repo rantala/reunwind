@@ -5,9 +5,9 @@
 
 use reunwind_core::{MemoryAccess, UnwindError};
 use reunwind_dwarf::{CfiRegState, RegisterLocation, RegisterReader};
-pub use reunwind_os_linux::local_dwarf::LocalMemory;
-use reunwind_os_linux::local_dwarf::with_proc_symbol;
-use reunwind_os_linux::mem_validate;
+pub use reunwind_os::local_dwarf::LocalMemory;
+use reunwind_os::local_dwarf::with_proc_symbol;
+use reunwind_os::mem_validate;
 
 use super::linux::{SIGCONTEXT_OFFSET, SIGINFO_SIZE};
 use super::{Cursor, F0, NUM_REGS, PC, SP, WORD_SIZE};
@@ -33,7 +33,7 @@ impl ContextRegisters {
 impl RegisterReader for ContextRegisters {
     fn read_dwarf_reg(&self, reg: u64) -> Result<u64, UnwindError> {
         if reg == super::VLENB {
-            if !reunwind_os_linux::local_dwarf::vector_enabled() {
+            if !reunwind_os::local_dwarf::vector_enabled() {
                 return Err(UnwindError::BadReg);
             }
             let bytes: u64;

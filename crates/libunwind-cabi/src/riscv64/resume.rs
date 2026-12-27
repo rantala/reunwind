@@ -8,7 +8,7 @@ use reunwind_arch_riscv::local::{LocalCursor, LocalMemory};
 use reunwind_arch_riscv::regnum::{UNW_RISCV_F0, UNW_RISCV_F31};
 use reunwind_arch_riscv::{FP, RA, SP};
 use reunwind_core::{MemoryAccess, UnwindError};
-use reunwind_os_linux::mem_validate;
+use reunwind_os::mem_validate;
 
 use super::context::{Registers, restore_registers};
 

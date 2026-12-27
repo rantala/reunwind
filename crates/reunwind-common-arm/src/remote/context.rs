@@ -8,7 +8,7 @@ use core::ffi::{c_int, c_void};
 use reunwind_arch_arm::{LR, PC, SP, linux::SignalContext};
 use reunwind_core::UnwindError;
 use reunwind_dwarf::RegisterLocation;
-use reunwind_os_linux::mem_validate;
+use reunwind_os::mem_validate;
 
 use super::RemoteCursor;
 

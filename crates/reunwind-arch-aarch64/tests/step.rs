@@ -543,7 +543,7 @@ core::arch::global_asm!(
 fn assembles_and_unwinds_a_pac_frame() {
     use reunwind_dwarf::{PointerBases, TableFormat, evaluate_cfi, parse_fde, search_unwind_table};
     use reunwind_elf::Elf64File;
-    use reunwind_os_linux::phdr::find_eh_frame_hdr_for_ip;
+    use reunwind_os::phdr::find_eh_frame_hdr_for_ip;
 
     unsafe extern "C" {
         fn aarch64_pac_fixture(output: *mut u64);

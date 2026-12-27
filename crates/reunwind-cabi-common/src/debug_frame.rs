@@ -19,8 +19,8 @@ use reunwind_core::{SliceMemory, UnwDynInfoFormat, UnwDynInfoUnion, UnwDynTableI
 use reunwind_dwarf::eh_frame::{search_entries, visit_section_fdes};
 use reunwind_dwarf::{DebugFrameSection, FdeInfo, PointerBases, parse_fde};
 use reunwind_elf::CompressedSection;
-use reunwind_os_linux::maps::{FileId, MappedElf};
-use reunwind_os_linux::mmap_pool;
+use reunwind_os::maps::{FileId, MappedElf};
+use reunwind_os::mmap_pool;
 
 // Arm and AArch64 libunwind.abi: unw_debug_frame_list and its eight-byte table_entry.
 #[repr(C)]
@@ -52,7 +52,7 @@ pub(crate) fn alias_bias(section: u64) -> Result<u64, UnwindError> {
     let at = section
         .checked_sub(offset as u64)
         .ok_or(UnwindError::BadFrame)?;
-    reunwind_os_linux::mem_validate::read_u32(at)
+    reunwind_os::mem_validate::read_u32(at)
         .map(u64::from)
         .ok_or(UnwindError::BadFrame)
 }
@@ -447,9 +447,9 @@ pub unsafe fn find_debug_frame(
 
 fn separate_debuginfo(path: &[u8], image: &MappedElf) -> Option<MappedElf> {
     #[cfg(target_pointer_width = "64")]
-    return reunwind_os_linux::maps::open_separate_debuginfo(path, &image.elf()?);
+    return reunwind_os::maps::open_separate_debuginfo(path, &image.elf()?);
     #[cfg(target_pointer_width = "32")]
-    reunwind_os_linux::maps::open_separate_debuginfo32(path, &image.elf32()?)
+    reunwind_os::maps::open_separate_debuginfo32(path, &image.elf32()?)
 }
 
 /// Populate a table from a mapped ELF image or its separate debug file, for a local step.
@@ -549,16 +549,16 @@ pub fn lookup<W: CAbiWord>(
 #[cfg(target_arch = "loongarch64")]
 pub unsafe fn local_fde(
     ip: u64,
-    hook: Option<reunwind_os_linux::phdr::RawIteratePhdrFunc>,
+    hook: Option<reunwind_os::phdr::RawIteratePhdrFunc>,
 ) -> Result<(FdeInfo, u64, c_int, u64), UnwindError> {
     if hook.is_some()
         // SAFETY: Forwards the caller's hook.
-        && unsafe { reunwind_os_linux::phdr::find_segment_for_ip_with(ip, reunwind_elf::PT_LOAD, hook) }
+        && unsafe { reunwind_os::phdr::find_segment_for_ip_with(ip, reunwind_elf::PT_LOAD, hook) }
             .is_none()
     {
         return Err(UnwindError::NoInfo);
     }
-    reunwind_os_linux::maps::with_local_image(ip, |path, image, mapping, mapoff| {
+    reunwind_os::maps::with_local_image(ip, |path, image, mapping, mapoff| {
         let elf = image.elf()?;
         let bias = elf.load_offset(mapping.segbase, mapoff, ip)?;
         let (start, end) = elf.runtime_load_bounds(bias)?;

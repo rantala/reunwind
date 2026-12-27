@@ -66,12 +66,11 @@ compatibility decisions.
         do not plan a kernel i386 backend. FreeBSD has no `loongarch64`
         or `s390x` port. `PT_*` in FreeBSD's `sys/sys/ptrace.h` does
         not match Linux `PTRACE_*` numbering.
-  - [ ] Choose the OS crate by target. `reunwind-cabi-common`,
-        `reunwind-arch-x86_64`, `reunwind-common-{arm,x86}`, `libunwind-cabi`
-        and `libunwind-cabi-x86_64` depend on `reunwind-os-linux` directly, as do the
-        `local` modules of the other cursors. Start with x86-64. The FreeBSD
-        crate still lacks memory writes, file images and separate debuginfo
-        lookup, `.eh_frame_hdr` lookup and the `local_dwarf` helpers.
+  - [ ] Port the x86-64 cursor and the C libraries. `reunwind-os` supports
+        both systems. Next are the machine context layout, the signal
+        frame and register restore in `reunwind-arch-x86_64`, then
+        `reunwind-cabi-common`, `libunwind-cabi` and `libunwind-cabi-x86_64`.
+        The other targets follow.
   - [ ] Handle asymmetric signal trampolines: `amd64`
         (`sys/amd64/amd64/sigtramp.S`) maps
         `__vdso_sigcode` in an ELF shared-page VDSO with
@@ -81,8 +80,10 @@ compatibility decisions.
         without `.eh_frame` CFI. Recognize those with
         `SignalTrampoline::query` rather than probing instructions at `PC`,
         and add their `sigframe` register offsets.
-  - [ ] Discover local images with `dl_iterate_phdr`. Check whether the
-        runtime linker's lock makes it unsafe in a signal handler.
+  - [ ] Look up local images on arm64, armv7 and riscv64 without
+        `dl_iterate_phdr`. The runtime linker takes its locks for writing
+        there, so a signal handler can deadlock. amd64 already reads the
+        live program headers through `KERN_PROC_VMMAP`.
   - [ ] Add ptrace and coredump backends. Read registers with
         `PT_GETREGSET` (`42`) and reuse the ELF `NT_*` register parsers.
         Take mappings from `vmmap`, which decodes both the
@@ -133,7 +134,7 @@ access, three recovered frames and a second stop after resume.
   epilogue analysis must not treat an intra-function `jmp` (`0xeb`/`0xe9`)
   after a `0x58`–`0x5f` byte as a tail call.
 
-## reunwind-os-linux
+## reunwind-os
 
 Confirm the runtime effects on glibc and musl. The December 2026 x86-64
 probes ran on Linux `7.0.0-48-generic`. Test newer interfaces on supporting

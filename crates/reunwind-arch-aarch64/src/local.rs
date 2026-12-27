@@ -5,11 +5,11 @@
 
 use reunwind_core::{MemoryAccess, UnwindError};
 use reunwind_dwarf::{CfiRegState, RegisterLocation, RegisterReader};
-pub use reunwind_os_linux::local_dwarf::{
+pub use reunwind_os::local_dwarf::{
     LocalMemory, dwarf_row, find_proc_fde, find_proc_fde_with, find_proc_fde_with_bases,
     proc_fde_in_eh_frame_header, visit_dwarf_rows, with_proc_symbol,
 };
-use reunwind_os_linux::mem_validate;
+use reunwind_os::mem_validate;
 
 use crate::{Cursor, NUM_REGS, PC, PSTATE, SP, VG, fp_index};
 
@@ -115,7 +115,7 @@ impl LocalCursor {
             // and commit 3dfb1000 reads the handler's VG if there is none.
             crate::linux::signal_vector_granule(&LocalMemory, frame)?
         } else {
-            reunwind_os_linux::local_dwarf::live_vector_granule()
+            reunwind_os::local_dwarf::live_vector_granule()
                 .map_or(RegisterLocation::Null, RegisterLocation::Val)
         };
         if fp_base.is_none() {

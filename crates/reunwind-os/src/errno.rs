@@ -3,17 +3,18 @@
 
 use core::ffi::c_int;
 
-fn slot() -> *mut c_int {
+pub(crate) fn slot() -> *mut c_int {
     // SAFETY: Both functions return the calling thread's valid `errno` slot
-    // (FreeBSD `<errno.h>`, LSB Core 5.0 `__errno_location`).
+    // (LSB Core 5.0 `__errno_location`, FreeBSD `<errno.h>`).
     unsafe {
-        #[cfg(target_os = "freebsd")]
-        return libc::__error();
         #[cfg(target_os = "linux")]
         return libc::__errno_location();
+        #[cfg(target_os = "freebsd")]
+        return libc::__error();
     }
 }
 
+#[inline]
 pub(crate) fn errno() -> c_int {
     // SAFETY: `slot` is valid for the calling thread.
     unsafe { *slot() }
@@ -33,10 +34,4 @@ impl Drop for ErrnoGuard {
         // SAFETY: `slot` is valid for the calling thread.
         unsafe { *slot() = self.0 };
     }
-}
-
-#[cfg(test)]
-pub(crate) fn set_errno(value: c_int) {
-    // SAFETY: `slot` is valid for the calling thread.
-    unsafe { *slot() = value };
 }

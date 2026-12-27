@@ -9,7 +9,7 @@ use reunwind_common_arm::{
     UnwAccessors, UnwAddrSpace, UnwAddrSpacePtr, UnwIteratePhdrFunc, UnwProcInfo, UnwWord,
 };
 use reunwind_core::UnwindError;
-use reunwind_os_linux::mem_validate;
+use reunwind_os::mem_validate;
 
 use super::{context, dynamic, metadata};
 

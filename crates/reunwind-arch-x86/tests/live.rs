@@ -15,8 +15,8 @@ use reunwind_dwarf::{
     PointerBases, RegisterLocation, RegisterReader, TableFormat, evaluate_cfi, parse_fde,
     search_unwind_table,
 };
-use reunwind_os_linux::mem_validate;
-use reunwind_os_linux::phdr::find_eh_frame_hdr_for_ip;
+use reunwind_os::mem_validate;
+use reunwind_os::phdr::find_eh_frame_hdr_for_ip;
 
 /// This process's memory, read without faulting.
 struct LocalMemory;

@@ -15,7 +15,7 @@ use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};
 use reunwind_core::UnwindError;
 use reunwind_elf::{CompressedSection, Compression};
-use reunwind_os_linux::{maps::open_embedded_debuginfo, mmap_pool};
+use reunwind_os::{maps::open_embedded_debuginfo, mmap_pool};
 use zstd_zero::{
     Decoder, DecoderBuffers, FSE_ENTRIES, FSE_SCRATCH_LEN, FseEntry, HUFFMAN_ENTRIES, HeaderStatus,
     HuffmanEntry, MAX_BLOCK_SIZE, StreamHeader, inspect_frame,

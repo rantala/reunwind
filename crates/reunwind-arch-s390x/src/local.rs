@@ -7,8 +7,8 @@ use crate::linux::{MCONTEXT, SignalReturn, register_slot};
 use crate::{CFA, Cursor, F0, PC, SP};
 use reunwind_core::{MemoryAccess, UnwindError};
 use reunwind_dwarf::{CfiRegState, RegisterLocation, RegisterReader};
-pub use reunwind_os_linux::local_dwarf::LocalMemory;
-use reunwind_os_linux::mem_validate;
+pub use reunwind_os::local_dwarf::LocalMemory;
+use reunwind_os::mem_validate;
 
 #[derive(Clone, Copy, Debug)]
 struct Context(u64);

@@ -998,7 +998,7 @@ Fall back to scanning the mapped `.eh_frame` section when the loaded header's ve
 
 **Why:** LSB Core 5.0 §10.6.2 defines version 1 only, and pinned libunwind rejects any other version. Scanning the mapped section recovers frames from objects whose in-memory header is not conforming.
 
-Code: `crates/reunwind-os-linux/src/local_dwarf.rs`
+Code: `crates/reunwind-os/src/local_dwarf.rs`
 
 ## `build-id-debug-file-match` (GDB Manual §18.3)
 
@@ -1006,7 +1006,7 @@ libunwind reads symbols from any ELF file at the build-ID path; reunwind, like g
 
 **Why:** [PR #605](https://github.com/libunwind/libunwind/pull/605) ([commit ca855cb4](https://github.com/libunwind/libunwind/commit/ca855cb4)), written for [issue #600](https://github.com/libunwind/libunwind/issues/600), added the build-ID lookup without reading the build ID of the file it finds.
 
-Code: `crates/reunwind-os-linux/src/maps.rs`
+Code: `crates/reunwind-os/src/maps.rs`
 
 ## `debuglink-global-dir` (GDB Manual §18.3)
 
@@ -1014,4 +1014,4 @@ libunwind's last candidate is `/usr/lib/debug/proc/<pid>/root/<dir>/<link>`, whi
 
 **Why:** [PR #195](https://github.com/libunwind/libunwind/pull/195) ([commit 831459ee](https://github.com/libunwind/libunwind/commit/831459ee)) opened images through `/proc/<pid>/root` so that processes in other mount namespaces resolve, and the `.gnu_debuglink` search of [commit 54a97007](https://github.com/libunwind/libunwind/commit/54a97007) builds its candidates from that prefixed path.
 
-Code: `crates/reunwind-os-linux/src/maps.rs`
+Code: `crates/reunwind-os/src/maps.rs`

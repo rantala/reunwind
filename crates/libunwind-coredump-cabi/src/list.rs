@@ -7,7 +7,7 @@ use core::{
     mem::MaybeUninit,
     ptr,
 };
-use reunwind_os_linux::mmap_pool;
+use reunwind_os::mmap_pool;
 
 struct Block<T, const N: usize> {
     entries: [UnsafeCell<MaybeUninit<T>>; N],

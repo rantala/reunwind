@@ -13,9 +13,9 @@ use reunwind_core::{
     UnwDynInfoFormat, UnwDynOperation, UnwDynRegionInfo, UnwInitLocal2Flags, UnwRegnum, UnwindError,
 };
 use reunwind_dwarf::{PointerBases, TableFormat, parse_fde, search_remote_unwind_table};
-use reunwind_os_linux::local_dwarf::with_proc_name;
-use reunwind_os_linux::maps::write_cstr_buf;
-use reunwind_os_linux::{mem_validate, phdr};
+use reunwind_os::local_dwarf::with_proc_name;
+use reunwind_os::maps::write_cstr_buf;
+use reunwind_os::{mem_validate, phdr};
 
 use crate::abi::{
     UnwAccessors, UnwAddrSpacePtr, UnwCursor, UnwDynInfo, UnwDynInfoList, UnwFpreg, UnwProcInfo,
@@ -558,7 +558,7 @@ unsafe fn find_phdr_proc_info(
     // SAFETY: unw_set_iterate_phdr_function(3) requires a dl_iterate_phdr replacement.
     let Some(hdr) = (unsafe { phdr::find_eh_frame_hdr_for_ip_with(ip, custom_iter) }) else {
         // SAFETY: As above.
-        let found = unsafe { reunwind_os_linux::local_dwarf::find_unindexed_fde(ip, custom_iter) };
+        let found = unsafe { reunwind_os::local_dwarf::find_unindexed_fde(ip, custom_iter) };
         let result = found.map(|(fde, _)| (fde, 0, 0));
         let format = UnwDynInfoFormat::RemoteTable as c_int;
         // SAFETY: The caller supplied writable output, and the FDE is in the live image.
@@ -609,7 +609,7 @@ unsafe fn find_phdr_proc_info(
     // only the closest preceding entry.
     let result = indexed.and_then(|fde| {
         if first_start.is_some_and(|start| fde.start_ip < start) {
-            reunwind_os_linux::local_dwarf::scan_mapped_eh_frame(ip, hdr.segbase, Some(&fde))
+            reunwind_os::local_dwarf::scan_mapped_eh_frame(ip, hdr.segbase, Some(&fde))
                 .map_err(|_| UnwindError::NoInfo)
         } else {
             Ok(fde)
@@ -986,8 +986,7 @@ unsafe extern "C" fn local_get_elf_filename(
     }
     // SAFETY: The caller supplies `buf_len` writable bytes at non-null `buf`. Streaming the
     // pathname straight into them avoids a second `PATH_MAX` buffer on the stack.
-    let Some(m) =
-        (unsafe { reunwind_os_linux::maps::find_mapping_for_ip_raw(-1, ip, buf, buf_len) })
+    let Some(m) = (unsafe { reunwind_os::maps::find_mapping_for_ip_raw(-1, ip, buf, buf_len) })
     else {
         return UnwindError::NoInfo.to_c_return();
     };

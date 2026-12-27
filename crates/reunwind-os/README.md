@@ -3,23 +3,24 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
 -->
 
-# reunwind-os-linux
+# reunwind-os
 
-Linux services used by native unwinders to read stack memory, locate loaded
-ELF objects, and find separate debuginfo. The crate uses `no_std` and Linux
-system interfaces. `mem_validate::LocalMemory` reads native-endian values
-from the current process through kernel-checked copies.
+Linux and FreeBSD services used by native unwinders to read stack memory,
+locate loaded ELF objects, and find separate debuginfo. The crate uses
+`no_std` and the interfaces of either system. `mem_validate::LocalMemory`
+reads native-endian values from the current process through kernel-checked
+copies.
 
 ```rust
-use reunwind_os_linux::{MemoryAccess, mem_validate::LocalMemory};
+use reunwind_os::{MemoryAccess, mem_validate::LocalMemory};
 
 let word = 0x1234_5678_u32;
 let address = std::ptr::from_ref(&word) as usize as u64;
 assert_eq!(LocalMemory.read_u32(address), Ok(word));
 ```
 
-Use `maps::parse_maps_line` to interpret a saved line from
-`/proc/<pid>/maps` or `maps::find_mapping_for_ip` to look up a live mapping.
+On Linux, use `maps::parse_maps_line` to interpret a saved line from
+`/proc/<pid>/maps`. Use `maps::find_mapping_for_ip` to look up a live mapping.
 `maps::MappedElf` owns mapped image bytes. Its `elf` and `elf32` methods
 borrow those bytes as ELF readers. On x86-64, `phdr` locates the local
 `.eh_frame_hdr` with glibc's signal-safe `_dl_find_object` when available.
@@ -71,3 +72,52 @@ can still supply names for a deleted DSO.
 The instruction must lie in an executable segment, the predicted ELF
 header must map the same file at offset zero, and a fresh mapping query
 must still return the same ID. Both fallbacks are uncached.
+
+## FreeBSD
+
+The [port](https://github.com/rantala/rust-unwind/blob/master/TODO.md#freebsd-support)
+is in progress. CI runs the tests of this crate on FreeBSD amd64 and arm64.
+
+FreeBSD has no `process_vm_readv`, so memory accesses always go through a
+private pipe, and `write(2)` reports an unreadable source with `EFAULT`.
+Mappings come from the `KERN_PROC_VMMAP` sysctl instead of `/proc`. The
+kernel knows no name for a file that left its name cache. If that file is
+the executable, lookup asks for its path separately. There is no build-ID
+query, so nothing replaces the image of a deleted shared object.
+
+The vDSO starts inside the kernel's shared page, after other data.
+`AT_KPRELOAD` in the auxiliary vector gives its address, and
+`maps::find_mapping_for_ip` reports it as a mapping named `[vdso]`.
+`sigtramp::SignalTrampoline::query` finds the kernel's signal return code.
+arm64 and riscv64 publish no CFI for that code.
+
+`dl_iterate_phdr` takes the runtime linker's locks for writing and is unsafe
+in a signal handler. Local lookup on amd64 reads the live program headers
+instead.
+
+`vmmap` decodes the `kinfo_vmentry` records that FreeBSD 12 and later use
+for process mappings. The same records come from the sysctl and from the
+`NT_PROCSTAT_VMMAP` note of a core file, so the decoder builds on every host
+and takes the target's byte order. This note holds one executable mapping of
+`/bin/sh`.
+
+```rust
+use reunwind_os::{ByteOrder, vmmap::VmEntries};
+
+let mut record = [0u8; 144];
+record[0..4].copy_from_slice(&144u32.to_le_bytes()); // kve_structsize
+record[4..8].copy_from_slice(&2u32.to_le_bytes()); // KVME_TYPE_VNODE
+record[8..16].copy_from_slice(&0x20_1000u64.to_le_bytes()); // kve_start
+record[16..24].copy_from_slice(&0x20_3000u64.to_le_bytes()); // kve_end
+record[56..60].copy_from_slice(&5u32.to_le_bytes()); // read, execute
+record[136..143].copy_from_slice(b"/bin/sh"); // kve_path
+let mut note = 1160u32.to_le_bytes().to_vec(); // sizeof(struct kinfo_vmentry)
+note.extend_from_slice(&record);
+
+let entry = VmEntries::from_core_note(&note, ByteOrder::Little)?
+    .find(0x20_1234)?
+    .unwrap();
+assert_eq!(entry.path, b"/bin/sh");
+assert!(entry.executable);
+# Ok::<(), reunwind_os::UnwindError>(())
+```

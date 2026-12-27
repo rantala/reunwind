@@ -136,7 +136,7 @@ fn host_memory_local_cache_clamps_to_page_boundary() {
     use core::ffi::{c_int, c_long, c_void};
     use reunwind_core::MemoryAccess;
 
-    use reunwind_os_linux::mmap_pool;
+    use reunwind_os::mmap_pool;
 
     // Linux asm-generic/mman-common.h and POSIX sysconf(_SC_PAGESIZE).
     const PROT_NONE: c_int = 0;

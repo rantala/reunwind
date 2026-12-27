@@ -16,7 +16,7 @@ reunwind-core.workspace = true
 reunwind-arch-arm.workspace = true
 reunwind-dwarf.workspace = true
 reunwind-elf.workspace = true
-reunwind-os-linux.workspace = true
+reunwind-os.workspace = true
 
 [target.'cfg(target_arch = "arm")'.dependencies]
 reunwind-native-debug.workspace = true

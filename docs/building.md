@@ -120,10 +120,10 @@ rustup target add x86_64-unknown-freebsd
 ```
 
 The [FreeBSD workflow](../.github/workflows/freebsd.yml) runs the tests of
-`reunwind-os-freebsd` and the portable parsers in VMs, on FreeBSD 14.5 and 15.2
+`reunwind-os` and the portable parsers in VMs, on FreeBSD 14.5 and 15.2
 amd64 and 15.2 arm64.
 
-To run the `reunwind-os-freebsd` tests by hand, unpack `lib`, `usr/lib` and
+To run the `reunwind-os` tests by hand, unpack `lib`, `usr/lib` and
 `usr/include` from the release's `base.txz` into a sysroot and cross-link
 the test binary with Clang and LLD. Copy it to a FreeBSD machine or VM and
 start it there.
@@ -133,7 +133,7 @@ export CARGO_TARGET_X86_64_UNKNOWN_FREEBSD_LINKER=clang
 RUSTFLAGS="-Clink-arg=--target=x86_64-unknown-freebsd15 \
     -Clink-arg=--sysroot=$FREEBSD_SYSROOT -Clink-arg=-fuse-ld=lld" \
     cargo test --locked --no-run --lib \
-    --target x86_64-unknown-freebsd -p reunwind-os-freebsd
+    --target x86_64-unknown-freebsd -p reunwind-os
 ```
 
 The `BASIC-CI` images on download.freebsd.org accept SSH logins as root

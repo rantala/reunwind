@@ -4,11 +4,15 @@
 #![no_std]
 #![doc = include_str!("../README.md")]
 
-#[cfg(any(target_os = "freebsd", target_os = "linux"))]
 mod errno;
-#[cfg(any(target_os = "freebsd", target_os = "linux"))]
+#[cfg(target_pointer_width = "64")]
+pub mod local_dwarf;
+pub mod maps;
 pub mod mem_validate;
+pub mod mmap_pool;
+pub mod phdr;
 pub mod sigtramp;
+mod sys;
 pub mod vmmap;
 
 pub use reunwind_core::{ByteOrder, MemoryAccess, UnwindError};

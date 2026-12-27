@@ -12,8 +12,8 @@
 //! validated address into a fault. [`write()`] does the same with `process_vm_writev(2)`, which
 //! also refuses read-only pages.
 //!
-//! When seccomp or the kernel rejects those calls (`ENOSYS`, `EPERM`), the bytes travel through a
-//! pipe instead: `write(2)` fails with `EFAULT` if its source is unreadable and `read(2)` fails
+//! When seccomp or the kernel rejects those calls (`ENOSYS`, `EPERM`), and always on FreeBSD,
+//! which has no such calls, the bytes travel through a pipe instead: `write(2)` fails with `EFAULT` if its source is unreadable and `read(2)` fails
 //! with `EFAULT` if its destination is unwritable (`pipe(7)`). Every transfer creates its own
 //! `O_CLOEXEC` pipe and closes it before returning, so no descriptor outlives the call: a program
 //! that closes descriptors it does not own cannot break validation, a reused descriptor number
@@ -99,17 +99,19 @@ impl MemoryAccess for LocalSection<'_> {
 /// Lowest plausible user-space address (skip null/first-page dereferences).
 const MIN_USER_ADDR: u64 = 4096;
 
-/// Smallest Linux page size on the supported targets (4 KiB). Protection is per page, so a byte
+/// Smallest page size on the supported targets (4 KiB). Protection is per page, so a byte
 /// read at every 4 KiB step covers all pages of a range whatever the real page size is.
 pub const MIN_PAGE_SIZE: u64 = 4096;
 
 /// Largest pipe transfer (`PIPE_BUF`, 4096 bytes on Linux; POSIX.1-2017 `write()`, `pipe(7)`):
-/// a write up to this size into an empty pipe is atomic and fits even a one-page pipe.
+/// a write up to this size into an empty pipe is atomic and fits even a one-page pipe. FreeBSD
+/// can shrink a pipe further when it runs short of buffers (`pipe(2)`), so accept less.
 const PIPE_CHUNK: usize = 4096;
 
 // Errno values and open flags come from `libc` (Linux
 // `include/uapi/asm-generic/errno-base.h`, `errno.h` and `fcntl.h`).
 
+#[cfg(target_os = "linux")]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum Transfer {
     Done,
@@ -117,6 +119,7 @@ enum Transfer {
     Unsupported,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum Direction {
     FromAddr,
@@ -134,6 +137,7 @@ fn user_range(addr: u64, len: usize) -> Option<usize> {
 
 /// Copy `len` bytes between `addr` and `local` with `process_vm_readv(2)` /
 /// `process_vm_writev(2)` aimed at the calling process.
+#[cfg(target_os = "linux")]
 // SAFETY: The local buffer must be valid for the transfer. Writes to addr must meet the requirements of write.
 unsafe fn process_vm_transfer(addr: usize, local: *mut u8, len: usize, dir: Direction) -> Transfer {
     // `struct iovec` (POSIX.1-2017 `<sys/uio.h>`).
@@ -173,12 +177,37 @@ unsafe fn process_vm_transfer(addr: usize, local: *mut u8, len: usize, dir: Dire
     }
 }
 
-/// Retry a pipe system call interrupted by a signal handler.
-fn retry_eintr(mut f: impl FnMut() -> isize) -> isize {
+/// Repeat a pipe system call interrupted by a signal handler. `None` means an error or no
+/// progress.
+fn retry_eintr(mut f: impl FnMut() -> isize) -> Option<usize> {
     loop {
         let n = f();
-        if n >= 0 || errno() != libc::EINTR {
-            return n;
+        if n > 0 {
+            return Some(n as usize);
+        }
+        if n == 0 || errno() != libc::EINTR {
+            return None;
+        }
+    }
+}
+
+/// Both ends of a private pipe, closed on drop.
+struct Pipe([c_int; 2]);
+
+impl Pipe {
+    fn new() -> Option<Self> {
+        let mut fds = [-1; 2];
+        // SAFETY: `fds` has room for the two descriptors `pipe2` returns.
+        let status = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
+        (status == 0).then_some(Self(fds))
+    }
+}
+
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        for fd in self.0 {
+            // SAFETY: This value owns both descriptors and closes them once.
+            unsafe { sys::close(fd) };
         }
     }
 }
@@ -186,38 +215,25 @@ fn retry_eintr(mut f: impl FnMut() -> isize) -> isize {
 /// Copy `len` bytes from `src` to `dst` through a private pipe; the kernel reports an unreadable
 /// `src` or unwritable `dst` with `EFAULT` instead of a signal.
 // SAFETY: The caller must permit any prefix written to dst, as in write.
-unsafe fn pipe_transfer(src: usize, dst: usize, len: usize) -> bool {
-    let mut fds: [c_int; 2] = [-1, -1];
-    // SAFETY: `fds` has room for the two descriptors `pipe2` returns.
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
-        return false;
-    }
-    let [rd, wr] = fds;
-    let mut ok = true;
-    let mut off = 0usize;
-    while off < len {
-        let n = (len - off).min(PIPE_CHUNK);
+unsafe fn pipe_transfer(src: usize, dst: usize, len: usize) -> Option<()> {
+    let pipe = Pipe::new()?;
+    let [rd, wr] = pipe.0;
+    let mut read = 0usize;
+    while read < len {
+        let n = (len - read).min(PIPE_CHUNK);
         // The kernel validates the source range and fails with `EFAULT` if unreadable.
-        let written = retry_eintr(|| sys::write(wr, src.wrapping_add(off) as *const c_void, n));
-        if written != n as isize {
-            ok = false;
-            break;
+        let written =
+            read + retry_eintr(|| sys::write(wr, src.wrapping_add(read) as *const c_void, n))?;
+        // Drain the pipe, so that the next write starts with an empty one.
+        while read < written {
+            // SAFETY: The kernel validates the destination range and fails with `EFAULT` if it
+            // is not writable. The caller permits these writes.
+            read += retry_eintr(|| unsafe {
+                sys::read(rd, dst.wrapping_add(read) as *mut c_void, written - read)
+            })?;
         }
-        // SAFETY: The kernel validates the destination range and fails with `EFAULT` if it is
-        // not writable; the pipe holds exactly `n` bytes.
-        let got = retry_eintr(|| unsafe { sys::read(rd, dst.wrapping_add(off) as *mut c_void, n) });
-        if got != n as isize {
-            ok = false;
-            break;
-        }
-        off += n;
     }
-    // SAFETY: Both descriptors were created above and are closed exactly once.
-    unsafe {
-        sys::close(rd);
-        sys::close(wr);
-    }
-    ok
+    Some(())
 }
 
 /// Copy `dst.len()` bytes at `addr` of the current process into `dst`.
@@ -234,13 +250,14 @@ pub fn read(addr: u64, dst: &mut [u8]) -> bool {
     };
     let _errno = ErrnoGuard::save();
     // SAFETY: The destination slice permits writes to the whole range.
+    #[cfg(target_os = "linux")]
     match unsafe { process_vm_transfer(src, dst.as_mut_ptr(), len, Direction::FromAddr) } {
         Transfer::Done => return true,
         Transfer::Fault => return false,
         Transfer::Unsupported => {}
     }
     // SAFETY: The destination slice permits writes to the whole range.
-    unsafe { pipe_transfer(src, dst.as_mut_ptr() as usize, len) }
+    unsafe { pipe_transfer(src, dst.as_mut_ptr() as usize, len) }.is_some()
 }
 
 /// Copy `src` to `addr` of the current process.
@@ -251,7 +268,7 @@ pub fn read(addr: u64, dst: &mut [u8]) -> bool {
 ///
 /// ```compile_fail,E0133
 /// let mut byte = 0u8;
-/// reunwind_os_linux::mem_validate::write((&raw mut byte) as u64, &[1]);
+/// reunwind_os::mem_validate::write((&raw mut byte) as u64, &[1]);
 /// ```
 ///
 /// # Safety
@@ -271,13 +288,14 @@ pub unsafe fn write(addr: u64, src: &[u8]) -> bool {
     let _errno = ErrnoGuard::save();
     // `process_vm_writev` only reads the local buffer.
     // SAFETY: The caller permits any prefix of this write.
+    #[cfg(target_os = "linux")]
     match unsafe { process_vm_transfer(dst, src.as_ptr().cast_mut(), len, Direction::ToAddr) } {
         Transfer::Done => return true,
         Transfer::Fault => return false,
         Transfer::Unsupported => {}
     }
     // SAFETY: The caller permits any prefix of this write.
-    unsafe { pipe_transfer(src.as_ptr() as usize, dst, len) }
+    unsafe { pipe_transfer(src.as_ptr() as usize, dst, len) }.is_some()
 }
 
 /// Read the byte at `addr`, or `None` if it is not readable.
@@ -374,13 +392,13 @@ mod tests {
 
     fn pipe_read(addr: u64, dst: &mut [u8]) -> bool {
         // SAFETY: The destination slice permits writes to the whole range.
-        unsafe { pipe_transfer(addr as usize, dst.as_mut_ptr() as usize, dst.len()) }
+        unsafe { pipe_transfer(addr as usize, dst.as_mut_ptr() as usize, dst.len()) }.is_some()
     }
 
     // SAFETY: Same destination requirements as write.
     unsafe fn pipe_write(addr: u64, src: &[u8]) -> bool {
         // SAFETY: The caller permits any prefix of this write.
-        unsafe { pipe_transfer(src.as_ptr() as usize, addr as usize, src.len()) }
+        unsafe { pipe_transfer(src.as_ptr() as usize, addr as usize, src.len()) }.is_some()
     }
 
     #[test]
@@ -450,6 +468,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     /// Fail one system call with `EPERM` in this thread and its future children. False means that
     /// the kernel or an emulator has no seccomp filters.
     fn deny_syscall(number: libc::c_long) -> bool {
@@ -491,6 +510,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     /// Transfer eight bytes in each direction with the system call and with the fallback.
     fn transfers() -> [Transfer; 2] {
         let (mut word, value) = (0u64, 42u64);
@@ -509,6 +529,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_denied_call_affects_one_thread_and_direction() {
         let before = transfers();
@@ -529,8 +550,8 @@ mod tests {
 
     #[test]
     fn preserves_errno() {
-        // SAFETY: `__errno_location` returns the calling thread's valid `errno` slot.
-        unsafe { *libc::__errno_location() = 1234 };
+        // SAFETY: The function returns the calling thread's valid `errno` slot.
+        unsafe { *crate::errno::slot() = 1234 };
         assert_eq!(read_u64(MIN_USER_ADDR), None);
         assert_eq!(errno(), 1234);
     }

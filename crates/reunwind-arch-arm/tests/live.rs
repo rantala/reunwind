@@ -16,8 +16,8 @@ use reunwind_arch_arm::{Cursor, LR, PC, SP};
 use reunwind_core::{MemoryAccess, UnwindError};
 use reunwind_dwarf::RegisterReader;
 use reunwind_elf::PT_ARM_EXIDX;
-use reunwind_os_linux::mem_validate;
-use reunwind_os_linux::phdr::find_segment_for_ip;
+use reunwind_os::mem_validate;
+use reunwind_os::phdr::find_segment_for_ip;
 
 /// Memory of this process, read without faulting.
 struct LocalMemory;

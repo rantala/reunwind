@@ -8,7 +8,7 @@ use core::ffi::{c_char, c_int, c_void};
 use core::sync::atomic::Ordering;
 
 use reunwind_core::{ByteOrder, MemoryAccess, UnwindError};
-use reunwind_os_linux::mmap_pool::{alloc_zeroed, free_mapped};
+use reunwind_os::mmap_pool::{alloc_zeroed, free_mapped};
 
 use crate::abi::{
     CAbiWord, UnwAccessors, UnwAddrSpace, UnwAddrSpacePtr, UnwFpreg, UnwIteratePhdrFunc,
@@ -193,7 +193,7 @@ pub unsafe fn set_iterate_phdr_function<const N: usize, W: CAbiWord, F: Copy>(
 /// the hook must keep its code live while it can be invoked.
 pub unsafe fn iterate_phdr_function<const N: usize, W: CAbiWord, F: Copy>(
     as_ptr: UnwAddrSpacePtr<N, W, F>,
-) -> Option<reunwind_os_linux::phdr::RawIteratePhdrFunc> {
+) -> Option<reunwind_os::phdr::RawIteratePhdrFunc> {
     // DEVIATION(foreign-addr-space, unw_create_addr_space man page): Read no hook
     // from a foreign space.
     //
@@ -210,7 +210,7 @@ pub unsafe fn iterate_phdr_function<const N: usize, W: CAbiWord, F: Copy>(
         // SAFETY: Only a C unw_iterate_phdr_func_t is stored here. The OS layer
         // represents the callback's opaque dl_phdr_info pointer as void *.
         Some(unsafe {
-            core::mem::transmute::<*mut (), reunwind_os_linux::phdr::RawIteratePhdrFunc>(pointer)
+            core::mem::transmute::<*mut (), reunwind_os::phdr::RawIteratePhdrFunc>(pointer)
         })
     }
 }

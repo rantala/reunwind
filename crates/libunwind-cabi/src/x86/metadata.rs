@@ -13,7 +13,7 @@ use reunwind_common_x86::{
 };
 use reunwind_core::{UnwDynInfoFormat, UnwindError};
 use reunwind_dwarf::FdeInfo;
-use reunwind_os_linux::{mem_validate::LocalMemory, phdr};
+use reunwind_os::{mem_validate::LocalMemory, phdr};
 
 #[path = "../native32/elf.rs"]
 mod elf32;

@@ -12,10 +12,10 @@ use reunwind_cabi_common::dwarf::{self, UNW_PI_FLAG_SIGNAL_FRAME};
 use reunwind_core::UNW_PI_FLAG_DEBUG_FRAME;
 use reunwind_core::{MemoryAccess, UnwDynInfoFormat, UnwindError};
 use reunwind_dwarf::{FdeInfo, PointerBases};
-use reunwind_os_linux::local_dwarf::{
+use reunwind_os::local_dwarf::{
     find_proc_fde_with_bases, proc_fde_in_eh_frame_header, with_proc_name,
 };
-use reunwind_os_linux::maps::{find_mapping_for_ip_raw, write_cstr_buf};
+use reunwind_os::maps::{find_mapping_for_ip_raw, write_cstr_buf};
 
 use super::CCursor;
 
@@ -142,7 +142,7 @@ pub(super) fn proc_info(
 // SAFETY: A supplied iterator must honor dl_iterate_phdr(3)'s callback contract.
 pub(super) unsafe fn loaded_fde(
     ip: u64,
-    hook: Option<reunwind_os_linux::phdr::RawIteratePhdrFunc>,
+    hook: Option<reunwind_os::phdr::RawIteratePhdrFunc>,
     need: c_int,
 ) -> Result<(FdeInfo, PointerBases, UnwProcInfo), UnwindError> {
     // SAFETY: The caller maintains the installed iterator's lifetime.

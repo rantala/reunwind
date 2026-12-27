@@ -15,7 +15,7 @@ use reunwind_dwarf::{
     CfaRule, CfiRegState, PointerBases, RegisterReader, TableFormat, evaluate_cfi, parse_fde,
     search_unwind_table,
 };
-use reunwind_os_linux::{mem_validate, phdr::find_eh_frame_hdr_for_ip};
+use reunwind_os::{mem_validate, phdr::find_eh_frame_hdr_for_ip};
 
 struct Registers([u64; PC as usize + 1]);
 

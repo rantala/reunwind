@@ -19,7 +19,7 @@ workspace = true
 
 [dev-dependencies]
 reunwind-elf.workspace = true
-reunwind-os-linux.workspace = true
+reunwind-os.workspace = true
 
 [target.'cfg(all(target_arch = "riscv64", target_os = "linux"))'.dependencies]
-reunwind-os-linux.workspace = true
+reunwind-os.workspace = true

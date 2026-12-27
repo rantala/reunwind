@@ -4,7 +4,7 @@
 #![cfg(test)]
 #![cfg(target_os = "linux")]
 
-use reunwind_os_linux::maps::{
+use reunwind_os::maps::{
     PATH_MAX, SELF_EXE_PATH, find_mapping_for_ip, open_mapping_file, parse_maps_line,
 };
 use std::fs;
@@ -45,7 +45,7 @@ fn file_identity_includes_both_device_components_and_inode() {
 #[cfg(target_arch = "x86_64")]
 use reunwind_elf::{GnuDebugLink, gnu_debuglink_crc32};
 #[cfg(target_arch = "x86_64")]
-use reunwind_os_linux::maps::{
+use reunwind_os::maps::{
     MappedElf, RemoteImageCache, open_debuglink_elf, open_remote_file, remote_image,
     remote_mapping, with_local_image,
 };

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
 
-//! Linux program header lookup for the object that contains an address.
+//! Program header lookup for the object that contains an address.
 
 #[cfg(target_pointer_width = "64")]
 pub(crate) mod live;
@@ -15,7 +15,7 @@ use reunwind_dwarf::parse_eh_frame_hdr;
 use reunwind_dwarf::pe::{DW_EH_PE_DATAREL, DW_EH_PE_SDATA4, DW_EH_PE_SDATA8, PointerBases};
 use reunwind_elf::{PT_DYNAMIC, PT_GNU_EH_FRAME, PT_LOAD};
 
-/// Linux `struct dl_phdr_info` (`dl_iterate_phdr(3)`, `<link.h>`). Its `dlpi_phdr`
+/// `struct dl_phdr_info` (`dl_iterate_phdr(3)`, `<link.h>`). Its `dlpi_phdr`
 /// points to native ELF program headers (`ElfW(Phdr)`, System V gABI, ELF Ch. 5);
 /// `libc` selects the 32-bit or 64-bit form, and `ElfW(Addr)` is pointer-sized.
 type DlPhdrInfo = libc::dl_phdr_info;
@@ -52,9 +52,11 @@ impl ObjectSegment {
     ///
     /// glibc relocates a writable dynamic section in place (System V gABI Ch. 5, Dynamic
     /// Section, leaves this open). musl keeps the link-time address, which can also fall inside
-    /// the mapping when the bias is smaller than the object.
+    /// the mapping when the bias is smaller than the object. So does FreeBSD (`digest_dynamic`
+    /// in its rtld only reads the entry).
     pub fn pltgot_is_relocated(&self, got: u64) -> bool {
-        !cfg!(target_env = "musl") && (self.start_ip..self.end_ip).contains(&got)
+        !cfg!(any(target_env = "musl", target_os = "freebsd"))
+            && (self.start_ip..self.end_ip).contains(&got)
     }
 }
 
@@ -219,7 +221,7 @@ unsafe fn search_segment<T>(
 /// hook (`unw_set_iterate_phdr_function`). [`find_segment_for_ip`] needs no hook.
 ///
 /// ```compile_fail,E0133
-/// reunwind_os_linux::phdr::find_segment_for_ip_with(0, 1, None);
+/// reunwind_os::phdr::find_segment_for_ip_with(0, 1, None);
 /// ```
 ///
 /// # Safety
@@ -373,7 +375,7 @@ pub type RawIteratePhdrFunc = unsafe extern "C" fn(
 /// [`find_eh_frame_hdr_for_ip`] needs no hook.
 ///
 /// ```compile_fail,E0133
-/// reunwind_os_linux::phdr::find_eh_frame_hdr_for_ip_with(0, None);
+/// reunwind_os::phdr::find_eh_frame_hdr_for_ip_with(0, None);
 /// ```
 ///
 /// # Safety
@@ -382,8 +384,8 @@ pub unsafe fn find_eh_frame_hdr_for_ip_with(
     ip: u64,
     custom_iter: Option<RawIteratePhdrFunc>,
 ) -> Option<EhFrameHdrMatch> {
-    // glibc holds the loader lock across dl_iterate_phdr callbacks. A
-    // signal handler on another thread must be able to unwind meanwhile.
+    // glibc and FreeBSD's rtld hold loader locks across dl_iterate_phdr callbacks. A
+    // signal handler must be able to unwind meanwhile.
     #[cfg(target_arch = "x86_64")]
     if custom_iter.is_none() {
         return x86_64::find(ip);

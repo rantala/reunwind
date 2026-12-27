@@ -17,7 +17,7 @@ reunwind-arch-x86.workspace = true
 reunwind-dwarf.workspace = true
 
 [target.'cfg(target_arch = "x86")'.dependencies]
-reunwind-os-linux.workspace = true
+reunwind-os.workspace = true
 reunwind-native-debug.workspace = true
 
 [lints]

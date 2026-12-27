@@ -23,7 +23,7 @@ reunwind-cabi-build.workspace = true
 [dependencies]
 reunwind-core.workspace = true
 reunwind-arch-x86_64.workspace = true
-reunwind-os-linux.workspace = true
+reunwind-os.workspace = true
 reunwind-common-x86_64.workspace = true
 reunwind-panic.workspace = true
 

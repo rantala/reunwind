@@ -70,7 +70,7 @@ pub unsafe extern "C" fn _Ux86_64_get_exe_image_path(path: *mut c_char) {
 ///   pathname fails with `-UNW_ENOMEM` before anything is mapped;
 /// - a mapping that no such file backs, such as the vDSO, is copied into `ei` from memory,
 ///   read through the `access_mem` accessor of `as_ptr`, when it spans at most
-///   `reunwind_os_linux::maps::memory_image_limit(path)` bytes and begins with an
+///   `reunwind_os::maps::memory_image_limit(path)` bytes and begins with an
 ///   ELF header. The vDSO has a 64 KiB limit and zero map offset. On a
 ///   failed read, the accessor error and `[vdso]` name are preserved.
 ///

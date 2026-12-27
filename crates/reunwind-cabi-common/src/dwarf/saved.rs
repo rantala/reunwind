@@ -10,7 +10,7 @@ use core::mem::offset_of;
 
 use reunwind_core::{ByteOrder, MemoryAccess, UnwindError};
 use reunwind_dwarf::{CfiRegState, RaSignState};
-use reunwind_os_linux::mmap_pool;
+use reunwind_os::mmap_pool;
 
 #[repr(C)]
 struct Header {

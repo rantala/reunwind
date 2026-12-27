@@ -9,7 +9,7 @@ use core::mem::{align_of, size_of};
 use reunwind_cabi_common::x86_64_extended::ExtendedRegister;
 use reunwind_core::{MemoryAccess, StopWatch, UnwRegnum, UnwSaveLocType, UnwindError};
 use reunwind_dwarf::{CfiRegState, FrameRules, RegisterLocation as RegLoc, RegisterReader};
-use reunwind_os_linux::maps::with_local_image;
+use reunwind_os::maps::with_local_image;
 
 use crate::abi::{
     UnwAccessors, UnwAddrSpacePtr, UnwCursor, UnwFpreg, UnwProcInfo, UnwRegStatesCallback,

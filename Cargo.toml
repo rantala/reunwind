@@ -31,8 +31,7 @@ members = [
     "crates/reunwind-common-x86",
     "crates/libunwind-cabi-x86",
     "crates/reunwind-arch-x86_64",
-    "crates/reunwind-os-freebsd",
-    "crates/reunwind-os-linux",
+    "crates/reunwind-os",
     "crates/reunwind-ptrace",
     "crates/libunwind-ptrace-cabi",
     "crates/libunwind-coredump-cabi",
@@ -66,7 +65,7 @@ reunwind-common-x86_64 = { version = "=0.1.0", path = "crates/reunwind-common-x8
 reunwind-core = { version = "=0.1.0", path = "crates/reunwind-core" }
 reunwind-dwarf = { version = "=0.1.0", path = "crates/reunwind-dwarf" }
 reunwind-elf = { version = "=0.1.0", path = "crates/reunwind-elf" }
-reunwind-os-linux = { version = "=0.1.0", path = "crates/reunwind-os-linux" }
+reunwind-os = { version = "=0.1.0", path = "crates/reunwind-os" }
 reunwind-ptrace = { version = "=0.1.0", path = "crates/reunwind-ptrace" }
 reunwind-native-debug = { version = "=0.1.0", path = "crates/reunwind-native-debug" }
 reunwind-panic = { version = "=0.1.0", path = "crates/reunwind-panic" }

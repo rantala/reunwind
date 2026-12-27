@@ -62,4 +62,4 @@ fi
 
 echo "==> RV64 musl frame stepping under QEMU"
 QEMU="$qemu" "$ROOT/scripts/cargo-test-qemu.sh" riscv64gc-unknown-linux-musl \
-    -p reunwind-arch-riscv -p reunwind-dwarf -p reunwind-os-linux -p reunwind-elf -p reunwind-core
+    -p reunwind-arch-riscv -p reunwind-dwarf -p reunwind-os -p reunwind-elf -p reunwind-core

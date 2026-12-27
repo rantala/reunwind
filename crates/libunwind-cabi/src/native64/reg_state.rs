@@ -6,7 +6,7 @@ use core::ffi::{c_int, c_void};
 use super::abi::{UnwCursor, UnwRegStatesCallback};
 use reunwind_cabi_common::dwarf;
 use reunwind_core::{UnwDynInfoFormat, UnwindError};
-use reunwind_os_linux::local_dwarf::LocalMemory;
+use reunwind_os::local_dwarf::LocalMemory;
 
 use super::{CCursor, address_space};
 

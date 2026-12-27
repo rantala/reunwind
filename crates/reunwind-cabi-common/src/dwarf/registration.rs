@@ -14,7 +14,7 @@ use reunwind_core::{
 use crate::abi::{CAbiWord, UnwAddrSpacePtr, UnwProcInfo};
 use crate::addr_space::AccessorMemory;
 use crate::registry::{self, DynListWalk};
-use reunwind_os_linux::mem_validate;
+use reunwind_os::mem_validate;
 
 // libunwind-dynamic.h: target pointers have the width of unw_word_t, even
 // when the C API used by the host has wider next, prev and table_data fields.

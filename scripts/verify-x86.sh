@@ -42,4 +42,4 @@ fi
 
 echo "==> i686 musl unwinding under QEMU"
 QEMU="$qemu" "$ROOT/scripts/cargo-test-qemu.sh" i686-unknown-linux-musl \
-    -p reunwind-arch-x86 -p reunwind-common-x86 -p reunwind-dwarf -p reunwind-os-linux -p reunwind-elf -p reunwind-core
+    -p reunwind-arch-x86 -p reunwind-common-x86 -p reunwind-dwarf -p reunwind-os -p reunwind-elf -p reunwind-core

@@ -9,12 +9,12 @@ use super::abi::{
     UnwAccessors, UnwAddrSpace, UnwAddrSpacePtr, UnwCursor, UnwFpreg, UnwProcInfo, UnwWord,
 };
 use reunwind_core::{FrameSource, UNW_PI_FLAG_DEBUG_FRAME, UnwindError};
-use reunwind_os_linux::mem_validate;
+use reunwind_os::mem_validate;
 
 use super::LocalCursor;
 use reunwind_cabi_common::addr_space;
-use reunwind_os_linux::local_dwarf::LocalMemory;
-use reunwind_os_linux::phdr::RawIteratePhdrFunc;
+use reunwind_os::local_dwarf::LocalMemory;
+use reunwind_os::phdr::RawIteratePhdrFunc;
 
 use super::metadata::{local_find_proc_info, local_get_elf_filename, local_get_proc_name};
 

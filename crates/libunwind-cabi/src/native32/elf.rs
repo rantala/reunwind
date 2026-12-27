@@ -13,8 +13,8 @@ use reunwind_common_x86::{UnwAddrSpacePtr, UnwProcInfo, UnwWord};
 use reunwind_core::{MemoryAccess, SliceMemory, UnwindError};
 use reunwind_dwarf::{PointerBases, scan_section_for_fde};
 use reunwind_elf::{Elf32File, ElfRange};
-use reunwind_os_linux::mem_validate::{LocalMemory, LocalSection};
-use reunwind_os_linux::{maps, phdr};
+use reunwind_os::mem_validate::{LocalMemory, LocalSection};
+use reunwind_os::{maps, phdr};
 
 fn local_elf<R>(
     ip: u32,

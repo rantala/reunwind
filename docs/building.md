@@ -112,8 +112,8 @@ CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
 
 ### FreeBSD
 
-The local and generic x86-64 libraries and the ptrace and coredump
-companions build for FreeBSD amd64.
+The local and generic x86-64 libraries and the ptrace, coredump
+and setjmp companions build for FreeBSD amd64.
 Always set `RUSTFLAGS=-Cforce-unwind-tables=yes`. Rust leaves the tables
 out on FreeBSD when panics abort, and a walk from `unw_backtrace` then stops
 in its first frame.

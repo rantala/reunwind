@@ -226,11 +226,11 @@ Code: `crates/libunwind-ptrace-cabi/src/linux.rs`
 
 ## `setjmp-extended-frame` (libunwind-setjmp man page)
 
-libunwind accepts only a frame whose stack pointer still equals the saved one, and aborts otherwise. Accept a frame that has grown since setjmp, so a jump past alloca works as with musl's longjmp.
+libunwind accepts only a frame whose stack pointer still equals the saved one, and aborts otherwise. Accept a frame that has grown since setjmp, so a jump past alloca works as with the C library's longjmp.
 
 **Why:** the C standard allows the jump while the function is active ([commit 95ce9146](https://github.com/libunwind/libunwind/commit/95ce9146)).
 
-Code: `crates/libunwind-setjmp-cabi/src/musl.rs`
+Code: `crates/libunwind-setjmp-cabi/src/jump.rs`
 
 ## `aarch64-elr-mode` (AADWARF64 §4.1)
 

@@ -4,14 +4,16 @@
 /* Non-local gotos in a program linked with libunwind-setjmp: return values,
    preserved registers, a caller that extends its frame after setjmp, signal
    masks, and jumps out of handlers on alternate stacks below and above the
-   thread's stack. With -DUNWIND_LONGJMP (x86-64 musl) also check that longjmp
-   aborts when the frame of setjmp has returned.
+   thread's stack. With -DUNWIND_LONGJMP (x86-64 musl and FreeBSD) also check that
+   longjmp aborts when the frame of setjmp has returned.
    Deviation: setjmp-extended-frame. */
 #define _GNU_SOURCE
 /* In a handler on an alternate stack, __longjmp_chk of armhf glibc 2.39 loses
    the return value. */
 #undef _FORTIFY_SOURCE
+#ifndef __FreeBSD__
 #include <alloca.h>
+#endif
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -123,8 +125,57 @@ static void test_masks(void)
         _longjmp(plain, 1);
     }
     check_mask(0, 1);
+#ifdef __FreeBSD__
+    CHECK(!pthread_sigmask(SIG_SETMASK, &one, NULL));
+    if (!setjmp(plain)) {
+        CHECK(!pthread_sigmask(SIG_SETMASK, &two, NULL));
+        longjmp(plain, 1);
+    }
+    check_mask(1, 0);
+#endif
     CHECK(!pthread_sigmask(SIG_SETMASK, &none, NULL));
 }
+
+#ifdef __FreeBSD__
+static void set_rounding(unsigned mode)
+{
+    unsigned short x87;
+    unsigned sse;
+    __asm__ volatile("fnstcw %0\n\tstmxcsr %1" : "=m"(x87), "=m"(sse));
+    x87 = (unsigned short)((x87 & ~0xc00u) | mode << 10);
+    sse = (sse & ~0x6000u) | mode << 13;
+    __asm__ volatile("fldcw %0\n\tldmxcsr %1" : : "m"(x87), "m"(sse));
+}
+
+static void check_rounding(unsigned x87_mode, unsigned sse_mode)
+{
+    unsigned short x87;
+    unsigned sse;
+    __asm__ volatile("fnstcw %0\n\tstmxcsr %1" : "=m"(x87), "=m"(sse));
+    CHECK((x87 >> 10 & 3) == x87_mode && (sse >> 13 & 3) == sse_mode);
+}
+
+/* sigsetjmp of FreeBSD does not save MXCSR. */
+static void test_rounding(void)
+{
+    if (!setjmp(plain)) {
+        set_rounding(2);
+        longjmp(plain, 1);
+    }
+    check_rounding(0, 0);
+    if (!_setjmp(plain)) {
+        set_rounding(2);
+        _longjmp(plain, 1);
+    }
+    check_rounding(0, 0);
+    if (!sigsetjmp(masked, 1)) {
+        set_rounding(2);
+        siglongjmp(masked, 1);
+    }
+    check_rounding(0, 2);
+    set_rounding(0);
+}
+#endif
 
 static void handler(int sig)
 {
@@ -183,6 +234,15 @@ NOINLINE static void returned(void)
     sink += (unsigned)pad[0];
 }
 
+#ifdef __FreeBSD__
+/* longjmp(3): replaces the version in libc. */
+static int error_returns;
+void longjmperror(void)
+{
+    if (!error_returns) _exit(4);
+}
+#endif
+
 static void test_stale_frame(void)
 {
     pid_t pid = fork();
@@ -195,6 +255,14 @@ static void test_stale_frame(void)
     }
     int status;
     CHECK(waitpid(pid, &status, 0) == pid);
+#ifdef __FreeBSD__
+    if (!error_returns) {
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 4);
+        error_returns = 1;
+        test_stale_frame();
+        return;
+    }
+#endif
     CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
 }
 #endif
@@ -206,6 +274,9 @@ int main(void)
     extended_frame(100);
     extended_frame(5000);
     test_masks();
+#ifdef __FreeBSD__
+    test_rounding();
+#endif
     test_handlers();
 #ifdef UNWIND_LONGJMP
     test_stale_frame();

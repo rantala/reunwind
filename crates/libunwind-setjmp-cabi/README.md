@@ -4,7 +4,8 @@
 # libunwind-setjmp-cabi
 
 Build `libunwind-setjmp.so.0` and its static archive for x86-64, AArch64,
-RV64 LP64D, Armv7 hard-float, i386, s390x and LoongArch64 Linux. Programs
+RV64 LP64D, Armv7 hard-float, i386, s390x and LoongArch64 Linux and for
+FreeBSD amd64. Programs
 include `<setjmp.h>` and link with
 `pkg-config --libs libunwind-setjmp` from the staged pkg-config directory.
 
@@ -17,10 +18,12 @@ What the library does depends on the C library. libunwind has the same split.
   start. It exports the symbols in libunwind's ABI baseline and nothing else.
 - **musl on x86-64:** the library defines `longjmp`, `_longjmp` and
   `siglongjmp`. `setjmp` and `sigsetjmp` come from musl.
+- **FreeBSD amd64:** as on x86-64 musl, but with FreeBSD's own functions for
+  `setjmp`, `_setjmp` and `sigsetjmp`.
 - **musl on other targets:** as with glibc, programs use the C library's
   functions.
 
-## Jumps on musl
+## Jumps on musl and FreeBSD
 
 `longjmp` unwinds the calling thread until it finds the frame that called
 `setjmp`. It then loads the registers from the buffer. If it does not find
@@ -29,9 +32,13 @@ instead of continuing on a stale stack. As in libunwind, all frames in
 between need unwind information. Build C code with
 `-fasynchronous-unwind-tables`, add `-Wl,--eh-frame-hdr` when linking with
 `musl-gcc`, which does not do so itself, and build this library in
-release mode with Rust 1.88 using `RUSTFLAGS=-Cforce-unwind-tables=yes`.
+release mode with Rust 1.88, or for FreeBSD, using `RUSTFLAGS=-Cforce-unwind-tables=yes`.
 
-`longjmp` and `_longjmp` keep the signal mask. `siglongjmp` restores the mask
+On FreeBSD, `longjmp` first calls `longjmperror`, which programs can define,
+as longjmp(3) specifies.
+
+`_longjmp` keeps the signal mask. `longjmp` keeps it on musl and restores it on
+FreeBSD, as the C libraries do. `siglongjmp` restores the mask
 if the call to `sigsetjmp` saved it. Jumps out of signal handlers work, also
 from an alternate signal stack.
 
@@ -40,6 +47,8 @@ compiler drivers do. A static program needs
 `libunwind-setjmp.a libunwind.a` in this order.
 
 ## Verification
+
+[verify-freebsd.sh](../../scripts/verify-freebsd.sh) runs the FreeBSD tests.
 
 `scripts/verify-setjmp.sh` checks the SONAME, exports, direct dependencies
 and ABI baseline, then runs [test_setjmp.c](../../tests/c-abi/test_setjmp.c)

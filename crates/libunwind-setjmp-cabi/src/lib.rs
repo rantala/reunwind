@@ -4,27 +4,40 @@
 #![no_std]
 #![doc = include_str!("../README.md")]
 
-#[cfg(not(all(
-    target_os = "linux",
-    any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "riscv64",
-        target_arch = "s390x",
-        target_arch = "x86",
-        target_arch = "x86_64",
-        target_arch = "loongarch64"
+#[cfg(not(any(
+    all(target_os = "freebsd", target_arch = "x86_64"),
+    all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "riscv64",
+            target_arch = "s390x",
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "loongarch64"
+        )
     )
 )))]
-compile_error!("libunwind-setjmp-cabi requires a supported native Linux target");
+compile_error!("libunwind-setjmp-cabi requires a supported native Linux or FreeBSD target");
 
 #[cfg(not(test))]
 extern crate reunwind_panic;
 
 pub use reunwind_native_debug::DEBUG_LEVEL;
 
-#[cfg(all(target_os = "linux", target_env = "musl", target_arch = "x86_64"))]
-mod musl;
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_env = "musl", target_os = "freebsd")
+))]
+#[cfg_attr(target_env = "musl", path = "musl.rs")]
+#[cfg_attr(target_os = "freebsd", path = "freebsd.rs")]
+mod buffer;
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_env = "musl", target_os = "freebsd")
+))]
+mod jump;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 macro_rules! trap {

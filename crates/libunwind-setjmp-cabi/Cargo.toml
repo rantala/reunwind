@@ -3,7 +3,7 @@
 
 [package]
 name = "libunwind-setjmp-cabi"
-description = "Drop-in C ABI shared/static library for libunwind-setjmp.so.0 on Linux"
+description = "Drop-in C ABI shared/static library for libunwind-setjmp.so.0 on Linux and FreeBSD"
 version.workspace = true
 edition.workspace = true
 repository.workspace = true

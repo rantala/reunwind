@@ -15,6 +15,7 @@ on:
       - 'crates/libunwind-cabi-x86_64/**'
       - 'crates/libunwind-coredump-cabi/**'
       - 'crates/libunwind-ptrace-cabi/**'
+      - 'crates/libunwind-setjmp-cabi/**'
       - 'crates/reunwind-arch-x86_64/**'
       - 'crates/reunwind-cabi-build/**'
       - 'crates/reunwind-cabi-common/**'

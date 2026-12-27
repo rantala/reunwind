@@ -78,8 +78,6 @@ compatibility decisions.
         `dl_iterate_phdr`. The runtime linker takes its locks for writing
         there, so a signal handler can deadlock. amd64 already reads the
         live program headers through `KERN_PROC_VMMAP`.
-  - [ ] Port `libunwind-setjmp` to amd64. It needs the `jmp_buf` layout of
-        FreeBSD's libc.
 
 ## Linux ptrace and coredump backends
 

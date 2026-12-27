@@ -30,7 +30,7 @@ export CARGO_TARGET_X86_64_UNKNOWN_FREEBSD_RUSTFLAGS="$rustflags${RUSTFLAGS:+ $R
 unset RUSTFLAGS
 
 cargo build --locked --target "$target" "${cargo_args[@]}" -p libunwind-cabi -p libunwind-cabi-x86_64 \
-    -p libunwind-ptrace-cabi -p libunwind-coredump-cabi
+    -p libunwind-ptrace-cabi -p libunwind-coredump-cabi -p libunwind-setjmp-cabi
 
 stage=$target_dir/freebsd-stage
 rm -rf "$stage"
@@ -39,7 +39,7 @@ scripts/stage-headers.sh "$stage/include"
 mkdir "$stage/upstream-test-include"
 cp vendor/libunwind/include/compiler.h "$stage/upstream-test-include/"
 for soname in libunwind.so.11 libunwind-x86_64.so.11 libunwind-ptrace.so.0 \
-    libunwind-coredump.so.0; do
+    libunwind-coredump.so.0 libunwind-setjmp.so.0; do
     name=${soname%.so.*}
     built=$target_dir/$target/$profile/${name//-/_}
     cp "$built.so" "$stage/lib/$soname"
@@ -49,6 +49,7 @@ done
 scripts/check-symbols.sh "$stage/lib/libunwind.so.11" "$stage/lib/libunwind-x86_64.so.11"
 scripts/check-symbols.sh --ptrace "$stage/lib/libunwind-ptrace.so.0"
 scripts/check-symbols.sh --coredump "$stage/lib/libunwind-coredump.so.0"
+scripts/check-symbols.sh --setjmp-freebsd "$stage/lib/libunwind-setjmp.so.0"
 
 # Also used by build-name-fixtures.sh.
 cc() {
@@ -132,6 +133,14 @@ names=("${NAME_FIXTURES[@]/#"$stage/bin"/.}")
 fixture test-name-lookup-local "${names[@]}" -- $tests/test_name_lookup.c "${local_shared[@]}"
 fixture test-name-lookup-generic "${names[@]}" -- $tests/test_name_lookup.c "${shared[@]}"
 fixture test-name-lookup-generic-static "${names[@]}" -- $tests/test_name_lookup.c "${static[@]}"
+
+for opt in -O0 -O2; do
+    setjmp=("$opt" -DUNWIND_LONGJMP $tests/test_setjmp.c)
+    fixture "test-setjmp$opt" -- "${setjmp[@]}" -L"$stage/lib" -lunwind-setjmp "${local_shared[@]:1}"
+    fixture "test-setjmp-static$opt" -- "${setjmp[@]}" "$stage/lib/libunwind-setjmp.a" "$stage/lib/libunwind.a"
+done
+fixture upstream-test-setjmp -- -w -I"$stage/upstream-test-include" $upstream/test-setjmp.c \
+    -L"$stage/lib" -lunwind-setjmp "${local_shared[@]:1}"
 
 ptrace_sources=($tests/test_ptrace.c $tests/x86_64_ptrace_frames.S)
 backend=(-O2 -DPTRACE_BACKEND_TEST "${ptrace_sources[@]}" $tests/x86_64_ptrace_accessors.c)

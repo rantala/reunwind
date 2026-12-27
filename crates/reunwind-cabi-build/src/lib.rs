@@ -465,7 +465,7 @@ pub fn link_companion_library(companion: &str) {
             arch.as_str(),
             "x86_64" | "x86" | "aarch64" | "arm" | "riscv64" | "s390x" | "loongarch64"
         ),
-        "freebsd" => arch == "x86_64" && matches!(companion, "ptrace" | "coredump"),
+        "freebsd" => arch == "x86_64",
         _ => false,
     };
     if !supported {

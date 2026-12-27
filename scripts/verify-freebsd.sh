@@ -46,7 +46,7 @@ scripts/check-symbols.sh "$stage/lib/libunwind.so.11" "$stage/lib/libunwind-x86_
 
 # Also used by build-name-fixtures.sh.
 cc() {
-    "${compiler[@]}" "$@"
+    command "${compiler[@]}" "$@"
 }
 
 cat >"$stage/run.sh" <<'RUN'

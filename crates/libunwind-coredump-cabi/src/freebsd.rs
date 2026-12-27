@@ -10,11 +10,14 @@ use reunwind_ptrace_backend::native;
 
 /// Owner of all notes.
 pub const OWNER: &[u8] = b"FreeBSD\0";
+#[cfg(not(target_arch = "riscv64"))]
 pub const ARCH_OWNER: &[u8] = OWNER;
 
-/// ELF gABI `EM_X86_64` and `EM_AARCH64`.
+/// ELF gABI `EM_X86_64`, `EM_RISCV` and `EM_AARCH64`.
 pub const MACHINE: u16 = if cfg!(target_arch = "x86_64") {
     62
+} else if cfg!(target_arch = "riscv64") {
+    243
 } else {
     183
 };

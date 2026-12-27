@@ -166,12 +166,13 @@ by `verify-riscv-native.sh`.
 
 | Fixture | Checks | Deviations |
 | --- | --- | --- |
+| [riscv_context.h](../tests/c-abi/riscv_context.h) | Registers of the Linux and FreeBSD riscv64 `ucontext_t`, and the system call that signals a thread. | — |
 | [test_riscv_generic.c](../tests/c-abi/test_riscv_generic.c) | Generic libunwind-riscv: local space exists before preinit; _UL, init_local2 and init_remote cursors agree. | — |
 | [test_riscv_layout.c](../tests/c-abi/test_riscv_layout.c) | RV64 header layout, register numbers, signal-frame offsets, API symbol names and libc getcontext compatibility. | — |
 | [test_riscv_local_abi.c](../tests/c-abi/test_riscv_local_abi.c) | Native RV64: walk through a no-CFI assembly caller, setcontext round trip, metadata, backtrace, resume with a0 and fs0. | — |
 | [test_riscv_native.c](../tests/c-abi/test_riscv_native.c) | Local RV64 call chain that recovers s2 and prints caller IPs and CFA changes for diffing against libunwind. | — |
 | [test_riscv_remote.c](../tests/c-abi/test_riscv_remote.c) | Remote RV64 (hosted and QEMU): vlenb CFA through callbacks and ptrace, no-CFI prologue scans, perf short reads, boundary caller names, null calls, error propagation, DYNAMIC registrations, register states. | [`riscv-companion-vlenb`](deviations.md#riscv-companion-vlenb-risc-v-psabi-11), [`remote-dyn-cursor-proc-info`](deviations.md#remote-dyn-cursor-proc-info-unw_get_proc_info_by_ip-man-page), [`fallback-stop-unwind`](deviations.md#fallback-stop-unwind-unw_create_addr_space-man-page), [`null-call-recovery`](deviations.md#null-call-recovery-unw_step-man-page) |
-| [test_riscv_signal.c](../tests/c-abi/test_riscv_signal.c) | Live RV64 signal-frame resume with edited a0, fs0 and PC; t0, mask, alternate stack restored and null-call recovery. | [`null-call-recovery`](deviations.md#null-call-recovery-unw_step-man-page) |
+| [test_riscv_signal.c](../tests/c-abi/test_riscv_signal.c) | Live RV64 signal-frame resume with edited a0, fs0 and PC; t1, mask, alternate stack restored and null-call recovery. | [`null-call-recovery`](deviations.md#null-call-recovery-unw_step-man-page) |
 | [test_riscv_vector_cfi.c](../tests/c-abi/test_riscv_vector_cfi.c) | Local Clang vector CFA expression at a given vlenb, with the return address in ft0. | [`riscv-fp-register-source`](deviations.md#riscv-fp-register-source-dwarf-5-641) |
 
 ## LoongArch64

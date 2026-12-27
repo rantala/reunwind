@@ -44,6 +44,8 @@
 
 #ifdef __aarch64__
 #include "aarch64_context.h"
+#elif defined(__riscv)
+#include "riscv_context.h"
 #endif
 #include "test_alloc.h"
 
@@ -100,7 +102,12 @@ static __attribute__((noinline)) int walk_depth(void)
     assert(unw_getcontext(&ctx) == 0 && unw_init_local(&c, &ctx) == 0);
     while ((rc = unw_step(&c)) > 0)
         assert(++depth < 64);
+#if defined(__FreeBSD__) && defined(__riscv)
+    /* _start of FreeBSD has no CFI and leaves its own return address in ra. */
+    assert(rc == -UNW_EBADFRAME);
+#else
     assert(rc == 0);
+#endif
     return depth;
 }
 
@@ -381,10 +388,10 @@ int main(int argc, char **argv)
     ctx.uc_mcontext.gregs[REG_EBP] = (unw_word_t)&stack[4];
     stack[5] = ra;
 #else
-    ctx.uc_mcontext.__gregs[REG_PC] = pc;
-    ctx.uc_mcontext.__gregs[REG_SP] = (unw_word_t)stack;
-    ctx.uc_mcontext.__gregs[REG_RA] = ra;
-    ctx.uc_mcontext.__gregs[REG_S0] = (unw_word_t)stack;
+    CONTEXT_PC(&ctx) = pc;
+    CONTEXT_SP(&ctx) = (unw_word_t)stack;
+    CONTEXT_RA(&ctx) = ra;
+    CONTEXT_S0(&ctx) = (unw_word_t)stack;
 #endif
 #if defined(__aarch64__) || defined(__i386__)
     check_initial_row(&ctx, 0);

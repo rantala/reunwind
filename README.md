@@ -31,7 +31,7 @@ and setjmp companions. On x86-64 the generic backends can also unwind
 | s390x | [reunwind-arch-s390x](crates/reunwind-arch-s390x/README.md) | [libunwind-s390x.so.11](crates/libunwind-cabi-s390x/README.md) |
 
 The local and generic libraries and the ptrace and coredump companions also run on
-FreeBSD amd64 and arm64, and the setjmp companion on FreeBSD amd64. The [port](TODO.md#freebsd-support) of
+FreeBSD amd64, arm64 and riscv64, and the setjmp companion on FreeBSD amd64. The [port](TODO.md#freebsd-support) of
 the rest is in progress. See [building for FreeBSD](docs/building.md#freebsd).
 
 See [target scope](AGENTS.md#target-scope) for excluded architectures.

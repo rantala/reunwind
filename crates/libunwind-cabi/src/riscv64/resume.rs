@@ -3,14 +3,35 @@
 
 use core::ffi::c_int;
 
-use reunwind_arch_riscv::linux::{SIGCONTEXT_OFFSET, SIGINFO_SIZE};
 use reunwind_arch_riscv::local::{LocalCursor, LocalMemory};
-use reunwind_arch_riscv::regnum::{UNW_RISCV_F0, UNW_RISCV_F31};
-use reunwind_arch_riscv::{FP, RA, SP};
+use reunwind_arch_riscv::regnum::UNW_RISCV_F0;
+use reunwind_arch_riscv::{CONTEXT_FCSR, FP, PC, RA, SIGNAL_CONTEXT, SP, context_offset};
 use reunwind_core::{MemoryAccess, UnwindError};
 use reunwind_os::mem_validate;
 
-use super::context::{Registers, restore_registers};
+#[cfg(target_os = "freebsd")]
+use super::context::FPR_STRIDE;
+use super::context::{CONTEXT_BYTES, restore_registers, slot};
+
+const WORD_BYTES: usize = size_of::<u64>();
+const F0: u64 = UNW_RISCV_F0 as u64;
+
+/// The registers of the target in the layout of the platform's `ucontext_t`.
+#[repr(C, align(16))]
+struct Context([u64; CONTEXT_BYTES / WORD_BYTES]);
+
+impl Context {
+    fn set(&mut self, offset: usize, value: u64) -> Result<(), UnwindError> {
+        let slot = self.0.get_mut(offset / WORD_BYTES);
+        *slot.ok_or(UnwindError::BadReg)? = value;
+        Ok(())
+    }
+
+    fn set_register(&mut self, reg: u64, value: u64) -> Result<(), UnwindError> {
+        let offset = context_offset(reg).ok_or(UnwindError::BadReg)?;
+        self.set(offset as usize, value)
+    }
+}
 
 // SAFETY: The cursor's frame and context are live on this thread. The caller
 // permits unw_resume to abandon intervening frames.
@@ -28,43 +49,47 @@ pub(super) unsafe fn resume(cursor: &LocalCursor) -> Result<c_int, UnwindError> 
 
     if let Some(frame) = cursor.signal_frame_address() {
         // Every register except the cursor's PC is already backed by its
-        // signal-context slot. rt_sigreturn also restores the mask, alternate
-        // stack and any variable-length extension records (Linux signal.c).
-        let address = frame
-            .checked_add(SIGINFO_SIZE + SIGCONTEXT_OFFSET)
-            .ok_or(UnwindError::BadFrame)?;
-        // SAFETY: The resuming thread owns the live frame and may replace its PC.
-        if !frame.is_multiple_of(16) || !unsafe { mem_validate::write(address, &pc.to_ne_bytes()) }
-        {
+        // signal-context slot. The system call also restores the mask and, on
+        // Linux, the alternate stack and any variable-length extension records
+        // (arch/riscv/kernel/signal.c).
+        if !frame.is_multiple_of(16) {
             return Err(UnwindError::BadFrame);
         }
+        let context = frame
+            .checked_add(SIGNAL_CONTEXT)
+            .ok_or(UnwindError::BadFrame)?;
+        let address = context
+            .checked_add(const { slot(PC) as u64 })
+            .ok_or(UnwindError::BadFrame)?;
+        // SAFETY: The resuming thread owns the live frame and may replace its PC.
+        if !unsafe { mem_validate::write(address, &pc.to_ne_bytes()) } {
+            return Err(UnwindError::BadFrame);
+        }
+        #[cfg(target_os = "freebsd")]
+        enable_saved_fp(context)?;
         // SAFETY: The live kernel frame belongs to the calling thread.
         unsafe { sigreturn(frame) }
     }
 
-    let mut regs = Registers {
-        gprs: [0; 32],
-        fprs: [0; 32],
-        fcsr: 0,
-    };
-    regs.gprs[0] = pc;
-    for (index, slot) in regs.gprs.iter_mut().enumerate().skip(1) {
-        let reg = index as u64;
-        *slot = match cursor.read_register(reg) {
+    let mut context = Context([0; CONTEXT_BYTES / WORD_BYTES]);
+    context.set_register(PC, pc)?;
+    for reg in 1..32 {
+        let value = match cursor.read_register(reg) {
             Ok(bits) => bits,
             Err(UnwindError::BadReg) if reg == RA => pc,
             // psABI §1.1: s0–s1 and s2–s11 must be available to the caller.
             Err(UnwindError::BadReg) if !matches!(reg, FP | 9 | 18..=27) => 0,
             Err(error) => return Err(error),
         };
+        context.set_register(reg, value)?;
     }
 
     // psABI v1.0 §§1.3 and 2.2: fs0–fs11 keep their double-width values
     // when there is no intervening DWARF save. The original captured FP
     // image also supplies FCSR, with thread storage duration under the ABI.
-    for (index, slot) in regs.fprs.iter_mut().enumerate() {
-        let reg = UNW_RISCV_F0 as u64 + index as u64;
-        *slot = match cursor.read_register(reg) {
+    for index in 0..32 {
+        let reg = F0 + index;
+        let value = match cursor.read_register(reg) {
             Ok(bits) => bits,
             Err(UnwindError::BadReg) if matches!(index, 8 | 9 | 18..=27) => {
                 LocalMemory.read_u64(cursor.context_fpreg_address(reg)?)?
@@ -72,18 +97,37 @@ pub(super) unsafe fn resume(cursor: &LocalCursor) -> Result<c_int, UnwindError> 
             Err(UnwindError::BadReg) => 0,
             Err(error) => return Err(error),
         };
+        context.set_register(reg, value)?;
     }
-    let fcsr = cursor
-        .context_fpreg_address(UNW_RISCV_F31 as u64)?
-        .checked_add(size_of::<u64>() as u64)
-        .ok_or(UnwindError::BadFrame)?;
-    regs.fcsr = LocalMemory.read_u32(fcsr)?;
+    // The FCSR has 32 bits. RV64 is little-endian here, so they are the lower ones.
+    let fcsr = LocalMemory.read_u32(cursor.context_fcsr()?)?;
+    context.set(CONTEXT_FCSR, fcsr.into())?;
     // SAFETY: The register image is fully initialized, and its target is live.
-    unsafe { restore_registers(&regs) }
+    unsafe { restore_registers((&raw const context).cast()) }
+}
+
+/// Mark the floating-point registers of a signal context as saved.
+///
+/// The kernel leaves them zero, their initial value, if the thread had not used them. By now it
+/// has, and they can have been changed through the cursor.
+#[cfg(target_os = "freebsd")]
+fn enable_saved_fp(context: u64) -> Result<(), UnwindError> {
+    /// `_MC_FP_VALID` in `<machine/ucontext.h>` and `PCB_FP_STARTED` in `<machine/pcb.h>`.
+    const FLAG: u32 = 1;
+    for offset in reunwind_arch_riscv::CONTEXT_FP_FLAGS {
+        let address = context.checked_add(offset).ok_or(UnwindError::BadFrame)?;
+        let flags = LocalMemory.read_u32(address)? | FLAG;
+        // SAFETY: The resuming thread owns the live frame.
+        if !unsafe { mem_validate::write(address, &flags.to_ne_bytes()) } {
+            return Err(UnwindError::BadFrame);
+        }
+    }
+    Ok(())
 }
 
 // SAFETY: frame must be a live rt_sigframe on this thread. Linux riscv
 // kernel/signal.c obtains the frame from SP, then atomically restores it.
+#[cfg(target_os = "linux")]
 #[unsafe(naked)]
 unsafe extern "C" fn sigreturn(_frame: u64) -> ! {
     core::arch::naked_asm!(
@@ -92,5 +136,29 @@ unsafe extern "C" fn sigreturn(_frame: u64) -> ! {
         "li a7, 139",
         "ecall",
         "unimp",
+    );
+}
+
+// SAFETY: frame must be a live signal frame on this thread. sigreturn(2) takes the address of
+// its ucontext_t.
+#[cfg(target_os = "freebsd")]
+#[unsafe(naked)]
+unsafe extern "C" fn sigreturn(_frame: u64) -> ! {
+    core::arch::naked_asm!(
+        "addi a0, a0, {context}",
+        // Load the saved floating-point registers.
+        "lw t0, {fcsr}(a0)",
+        "fscsr t0",
+        ".irp reg,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31",
+        r"fld f\reg, {f0} + {stride} * \reg (a0)",
+        ".endr",
+        // SYS_sigreturn in <sys/syscall.h>.
+        "li t0, 417",
+        "ecall",
+        "unimp",
+        context = const SIGNAL_CONTEXT,
+        fcsr = const CONTEXT_FCSR,
+        f0 = const slot(F0),
+        stride = const FPR_STRIDE,
     );
 }

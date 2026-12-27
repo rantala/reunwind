@@ -2,7 +2,7 @@
  * Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
  */
 
-/* Resume a live Linux RV64 signal frame after changing its integer and FP
+/* Resume a live RV64 signal frame after changing its integer and FP
  * registers. The kernel must also restore its signal mask and alternate stack. */
 #define _GNU_SOURCE
 #include <assert.h>
@@ -10,9 +10,8 @@
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <sys/syscall.h>
-#include <ucontext.h>
-#include <unistd.h>
+
+#include "riscv_context.h"
 
 #define STRINGIFY_(x) #x
 #define STRINGIFY(x) STRINGIFY_(x)
@@ -27,9 +26,9 @@ extern void interrupt_frame(struct recovered *, long tid, int signal);
 extern char interrupted[], resume_here[];
 static unsigned char alternate_stack[256 * 1024] __attribute__((aligned(16)));
 
-/* Linux tkill(2) delivers to this thread on return from ecall. RISC-V
+/* tkill(2) or thr_kill(2) delivers to this thread on return from ecall. RISC-V
  * psABI v1.0 §1.1 uses s0 as a callee-saved pointer; §1.3 preserves fs0.
- * A signal resume must recover t0 as well as both callee-saved registers. */
+ * A signal resume must recover t1 as well as both callee-saved registers. */
 __asm__(".text\n"
         ".type interrupt_frame,@function\n"
         "interrupt_frame:\n"
@@ -45,14 +44,14 @@ __asm__(".text\n"
         "mv a1,a2\n"
         "li t0,3\n"
         "fcvt.d.l fs0,t0\n"
-        "li t0,0x1234\n"
-        "li a7," STRINGIFY(__NR_tkill) "\n"
+        "li t1,0x1234\n"
+        "li " SYSCALL_REGISTER "," STRINGIFY(SYS_THREAD_KILL) "\n"
         "ecall\n"
         ".globl interrupted\n"
         "interrupted: unimp\n"
         ".globl resume_here\n"
         "resume_here: sd a0,0(s0)\n"
-        "sd t0,8(s0)\n"
+        "sd t1,8(s0)\n"
         "fsd fs0,16(s0)\n"
         "fld fs0,8(sp)\n"
         ".cfi_restore 40\n"
@@ -122,7 +121,7 @@ static void handle_null_call(int sig, siginfo_t *info, void *arg)
     unw_context_t cap;
     unw_cursor_t c;
     unw_word_t pc = 0;
-    assert(sig == SIGSEGV && info != NULL && (uintptr_t)uc->uc_mcontext.__gregs[REG_PC] == 0);
+    assert(sig == SIGSEGV && info != NULL && (uintptr_t)CONTEXT_PC(uc) == 0);
 
     assert(unw_init_local2(&c, uc, UNW_INIT_SIGNAL_FRAME) == 0);
     assert(unw_get_reg(&c, UNW_REG_IP, &pc) == 0 && pc == 0);
@@ -143,7 +142,7 @@ static void handle_null_call(int sig, siginfo_t *info, void *arg)
     assert(pc > (uintptr_t)rv_null_outer_start && pc < (uintptr_t)rv_null_outer_end);
     assert(unw_step(&c) == 1);
 
-    uc->uc_mcontext.__gregs[REG_PC] = (uintptr_t)rv_after_zero;
+    CONTEXT_PC(uc) = (uintptr_t)rv_after_zero;
     saw_null_call = 1;
 }
 
@@ -171,7 +170,7 @@ int main(int argc, char **argv)
     if (argc == 1)
         check_null_call();
     struct recovered state = {0};
-    interrupt_frame(&state, syscall(SYS_gettid), SIGUSR1);
+    interrupt_frame(&state, thread_id(), SIGUSR1);
     assert(state.argument == 0xabcd && state.temporary == 0x1234 && state.fp == -6.25);
     assert(sigprocmask(SIG_SETMASK, NULL, &mask) == 0);
     assert(sigismember(&mask, SIGUSR2) == 1 && sigismember(&mask, SIGUSR1) == 0);

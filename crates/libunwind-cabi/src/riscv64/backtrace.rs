@@ -3,16 +3,15 @@
 
 use core::arch::naked_asm;
 use core::ffi::{c_int, c_void};
-use reunwind_arch_riscv::linux::SIGCONTEXT_OFFSET;
 use reunwind_arch_riscv::local::LocalCursor;
+use reunwind_arch_riscv::{PC, RA, SP};
 
 use super::address_space;
-use super::context::{Registers, capture};
+use super::context::{CONTEXT_BYTES, capture, slot};
 
-// Linux RV64 UAPI asm/ucontext.h: space for the prefix and all LP64D
-// register slots used by _Uriscv_getcontext. psABI §2.1 requires 16-byte SP alignment.
-const CAPTURE_BYTES: usize =
-    (SIGCONTEXT_OFFSET as usize + size_of::<Registers>()).next_multiple_of(16);
+// Space for the part of the ucontext_t that _Uriscv_getcontext fills in.
+// psABI §2.1 requires 16-byte SP alignment.
+const CAPTURE_BYTES: usize = CONTEXT_BYTES.next_multiple_of(16);
 // Four words hold the caller's RA, buffer, size, and optional entry PC.
 const FRAME_BYTES: usize = CAPTURE_BYTES + 4 * size_of::<u64>();
 
@@ -91,10 +90,10 @@ unsafe extern "C" fn capture_and_walk(
         // Use the entry caller's return address and stack pointer instead
         // of the machine state at our own call to unw_getcontext.
         "ld t0, {args}(sp)",
-        "sd t0, {regs}(sp)",
-        "sd t0, {regs} + 8(sp)",
+        "sd t0, {pc}(sp)",
+        "sd t0, {ra}(sp)",
         "addi t0, sp, {frame}",
-        "sd t0, {regs} + 16(sp)",
+        "sd t0, {sp}(sp)",
         "ld a0, {args} + 8(sp)",
         "ld a1, {args} + 16(sp)",
         "ld a3, {args} + 24(sp)",
@@ -108,7 +107,9 @@ unsafe extern "C" fn capture_and_walk(
         ".cfi_endproc",
         frame = const FRAME_BYTES,
         args = const CAPTURE_BYTES,
-        regs = const SIGCONTEXT_OFFSET,
+        pc = const slot(PC),
+        ra = const slot(RA),
+        sp = const slot(SP),
         getcontext = sym capture,
         walk = sym walk_caller,
     );

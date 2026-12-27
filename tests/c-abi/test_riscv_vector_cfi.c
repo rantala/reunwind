@@ -12,6 +12,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "riscv_context.h"
+
 /* Clang RV64GCV CFA expression for sp + 32 + 1 * vlenb (DWARF 5
    §§2.5 and 6.4, RISC-V psABI §11). riscv-fp-register-source uses
    ft0 as the return address. Only the unwind metadata is executed. */
@@ -36,10 +38,14 @@ int main(int argc, char **argv)
     unw_context_t ctx = {0};
     unw_cursor_t c;
     unw_word_t word, link = 0x3008;
-    /* Linux asm/ptrace.h, __riscv_d_ext_state begins with f0. */
-    ctx.uc_mcontext.__gregs[0] = (unw_word_t)vector_row;
-    ctx.uc_mcontext.__gregs[2] = 0x8000;
+    CONTEXT_PC(&ctx) = (unw_word_t)vector_row;
+    CONTEXT_SP(&ctx) = 0x8000;
+    /* f0 comes first in __riscv_d_ext_state of Linux and in struct fpregs of FreeBSD. */
+#ifdef __FreeBSD__
+    memcpy(&ctx.uc_mcontext.mc_fpregs, &link, sizeof(link));
+#else
     memcpy(&ctx.uc_mcontext.__fpregs, &link, sizeof(link));
+#endif
     assert(unw_init_local2(&c, &ctx, UNW_INIT_SIGNAL_FRAME) == 0);
     unw_fpreg_t fp;
     assert(unw_get_fpreg(&c, UNW_RISCV_F0, &fp) < 0);

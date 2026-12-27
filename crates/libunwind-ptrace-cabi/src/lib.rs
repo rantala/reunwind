@@ -19,7 +19,11 @@
     ),
     all(
         target_os = "freebsd",
-        any(target_arch = "x86_64", target_arch = "aarch64")
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
     )
 )))]
 compile_error!("libunwind-ptrace-cabi requires a supported native Linux or FreeBSD target");

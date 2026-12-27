@@ -19,7 +19,11 @@
     ),
     all(
         target_os = "freebsd",
-        any(target_arch = "x86_64", target_arch = "aarch64")
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )
     )
 )))]
 compile_error!("unsupported native coredump target");

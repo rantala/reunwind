@@ -229,8 +229,8 @@ impl RemoteCursor {
         }
         // DEVIATION(fallback-stop-unwind, unw_create_addr_space man page): Return
         // a stop from the trampoline probe. Other failures leave the row to decide.
-        match self.frame.try_is_linux_signal_trampoline(&memory) {
-            Ok(true) => return self.frame.step_linux_signal(&memory),
+        match self.frame.try_is_signal_trampoline(&memory) {
+            Ok(true) => return self.frame.step_signal(&memory),
             Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
             _ => {}
         }
@@ -484,7 +484,7 @@ pub unsafe fn get_save_loc(cursor: *mut UnwCursor, reg: c_int, loc: *mut UnwSave
 pub unsafe fn is_signal_frame(cursor: *mut UnwCursor) -> c_int {
     // SAFETY: The C caller supplies exclusive access to its cursor.
     unsafe { RemoteCursor::from_raw(cursor) }
-        .and_then(|c| c.frame.try_is_linux_signal_trampoline(&c.target.memory()?))
+        .and_then(|c| c.frame.try_is_signal_trampoline(&c.target.memory()?))
         .map_or_else(UnwindError::to_c_return, c_int::from)
 }
 

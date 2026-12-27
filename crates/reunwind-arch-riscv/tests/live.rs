@@ -342,9 +342,9 @@ extern "C" fn record_signal(
     };
     store(
         &FACTS[TRAMPOLINE],
-        cursor.is_linux_signal_trampoline(&LiveMemory).into(),
+        cursor.is_signal_trampoline(&LiveMemory).into(),
     );
-    if cursor.step_linux_signal(&LiveMemory) != Ok(true) {
+    if cursor.step_signal(&LiveMemory) != Ok(true) {
         return;
     }
     store(&FACTS[STEPPED], 1);

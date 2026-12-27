@@ -424,14 +424,6 @@ Use captured f0–f31 for explicit rules in the initial frame.
 
 Code: `crates/reunwind-arch-riscv/src/lib.rs`
 
-## `riscv-sigreturn-ecall` (unw_is_signal_frame man page)
-
-The trampoline is a signal frame whether the PC is at its `li a7, 139` or at its `ecall`, so both are recognized. libunwind compares the two instructions starting at the PC only, so a frame stopped at the `ecall`, by a profiling sample or a ptrace stop there or by a second signal arriving between the two instructions, is not a signal frame to it. Interop impact: such a frame unwinds through its rt_sigframe here; libunwind steps it with the trampoline's CFI (the kernel's describes no saved registers) or its fallbacks, none of which read the rt_sigframe, and does not reach the interrupted frame.
-
-**Why:** libunwind's RISC-V check has read the instruction pair at the PC since the port added it ([commit abd15da8](https://github.com/libunwind/libunwind/commit/abd15da8)); [commit 3705baed](https://github.com/libunwind/libunwind/commit/3705baed) dropped its 8-byte alignment test so that any even PC is checked, but kept the single position.
-
-Code: `crates/reunwind-arch-riscv/src/linux.rs`
-
 ## `riscv-prologue-unknown-insn` (RISC-V Unprivileged ISA ch. 36)
 
 Stop the scan at any instruction outside the RV64GCV subset modeled here, such as a custom or reserved opcode or one longer than 32 bits, whose effect on sp and the saved registers is unknown. libunwind skips such an instruction and applies the adjustments it recognized around it. Interop impact: here the fallback keeps the sampled SP and consumes the live ra, which holds the caller only until the procedure's first ordinary call; after it, the next frame repeats the procedure at the call's return site. libunwind continues with an SP that is wrong if the skipped instruction changed sp, and misses saves made by vendor instructions such as paired stores.
@@ -463,6 +455,14 @@ Follow a routine called through the alternate link register t0 until it returns 
 **Why:** the scan added in [commit 85558977](https://github.com/libunwind/libunwind/commit/85558977) follows only calls linked through ra.
 
 Code: `crates/reunwind-arch-riscv/src/prologue.rs`
+
+## `riscv-sigreturn-ecall` (unw_is_signal_frame man page)
+
+The trampoline is a signal frame whichever of its instructions the PC is at, on Linux `li a7, 139` or `ecall`, so all are recognized. libunwind compares the two instructions starting at the PC only, so a frame stopped at the `ecall`, by a profiling sample or a ptrace stop there or by a second signal arriving between the two instructions, is not a signal frame to it. Interop impact: such a frame unwinds through its rt_sigframe here; libunwind steps it with the trampoline's CFI (the kernel's describes no saved registers) or its fallbacks, none of which read the rt_sigframe, and does not reach the interrupted frame.
+
+**Why:** libunwind's RISC-V check has read the instruction pair at the PC since the port added it ([commit abd15da8](https://github.com/libunwind/libunwind/commit/abd15da8)); [commit 3705baed](https://github.com/libunwind/libunwind/commit/3705baed) dropped its 8-byte alignment test so that any even PC is checked, but kept the single position.
+
+Code: `crates/reunwind-arch-riscv/src/signal.rs`
 
 ## `s390x-register-defaults` (DWARF 5 §6.4.1)
 

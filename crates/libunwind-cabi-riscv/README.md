@@ -3,7 +3,7 @@
 
 # libunwind-cabi-riscv
 
-Generic RV64 LP64D libunwind C ABI. Build on RV64 LP64D Linux for native local and remote cursors, or on x86-64 Linux for callback-driven walks of an RV64 LP64D target.
+Generic RV64 LP64D libunwind C ABI. Build on RV64 LP64D Linux or FreeBSD for native local and remote cursors, or on x86-64 Linux for callback-driven walks of an RV64 LP64D target.
 The public C interface is declared in `libunwind-riscv.h`,
 included in this package's `include/` directory.
 

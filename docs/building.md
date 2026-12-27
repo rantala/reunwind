@@ -113,7 +113,7 @@ CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
 ### FreeBSD
 
 The local and generic libraries and the ptrace and coredump companions build
-for FreeBSD amd64 and arm64, and the setjmp companion for amd64.
+for FreeBSD amd64, arm64 and riscv64, and the setjmp companion for amd64.
 Always set `RUSTFLAGS=-Cforce-unwind-tables=yes`. Rust leaves the tables
 out on FreeBSD when panics abort, and a walk from `unw_backtrace` then stops
 in its first frame.
@@ -128,11 +128,16 @@ rustup target add x86_64-unknown-freebsd aarch64-unknown-freebsd
 FREEBSD_TARGET=aarch64-unknown-freebsd ./scripts/check-freebsd.sh
 ```
 
+Rust has no prebuilt standard library for `riscv64gc-unknown-freebsd`. Both
+scripts build it from source, which needs the nightly toolchain and its
+`rust-src` component. Without a script, use
+`cargo +nightly build -Zbuild-std=core,alloc`.
+
 [verify-freebsd.sh](../scripts/verify-freebsd.sh) builds these
 libraries and runs the C ABI fixtures that apply to FreeBSD. On a FreeBSD
 machine it needs Bash, Rust, xz and the libunwind submodule. On Linux,
 point it to a sysroot and to a FreeBSD machine or VM. `FREEBSD_TARGET`
-selects arm64 here too.
+selects arm64 or riscv64 here too.
 
 ```sh
 FREEBSD_SYSROOT=/path/to/sysroot FREEBSD_RUNNER='ssh root@freebsd' \
@@ -159,8 +164,10 @@ RUSTFLAGS="-Clink-arg=--target=x86_64-unknown-freebsd15 \
 The `BASIC-CI` images on download.freebsd.org accept SSH logins as root
 with an empty password. In QEMU without KVM, use `-cpu Nehalem`. With
 `-cpu max`, `sshd` from FreeBSD 15.2 crashed. The arm64 image boots with
-`-M virt -cpu max` and the UEFI firmware, and that CPU has SVE. Keep such
-a VM off the network.
+`-M virt -cpu max` and the UEFI firmware, and that CPU has SVE. The riscv64
+image from `VM-IMAGES` boots with `-M virt` and the U-Boot of Debian's
+`u-boot-qemu` package as the kernel. Enable `sshd` on its serial console.
+Keep such a VM off the network.
 
 For a broader, opt-in audit, run
 

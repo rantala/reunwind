@@ -4,6 +4,8 @@
 //! Linux signal trampoline recognition and `rt_sigframe` recovery over synthetic memory.
 
 #![cfg(test)]
+// A build for FreeBSD expects the frame of FreeBSD instead.
+#![cfg(not(target_os = "freebsd"))]
 
 use reunwind_arch_riscv::{Cursor, PC, RA, SP, regnum::UNW_RISCV_F0};
 use reunwind_core::{SliceMemory, UnwindError};
@@ -44,7 +46,7 @@ fn try_probe_propagates_unreadable_instructions() {
     let memory = SliceMemory::new(0x1000, &LI_A7_RT_SIGRETURN);
     let cursor = Cursor::new(&captured(0x1000, 0x8000)).unwrap();
     assert_eq!(
-        cursor.try_is_linux_signal_trampoline(&memory),
+        cursor.try_is_signal_trampoline(&memory),
         Err(UnwindError::Invalid)
     );
 }
@@ -57,7 +59,7 @@ fn recognizes_the_trampoline_at_each_instruction() {
     let is_trampoline = |pc| {
         Cursor::new(&captured(pc, 0x8000))
             .unwrap()
-            .is_linux_signal_trampoline(&memory)
+            .is_signal_trampoline(&memory)
     };
     assert!(is_trampoline(0x1002));
     assert!(is_trampoline(0x1006));
@@ -72,7 +74,7 @@ fn recognizes_the_trampoline_at_each_instruction() {
         assert!(
             Cursor::new(&captured(pc, 0x8000))
                 .unwrap()
-                .is_linux_signal_trampoline(&memory)
+                .is_signal_trampoline(&memory)
         );
     }
 }
@@ -95,8 +97,8 @@ fn rejects_other_system_calls_and_partial_sequences() {
         let memory = SliceMemory::new(0x1000, &bytes);
         for pc in [0x1000, 0x1004] {
             let mut cursor = Cursor::new(&captured(pc, 0x8000)).unwrap();
-            assert!(!cursor.is_linux_signal_trampoline(&memory), "{bytes:x?}");
-            assert_eq!(cursor.step_linux_signal(&memory), Err(UnwindError::NoInfo));
+            assert!(!cursor.is_signal_trampoline(&memory), "{bytes:x?}");
+            assert_eq!(cursor.step_signal(&memory), Err(UnwindError::NoInfo));
             assert_eq!(cursor.pc(), pc);
         }
     }
@@ -141,7 +143,7 @@ fn rt_sigframe_restores_integer_registers_and_finds_lp64d_spills() {
     for pc in [0x1000, 0x1004] {
         let registers = captured(pc, sp);
         let mut cursor = Cursor::new(&registers).unwrap();
-        assert!(cursor.step_linux_signal(&memory).unwrap());
+        assert!(cursor.step_signal(&memory).unwrap());
         assert_eq!(cursor.pc(), 0x3000);
         // The interrupted PC is where execution resumes, so it is looked up as-is.
         assert_eq!(cursor.lookup_ip(), 0x3000);
@@ -161,7 +163,7 @@ fn rt_sigframe_restores_integer_registers_and_finds_lp64d_spills() {
             cursor.read_reg(UNW_RISCV_F0 as u64 + 8, &memory, &registers),
             Ok(f8_bits)
         );
-        assert!(!cursor.is_linux_signal_trampoline(&memory));
+        assert!(!cursor.is_signal_trampoline(&memory));
 
         // The interrupted frame is an activation: a leaf takes its return address from ra.
         let mut leaf = CfiRegState::new(RA, 8, false);
@@ -182,7 +184,7 @@ fn truncated_signal_frame_does_not_change_cursor() {
     let memory = SliceMemory::new(0x1000, &bytes);
     let registers = captured(0x1000, 0x8000);
     let mut cursor = Cursor::new(&registers).unwrap();
-    assert_eq!(cursor.step_linux_signal(&memory), Err(UnwindError::Invalid));
+    assert_eq!(cursor.step_signal(&memory), Err(UnwindError::Invalid));
     assert_eq!(cursor.pc(), 0x1000);
     assert_eq!(cursor.lookup_ip(), 0x1000);
     assert_eq!(cursor.read_reg(SP, &memory, &registers).unwrap(), 0x8000);
@@ -190,9 +192,6 @@ fn truncated_signal_frame_does_not_change_cursor() {
     // A frame whose saved registers would extend past the end of the address space.
     let registers = captured(0x1000, u64::MAX - 0x100);
     let mut cursor = Cursor::new(&registers).unwrap();
-    assert_eq!(
-        cursor.step_linux_signal(&memory),
-        Err(UnwindError::BadFrame)
-    );
+    assert_eq!(cursor.step_signal(&memory), Err(UnwindError::BadFrame));
     assert_eq!(cursor.pc(), 0x1000);
 }

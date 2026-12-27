@@ -3,7 +3,7 @@
 
 [package]
 name = "libunwind-cabi-riscv"
-description = "RV64 libunwind generic C ABI for native and x86-64 Linux hosts"
+description = "RV64 libunwind generic C ABI for native Linux and FreeBSD and x86-64 Linux hosts"
 version.workspace = true
 edition.workspace = true
 repository.workspace = true

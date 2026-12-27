@@ -53,10 +53,17 @@ fn is_native(architecture: Architecture, target_arch: &str) -> bool {
     native_arch == target_arch && architecture != Architecture::X86_64
 }
 
+/// Whether the native backend is ported to FreeBSD.
+fn on_freebsd(architecture: Architecture) -> bool {
+    matches!(
+        architecture,
+        Architecture::X86_64 | Architecture::Aarch64 | Architecture::Riscv64
+    )
+}
+
 /// Whether the generic crate has code for a build target. The crate roots are gated the same
 /// way: a remote backend runs on x86-64, and a native one on its own architecture and byte
-/// order. On FreeBSD, only the native x86-64 and AArch64 backends are ported. Anything else would leave an empty
-/// `no_std` library without a panic handler.
+/// order. On FreeBSD, only native backends are ported, and not all of them. Anything else would leave an empty `no_std` library without a panic handler.
 fn is_supported(architecture: Architecture, os: &str, arch: &str, endian: &str) -> bool {
     let (native_arch, _) = architecture.names();
     let native_endian = if architecture == Architecture::S390x {
@@ -66,11 +73,7 @@ fn is_supported(architecture: Architecture, os: &str, arch: &str, endian: &str) 
     };
     match os {
         "linux" => arch == "x86_64" || (arch == native_arch && endian == native_endian),
-        "freebsd" => {
-            matches!(architecture, Architecture::X86_64 | Architecture::Aarch64)
-                && arch == native_arch
-                && endian == native_endian
-        }
+        "freebsd" => on_freebsd(architecture) && arch == native_arch && endian == native_endian,
         _ => false,
     }
 }
@@ -410,11 +413,10 @@ pub fn link_generic_library(architecture: Architecture) {
     let (os, target_arch, endian) = (cfg("OS"), cfg("ARCH"), cfg("ENDIAN"));
     let (native_arch, abi_arch) = architecture.names();
     if !is_supported(architecture, &os, &target_arch, &endian) {
-        let freebsd = match architecture {
-            Architecture::X86_64 | Architecture::Aarch64 => {
-                format!(" or FreeBSD on {native_arch}")
-            }
-            _ => String::new(),
+        let freebsd = if on_freebsd(architecture) {
+            format!(" or FreeBSD on {native_arch}")
+        } else {
+            String::new()
         };
         println!(
             "cargo::error=libunwind-{abi_arch} supports Linux on {native_arch} and x86_64{freebsd}, \
@@ -470,7 +472,10 @@ pub fn link_companion_library(companion: &str) {
             arch.as_str(),
             "x86_64" | "x86" | "aarch64" | "arm" | "riscv64" | "s390x" | "loongarch64"
         ),
-        "freebsd" => arch == "x86_64" || (arch == "aarch64" && companion != "setjmp"),
+        "freebsd" => {
+            arch == "x86_64"
+                || (matches!(arch.as_str(), "aarch64" | "riscv64") && companion != "setjmp")
+        }
         _ => false,
     };
     if !supported {
@@ -564,7 +569,7 @@ mod tests {
 
     #[test]
     fn supported_targets_match_the_crate_gates() {
-        use Architecture::{Aarch64, Arm, S390x, X86_64};
+        use Architecture::{Aarch64, Arm, Riscv64, S390x, X86_64};
         assert!(is_supported(Arm, "linux", "arm", "little"));
         assert!(is_supported(Arm, "linux", "x86_64", "little"));
         assert!(!is_supported(Arm, "linux", "arm", "big"));
@@ -575,6 +580,7 @@ mod tests {
         assert!(!is_supported(X86_64, "linux", "aarch64", "little"));
         assert!(is_supported(X86_64, "freebsd", "x86_64", "little"));
         assert!(is_supported(Aarch64, "freebsd", "aarch64", "little"));
+        assert!(is_supported(Riscv64, "freebsd", "riscv64", "little"));
         assert!(!is_supported(Aarch64, "freebsd", "x86_64", "little"));
         assert!(!is_supported(Arm, "freebsd", "arm", "little"));
         assert!(!is_supported(X86_64, "macos", "x86_64", "little"));

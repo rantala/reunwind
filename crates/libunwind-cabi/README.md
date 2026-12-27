@@ -4,8 +4,8 @@
 # libunwind-cabi
 
 Native Linux `libunwind.so.11` and `libunwind.a` for x86-64, AArch64, armhf,
-i386, RV64 LP64D, LoongArch64 LP64D, and s390x, and for FreeBSD amd64
-and arm64. The public interface for applications is C.
+i386, RV64 LP64D, LoongArch64 LP64D, and s390x, and for FreeBSD amd64,
+arm64 and riscv64. The public interface for applications is C.
 The archive includes the matching public headers in `include/`. Architecture
 headers derived from upstream libunwind retain their MIT notices.
 

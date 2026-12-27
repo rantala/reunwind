@@ -4,8 +4,13 @@
 #![doc = include_str!("../README.md")]
 #![no_std]
 #![cfg(all(
-    any(target_arch = "x86_64", target_arch = "riscv64"),
-    target_os = "linux",
+    any(
+        all(target_arch = "x86_64", target_os = "linux"),
+        all(
+            target_arch = "riscv64",
+            any(target_os = "linux", target_os = "freebsd")
+        )
+    ),
     target_endian = "little"
 ))]
 

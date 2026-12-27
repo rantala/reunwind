@@ -5,7 +5,15 @@
    sends itself SIGTRAP twice. s2 holds 0x1111, 0x2222 and 0x3333 from outer
    to leaf. */
 
+#ifdef __FreeBSD__
+#include <sys/syscall.h>
+#define __NR_getpid SYS_getpid
+#define __NR_kill SYS_kill
+#define SYSCALL_REGISTER t0
+#else
 #include <asm/unistd.h>
+#define SYSCALL_REGISTER a7
+#endif
 
 /* RISC-V ELF psABI, Integer Register Convention and Integer Calling
    Convention: preserve s2 (x18) and keep SP 16-byte aligned. */
@@ -48,13 +56,13 @@ begin_frame ptrace_middle, 0x2222
 ptrace_middle_return:
     end_frame ptrace_middle
 
-/* Linux RISC-V syscall ABI: a7 selects the syscall, a0 and a1 hold its
-   arguments. The tracee stops with PC at the instruction after ECALL. */
+/* Linux and FreeBSD RISC-V syscall ABI: a7 or t0 selects the syscall, a0 and
+   a1 hold its arguments. The tracee stops with PC at the instruction after ECALL. */
 .macro trap_self stop
-    li a7, __NR_getpid
+    li SYSCALL_REGISTER, __NR_getpid
     ecall
-    li a1, 5        /* SIGTRAP, Linux UAPI asm-generic/signal.h */
-    li a7, __NR_kill
+    li a1, 5        /* SIGTRAP on both systems */
+    li SYSCALL_REGISTER, __NR_kill
     ecall
     .globl \stop
 \stop:

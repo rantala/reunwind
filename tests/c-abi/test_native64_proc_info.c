@@ -12,6 +12,11 @@
 #include <stdint.h>
 #include <string.h>
 
+#ifdef __FreeBSD__
+/* glibc declares it in <link.h>. */
+extern ElfW(Dyn) _DYNAMIC[];
+#endif
+
 static void check_descriptor(const unw_proc_info_t *info, unw_word_t ip)
 {
     assert(info->start_ip <= ip && ip < info->end_ip);

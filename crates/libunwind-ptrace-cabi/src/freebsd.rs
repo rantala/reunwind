@@ -23,8 +23,12 @@ const PT_IO: c_int = 12;
 const PIOD_READ_D: c_int = 1;
 const PIOD_WRITE_D: c_int = 2;
 
-/// Size of `struct fpreg` (`<machine/reg.h>`) on arm64. amd64 has no slots in it.
-const FPREG_SIZE: usize = 528;
+/// Size of `struct fpreg` (`<machine/reg.h>`). amd64 has no slots in it.
+const FPREG_SIZE: usize = if cfg!(target_arch = "riscv64") {
+    520
+} else {
+    528
+};
 const MAX_REGSET: usize = if STATUS_SIZE > FPREG_SIZE {
     STATUS_SIZE
 } else {
@@ -245,6 +249,12 @@ fn write_sve(
     // SAFETY: base holds the len bytes that the kernel supplied.
     unsafe { regset(libc::PT_SETREGSET, pid, NT_ARM_SVE, base, len) }.ok_or(UnwindError::BadReg)?;
     Ok(())
+}
+
+/// The kernel does not support the vector extension.
+#[cfg(target_arch = "riscv64")]
+pub(crate) fn read_vlenb(_pid: c_int) -> Option<u64> {
+    None
 }
 
 /// Read an opmask or APX register from the tracee's XSAVE regset.

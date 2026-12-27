@@ -21,5 +21,8 @@ workspace = true
 reunwind-elf.workspace = true
 reunwind-os.workspace = true
 
-[target.'cfg(all(target_arch = "riscv64", target_os = "linux"))'.dependencies]
+[target.'cfg(all(target_arch = "riscv64", any(target_os = "linux", target_os = "freebsd")))'.dependencies]
 reunwind-os.workspace = true
+
+[target.'cfg(all(target_arch = "riscv64", target_os = "freebsd"))'.dependencies]
+libc.workspace = true

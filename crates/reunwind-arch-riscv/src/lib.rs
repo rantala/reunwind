@@ -8,11 +8,33 @@ pub use reunwind_core::{ByteOrder, MemoryAccess, SliceMemory, UnwRegnum, UnwindE
 use reunwind_dwarf::FrameRules;
 pub use reunwind_dwarf::{CfaRule, CfiRegState, RegRule, RegisterLocation, RegisterReader};
 
-pub mod linux;
-#[cfg(all(target_arch = "riscv64", target_os = "linux"))]
+#[cfg_attr(target_os = "freebsd", path = "context/freebsd.rs")]
+#[cfg_attr(not(target_os = "freebsd"), path = "context/linux.rs")]
+mod context;
+#[cfg(all(
+    target_arch = "riscv64",
+    any(target_os = "linux", target_os = "freebsd")
+))]
 pub mod local;
 mod prologue;
 pub mod regnum;
+mod signal;
+
+/// Offset of the `ucontext_t` in the kernel's signal frame.
+pub const SIGNAL_CONTEXT: u64 = context::SIGINFO_SIZE;
+/// Offset of the FCSR in the platform's `ucontext_t`.
+pub const CONTEXT_FCSR: usize = context::FCSR as usize;
+/// Offsets of `fp_flags` and `mc_flags` in the `ucontext_t` of FreeBSD.
+#[cfg(all(target_arch = "riscv64", target_os = "freebsd"))]
+pub const CONTEXT_FP_FLAGS: [u64; 2] = [context::FP_FLAGS, context::FLAGS];
+
+/// Offset of a register in the platform's `ucontext_t`. x0 has none.
+pub const fn context_offset(reg: u64) -> Option<u64> {
+    if reg >= F0 && reg < NUM_REGS as u64 {
+        return Some(context::FPRS + (reg - F0) * context::FPR_STRIDE);
+    }
+    context::gpr_offset(reg)
+}
 
 /// Return address `ra` (x1, RISC-V psABI v1.0 §1.1), the usual CIE return-address column.
 pub const RA: u64 = 1;
@@ -255,7 +277,7 @@ impl Cursor {
     /// Apply a DWARF row for the current frame. Returns false at the end of the stack and keeps
     /// the current frame on errors.
     ///
-    /// The row's address size must be eight bytes. Check [`Cursor::is_linux_signal_trampoline`]
+    /// The row's address size must be eight bytes. Check [`Cursor::is_signal_trampoline`]
     /// first: the Linux vDSO's CFI for its signal trampoline describes no saved registers.
     pub fn step_dwarf(
         &mut self,

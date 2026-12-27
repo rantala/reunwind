@@ -5,10 +5,10 @@ Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
 
 # reunwind-arch-riscv
 
-Unwind 64-bit RISC-V register captures with DWARF rows and Linux signal
+Unwind 64-bit RISC-V register captures with DWARF rows and signal
 frames. The `no_std` cursor works with RV64 target snapshots on another
 host. Use little-endian memory for the Linux LP64D target. Native helpers
-in `local` are available on RV64 Linux.
+in `local` are available on RV64 Linux and FreeBSD.
 
 Vector CFA expressions can request the read-only `vlenb` CSR through
 DWARF column 7202. Remote readers must supply it from the capture or
@@ -94,7 +94,9 @@ both have number 64. In CFI this number designates a rule for recovering a
 return address. The `regnum` module maps register numbers between the two
 interfaces (RISC-V psABI §11).
 
-Check `is_linux_signal_trampoline` before selecting a DWARF row, since the
-vDSO trampoline's CFI can omit the saved registers. `step_dwarf` accepts
+Check `is_signal_trampoline` before selecting a DWARF row, since the CFI of
+the vDSO trampoline of Linux can omit the saved registers. FreeBSD's has none.
+Signal frames have the layout of the operating system that the crate is built
+for. `step_dwarf` accepts
 eight-byte addresses. DWARF rules and signal frames can supply floating-point
 register locations.

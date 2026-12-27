@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com> */
 
-/* Native RV64 fixture for libunwind.so.11 and libunwind-riscv.so.11 under QEMU.
+/* Native RV64 fixture for libunwind.so.11 and libunwind-riscv.so.11.
    - Walks through a no-CFI assembly caller that saves RA and s0, allocates 112 bytes
      and calls a C probe.
    - Restarts through _Uriscv_setcontext, checks metadata, save locations and
@@ -12,9 +12,10 @@
 #include <libunwind.h>
 #include <string.h>
 
+#include "riscv_context.h"
 #include "test_alloc.h"
 
-/* Native context symbols in the RV64 GNU/Linux ABI baseline. */
+/* Native context symbols in the RV64 ABI baseline. */
 extern int _Uriscv_setcontext(unw_context_t *);
 static volatile int restarted;
 
@@ -114,7 +115,7 @@ static __attribute__((noinline)) void check_metadata(void)
     unw_fpreg_t fp;
     assert(unw_get_save_loc(&cursor, UNW_RISCV_X18, &saved) == 0);
 #ifdef UNW_LOCAL_ONLY
-    assert(saved.type == UNW_SLT_MEMORY && saved.u.addr == (unw_word_t)&ctx.uc_mcontext.__gregs[18]);
+    assert(saved.type == UNW_SLT_MEMORY && saved.u.addr == (unw_word_t)&CONTEXT_S2(&ctx));
     assert(unw_get_fpreg(&cursor, UNW_RISCV_F8, &fp) == -UNW_EUNSPEC);
 #else
     assert(saved.type == UNW_SLT_REG && saved.u.regnum == UNW_RISCV_X18);

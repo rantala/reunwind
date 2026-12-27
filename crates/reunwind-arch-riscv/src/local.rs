@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
 
-//! Local RV64 LP64D cursors backed by a Linux ucontext and fault-checked stack reads.
+//! Local RV64 LP64D cursors backed by the platform's `ucontext_t` and fault-checked stack reads.
 
 use reunwind_core::{MemoryAccess, UnwindError};
 use reunwind_dwarf::{CfiRegState, RegisterLocation, RegisterReader};
@@ -9,24 +9,17 @@ pub use reunwind_os::local_dwarf::LocalMemory;
 use reunwind_os::local_dwarf::with_proc_symbol;
 use reunwind_os::mem_validate;
 
-use super::linux::{SIGCONTEXT_OFFSET, SIGINFO_SIZE};
-use super::{Cursor, F0, NUM_REGS, PC, SP, WORD_SIZE};
+use super::context::SIGINFO_SIZE;
+use super::{Cursor, F0, NUM_REGS, PC, SP, context_offset};
 
-/// Linux riscv UAPI asm/{ptrace,sigcontext}.h: slot zero is PC, then x1–x31
-/// and the D extension's f0–f31, each one register wide.
+/// The address of a `ucontext_t`.
 #[derive(Clone, Copy, Debug)]
 struct ContextRegisters(u64);
 
 impl ContextRegisters {
     fn slot(self, reg: u64) -> Result<u64, UnwindError> {
-        let index = match reg {
-            PC => 0,
-            1..PC => reg,
-            _ => return Err(UnwindError::BadReg),
-        };
-        self.0
-            .checked_add(index * u64::from(WORD_SIZE))
-            .ok_or(UnwindError::BadFrame)
+        let offset = context_offset(reg).ok_or(UnwindError::BadReg)?;
+        self.0.checked_add(offset).ok_or(UnwindError::BadFrame)
     }
 }
 
@@ -54,7 +47,7 @@ impl RegisterReader for ContextRegisters {
     }
 }
 
-/// Native cursor that reads registers from the original Linux context and saved stack slots.
+/// Native cursor that reads registers from the original context and saved stack slots.
 #[derive(Clone, Debug)]
 pub struct LocalCursor {
     cursor: Cursor,
@@ -65,10 +58,7 @@ pub struct LocalCursor {
 impl LocalCursor {
     /// Initialize from unw_getcontext or from the ucontext passed to a SA_SIGINFO handler.
     pub fn from_context(address: u64, signal: bool) -> Result<Self, UnwindError> {
-        let base = address
-            .checked_add(SIGCONTEXT_OFFSET)
-            .ok_or(UnwindError::BadFrame)?;
-        let context = ContextRegisters(base);
+        let context = ContextRegisters(address);
         let mut cursor = Cursor::new(&context)?;
         // unw_init_local(3): ordinary contexts contain a return address, while
         // UNW_INIT_SIGNAL_FRAME identifies the exact interrupted instruction.
@@ -101,7 +91,7 @@ impl LocalCursor {
     }
 
     pub fn is_signal_frame(&self) -> bool {
-        self.cursor.is_linux_signal_trampoline(&LocalMemory)
+        self.cursor.is_signal_trampoline(&LocalMemory)
     }
 
     /// Address of a captured integer register slot. Register 0 (x0, hardwired
@@ -121,6 +111,14 @@ impl LocalCursor {
         } else {
             Err(UnwindError::BadReg)
         }
+    }
+
+    /// Address of the FCSR in the original context.
+    pub fn context_fcsr(&self) -> Result<u64, UnwindError> {
+        self.context
+            .0
+            .checked_add(super::CONTEXT_FCSR as u64)
+            .ok_or(UnwindError::BadFrame)
     }
 
     pub fn read_register(&self, reg: u64) -> Result<u64, UnwindError> {
@@ -175,14 +173,14 @@ impl LocalCursor {
         let stepped =
             self.cursor
                 .step_dwarf_remote(row, &LocalMemory, &LocalMemory, &self.context)?;
-        // Native RV64 resumes through rt_sigreturn only at the interrupted
+        // Native RV64 resumes through the signal frame only at the interrupted
         // frame (libunwind's Ltest-sig-first-insn). Its callers are ordinary
         // psABI continuations, even when their registers reside on a signal stack.
         self.signal_frame = None;
         Ok(stepped)
     }
 
-    /// Recover the caller using Linux signal-frame recovery or a row supplied by `lookup`.
+    /// Recover the caller using signal-frame recovery or a row supplied by `lookup`.
     /// Returns false at the end of the stack.
     pub fn step_with(
         &mut self,
@@ -200,7 +198,7 @@ impl LocalCursor {
         }
         if self.is_signal_frame() {
             let frame = self.cursor.sp();
-            let stepped = self.cursor.step_linux_signal(&LocalMemory)?;
+            let stepped = self.cursor.step_signal(&LocalMemory)?;
             if stepped {
                 self.signal_frame = Some(frame);
             }

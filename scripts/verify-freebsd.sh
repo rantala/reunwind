@@ -6,21 +6,34 @@
 # On FreeBSD everything happens on the machine itself. Elsewhere, set FREEBSD_SYSROOT to
 # cross-compile with Clang and LLD, and FREEBSD_RUNNER to a command, such as
 # `ssh root@host`, that runs its last argument in a shell on a FreeBSD machine.
-# FREEBSD_TARGET selects x86_64-unknown-freebsd or aarch64-unknown-freebsd.
+# FREEBSD_TARGET selects x86_64-unknown-freebsd, aarch64-unknown-freebsd, or
+# riscv64gc-unknown-freebsd. Rust has no prebuilt standard library for the last one, so building
+# for it needs a nightly toolchain with the rust-src component.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 if [[ $(uname -s) == FreeBSD ]]; then
     case $(uname -p) in
         amd64) host=x86_64 ;;
+        riscv64) host=riscv64gc ;;
         *) host=$(uname -p) ;;
     esac
 fi
 target=${FREEBSD_TARGET:-${host:-x86_64}-unknown-freebsd}
 arch=${target%%-*}
+clang_target=$target
+cargo=(cargo)
+cargo_args=()
 case $arch in
     x86_64) packages=(-plibunwind-{ptrace,coredump,setjmp}-cabi) ;;
     aarch64) packages=(-plibunwind-{ptrace,coredump}-cabi) ;;
+    riscv64gc)
+        packages=(-plibunwind-{ptrace,coredump}-cabi)
+        arch=riscv
+        clang_target=riscv64-unknown-freebsd
+        cargo=(cargo +nightly)
+        cargo_args=(-Zbuild-std=core,alloc)
+        ;;
     *)
         echo "ERROR: No fixtures for $target" >&2
         exit 1
@@ -28,8 +41,9 @@ case $arch in
 esac
 profile=${REUNWIND_PROFILE:-debug}
 target_dir=${CARGO_TARGET_DIR:-target}
-cargo_args=()
-if [[ $profile == release ]]; then cargo_args=(--release); fi
+if [[ $profile == release ]]; then cargo_args+=(--release); fi
+target_variable=${target^^}
+target_variable=CARGO_TARGET_${target_variable//-/_}
 
 compiler=(cc)
 # Rust omits unwind tables on FreeBSD by default when panics abort.
@@ -37,15 +51,15 @@ rustflags=-Cforce-unwind-tables=yes
 if [[ $(uname -s) != FreeBSD ]]; then
     : "${FREEBSD_SYSROOT:?set it to the root of a FreeBSD base system}"
     : "${FREEBSD_RUNNER:?set it to a command that runs a shell command on FreeBSD}"
-    compiler=(clang "--target=$target" "--sysroot=$FREEBSD_SYSROOT" -fuse-ld=lld)
-    export "CARGO_TARGET_${arch^^}_UNKNOWN_FREEBSD_LINKER=clang"
+    compiler=(clang "--target=$clang_target" "--sysroot=$FREEBSD_SYSROOT" -fuse-ld=lld)
+    export "${target_variable}_LINKER=clang"
     export "CC_${target//-/_}=${compiler[*]}"
     for flag in "${compiler[@]:1}"; do rustflags+=" -Clink-arg=$flag"; done
 fi
-export "CARGO_TARGET_${arch^^}_UNKNOWN_FREEBSD_RUSTFLAGS=$rustflags${RUSTFLAGS:+ $RUSTFLAGS}"
+export "${target_variable}_RUSTFLAGS=$rustflags${RUSTFLAGS:+ $RUSTFLAGS}"
 unset RUSTFLAGS
 
-cargo build --locked --target "$target" "${cargo_args[@]}" -p libunwind-cabi \
+"${cargo[@]}" build --locked --target "$target" "${cargo_args[@]}" -p libunwind-cabi \
     -p "libunwind-cabi-$arch" "${packages[@]}"
 
 stage=$target_dir/freebsd-stage
@@ -54,8 +68,11 @@ mkdir -p "$stage/lib" "$stage/include" "$stage/bin"
 scripts/stage-headers.sh "$stage/include"
 mkdir "$stage/upstream-test-include"
 cp vendor/libunwind/include/compiler.h "$stage/upstream-test-include/"
-sonames=(libunwind.so.11 "libunwind-$arch.so.11" libunwind-ptrace.so.0 libunwind-coredump.so.0)
-if [[ $arch == x86_64 ]]; then sonames+=(libunwind-setjmp.so.0); fi
+sonames=(libunwind.so.11 "libunwind-$arch.so.11")
+for package in "${packages[@]}"; do
+    package=${package#-p}
+    sonames+=("${package%-cabi}.so.0")
+done
 for soname in "${sonames[@]}"; do
     name=${soname%.so.*}
     built=$target_dir/$target/$profile/${name//-/_}
@@ -107,6 +124,8 @@ fixture() {
 
 shared=(-L"$stage/lib" "-lunwind-$arch" -lunwind)
 static=("$stage/lib/libunwind-$arch.a" "$stage/lib/libunwind.a")
+# compiler_builtins calls libm when it is built from source.
+if [[ ${cargo_args[*]} == *build-std* ]]; then static+=(-lm); fi
 local_shared=(-DUNW_LOCAL_ONLY= -L"$stage/lib" -lunwind)
 local_static=(-DUNW_LOCAL_ONLY= "$stage/lib/libunwind.a")
 tests=tests/c-abi
@@ -216,6 +235,34 @@ aarch64_fixtures() {
     fixture ptrace-static -- -O2 -DPTRACE_NATIVE_COMPANION $tests/test_ptrace.c \
         $tests/aarch64_ptrace_frames.S "$stage/lib/libunwind-ptrace.a" "${static[@]}"
     fixture ptrace-sve -- -O2 $tests/test_aarch64_ptrace_sve.c -L"$stage/lib" -lunwind-ptrace "${shared[@]}"
+}
+
+riscv_fixtures() {
+    local name variant libs opt=(-std=gnu11 -O2)
+    fixture test-remote -- "${opt[@]}" $tests/test_riscv_remote.c "${shared[@]}"
+    fixture test-riscv-native -- "${opt[@]}" $tests/test_riscv_native.c "${local_shared[@]}"
+    # FreeBSD does not enable vector registers.
+    fixture test-riscv-vector-cfi 0 -- "${opt[@]}" $tests/test_riscv_vector_cfi.c "${local_shared[@]}"
+    for variant in local generic; do
+        libs=("${local_shared[@]}")
+        if [[ $variant == generic ]]; then libs=("${shared[@]}"); fi
+        for name in riscv_local_abi riscv_signal native64_proc_info native_cache native_reg_state native_dynamic cancel; do
+            fixture "test-$name-$variant" -- "${opt[@]}" "$tests/test_$name.c" "${libs[@]}"
+        done
+        fixture "test-no-frame-header-$variant" -- "${opt[@]}" $tests/test_no_frame_header.c \
+            -Wl,--no-eh-frame-hdr "${libs[@]}"
+    done
+    fixture test-riscv-generic -- "${opt[@]}" $tests/test_riscv_generic.c "${shared[@]}"
+    fixture test-riscv-generic-static -- "${opt[@]}" $tests/test_riscv_generic.c "${static[@]}"
+    fixture test-riscv-layout -- "${opt[@]}" $tests/test_riscv_layout.c "${shared[@]}"
+    for name in Ltest-sig-first-insn test-reg-state test-iterate-phdr-reentry test-iterate-phdr-cache-null; do
+        fixture "upstream-$name" -- "${opt[@]}" -w -DHAVE_LINK_H -I"$stage/upstream-test-include" \
+            "$upstream/$name.c" "${local_shared[@]}"
+    done
+    fixture ptrace-native -- -O2 -DPTRACE_NATIVE_COMPANION $tests/test_ptrace.c \
+        $tests/riscv64_ptrace_frames.S -L"$stage/lib" -lunwind-ptrace "${shared[@]}"
+    fixture ptrace-static -- -O2 -DPTRACE_NATIVE_COMPANION $tests/test_ptrace.c \
+        $tests/riscv64_ptrace_frames.S "$stage/lib/libunwind-ptrace.a" "${static[@]}"
 }
 
 core_fixtures() {

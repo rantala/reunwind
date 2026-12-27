@@ -71,7 +71,11 @@ int main(int argc, char **argv)
             assert(++frames < 64);
             rc = initial ? 0 : unw_step(&cursor);
         } while (rc > 0);
+#if !defined(__FreeBSD__) || !defined(__riscv)
+        /* On FreeBSD riscv64, neither _start nor thread_start has CFI that ends the walk.
+           Both leave a stale return address in ra, so the last step can fail. */
         assert(rc == 0);
+#endif
     }
     assert(initial || (found_leaf && found_middle && found_worker));
     if (debug_cache) {

@@ -11,6 +11,8 @@
 #include <libunwind.h>
 #include <stdio.h>
 
+#include "riscv_context.h"
+
 /* RISC-V ELF psABI §§1.1 and 2.1: x18 (s2) is callee-saved. Each frame
    gives it a distinct value to exercise both capture and DWARF recovery. */
 static const unw_word_t outer_s2 = UINT64_C(0x1020304050607080);
@@ -34,8 +36,8 @@ static __attribute__((noinline)) void check_frames(unw_word_t caller_sp,
     assert(unw_getcontext(&ctx) == 0);
     assert(unw_init_local(&cursor, &ctx) == 0);
     assert(reg_value(&cursor, UNW_RISCV_X18) == inner_s2);
-    assert(reg_value(&cursor, UNW_REG_IP) == ctx.uc_mcontext.__gregs[REG_PC]);
-    assert(reg_value(&cursor, UNW_REG_SP) == ctx.uc_mcontext.__gregs[REG_SP]);
+    assert(reg_value(&cursor, UNW_REG_IP) == CONTEXT_PC(&ctx));
+    assert(reg_value(&cursor, UNW_REG_SP) == CONTEXT_SP(&ctx));
     unw_word_t initial_sp = reg_value(&cursor, UNW_REG_SP);
 
     assert(unw_step(&cursor) == 1);

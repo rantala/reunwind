@@ -598,6 +598,10 @@ mod eh_hdr_tests {
 /// is enabled for userspace (asm/hwcap.h, riscv_get_elf_hwcap).
 #[cfg(target_arch = "riscv64")]
 pub fn vector_enabled() -> bool {
+    // FreeBSD 15 has no vector support.
+    if cfg!(target_os = "freebsd") {
+        return false;
+    }
     const ISA_V: core::ffi::c_ulong = 1 << (b'V' - b'A');
     crate::sys::hwcap() & ISA_V != 0
 }

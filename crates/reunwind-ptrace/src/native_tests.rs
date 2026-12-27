@@ -104,11 +104,35 @@ fn native_register_layout() {
     #[cfg(any(target_arch = "loongarch64", target_arch = "riscv64"))]
     {
         assert!(matches!(native::register(0, false), Some(Register::Zero)));
+        #[cfg(not(target_os = "freebsd"))]
         for i in 1..32 {
             general(i, i as usize * 8);
         }
     }
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(all(target_arch = "riscv64", target_os = "freebsd"))]
+    {
+        // ra, tp, t2, s0, a0, a7, s2, s11, t3, t6 and the PC.
+        let slots = [
+            (1, 0),
+            (4, 3),
+            (7, 6),
+            (8, 11),
+            (10, 23),
+            (17, 30),
+            (18, 13),
+            (27, 22),
+            (28, 7),
+            (31, 10),
+            (64, 31),
+        ];
+        for (reg, index) in slots {
+            general(reg, index * 8);
+        }
+        for i in 0..32 {
+            check(32 + i, true, 2, i as usize * 16, 8);
+        }
+    }
+    #[cfg(all(target_arch = "riscv64", not(target_os = "freebsd")))]
     {
         general(64, 0);
         for i in 0..32 {

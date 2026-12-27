@@ -15,7 +15,9 @@ Open the file with `_UCD_create(path)` and create an address space with
 and initialize a fresh cursor with `unw_init_remote(&cursor, as, core)`.
 Read its registers and step through its frames before selecting the next
 thread. After the walks finish, call `_UCD_destroy(core)` and
-`unw_destroy_addr_space(as)`.
+`unw_destroy_addr_space(as)`. Several core handles can share an address
+space with caching on, as
+[cached rows belong to a handle](../../docs/deviations.md#companion-cache-per-handle-unw_init_remote-man-page).
 
 Use `_UCD_add_backing_file_at_vaddr` with any address inside a load
 segment. Its file offset corresponds to the segment start. An existing

@@ -1016,7 +1016,13 @@ pub unsafe fn with_located_cfi<const N: usize, W: CAbiWord, F: Copy, R>(
         return Err(UnwindError::Invalid);
     }
     // SAFETY: `as_ptr` is this implementation's own space.
-    let (policy, cache) = unsafe { (&(*as_ptr).caching_policy, UnwAddrSpace::cache(as_ptr)) };
+    let (policy, cache, target) = unsafe {
+        (
+            &(*as_ptr).caching_policy,
+            UnwAddrSpace::cache(as_ptr),
+            (*as_ptr).cache_target(arg),
+        )
+    };
     // unw_create_addr_space(3) requires the same pi pointer for find and put.
     let mut release = None;
     let mut pi = UnwProcInfo {
@@ -1094,7 +1100,7 @@ pub unsafe fn with_located_cfi<const N: usize, W: CAbiWord, F: Copy, R>(
     let result = if registered.is_some() {
         fetch().map(|(metadata, row, _)| consume(metadata, &row))
     } else {
-        cache.lookup_or_fetch(policy, lookup_ip, fetch, consume)
+        cache.lookup_or_fetch(policy, target, lookup_ip, fetch, consume)
     };
     if let Some(put) = release {
         // SAFETY: Only a successful find arms release. Pair it even on parse or step errors.

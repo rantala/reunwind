@@ -21,11 +21,8 @@ use reunwind_arch_arm::ehabi::IndexEntry;
 use reunwind_arch_arm::{Cursor, PC, SP};
 use reunwind_cabi_common::abi;
 use reunwind_cabi_common::addr_space::{self, accessor_result};
-use reunwind_cabi_common::cache::current_thread_tag;
 use reunwind_cabi_common::dwarf;
-use reunwind_core::{
-    MemoryAccess, UnwCachingPolicy, UnwDynInfoFormat, UnwSaveLocType, UnwindError,
-};
+use reunwind_core::{MemoryAccess, UnwDynInfoFormat, UnwSaveLocType, UnwindError};
 use reunwind_dwarf::{CfiRegState, RegisterLocation, RegisterReader, evaluate_cfi};
 
 use super::tables::TargetMemory;
@@ -498,10 +495,11 @@ impl RemoteCursor {
         let cache_key = (mode << UnwWord::BITS) | u64::from(ip);
         // SAFETY: The cursor's address space is live. These fields only use atomic or shard-locked
         // mutation and are shared with other cursors.
-        let (policy, cache) = unsafe {
+        let (policy, cache, cache_target) = unsafe {
             (
                 &(*target.as_ptr).caching_policy,
                 crate::UnwAddrSpace::cache(target.as_ptr),
+                (*target.as_ptr).cache_target(target.arg),
             )
         };
         #[allow(unused_mut, reason = "only a native local cursor shares the list")]
@@ -526,18 +524,12 @@ impl RemoteCursor {
             cache.sync_dyn_list(seen, state);
             skip_registered = state.cancels_silently();
         }
-        let epoch = cache.epoch();
-        let policy = policy.load(Ordering::Relaxed);
+        let context = cache.lookup_context(policy, cache_target);
         let registration = target.registered(ip, 1)?;
         let registered = registration.is_some();
-        let cached = !registered && policy != UnwCachingPolicy::None as c_int;
-        let tag = if policy == UnwCachingPolicy::PerThread as c_int {
-            current_thread_tag()
-        } else {
-            0
-        };
+        let context = context.filter(|_| !registered);
         if method & METHOD_DWARF != 0
-            && cached
+            && let Some((_, tag)) = context
             && let Some((metadata, row)) = cache.get_for_thread(cache_key, tag)
         {
             dwarf::frame_source(false, &metadata).note();
@@ -546,11 +538,10 @@ impl RemoteCursor {
 
         // Look before the provider does. An entry that it finds and this
         // check misses is linked in between, which moves the list head.
-        //
-        // SAFETY: The cursor keeps the address space and argument live.
-        let cached = cached
-            && !(skip_registered
-                && unsafe { dwarf::local_list_covers(target.as_ptr, target.arg, ip) });
+        let context = context.filter(|_| {
+            // SAFETY: The cursor keeps the address space and argument live.
+            !(skip_registered && unsafe { dwarf::local_list_covers(target.as_ptr, target.arg, ip) })
+        });
         // The outer result describes lookup and row selection. Keep the
         // actual step in an inner result, just like the cache-hit path:
         // NoInfo reading a saved register is not a missing unwind recipe.
@@ -589,7 +580,7 @@ impl RemoteCursor {
                         extra: UnwTdepProcInfo::default(),
                     };
                     dwarf::frame_source(registered, &metadata).note();
-                    if cached {
+                    if let Some((epoch, tag)) = context {
                         cache.insert_for_thread(epoch, cache_key, tag, &metadata, &row);
                     }
                     Ok(self.apply_dwarf(&row, Some(mem)))

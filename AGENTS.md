@@ -194,6 +194,8 @@ Add the checks that match the change.
   where a new unwind method is applied.
 - Remote lookup that perf uses in containers:
   `sudo ./scripts/verify-container-replay.sh` after `verify-phase0.sh`.
+- Caching for `libunwind-ptrace`: `./scripts/verify-strace.sh` with a strace
+  built as in [the build guide](docs/building.md#strace).
 - Setjmp library: `./scripts/verify-setjmp.sh` for the host and with
   `SETJMP_TARGET=x86_64-unknown-linux-musl`.
 - Stack use on the unwind path: the release smoke test with Rust 1.88, as in

@@ -569,6 +569,32 @@ if command -v gdb >/dev/null; then
     rm -f "$fixture.core"
 fi
 
+# One address space for two processes, and for two core files, of programs that
+# differ only in the frame size.
+for companion in ptrace coredump; do
+    flags=()
+    [[ $companion == coredump ]] && flags=(-DCORES)
+    frames=()
+    cores=()
+    for size in 32 128; do
+        fixture="$STAGE/bin/shared-space-$companion-$size"
+        cc -std=c11 -O2 -Wall -Wextra -Werror -no-pie -fasynchronous-unwind-tables -DFRAME=$size \
+            "${flags[@]}" -I"$STAGE/include" tests/c-abi/test_shared_space.c -L"$STAGE/lib" \
+            -Wl,-rpath,"$STAGE/lib" "-lunwind-$companion" -lunwind-x86_64 -lunwind -o "$fixture"
+        frames+=("$fixture" "$size")
+        if [[ $companion == coredump ]] && command -v gdb >/dev/null; then
+            gdb -nx -batch -ex run -ex "generate-core-file $fixture.core" --args "$fixture" --stop
+            cores+=("$fixture.core")
+        fi
+    done
+    if [[ $companion == ptrace || ${#cores[@]} != 0 ]]; then
+        "${frames[0]}" "${frames[@]}" "${cores[@]}"
+        rm -f "${cores[@]}"
+    else
+        echo "SKIP: core files in a shared address space (gdb unavailable)"
+    fi
+done
+
 for namespace in local generic; do
     fixture="$STAGE/bin/test-find-debug-frame-$namespace"
     if [[ $namespace == local ]]; then

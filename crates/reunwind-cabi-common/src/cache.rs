@@ -30,6 +30,7 @@ struct RsCacheEntry {
     /// equals the cache's current epoch; `0` marks a never-filled slot (epochs start at `1`).
     epoch: u64,
     /// `0` for `UNW_CACHE_GLOBAL`, or the host thread pointer for `UNW_CACHE_PER_THREAD`.
+    /// The callback argument in a space whose arguments are separate targets.
     thread_tag: u64,
     lookup_ip: u64,
     start_ip: u64,
@@ -335,18 +336,27 @@ impl RsCache {
         RsCacheEpoch(self.epoch.load(Ordering::Acquire))
     }
 
-    fn lookup_context(&self, policy: &AtomicI32) -> Option<(RsCacheEpoch, u64)> {
+    /// The epoch and tag for a lookup, or `None` if caching is off. `target` is
+    /// [`crate::abi::UnwAddrSpace::cache_target`]. unw_set_caching_policy(3) lets
+    /// per-thread caching fall back on a shared cache, so its rows need no thread tag.
+    pub fn lookup_context(
+        &self,
+        policy: &AtomicI32,
+        target: Option<u64>,
+    ) -> Option<(RsCacheEpoch, u64)> {
         let epoch = self.epoch();
         let policy = policy.load(Ordering::Relaxed);
         if policy == UnwCachingPolicy::None as c_int {
             return None;
         }
-        let thread_tag = if policy == UnwCachingPolicy::PerThread as c_int {
+        let tag = if let Some(target) = target {
+            target
+        } else if policy == UnwCachingPolicy::PerThread as c_int {
             current_thread_tag()
         } else {
             0
         };
-        Some((epoch, thread_tag))
+        Some((epoch, tag))
     }
 
     /// unw_create_addr_space(3), GET_DYN_INFO_LIST_ADDR. Cache successful
@@ -355,9 +365,10 @@ impl RsCache {
     pub(crate) fn dyn_list_address(
         &self,
         policy: &AtomicI32,
+        target: Option<u64>,
         fetch: impl FnOnce() -> Result<Option<u64>, UnwindError>,
     ) -> Result<Option<u64>, UnwindError> {
-        let Some((epoch, thread_tag)) = self.lookup_context(policy) else {
+        let Some((epoch, thread_tag)) = self.lookup_context(policy, target) else {
             return fetch();
         };
         let shard = &self.shards[Self::first_shard(thread_tag)];
@@ -420,11 +431,12 @@ impl RsCache {
     pub fn lookup_or_fetch<R>(
         &self,
         policy: &AtomicI32,
+        target: Option<u64>,
         ip: u64,
         fetch: impl FnOnce() -> Result<(UnwProcInfo, CfiRegState, bool), UnwindError>,
         consume: impl FnOnce(UnwProcInfo, &CfiRegState) -> R,
     ) -> Result<R, UnwindError> {
-        let context = self.lookup_context(policy);
+        let context = self.lookup_context(policy, target);
         if let Some((_, tag)) = context {
             let mut row = MaybeUninit::uninit();
             if let Some(pi) = self.read_into(ip, tag, &mut row) {

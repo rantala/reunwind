@@ -23,6 +23,12 @@ inode before reuse. Each cached ELF retains any separate debuginfo it opens.
 A cached ELF remembers its last unsuccessful debuginfo path and retries when
 the tracee maps it at another path. A fresh handle picks up newly installed
 symbols at the same path.
+
+Handles for different processes can share an address space with caching on.
+Its cached rows belong to the handle that they were looked up for. Flush the
+address space when a process changes its own mappings.
+[Difference from libunwind](../../docs/deviations.md#companion-cache-per-handle-unw_init_remote-man-page)
+
 Linux 6.11 and later support a direct mapping query.
 On older kernels the companion reads `/proc/<tid>/maps`.
 

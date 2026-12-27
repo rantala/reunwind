@@ -292,6 +292,26 @@ another comparison, such as one with `libdw`, pipe it through
 [annotate-unwind-steps.sh](../scripts/annotate-unwind-steps.sh). Other builds
 contain none of this code. `./scripts/verify-step-trace.sh` checks the trace.
 
+## strace
+
+strace uses one address space with caching for all traced processes.
+[verify-strace.sh](../scripts/verify-strace.sh) traces two processes that
+have different code at the same addresses and checks every stack that
+`strace -f -k` prints. Run it after `verify-phase0.sh` with a strace linked
+to these libraries. Distribution packages often need an older SONAME or use
+libdw, so build strace against the staged directory.
+
+```sh
+stage="$PWD/target/abi-stage"
+ln -sfn libunwind-x86_64.so "$stage/lib/libunwind-generic.so"
+cd /path/to/strace
+LD_LIBRARY_PATH="$stage/lib" ./configure --with-libunwind="$stage" --without-libdw \
+    --enable-mpers=no LDFLAGS="-L$stage/lib"
+make
+cd -
+./scripts/verify-strace.sh /path/to/strace/src/strace "$stage/lib"
+```
+
 ## Move the libunwind pin
 
 The pin decides the public headers, the ABI baselines and the behaviour that

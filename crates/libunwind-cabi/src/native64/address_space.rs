@@ -100,6 +100,7 @@ pub(super) unsafe fn step(
         cursor.step_with(|ip| {
             cache.lookup_or_fetch(
                 policy,
+                None,
                 ip,
                 || {
                     let (fde, bases, info) =

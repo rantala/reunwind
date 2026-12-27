@@ -9,6 +9,7 @@
 use core::cell::Cell;
 use core::ffi::{c_char, c_int, c_void};
 use core::ptr;
+use reunwind_cabi_common::abi::TargetHandle;
 use reunwind_cabi_common::companion::*;
 use reunwind_cabi_common::frame_scan::FrameIndexCheck;
 #[cfg(target_arch = "x86_64")]
@@ -127,6 +128,7 @@ struct Loan {
 }
 struct Handle {
     pid: c_int,
+    target: TargetHandle,
     loans: *mut Loan,
     cache: maps::RemoteImageCache<Module>,
     #[cfg(target_arch = "arm")]
@@ -150,6 +152,7 @@ pub extern "C" fn _UPT_create(pid: c_int) -> *mut c_void {
     unsafe {
         h.write(Handle {
             pid,
+            target: TargetHandle::default(),
             loans: ptr::null_mut(),
             cache: maps::RemoteImageCache::default(),
             #[cfg(target_arch = "arm")]
@@ -571,12 +574,16 @@ fn read_extended(pid: c_int, register: ExtendedRegister) -> Option<u64> {
 // SAFETY: arg and word obey the libunwind-ptrace.h accessor contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _UPT_access_reg(
-    _: UnwAddrSpacePtr,
+    space: UnwAddrSpacePtr,
     reg: i32,
     word: *mut Word,
     write: c_int,
     arg: *mut c_void,
 ) -> c_int {
+    if !arg.is_null() {
+        // SAFETY: arg is a live handle and space is null or a live address space.
+        unsafe { (*arg.cast::<Handle>()).target.claim(space) };
+    }
     #[cfg(target_arch = "riscv64")]
     if reg == reunwind_ptrace_backend::riscv_vector::VLENB {
         use reunwind_ptrace_backend::riscv_vector::{HEADER_SIZE, NT_RISCV_VECTOR, vlenb};

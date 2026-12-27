@@ -996,6 +996,66 @@ mod tests {
     }
 
     #[test]
+    fn claimed_space_keeps_the_rows_of_each_handle_apart() {
+        // The companion-cache-per-handle deviation.
+        use crate::abi::TargetHandle;
+        use reunwind_dwarf::CfiRegState;
+        type Space = UnwAddrSpace<1, UnwWord, UnwFpreg>;
+        let none = UnwAccessors::<1, UnwWord, UnwFpreg>::empty();
+        let mut remote = Space::new_remote(none, ByteOrder::NATIVE);
+        let remote: *mut Space = &mut remote;
+        let row = |column| {
+            Ok((
+                crate::abi::UnwProcInfo::default(),
+                CfiRegState::new(column, 8, false),
+                true,
+            ))
+        };
+        let (a, b) = (0x1000 as *mut c_void, 0x2000 as *mut c_void);
+        // SAFETY: The spaces outlive the calls. The arguments are never dereferenced.
+        unsafe {
+            let cached = |space: *mut Space, arg, fetched| {
+                let space = &*space;
+                space
+                    .rs_cache
+                    .lookup_or_fetch(
+                        &space.caching_policy,
+                        space.cache_target(arg),
+                        0x4010,
+                        || row(fetched),
+                        |_, row| row.return_addr_reg,
+                    )
+                    .unwrap()
+            };
+            // Without a claim, all arguments share the rows, as perf needs.
+            assert_eq!(set_caching_policy(remote, 1), 0);
+            let shared = cached(remote, a, 16);
+            assert_eq!(cached(remote, b, 32), shared);
+
+            for policy in [1, 2] {
+                assert_eq!(set_caching_policy(remote, policy), 0);
+                let (first, second) = (TargetHandle::default(), TargetHandle::default());
+                first.claim(remote);
+                second.claim(remote);
+                let own = cached(remote, a, 16);
+                assert_ne!(cached(remote, b, 32), own);
+                // Later claims by the same handles keep the rows.
+                first.claim(remote);
+                second.claim(remote);
+                assert_eq!(cached(remote, a, 48), own);
+                // Another handle at the address of the first one starts empty.
+                TargetHandle::default().claim(remote);
+                assert_ne!(cached(remote, a, 48), own);
+            }
+
+            let mut local = Space::new_local(none);
+            let local: *mut Space = &mut local;
+            TargetHandle::default().claim(local);
+            assert_eq!((*local).cache_target(a), None);
+        }
+    }
+
+    #[test]
     fn cache_entry_points_leave_a_foreign_address_space_untouched() {
         // A libunwind address space shares only the accessor table at
         // offset 0 (public unw_accessors_t); every later field is private to

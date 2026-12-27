@@ -66,11 +66,12 @@ if [[ ${1:-} != --build-only ]]; then
     fi
 fi
 run_walk() {
-    local lib=$1 fixture=$2
+    local lib=$1
+    shift
     if [[ -n ${PTRACE_RUNNER:-} ]]; then
-        timeout "${PTRACE_TIMEOUT:-120}" "$PTRACE_RUNNER" "$lib" "$fixture"
+        timeout "${PTRACE_TIMEOUT:-120}" "$PTRACE_RUNNER" "$lib" "$@"
     else
-        LD_LIBRARY_PATH="$lib" timeout "${PTRACE_TIMEOUT:-120}" "$fixture"
+        LD_LIBRARY_PATH="$lib" timeout "${PTRACE_TIMEOUT:-120}" "$@"
     fi
 }
 for mode in "${modes[@]}"; do
@@ -104,6 +105,16 @@ for mode in "${modes[@]}"; do
         echo "PASS: $arch $mode ptrace walk matches pinned libunwind"
     fi
 done
+# One address space for two programs that differ only in the frame size.
+frames=()
+for size in 32 128; do
+    fixture="$out/shared-space-$size"
+    "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -no-pie -fasynchronous-unwind-tables \
+        -Wl,--eh-frame-hdr -DFRAME=$size -I"$out/include" tests/c-abi/test_shared_space.c -L"$out/lib" \
+        "-Wl,-rpath-link,$out/lib" -lunwind-ptrace "-lunwind-$arch" -lunwind -o "$fixture"
+    frames+=("$fixture" "$size")
+done
+if [[ ${1:-} != --build-only ]]; then run_walk "$out/lib" "${frames[0]}" "${frames[@]}"; fi
 if [[ $arch == x86 || $arch == x86_64 ]]; then
     # The walk needs the .debug_frame of a separate file: first without one in
     # the image, then with one that describes only another procedure.

@@ -28,6 +28,7 @@ use core::{
     ptr,
 };
 use list::List;
+use reunwind_cabi_common::abi::TargetHandle;
 use reunwind_cabi_common::companion::*;
 use reunwind_cabi_common::frame_scan::FrameIndexCheck;
 #[cfg(target_arch = "x86_64")]
@@ -93,6 +94,7 @@ struct Explicit {
     len: usize,
 }
 struct Handle<'a> {
+    target: TargetHandle,
     core: CoreFile<'a>,
     threads: Threads<'a>,
     files: List<FileMappings<'a>, 32>,
@@ -417,6 +419,7 @@ pub unsafe extern "C" fn _UCD_create(filename: *const c_char) -> *mut c_void {
     // SAFETY: h is fresh storage and owns all mappings after initialization.
     unsafe {
         h.write(Handle {
+            target: TargetHandle::default(),
             core,
             threads,
             files,
@@ -572,7 +575,7 @@ pub unsafe extern "C" fn _UCD_access_mem(
 /// SAFETY: out is a writable target word on read and arg is a core handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _UCD_access_reg(
-    _: UnwAddrSpacePtr,
+    space: UnwAddrSpacePtr,
     reg: i32,
     out: *mut Word,
     write: c_int,
@@ -582,6 +585,8 @@ pub unsafe extern "C" fn _UCD_access_reg(
     let Some(h) = (unsafe { arg.cast::<Handle<'_>>().as_ref() }) else {
         return INVALID;
     };
+    // SAFETY: space is null or a live address space.
+    unsafe { h.target.claim(space) };
     if write != 0 || out.is_null() {
         return INVALID;
     }

@@ -616,6 +616,14 @@ After moving the return address location and the CFA, the step continues from th
 
 Code: `crates/reunwind-arch-x86_64/src/remote.rs`
 
+## `companion-cache-per-handle` (unw_init_remote man page)
+
+Keep the cached rows of each _UPT_create or _UCD_create handle apart. The pinned library applies the rows of one process to another that has different code at the same address, which ends the walk early or gives wrong callers. Programs that use one address space for several processes, such as strace -f -k, get the right stacks without flushing at each switch. Each handle fills its own rows, so threads traced through separate handles look up more procedures.
+
+**Why:** The argument selects the entity to unwind, but at [commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f) the cache of an address space is shared by all arguments. Other callback tables keep that behaviour, because perf passes a new argument for every sample of the same process.
+
+Code: `crates/reunwind-cabi-common/src/abi.rs`
+
 ## `remote-dyn-names` (unw_get_proc_name_by_ip man page)
 
 Name remote registrations of every format, and fall back to the get_proc_name accessor after an unreadable or cancelled registered name. The pin names only remote DYNAMIC registrations, skipping TABLE and REMOTE_TABLE ones to the accessor or -UNW_ENOINFO, and returns -UNW_EINVAL with junk in the buffer for an unreadable DYNAMIC name. Interop impact: a JIT that registers tables is named.

@@ -5,7 +5,7 @@
 
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_void};
-use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering, fence};
 
 use reunwind_core::{
     ByteOrder, ElfDynInfo, UnwCachingPolicy, UnwDynInfo as CoreDynInfo,
@@ -78,8 +78,9 @@ impl CAbiWord for u64 {
 
 /// Ownership tag stored in every address space this implementation creates,
 /// after the public accessor table and any padding that aligns a `u64` (four
-/// bytes on Arm, none elsewhere). `"RUASPC01"` in ASCII.
-pub const ADDR_SPACE_MAGIC: u64 = u64::from_le_bytes(*b"RUASPC01");
+/// bytes on Arm, none elsewhere). `"RUASPC02"` in ASCII. The companion
+/// libraries use the private fields too, so change the tag with the layout.
+pub const ADDR_SPACE_MAGIC: u64 = u64::from_le_bytes(*b"RUASPC02");
 
 /// Bytes after the accessor table and the tag of an address space that this
 /// library leaves to a foreign `unw_flush_cache(3)`.
@@ -152,6 +153,9 @@ pub struct UnwAddrSpace<const N: usize, W: CAbiWord = UnwWord, F: Copy = UnwFpre
     /// key changes, since `_U_dyn_register(3)` and `_U_dyn_cancel(3)` change which unwind info
     /// applies to an IP.
     pub dyn_list_key: AtomicU64,
+    /// Whether each callback argument is a target of its own, so that
+    /// `rs_cache` keeps their rows apart. Set by [`TargetHandle::claim`].
+    keyed_by_arg: AtomicBool,
 }
 
 impl<const N: usize, W: CAbiWord, F: Copy> UnwAddrSpace<N, W, F> {
@@ -173,6 +177,7 @@ impl<const N: usize, W: CAbiWord, F: Copy> UnwAddrSpace<N, W, F> {
             iterate_phdr_func: AtomicPtr::new(core::ptr::null_mut()),
             rs_cache: RsCache::new(),
             dyn_list_key: AtomicU64::new(0),
+            keyed_by_arg: AtomicBool::new(false),
         }
     }
 
@@ -213,6 +218,7 @@ impl<const N: usize, W: CAbiWord, F: Copy> UnwAddrSpace<N, W, F> {
             (&raw mut (*dst).iterate_phdr_func).write(AtomicPtr::new(core::ptr::null_mut()));
             RsCache::init_at(&raw mut (*dst).rs_cache);
             (&raw mut (*dst).dyn_list_key).write(AtomicU64::new(0));
+            (&raw mut (*dst).keyed_by_arg).write(AtomicBool::new(false));
         }
     }
 
@@ -243,6 +249,14 @@ impl<const N: usize, W: CAbiWord, F: Copy> UnwAddrSpace<N, W, F> {
         };
         cache.sync_foreign_flush(seen, foreign.count());
         cache
+    }
+
+    /// The target whose rows a lookup with `arg` may use, or `None` if the
+    /// space has one target ([`crate::cache::RsCache`]).
+    pub fn cache_target(&self, arg: *mut c_void) -> Option<u64> {
+        self.keyed_by_arg
+            .load(Ordering::Relaxed)
+            .then_some(arg as usize as u64)
     }
 
     /// Whether `as_ptr` names a space this implementation created.
@@ -279,6 +293,67 @@ impl<const N: usize, W: CAbiWord, F: Copy> UnwAddrSpace<N, W, F> {
         // SAFETY: The caller guarantees a live handle or null. Only the
         // tagged layout contains an initialized is_local field here.
         unsafe { Self::is_own(as_ptr).then(|| (*as_ptr).is_local) }
+    }
+}
+
+/// Part of a companion library's handle, the callback argument that stands
+/// for one process or core file.
+#[derive(Debug, Default)]
+pub struct TargetHandle {
+    /// The space that this handle was last used with, only for comparison.
+    space: AtomicPtr<()>,
+}
+
+impl TargetHandle {
+    /// Keep the cached rows of this handle's target apart from the rows of
+    /// other handles used with the same remote space. Call it from
+    /// `access_reg`, which `unw_init_remote(3)` invokes before any lookup.
+    ///
+    /// A handle can get the address of a destroyed one, so its first use
+    /// with a space discards the cached rows.
+    ///
+    /// # Safety
+    /// `as_ptr` must be null or name a live address space of any
+    /// implementation, as for [`UnwAddrSpace::is_own`].
+    #[inline]
+    pub unsafe fn claim<const N: usize, W: CAbiWord, F: Copy>(
+        &self,
+        as_ptr: UnwAddrSpacePtr<N, W, F>,
+    ) {
+        // SAFETY: The caller passes null or a live space.
+        if !unsafe { UnwAddrSpace::is_own(as_ptr) } {
+            return;
+        }
+        // SAFETY: This is a live space of this implementation. The fields
+        // are constant or atomic, and the cache synchronizes itself.
+        let (is_local, keyed, cache) = unsafe {
+            (
+                (*as_ptr).is_local,
+                &(*as_ptr).keyed_by_arg,
+                &(*as_ptr).rs_cache,
+            )
+        };
+        if is_local {
+            return;
+        }
+        // DEVIATION(companion-cache-per-handle, unw_init_remote man page): Keep
+        // the cached rows of each _UPT_create or _UCD_create handle apart. The
+        // pinned library applies the rows of one process to another that has
+        // different code at the same address, which ends the walk early or
+        // gives wrong callers. Programs that use one address space for several
+        // processes, such as strace -f -k, get the right stacks without
+        // flushing at each switch. Each handle fills its own rows, so threads
+        // traced through separate handles look up more procedures.
+        // Why: The argument selects the entity to unwind, but at commit
+        // 7980a47f the cache of an address space is shared by all arguments.
+        // Other callback tables keep that behaviour, because perf passes a new
+        // argument for every sample of the same process.
+        let space = as_ptr.cast::<()>();
+        if !keyed.load(Ordering::Relaxed) || self.space.load(Ordering::Relaxed) != space {
+            keyed.store(true, Ordering::Relaxed);
+            cache.flush(0, 0);
+            self.space.store(space, Ordering::Relaxed);
+        }
     }
 }
 

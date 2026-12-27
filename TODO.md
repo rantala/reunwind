@@ -116,21 +116,6 @@ access, three recovered frames and a second stop after resume.
       address fetches before and after each library's flush. Once fixed,
       require a fresh lookup in both link orders and remove the limit from
       [Mixing with libunwind](docs/native-targets.md#mixing-with-libunwind).
-- [ ] **Multi-process `UNW_CACHE_GLOBAL` isolation for `strace -f -k`.**
-      strace's `src/unwind-libunwind.c` creates one global
-      `unw_addr_space_t` with `UNW_CACHE_GLOBAL` and passes per-tracee
-      `_UPT_create(tcp->pid)` cookies as `arg` to `unw_init_remote`,
-      calling `unw_flush_cache` only when that tracee's own `mmap_cache`
-      is rebuilt (`MMAP_CACHE_REBUILD_RENEWED`). Alternating stops between
-      already-mapped processes (`MMAP_CACHE_REBUILD_READY`) do not flush
-      the shared space, while [`with_frame_cfi`](crates/reunwind-cabi-common/src/dwarf.rs)
-      and [`RsCache`](crates/reunwind-cabi-common/src/cache.rs) key global
-      entries solely by `lookup_ip` (`thread_tag = 0`), like pinned
-      `libunwind`. Evaluate mixing `arg` (or `_UPT` target identity) into
-      remote `RsCache` lookups so distinct processes mapping different
-      binaries at overlapping addresses cannot collide, and add an
-      end-to-end `strace -k` / `strace -f -k` check covering
-      `unw_get_proc_name`'s `-UNW_ENOMEM` buffer-growth loop.
 
 ## reunwind-dwarf
 

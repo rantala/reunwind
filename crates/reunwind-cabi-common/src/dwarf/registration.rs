@@ -384,7 +384,7 @@ unsafe fn remote_dyn_entry<const N: usize, W: CAbiWord, F: Copy>(
     }
     // SAFETY: `as_ptr` is this implementation's own space. Copy the accessor
     // before invoking it so only the atomic policy and cache stay borrowed.
-    let (get, policy, cache) = unsafe {
+    let (get, policy, cache, target) = unsafe {
         let Some(space) = as_ptr.as_ref() else {
             return Ok(None);
         };
@@ -398,12 +398,13 @@ unsafe fn remote_dyn_entry<const N: usize, W: CAbiWord, F: Copy>(
             get,
             &space.caching_policy,
             crate::abi::UnwAddrSpace::cache(as_ptr),
+            space.cache_target(arg),
         )
     };
     // DEVIATION(fallback-stop-unwind, unw_create_addr_space man page): Propagate
     // -UNW_ESTOPUNWIND from dynamic-list address, list/entry memory reads, and
     // table searches instead of treating the stop as an absent registration.
-    let Some(head) = cache.dyn_list_address(policy, || {
+    let Some(head) = cache.dyn_list_address(policy, target, || {
         let mut addr = W::default();
         // SAFETY: The callback receives writable target-word storage and its original argument.
         let rc = unsafe { get(as_ptr, &mut addr, arg) };

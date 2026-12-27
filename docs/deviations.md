@@ -920,6 +920,14 @@ Code: `crates/reunwind-dwarf/src/frame.rs`
 
 Code: `crates/reunwind-dwarf/src/frame.rs`
 
+## `val-expression-register` (DWARF 5 §6.4.2.3)
+
+An expression that names a register (`DW_OP_reg<n>`) restores that register's contents. libunwind restores the register's number, so a `%rbp` rule of `DW_OP_reg12` gives the caller %rbp = 12, and a later frame-pointer CFA ends the walk.
+
+**Why:** libunwind added DW_CFA_val_expression by reusing the location evaluator of DW_CFA_expression and taking the location's payload as the value, which for a register location is its number ([commit 4eb880e1](https://github.com/libunwind/libunwind/commit/4eb880e1)).
+
+Code: `crates/reunwind-dwarf/src/frame.rs`
+
 ## `elf-symbol-ranking` (SysV gABI Ch. 4)
 
 On equal-offset matches, prefer explicit function types, tighter `st_size`, and stronger ELF binding (`STB_GLOBAL`/`STB_GNU_UNIQUE > STB_WEAK > STB_LOCAL`), and bound unsized labels to their own allocated (`SHF_ALLOC`) section (excluding inter-section gaps), exact reserved-index matches (`st_shndx >= SHN_LORESERVE` without a resolved `SHT_SYMTAB_SHNDX` entry), and addresses at or after preceding sized symbols in that section (`min_label`). An unsized label at the queried address itself matches even inside an unnamed function. Interop impact: because ELF places all `STB_LOCAL` entries before global and weak entries in `.symtab`, pinned libunwind reports internal aliases such as glibc's `__GI___kill` where reunwind reports the public symbol (`kill`) at the same offset; and an IP in an inter-section gap or past a sized function returns no name where pinned libunwind returns a preceding unsized label.

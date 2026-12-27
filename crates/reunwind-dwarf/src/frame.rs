@@ -173,6 +173,15 @@ impl<'a> FrameRules<'a> {
                 ExprResult::Address(value) | ExprResult::Value(value) => {
                     location(RegisterLocation::Val(value))
                 }
+                // DEVIATION(val-expression-register, DWARF 5 §6.4.2.3): An expression
+                // that names a register (`DW_OP_reg<n>`) restores that register's
+                // contents. libunwind restores the register's number, so a
+                // `%rbp` rule of `DW_OP_reg12` gives the caller %rbp = 12, and a
+                // later frame-pointer CFA ends the walk.
+                // Why: libunwind added DW_CFA_val_expression by reusing the location
+                // evaluator of DW_CFA_expression and taking the location's payload as
+                // the value, which for a register location is its number (commit 4eb880e1).
+                //
                 // A failed register read fails the step instead of silently
                 // downgrading the location to Null.
                 ExprResult::Register(source) => location(RegisterLocation::Val(
@@ -335,6 +344,8 @@ mod tests {
         );
     }
 
+    /// Asserts deviation `val-expression-register` with the rule of the `cfi-reg-expr`
+    /// workload's `val_expr_reg_opreg` scenario.
     #[test]
     fn val_expression_register_result_reads_the_named_register() {
         struct ByNumber;
@@ -449,5 +460,35 @@ mod tests {
             rules.register(RA, RegisterLocation::Null).unwrap(),
             RegisterLocation::Reg(RBX as UnwRegnum)
         );
+    }
+
+    /// Asserts deviation `dw-cfa-register-current-frame` with the innermost frame of the
+    /// `cfi-reg-expr` workload's `reg_chain` scenario. It keeps the caller's %r12 in %r13
+    /// and the return address in %r14, whose old value is on the stack.
+    #[test]
+    fn chained_register_rules_read_the_unwound_frames_registers() {
+        const RSP: u64 = 7;
+        const R12: u64 = 12;
+        const R13: u64 = 13;
+        const R14: u64 = 14;
+        const RA: u64 = 16;
+        let mut row = CfiRegState::new(RA, 8, false);
+        row.cfa = CfaRule::RegisterOffset {
+            reg: RSP,
+            offset: 24,
+        };
+        row.set_reg_rule(R12, RegRule::Register(R13)).unwrap();
+        row.set_reg_rule(R13, RegRule::Offset(-16)).unwrap();
+        row.set_reg_rule(R14, RegRule::Offset(-24)).unwrap();
+        row.set_reg_rule(RA, RegRule::Register(R14)).unwrap();
+        let locations: [RegisterLocation; 17] =
+            core::array::from_fn(|r| RegisterLocation::Reg(r as UnwRegnum));
+        let rules = FrameRules::new(&row, &NoMemory, &NoMemory, &StackPointer, &locations).unwrap();
+        let mut next = locations;
+        rules.apply_registers(&mut next).unwrap();
+        assert_eq!(next[R12 as usize], RegisterLocation::Reg(R13 as UnwRegnum));
+        assert_eq!(next[R13 as usize], RegisterLocation::Mem(0x7008));
+        assert_eq!(next[R14 as usize], RegisterLocation::Mem(0x7000));
+        assert_eq!(next[RA as usize], RegisterLocation::Reg(R14 as UnwRegnum));
     }
 }

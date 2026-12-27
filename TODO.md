@@ -228,12 +228,6 @@ kernels and retain the existing paths where the interfaces are unavailable.
         with reunwind and 0/255 with pinned libunwind
         ([dwarf-expression-stack](docs/deviations.md#dwarf-expression-stack-dwarf-5-251)).
         Both libraries reached `main` on all 254 `steps_over` samples.
-        Across all 24 December 2026 x86-64 recordings, reunwind also
-        matched libdw on the `cfi-reg-expr` `reg_chain` (246/254) and
-        `val_expr_reg_opreg` (267/276) recordings, where the pin returned
-        a bogus caller such as `0x4` after the first frame. Confirm the
-        rules against DWARF 5 §6.4.2, add deviation markers and reference
-        them from a regression test.
   - [ ] Record `edge-aarch64-sme` (`sme_vg`) with distinct streaming
         and non-streaming vector lengths. Replay the same perf sample
         against both libraries and verify `spin → sme_switch →

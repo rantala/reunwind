@@ -99,9 +99,6 @@ pub fn abridged_tag(tag: u16) -> u8 {
 /// Linux UAPI asm/elf.h, sizeof(elf_gregset_t) in NT_PRSTATUS.
 pub const GREG_SIZE: usize = 68;
 
-/// Linux UAPI linux/elf.h, extended state in a LINUX core note.
-pub const NT_X86_XSTATE: u32 = 0x202;
-
 /// Intel SDM Vol. 1 §§13.4–13.5. Both XSAVE formats start with
 /// a 512-byte legacy area and a 64-byte header containing XSTATE_BV.
 /// An omitted component is in architectural initial state, regardless

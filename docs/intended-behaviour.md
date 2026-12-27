@@ -290,13 +290,29 @@ Code: [`step_dwarf`](../crates/reunwind-arch-arm/src/lib.rs),
 
 CFI can save registers that the libunwind headers give no number: on x86-64
 `xmm16`–`xmm31` (DWARF columns 67–82), `k0`–`k7` (118–125), `r16`–`r31`
-(130–145) and the AMX registers, and on RV64 `v0`–`v31` (96–127). A step skips
-their rules, so the walk and all other registers are unaffected. `unw_get_reg`
-and `unw_get_fpreg` return `-UNW_EBADREG`. Own numbers for them could collide
-with numbers that libunwind assigns later. A register that CFI says was moved
-into one of them (`DW_CFA_register`) is unavailable in the caller.
+(130–145) and the AMX registers, and on RV64 `v0`–`v31` (96–127).
+`unw_get_reg` and `unw_get_fpreg` return `-UNW_EBADREG` for them. Own numbers
+could collide with numbers that libunwind assigns later.
 
-Code: [`apply_registers`](../crates/reunwind-dwarf/src/frame.rs)
+The x86-64 cursor still tracks `k0`–`k7` and `r16`–`r31`, so a CFA, a return
+address or another register can be recovered from them. Their values in the
+first frame come only from our `libunwind-ptrace` and `libunwind-coredump`
+([`x86-64-companion-extended`](deviations.md#x86-64-companion-extended-amd64-psabi-362)).
+With other accessors, in a local walk and behind a signal frame, they are
+unknown until CFI gives a saved location. `unw_get_save_loc` reports
+`UNW_SLT_NONE` for a register that was moved into one of them, and `unw_resume`
+does not restore them. The psABI makes them caller-saved, so only a frame that
+a signal interrupted can miss them.
+
+A core file needs the `NT_X86_XSAVE_LAYOUT` note of Linux 6.12 or later. The
+offsets in the XSAVE image depend on the processor, and GDB writes no layout.
+
+A step skips the rules of all other such registers, so the walk and the
+registers with a number are unaffected. A register that CFI says was moved into
+one of them (`DW_CFA_register`) is unavailable in the caller.
+
+Code: [`apply_registers`](../crates/reunwind-dwarf/src/frame.rs),
+[`step_extended`](../crates/reunwind-arch-x86_64/src/remote.rs)
 
 ## s390x walks end at a frame without unwind information
 

@@ -11,6 +11,8 @@ use core::ffi::{c_char, c_int, c_void};
 use core::ptr;
 use reunwind_cabi_common::companion::*;
 use reunwind_cabi_common::frame_scan::FrameIndexCheck;
+#[cfg(target_arch = "x86_64")]
+use reunwind_cabi_common::x86_64_extended::ExtendedRegister;
 use reunwind_core::{ElfImage, UnwindError};
 use reunwind_os_linux::{
     maps::{self, MapFileId, MapMatch, MappedElf, PATH_MAX},
@@ -517,6 +519,55 @@ unsafe fn transfer(
     }
 }
 
+/// Read an opmask or APX register from the tracee's XSAVE regset.
+#[cfg(target_arch = "x86_64")]
+fn read_extended(pid: c_int, register: ExtendedRegister) -> Option<u64> {
+    use core::arch::x86_64::__cpuid_count;
+    use reunwind_ptrace_backend::xsave::{Component, NT_X86_XSTATE};
+
+    const XSAVE_LEAF: u32 = 0xd;
+    let (number, index) = register.xsave_slot();
+    // Intel SDM Vol. 1 §13.2: sub-leaf i of leaf 0DH gives the size and the standard-format
+    // offset of component i, or zeros. The tracee runs on this machine.
+    #[allow(unused_unsafe)] // The intrinsic is unsafe in Rust 1.88 and safe in newer releases.
+    // SAFETY: Every x86-64 processor has CPUID.
+    let component = unsafe {
+        if __cpuid_count(0, 0).eax < XSAVE_LEAF {
+            return None;
+        }
+        let leaf = __cpuid_count(XSAVE_LEAF, number);
+        Component {
+            number,
+            offset: leaf.ebx as usize,
+            size: leaf.eax as usize,
+        }
+    };
+    // Ask only for the state up to the component. The 8 KiB of AMX tiles come later.
+    let mut state = [0u8; 4096];
+    let state = state.get_mut(..component.end()?)?;
+    let mut io = libc::iovec {
+        iov_base: state.as_mut_ptr().cast(),
+        iov_len: state.len(),
+    };
+    // SAFETY: PTRACE_GETREGSET writes at most iov_len bytes and stores their number there.
+    let rc = unsafe {
+        libc::ptrace(
+            libc::PTRACE_GETREGSET as _,
+            pid,
+            NT_X86_XSTATE as usize,
+            &raw mut io,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    component.read(
+        reunwind_core::ByteOrder::NATIVE,
+        state.get(..io.iov_len)?,
+        index,
+    )
+}
+
 // SAFETY: arg and word obey the libunwind-ptrace.h accessor contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _UPT_access_reg(
@@ -562,6 +613,25 @@ pub unsafe extern "C" fn _UPT_access_reg(
         };
         // SAFETY: the caller provided a writable word on read.
         unsafe { word.write(len) };
+        return 0;
+    }
+    // DEVIATION(x86-64-companion-extended, AMD64 psABI §3.6.2): Give our cursors the
+    // tracee's opmask and APX registers under private numbers, read-only.
+    #[cfg(target_arch = "x86_64")]
+    if let Some(register) = ExtendedRegister::from_companion_number(reg) {
+        if arg.is_null() || word.is_null() {
+            return INVALID;
+        }
+        if write != 0 {
+            return UnwindError::ReadOnlyReg.to_c_return();
+        }
+        // SAFETY: arg is a live handle.
+        let pid = unsafe { (*arg.cast::<Handle>()).pid };
+        let Some(value) = read_extended(pid, register) else {
+            return UnwindError::BadReg.to_c_return();
+        };
+        // SAFETY: the caller provided a writable word on read.
+        unsafe { word.write(value) };
         return 0;
     }
     // SAFETY: the callback supplies one native word.

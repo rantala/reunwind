@@ -10,6 +10,8 @@ use reunwind_core::UnwindError;
 pub mod riscv_vector;
 #[cfg(any(target_arch = "aarch64", test))]
 pub mod sve;
+#[cfg(any(target_arch = "x86_64", target_arch = "x86", test))]
+pub mod xsave;
 
 /// Linux UAPI linux/elf.h, general register set.
 pub const NT_PRSTATUS: usize = 1;

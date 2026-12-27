@@ -6,6 +6,7 @@
 use core::ffi::{c_char, c_int, c_void};
 use core::mem::{align_of, size_of};
 
+use reunwind_cabi_common::x86_64_extended::ExtendedRegister;
 use reunwind_core::{MemoryAccess, StopWatch, UnwRegnum, UnwSaveLocType, UnwindError};
 use reunwind_dwarf::{CfiRegState, FrameRules, RegisterLocation as RegLoc, RegisterReader};
 use reunwind_os_linux::maps::with_local_image;
@@ -23,6 +24,9 @@ const CURSOR_MAGIC: u64 = 0x5255_5743_5838_3634;
 /// Number of general-purpose + RIP DWARF register slots tracked for x86-64
 /// (AMD64 psABI v1.0 §3.6.2, Figure 3.36: DWARF regs 0..=16).
 const NUM_REGS: usize = 17;
+
+/// Locations of the opmask and APX registers, which have no public number.
+type ExtendedLocs = [RegLoc; ExtendedRegister::COUNT];
 
 /// Linux x86-64 `rt_sigreturn` trampoline bytes:
 /// `mov $0xf, %rax; syscall` (`48 c7 c0 0f 00 00 00 0f 05`; Linux `NR_rt_sigreturn = 15`,
@@ -134,6 +138,8 @@ pub struct RemoteCursor {
     /// bindings that allow reading scratch registers in a fresh cursor.
     saved_regs: u32,
     locs: [RegLoc; NUM_REGS],
+    /// Kept apart, so that ordinary steps do not copy them.
+    extended: ExtendedLocs,
     // libunwind-x86_64.h: RAX and RDX are the first two public numbers.
     // These arguments are for resume only. CFI still reads the original bank.
     exception_args: [Option<UnwWord>; crate::UNW_TDEP_NUM_EH_REGS as usize],
@@ -229,6 +235,16 @@ impl RemoteCursor {
         }
     }
 
+    /// Location of a DWARF column (AMD64 psABI §3.6.2), or `Null` for a register that the
+    /// cursor does not track.
+    fn column_loc(&self, column: u64) -> RegLoc {
+        if let Some(&loc) = usize::try_from(column).ok().and_then(|i| self.locs.get(i)) {
+            loc
+        } else {
+            ExtendedRegister::from_column(column).map_or(RegLoc::Null, |r| self.extended[r.index()])
+        }
+    }
+
     fn read_loc(&self, loc: RegLoc) -> Result<u64, UnwindError> {
         let acc = self.accessors();
         match loc {
@@ -300,9 +316,7 @@ impl RemoteCursor {
 
 impl RegisterReader for RemoteCursor {
     fn read_dwarf_reg(&self, dwarf_reg: u64) -> Result<u64, UnwindError> {
-        let idx = usize::try_from(dwarf_reg).map_err(|_| UnwindError::BadReg)?;
-        let loc = *self.locs.get(idx).ok_or(UnwindError::BadReg)?;
-        self.read_loc(loc)
+        self.read_loc(self.column_loc(dwarf_reg))
     }
 }
 
@@ -364,6 +378,20 @@ pub(crate) unsafe fn init_cursor(
     for (i, slot) in locs.iter_mut().enumerate() {
         *slot = RegLoc::Reg(i as UnwRegnum);
     }
+    let mut extended = [RegLoc::Null; ExtendedRegister::COUNT];
+    // DEVIATION(x86-64-companion-extended, AMD64 psABI §3.6.2): Read opmask and APX registers
+    // that CFI refers to through the ptrace and coredump companions, by private numbers.
+    // Why: The pin (commit 7980a47f) ends its register set at RIP. A walk stops at a frame
+    // with its CFA or return address in such a register. Other accessors are never asked,
+    // as they may index a table with the number without checking it.
+    //
+    // SAFETY: The caller keeps the address space live.
+    if unsafe { crate::companion::is_companion(&(*as_ptr).accessors) } {
+        for (i, slot) in extended.iter_mut().enumerate() {
+            *slot = ExtendedRegister::from_index(i)
+                .map_or(RegLoc::Null, |r| RegLoc::Reg(r.companion_number()));
+        }
+    }
 
     let mut rc = RemoteCursor {
         magic: CURSOR_MAGIC,
@@ -385,6 +413,7 @@ pub(crate) unsafe fn init_cursor(
             0
         },
         locs,
+        extended,
     };
 
     let ip = match rc.read_loc(RegLoc::Reg(X86_64Regnum::Rip as UnwRegnum)) {
@@ -722,7 +751,7 @@ pub unsafe fn get_save_loc_for_namespace(
         other => other,
     };
     let out = match location {
-        RegLoc::Reg(r) => UnwSaveLoc {
+        RegLoc::Reg(r) if (0..NUM_REGS as c_int).contains(&r) => UnwSaveLoc {
             kind: UnwSaveLocType::Reg,
             u: UnwSaveLocUnion { regnum: r },
             extra: UnwTdepSaveLoc::default(),
@@ -732,7 +761,8 @@ pub unsafe fn get_save_loc_for_namespace(
             u: UnwSaveLocUnion { addr },
             extra: UnwTdepSaveLoc::default(),
         },
-        RegLoc::Null | RegLoc::Val(_) => UnwSaveLoc {
+        // An opmask or APX register has no public number to report.
+        RegLoc::Null | RegLoc::Val(_) | RegLoc::Reg(_) => UnwSaveLoc {
             kind: UnwSaveLocType::None,
             u: UnwSaveLocUnion { addr: 0 },
             extra: UnwTdepSaveLoc::default(),
@@ -1120,7 +1150,8 @@ fn apply_cfi_step(
     // SAFETY: `c.as_ptr` is valid and non-null.
     let target_mem = unsafe { AccessorMemory::from_addr_space(c.as_ptr, c.as_arg) }?;
     let unwind_data = expressions.unwrap_or(&target_mem);
-    let rules = FrameRules::new(cfi, unwind_data, &target_mem, c, &c.locs)?;
+    let rules = FrameRules::new(cfi, unwind_data, &target_mem, c, &c.locs)?
+        .with_extra_columns(&c.extended, extended_index);
     let new_cfa = rules.cfa();
 
     // Apply AMD64 psABI v1.0 §3.6.2 defaults for registers absent from the CFI row.
@@ -1176,6 +1207,10 @@ fn apply_cfi_step(
         new_locs[X86_64Regnum::Rip as usize] = ra_loc;
     }
 
+    if cfi.is_signal_frame || cfi.reg_rules().any(|(r, _)| extended_index(r).is_some()) {
+        step_extended(c, cfi, unwind_data, &target_mem)?;
+    }
+
     // If stepping through a Linux signal trampoline (`'S'` augmentation), record the
     // `ucontext_t` address (`%rsp` at entry to `__restore_rt`) so `unw_resume` can
     // restore the pre-signal mask.
@@ -1208,6 +1243,41 @@ fn apply_cfi_step(
     c.null_call = new_ip == 0;
 
     Ok(true)
+}
+
+fn extended_index(column: u64) -> Option<usize> {
+    ExtendedRegister::from_column(column).map(ExtendedRegister::index)
+}
+
+/// Move the opmask and APX registers to the caller, before the other registers.
+///
+/// Registers without a rule keep their location, like the scratch registers of the public set.
+///
+/// `#[inline(never)]` keeps the copy off the stack of the steps that do not need it.
+#[inline(never)]
+fn step_extended(
+    c: &mut RemoteCursor,
+    cfi: &CfiRegState,
+    unwind_data: &dyn MemoryAccess,
+    target_mem: &dyn MemoryAccess,
+) -> Result<(), UnwindError> {
+    let mut next = if cfi.is_signal_frame {
+        // The handler may have changed them, and CFI for the trampoline does not describe the
+        // XSAVE image in the signal frame.
+        [RegLoc::Null; ExtendedRegister::COUNT]
+    } else {
+        c.extended
+    };
+    FrameRules::new(cfi, unwind_data, target_mem, c, &c.locs)?
+        .with_extra_columns(&c.extended, extended_index)
+        .apply_extra_registers(&mut next);
+    for slot in &mut next {
+        if *slot == RegLoc::Mem(0) {
+            *slot = RegLoc::Null;
+        }
+    }
+    c.extended = next;
+    Ok(())
 }
 
 /// Detect Linux x86-64 `__restore_rt` signal trampoline (`mov $15, %rax; syscall`).
@@ -1266,6 +1336,7 @@ fn step_linux_rt_sigframe(c: &mut RemoteCursor) -> Result<bool, UnwindError> {
     }
 
     c.locs = new_locs;
+    c.extended.fill(RegLoc::Null);
     c.cfa = new_rsp;
     c.ip = new_ip;
     c.sigcontext_addr = rsp;

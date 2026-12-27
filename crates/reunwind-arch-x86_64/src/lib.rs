@@ -5,6 +5,7 @@
 #![doc = include_str!("../README.md")]
 
 pub mod abi;
+mod companion;
 pub mod fallback;
 pub mod local;
 pub mod regs;

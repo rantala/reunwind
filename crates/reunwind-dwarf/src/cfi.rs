@@ -58,8 +58,9 @@ const DW_CFA_GNU_NEGATIVE_OFFSET_EXTENDED: u8 = 0x2f;
 /// Maximum number of explicit rules held in one CFI row without allocation.
 // AMD64 psABI §3.6.2: a Clang no_caller_saved_registers frame
 // can save RIP, nine GPRs, all 32 vector registers and eight opmasks.
-// Leave space for the six other GPRs without indexing by column number.
-const MAX_CFI_RULES: usize = 56;
+// Leave space for the six other GPRs and the 16 APX registers without
+// indexing by column number.
+const MAX_CFI_RULES: usize = 72;
 
 /// Maximum nested `DW_CFA_remember_state` depth without heap allocation.
 const MAX_STATE_STACK: usize = 8;
@@ -112,45 +113,54 @@ enum RuleKind {
     ValExpression,
 }
 
-/// Keep the key and tag together so each sparse entry takes the same space as a
-/// dense `RegRule` on 64-bit hosts. Both expression operands retain their full width.
+/// A rule in 16 bytes, since the interpreter keeps several rows on the stack.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 struct RuleEntry {
+    /// Offset, source register or expression address.
+    operand: u64,
     column: u32,
+    /// Little-endian expression length. No real expression comes near its limit of 16 MiB.
+    len: [u8; 3],
     kind: RuleKind,
-    operands: [u64; 2],
 }
 
-#[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<RuleEntry>() == size_of::<RegRule>());
+const _: () = assert!(size_of::<RuleEntry>() == 16);
 
 impl RuleEntry {
     const EMPTY: Self = Self {
+        operand: 0,
         column: 0,
+        len: [0; 3],
         kind: RuleKind::Vacant,
-        operands: [0; 2],
     };
 
-    fn new(column: u32, rule: RegRule) -> Option<Self> {
-        let (kind, operands) = match rule {
-            RegRule::Default => return None,
-            RegRule::Undefined => (RuleKind::Undefined, [0; 2]),
-            RegRule::SameValue => (RuleKind::SameValue, [0; 2]),
-            RegRule::Offset(offset) => (RuleKind::Offset, [offset as u64, 0]),
-            RegRule::ValOffset(offset) => (RuleKind::ValOffset, [offset as u64, 0]),
-            RegRule::Register(reg) => (RuleKind::Register, [reg, 0]),
-            RegRule::Expression { addr, len } => (RuleKind::Expression, [addr, len]),
-            RegRule::ValExpression { addr, len } => (RuleKind::ValExpression, [addr, len]),
+    /// Encode a rule, or `None` for the default. An expression too long to encode is an error.
+    fn new(column: u32, rule: RegRule) -> Result<Option<Self>, UnwindError> {
+        let (kind, operand, len) = match rule {
+            RegRule::Default => return Ok(None),
+            RegRule::Undefined => (RuleKind::Undefined, 0, 0),
+            RegRule::SameValue => (RuleKind::SameValue, 0, 0),
+            RegRule::Offset(offset) => (RuleKind::Offset, offset as u64, 0),
+            RegRule::ValOffset(offset) => (RuleKind::ValOffset, offset as u64, 0),
+            RegRule::Register(reg) => (RuleKind::Register, reg, 0),
+            RegRule::Expression { addr, len } => (RuleKind::Expression, addr, len),
+            RegRule::ValExpression { addr, len } => (RuleKind::ValExpression, addr, len),
         };
-        Some(Self {
+        let [a, b, c, 0, 0, 0, 0, 0] = len.to_le_bytes() else {
+            return Err(UnwindError::BadFrame);
+        };
+        Ok(Some(Self {
+            operand,
             column,
+            len: [a, b, c],
             kind,
-            operands,
-        })
+        }))
     }
 
     fn rule(self) -> RegRule {
-        let [first, second] = self.operands;
+        let first = self.operand;
+        let [a, b, c] = self.len;
+        let second = u64::from(u32::from_le_bytes([a, b, c, 0]));
         match self.kind {
             RuleKind::Vacant => RegRule::Default,
             RuleKind::Undefined => RegRule::Undefined,
@@ -202,7 +212,7 @@ impl RegisterRules {
 
     fn set(&mut self, column: u64, rule: RegRule) -> Result<(), UnwindError> {
         let key = u32::try_from(column).map_err(|_| UnwindError::BadFrame)?;
-        match (self.find(column), RuleEntry::new(key, rule)) {
+        match (self.find(column), RuleEntry::new(key, rule)?) {
             (Ok(index), Some(entry)) => self.entries[index] = entry,
             (Ok(index), None) => {
                 let len = self
@@ -1451,6 +1461,48 @@ mod tests {
             evaluate_cfi(&mem, &fde, fde.start_ip, &bases),
             Err(UnwindError::NoMem)
         );
+    }
+
+    /// AMD64 psABI §3.6.2: RIP, every GPR but RSP, 32 vector registers, eight opmasks and
+    /// the 16 APX registers.
+    #[test]
+    fn a_row_holds_every_register_that_an_apx_frame_can_save() {
+        let columns = || {
+            (0..=32)
+                .filter(|&column| column != 7)
+                .chain(67..=82)
+                .chain(118..=125)
+                .chain(130..=145)
+        };
+        let mut row = CfiRegState::new(16, 8, false);
+        for column in columns() {
+            row.set_reg_rule(column, RegRule::Offset(-8 * column as i64))
+                .unwrap();
+        }
+        assert!(row.reg_rules().map(|(column, _)| column).eq(columns()));
+        assert_eq!(row.reg_rule(145), RegRule::Offset(-1160));
+    }
+
+    #[test]
+    fn rules_keep_their_operands() {
+        let mut row = CfiRegState::new(16, 8, false);
+        for rule in [
+            RegRule::Offset(i64::MIN),
+            RegRule::ValOffset(-1),
+            RegRule::Register(u64::MAX),
+            RegRule::Expression {
+                addr: u64::MAX,
+                len: 0xff_ffff,
+            },
+            RegRule::ValExpression { addr: 1, len: 2 },
+        ] {
+            row.set_reg_rule(3, rule).unwrap();
+            assert_eq!(row.reg_rule(3), rule);
+        }
+        for len in [0x100_0000, u64::MAX] {
+            let rule = RegRule::Expression { addr: 1, len };
+            assert_eq!(row.set_reg_rule(3, rule), Err(UnwindError::BadFrame));
+        }
     }
 
     #[test]

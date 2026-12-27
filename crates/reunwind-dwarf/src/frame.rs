@@ -30,7 +30,15 @@ pub struct FrameRules<'a> {
     memory: &'a dyn MemoryAccess,
     registers: &'a dyn RegisterReader,
     locations: &'a [RegisterLocation],
+    extra: ExtraColumns<'a>,
     cfa: u64,
+}
+
+/// Locations of columns far above the dense ones, with the index of each column.
+#[derive(Copy, Clone)]
+struct ExtraColumns<'a> {
+    locations: &'a [RegisterLocation],
+    index: fn(u64) -> Option<usize>,
 }
 
 impl<'a> FrameRules<'a> {
@@ -77,8 +85,24 @@ impl<'a> FrameRules<'a> {
             memory,
             registers,
             locations,
+            extra: ExtraColumns {
+                locations: &[],
+                index: |_| None,
+            },
             cfa,
         })
+    }
+
+    /// Add the current locations of registers whose columns lie beyond the dense slice.
+    /// `index` gives the position of such a column in `locations`.
+    #[must_use]
+    pub const fn with_extra_columns(
+        mut self,
+        locations: &'a [RegisterLocation],
+        index: fn(u64) -> Option<usize>,
+    ) -> Self {
+        self.extra = ExtraColumns { locations, index };
+        self
     }
 
     pub const fn cfa(&self) -> u64 {
@@ -118,6 +142,24 @@ impl<'a> FrameRules<'a> {
             )?;
         }
         Ok(())
+    }
+
+    /// Apply the explicit rules for the extra columns. A register whose rule cannot be
+    /// evaluated becomes unavailable, so its saves never fail a step that does not need it.
+    pub fn apply_extra_registers(&self, next: &mut [RegisterLocation]) {
+        for (reg, rule) in self.row.reg_rules() {
+            if let Some(slot) = (self.extra.index)(reg).and_then(|index| next.get_mut(index)) {
+                *slot = self
+                    .apply_rule(
+                        reg,
+                        rule,
+                        *slot,
+                        |reg| self.previous(reg),
+                        core::convert::identity,
+                    )
+                    .unwrap_or(RegisterLocation::Null);
+            }
+        }
     }
 
     /// Apply a rule for a register whose location may require architecture-specific composition.
@@ -199,7 +241,9 @@ impl<'a> FrameRules<'a> {
     fn previous(&self, reg: u64) -> RegisterLocation {
         usize::try_from(reg)
             .ok()
-            .and_then(|index| self.locations.get(index).copied())
+            .and_then(|index| self.locations.get(index))
+            .or_else(|| self.extra.locations.get((self.extra.index)(reg)?))
+            .copied()
             .unwrap_or(RegisterLocation::Null)
     }
 
@@ -380,6 +424,38 @@ mod tests {
         assert_eq!(
             rules.register(6, RegisterLocation::Null).unwrap(),
             RegisterLocation::Val(0x5000 + RBX)
+        );
+    }
+
+    #[test]
+    fn extra_columns_exchange_locations_with_the_dense_ones() {
+        let index = |column| (130..=131).contains(&column).then(|| column as usize - 130);
+        let mut row = CfiRegState::new(1, 8, false);
+        row.cfa = CfaRule::RegisterOffset { reg: 2, offset: 8 };
+        row.set_reg_rule(0, RegRule::Register(4)).unwrap();
+        row.set_reg_rule(1, RegRule::Register(130)).unwrap();
+        row.set_reg_rule(130, RegRule::Offset(-16)).unwrap();
+        // Nothing can read this expression.
+        let unreadable = RegRule::Expression {
+            addr: 0x9000,
+            len: 4,
+        };
+        row.set_reg_rule(131, unreadable).unwrap();
+        let dense: [RegisterLocation; 3] =
+            core::array::from_fn(|r| RegisterLocation::Reg(r as UnwRegnum));
+        let extra = [RegisterLocation::Val(5), RegisterLocation::Val(6)];
+        let rules = FrameRules::new(&row, &NoMemory, &NoMemory, &StackPointer, &dense)
+            .unwrap()
+            .with_extra_columns(&extra, index);
+        let mut next = dense;
+        rules.apply_registers(&mut next).unwrap();
+        let caller = [RegisterLocation::Null, extra[0], dense[2]];
+        assert_eq!(next, caller);
+        let mut next = extra;
+        rules.apply_extra_registers(&mut next);
+        assert_eq!(
+            next,
+            [RegisterLocation::Mem(0x6ff8), RegisterLocation::Null]
         );
     }
 

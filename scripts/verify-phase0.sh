@@ -213,6 +213,24 @@ for mode in shared debug-frame debuglink static; do
     fi
     env -u PTRACE_TEST_DEBUG_FILE "${fixture_env[@]}" timeout "${PTRACE_TIMEOUT:-120}" "$STAGE/bin/ptrace-$mode"
 done
+extended=tests/c-abi/test_x86_64_extended.c
+cc -std=c11 -O2 -Wall -Wextra -Werror "$extended" -I"$STAGE/include" -L"$STAGE/lib" -lunwind-coredump \
+    -lunwind-ptrace -lunwind-x86_64 -lunwind -o "$STAGE/bin/test-extended"
+cc -std=c11 -O2 -Wall -Wextra -Werror "$extended" -I"$STAGE/include" "$STAGE/lib/libunwind-coredump.a" \
+    "$STAGE/lib/libunwind-ptrace.a" "$STAGE/lib/libunwind-x86_64.a" "$STAGE/lib/libunwind.a" \
+    -o "$STAGE/bin/test-extended-static"
+extended_dir=$(mktemp -d "$STAGE/extended.XXXXXX")
+(
+    cd "$extended_dir"
+    "$STAGE/bin/test-extended"
+    "$STAGE/bin/test-extended-static"
+    if [[ -n ${REF_COREDUMP_LIBDIR:-} && -n ${REF_PTRACE_LIBDIR:-} ]]; then
+        LD_LIBRARY_PATH="$REF_COREDUMP_LIBDIR:$REF_PTRACE_LIBDIR" "$STAGE/bin/test-extended" --reference
+    else
+        echo "SKIP: pinned walks through opmask and APX registers (REF_COREDUMP_LIBDIR or REF_PTRACE_LIBDIR unset)"
+    fi
+)
+rmdir "$extended_dir"
 if [[ -n ${REF_PTRACE_LIBDIR:-} ]]; then
     for so in libunwind-ptrace.so.0 libunwind-x86_64.so.11 libunwind.so.11; do
         test -f "$REF_PTRACE_LIBDIR/$so" || {

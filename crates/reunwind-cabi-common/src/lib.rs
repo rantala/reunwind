@@ -16,6 +16,7 @@ pub mod elf;
 pub mod frame_scan;
 pub mod native_generic;
 pub mod registry;
+pub mod x86_64_extended;
 
 /// Error values returned by libunwind-compatible entry points.
 pub use reunwind_core::UnwindError;

@@ -105,16 +105,6 @@ access, three recovered frames and a second stop after resume.
 | s390x | Big-endian PSW address, stack offsets and saved R6. |
 | LoongArch64 | Kernel R3 and `csr_era` checked directly at the first stop. |
 
-
-### Register and core coverage
-
-- [ ] **x86 extended registers.** Parse Linux 6.12's core-wide
-      [`NT_X86_XSAVE_LAYOUT`](https://github.com/torvalds/linux/commit/ba386777a30b)
-      for APX and opmask registers. Check component offsets and sizes
-      against each thread's `NT_X86_XSTATE` bytes and presence bits.
-      Test cores with different CPU layouts, truncated records and no
-      layout note. Keep legacy x87 and XMM access working without it.
-
 ## Shared C ABI
 
 - [ ] Route a local-first Rust `unw_flush_cache` to libunwind when its
@@ -149,29 +139,6 @@ access, three recovered frames and a second stop after resume.
 
 ## reunwind-dwarf
 
-- [ ] **x86-64 APX registers in CFI.** Support the APX registers
-      `%r16`–`%r31` (DWARF columns 130–145 in the x86-64 psABI
-      register numbering, exercised by the `apx_ra` and `apx_cfa`
-      scenarios in `perf-backtrace-test-progs`). The sparse CFI
-      rule storage in [cfi.rs](crates/reunwind-dwarf/src/cfi.rs)
-      already keys rules by `u32` column, but the pinned
-      [libunwind-x86_64.h](crates/libunwind-cabi/include/libunwind-x86_64.h)
-      defines no `UNW_X86_64_R16`–`R31`, so a remote `access_reg`
-      callback cannot be asked for them. Do not invent register
-      numbers that could collide with a future upstream assignment;
-      record the psABI columns in the arch crate and carry them
-      through the internal DWARF-column cursor paths, and leave
-      every mapping that crosses the C ABI (`access_reg`, ptrace and
-      coredump register access) ready to enable once upstream
-      assigns numbers.
-  - [ ] Raise `MAX_CFI_RULES` (56) with it. A frame that saves every GPR,
-        vector register and opmask has 72 rules once APX adds 16, and a row
-        that does not fit fails the step with `UNW_EBADFRAME`.
-  - [ ] Record `apx_ra` and `apx_cfa` on hardware that supports
-        [Linux 7.4's R16–R31 and SSP sampling](https://github.com/torvalds/linux/blob/v7.4/arch/x86/include/uapi/asm/perf_regs.h#L33).
-        Check `PERF_SAMPLE_REGS_ABI_SIMD` because the masks overlap XMM.
-        The [perf libunwind adapter](https://github.com/torvalds/linux/blob/v7.4/tools/perf/util/libunwind-arch/libunwind-x86_64.c#L42)
-        still ends at R15.
 - [ ] **AArch64 `DW_OP_AARCH64_operation` (`0xea`).** AADWARF64
       (2025Q4/2026Q3 §4.5) defines `DW_OP_AARCH64_operation`
       (`0xea`, sub-op `DW_SUB_OP_AARCH64_sign = 0x00`), which is currently
@@ -203,6 +170,14 @@ kernels and retain the existing paths where the interfaces are unavailable.
       reunwind output. The ppc64le `savegpr` and RV32 `c_jal` fixtures
       stay out: [target scope](AGENTS.md#target-scope) leaves PPC64
       unimplemented and excludes RV32.
+  - [ ] Record `apx_ra` and `apx_cfa` on hardware that supports
+        [Linux 7.4's R16–R31 and SSP sampling](https://github.com/torvalds/linux/blob/v7.4/arch/x86/include/uapi/asm/perf_regs.h#L33).
+        Check `PERF_SAMPLE_REGS_ABI_SIMD` because the masks overlap XMM.
+        The [perf libunwind adapter](https://github.com/torvalds/linux/blob/v7.4/tools/perf/util/libunwind-arch/libunwind-x86_64.c#L42)
+        still ends at R15, and it cannot be asked for more until libunwind
+        numbers the registers. Then map the numbers to
+        [`ExtendedRegister`](crates/reunwind-cabi-common/src/x86_64_extended.rs)
+        in the public accessors.
   - [ ] Record `edge-aarch64-sme` (`sme_vg`) with distinct streaming
         and non-streaming vector lengths. Replay the same perf sample
         against both libraries and verify `spin → sme_switch →

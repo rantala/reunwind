@@ -13,6 +13,11 @@ RV64 DWARF expressions can read `vlenb` from the fifth word of the
 `NT_RISCV_VECTOR` header. The ptrace companion requests just this header.
 Core notes must also contain all 32 vector registers at the stated width.
 
+On x86-64 both companions read the opmask and APX registers from the
+`NT_X86_XSTATE` image for CFI that refers to them. The offsets come from
+CPUID for a stopped process and from the core-wide `NT_X86_XSAVE_LAYOUT`
+note for a core. A component must be enabled and lie completely in the image.
+
 On i386 the integer accessor reads FCW, FSW, the full FTW, FCS and FDS
 (low 16 bits), and FIP and FEA (32 bits) from Linux `NT_PRFPREG`.
 FOP and MXCSR require `NT_PRXFPREG` because compat kernels omit FOP from

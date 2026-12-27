@@ -30,6 +30,8 @@ use core::{
 use list::List;
 use reunwind_cabi_common::companion::*;
 use reunwind_cabi_common::frame_scan::FrameIndexCheck;
+#[cfg(target_arch = "x86_64")]
+use reunwind_cabi_common::x86_64_extended::ExtendedRegister;
 use reunwind_core::{ByteOrder, ElfImage, UnwindError};
 #[cfg(target_pointer_width = "32")]
 use reunwind_elf::Elf32File as NativeElf;
@@ -49,6 +51,8 @@ use reunwind_os_linux::{
 };
 #[cfg(target_arch = "riscv64")]
 use reunwind_ptrace_backend::riscv_vector;
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+use reunwind_ptrace_backend::xsave;
 use reunwind_ptrace_backend::{Register, native};
 
 const INVALID: c_int = UnwindError::Invalid.to_c_return();
@@ -100,6 +104,9 @@ struct Handle<'a> {
     file_area: Option<NoteAreas>,
     images: List<Image, 4>,
     explicit: List<Explicit, 4>,
+    /// `NT_X86_XSAVE_LAYOUT` payload, one for all threads.
+    #[cfg(target_arch = "x86_64")]
+    xsave_layout: &'a [u8],
     _file: MappedElf,
 }
 
@@ -114,7 +121,8 @@ struct Thread<'a> {
     /// i386 FXSAVE state, separate from the legacy x87 note.
     #[cfg(target_arch = "x86")]
     xfp: &'a [u8],
-    #[cfg(target_arch = "x86")]
+    /// `NT_X86_XSTATE` payload.
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     xstate: &'a [u8],
     #[cfg(target_arch = "aarch64")]
     pac_mask: Word,
@@ -296,7 +304,7 @@ fn collect_threads<'a>(
                 vlenb: None,
                 #[cfg(target_arch = "x86")]
                 xfp: &[],
-                #[cfg(target_arch = "x86")]
+                #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
                 xstate: &[],
                 #[cfg(target_arch = "aarch64")]
                 pac_mask: 0,
@@ -332,7 +340,9 @@ fn collect_threads<'a>(
                 // missing from the legacy x87 note.
                 // Why: The pin (commit 7980a47f) loses FP data on GDB's XSTATE-only dumps.
                 #[cfg(target_arch = "x86")]
-                (b"LINUX\0", native::NT_X86_XSTATE) => thread.xstate = note.data,
+                (b"LINUX\0", xsave::NT_X86_XSTATE) => thread.xstate = note.data,
+                #[cfg(target_arch = "x86_64")]
+                (b"LINUX\0", xsave::NT_X86_XSTATE) => thread.xstate = note.data,
                 #[cfg(target_arch = "aarch64")]
                 (b"LINUX\0", 0x405) => thread.sve = note.data, // NT_ARM_SVE
                 #[cfg(target_arch = "aarch64")]
@@ -396,6 +406,11 @@ pub unsafe extern "C" fn _UCD_create(filename: *const c_char) -> *mut c_void {
     let Some(files) = collect_files(core.notes(), core.word_size, core.order) else {
         return ptr::null_mut();
     };
+    #[cfg(target_arch = "x86_64")]
+    let xsave_layout = core
+        .notes()
+        .find(|n| n.owner == b"LINUX\0" && n.kind == xsave::NT_X86_XSAVE_LAYOUT)
+        .map_or(&[][..], |n| n.data);
     let Some(h) = mmap_pool::alloc_zeroed::<Handle<'_>>() else {
         return ptr::null_mut();
     };
@@ -411,6 +426,8 @@ pub unsafe extern "C" fn _UCD_create(filename: *const c_char) -> *mut c_void {
             file_area: None,
             images: List::new(),
             explicit: List::new(),
+            #[cfg(target_arch = "x86_64")]
+            xsave_layout,
             _file: file,
         })
     };
@@ -582,6 +599,24 @@ pub unsafe extern "C" fn _UCD_access_reg(
         };
         // SAFETY: out points to a writable RV64 word.
         unsafe { out.write(len) };
+        return 0;
+    }
+    // DEVIATION(x86-64-companion-extended, AMD64 psABI §3.6.2): Give our cursors the opmask
+    // and APX registers of the thread's XSAVE note under private numbers.
+    // Why: The pin (commit 7980a47f) ends its register set at RIP, so a walk stops at a frame
+    // with its CFA or return address in such a register.
+    #[cfg(target_arch = "x86_64")]
+    if let Some(register) = ExtendedRegister::from_companion_number(reg) {
+        let (number, index) = register.xsave_slot();
+        // Without the layout note of Linux 6.12, the offsets of the machine that wrote
+        // the core are unknown (Intel SDM Vol. 1 §13.5).
+        let Some(value) = xsave::Component::from_core(h.core.order, h.xsave_layout, number)
+            .and_then(|component| component.read(h.core.order, thread.xstate, index))
+        else {
+            return UnwindError::BadReg.to_c_return();
+        };
+        // SAFETY: out points to a writable word.
+        unsafe { out.write(value) };
         return 0;
     }
     // libunwind-aarch64.h UNW_AARCH64_VG. The value is the active SVE

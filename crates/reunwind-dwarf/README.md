@@ -44,8 +44,9 @@ in the FDE. Keep `expression_bias` with the row when copying expressions.
 Already relocated `.eh_frame` data and standalone `eval_expression` use
 a zero bias.
 
-Each row accepts 56 explicit register rules, including a 50-rule AMD64
-AVX-512 frame. The interpreter reserves four remembered rows on entry and
+Each row accepts 72 explicit register rules, enough for an AMD64 frame
+that saves every general, vector, opmask and APX register. Register rule
+expressions are limited to 16 MiB. The interpreter reserves four remembered rows on entry and
 four more at the fourth nested `DW_CFA_remember_state`. The x86-64
 remote test measures one wide step. The local release test checks that
 seven uncached steps fit in 28 KiB including the kernel signal frame.

@@ -926,9 +926,21 @@ mod tests {
         .expect("vDSO copy");
         let mut original = std::vec![0u8; usize::try_from(len).unwrap()];
         assert!(read(m.segbase, &mut original));
-        assert_eq!(copy.as_slice(), original.as_slice());
-        // The kernel leaves .eh_frame_hdr out of the vDSO on arm64 and s390x.
         let elf = copy.elf().expect("vDSO ELF header");
+        // FreeBSD keeps the clock data that it updates on every tick (struct vdso_timehands,
+        // sys/vdso.h) in the same page after the image, so compare only the loaded segment there.
+        let stable = if cfg!(target_os = "freebsd") {
+            elf.program_headers()
+                .filter(|ph| ph.p_type == reunwind_elf::PT_LOAD)
+                .map(|ph| usize::try_from(ph.p_offset + ph.p_filesz).unwrap())
+                .max()
+                .expect("vDSO PT_LOAD")
+        } else {
+            original.len()
+        };
+        assert_eq!(copy.as_slice().len(), original.len());
+        assert_eq!(copy.as_slice()[..stable], original[..stable]);
+        // The kernel leaves .eh_frame_hdr out of the vDSO on arm64 and s390x.
         #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
         assert!(elf.eh_frame_hdr_range().is_some());
         assert!(elf.program_headers().next().is_some());

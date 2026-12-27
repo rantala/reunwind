@@ -67,6 +67,16 @@ the third argument. Compile with `-O2 -fno-omit-frame-pointer
 -fno-optimize-sibling-calls -fasynchronous-unwind-tables` and keep the
 symbols.
 
+## Pending uretprobes
+
+While a uretprobe is pending, the return address on the stack is that of
+the kernel's `[uprobes]` trampoline. perf copies the stack as it is, so a
+DWARF callchain [ends there](deviations.md#step-into-unmapped-code-unw_step-man-page).
+On Linux 6.18, all 936 samples of the `uretprobe` scenario of
+`uprobe-workload` have `spin`, `uprobe_mid` and the trampoline, as with
+libdw. The kernel restores the original address for `--call-graph fp`.
+There, a build with frame pointers unwinds to `_start`.
+
 ## Containers
 
 [verify-perf-container.sh](../scripts/verify-perf-container.sh) records
@@ -131,6 +141,23 @@ make -C ../linux/tools/perf O=/tmp/perf-reunwind-aarch64 LIBUNWIND=1 \
     /path/to/upstream-remote/lib /path/to/guest-root /path/to/arm64.perf.data
 ```
 
+### Vector length
+
+CFI can use VG, the vector length, for the CFA of a function with SVE
+registers on its stack. perf samples VG only with a hardware counter, for
+example `-e cycles:u`, on a machine with SVE. In other recordings, the
+callchain [ends at the frame that needs VG](deviations.md#step-without-sampled-register-unw_step-man-page).
+
+`edge-aarch64-sme` in `perf-backtrace-test-progs` changes the length
+between frames. Build it with Clang 20, since Clang 18 does not describe
+the saved VG. Clang 20 also needs `-mllvm -aarch64-stack-hazard-size=0`.
+Otherwise SP can be in a stack page that the program has not touched yet,
+and perf records an empty stack. We recorded it on Linux 7.3 in the
+`aarch64-max` guest of [`qemu-vm.sh`](native-targets.md#emulated-machines),
+with a streaming vector length of 64 bytes and an ordinary one of 16. All
+634 samples unwound as `spin < sme_switch < sme_sve_frame < _start`. Pinned
+libunwind stops at `spin`.
+
 ## Armv7
 
 `./scripts/verify-remote.sh arm` builds and stages an x86-64 ELF
@@ -153,6 +180,13 @@ make -C ../linux/tools/perf O=/tmp/perf-reunwind-arm LIBUNWIND=1 LIBUNWIND_DIR="
 ./scripts/diff-remote-perf.sh arm /tmp/perf-reunwind-arm/perf "$stage/lib" \
     /path/to/upstream-remote/lib /path/to/guest-root /path/to/armhf.perf.data
 ```
+
+In December 2026 we recorded the workloads of `perf-backtrace-test-progs`
+on an Armv7 VM with Linux 6.8. All six scenarios of `edge-armhf-ehabi`
+unwound from `spin` to `_start`. Pinned libunwind gives the same frames
+and repeats `_start`. In `edge-armhf`, `arm_vfp_lr` keeps LR in S0, which
+perf does not sample, so the callchain
+[ends at that frame](deviations.md#step-without-fp-registers-unw_step-man-page).
 
 Clients that supply `.ARM.exidx` can use `unw_get_proc_info_in_range` or
 `_Uarm_search_unwind_table`. For DWARF fixture replay, retain the mapping
@@ -309,6 +343,12 @@ frames. On x86-64, reunwind matched the native pinned `perf script`
 output including IPs and symbol offsets, and the `perf report` call graph.
 The x86-64 build of pinned s390x libunwind produced empty callchains on
 the indexed recording. See [the cross-endian table deviation](deviations.md#s390x-cross-endian-table-unw_create_addr_space-man-page).
+
+On a VM with Linux 6.8, `edge-s390x-frames` interrupts a loop with a legacy
+(`svc 119`) and an RT (`svc 173`) signal restorer. All 3,981 samples of
+these handlers unwound through the trampoline to `_start`. The 850 samples
+in `s390x_packed`, which has no CFI,
+[end at that frame](intended-behaviour.md#s390x-walks-end-at-a-frame-without-unwind-information).
 
 The [standalone C reproducer](../tests/c-abi/repro_s390x_remote_table.c)
 exercises the same table lookup with 48 bytes of big-endian data and one

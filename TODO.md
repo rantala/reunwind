@@ -142,9 +142,8 @@ kernels and retain the existing paths where the interfaces are unavailable.
 ## Perf compatibility
 
 - [ ] **Record the remaining `perf-backtrace-test-progs` fixtures.**
-      `apx-edge` needs a processor with APX, `shstk-edge` one with CET, and
-      `edge-riscv64-zicfiss` one with Zicfiss. `edge-armhf-ehabi` and
-      `edge-s390x-frames` need recordings from their own kernels. Judge the
+      `apx-edge` needs a processor with APX, `shstk-edge` one with CET and
+      `edge-riscv64-zicfiss` one with Zicfiss. Judge the
       callchains by `compare.py`'s expected chains. Its `--expect-current`
       lists describe upstream libunwind and libdw bugs, never the expected
       reunwind output. The ppc64le `savegpr` and RV32 `c_jal` fixtures
@@ -158,41 +157,22 @@ kernels and retain the existing paths where the interfaces are unavailable.
         numbers the registers. Then map the numbers to
         [`ExtendedRegister`](crates/reunwind-cabi-common/src/x86_64_extended.rs)
         in the public accessors.
-  - [ ] Record `edge-aarch64-sme` (`sme_vg`) with distinct streaming
-        and non-streaming vector lengths. Replay the same perf sample
-        against both libraries and verify `spin → sme_switch →
-        sme_sve_frame → _start`. With the compiled fixture's FDEs and
-        a synthetic stack, reunwind recovered all four frames. Pinned
-        libunwind reported VG 1 instead of the saved 8 and stopped at
-        `sme_sve_frame` (see [aarch64-saved-vg](docs/deviations.md#aarch64-saved-vg-aadwarf64-41)).
-- [ ] **Shadow-stack and uretprobe frames: bounded stops, no
-      fabricated callers.** For x86-64 CET the psABI DWARF register
+- [ ] **Shadow-stack frames: bounded stops, no fabricated callers.** For
+      x86-64 CET the psABI DWARF register
       table assigns no number to the shadow stack pointer, and
       upstream perf samples SSP without dumping the shadow stack;
       RISC-V Zicfiss has a register (`ssp`, CSR address 0x011 in
       the RISC-V unprivileged ISA §34.2.2, hence DWARF column 4113
       by the RISC-V psABI rule that a CSR's DWARF number is its CSR
       number plus 4096) but perf neither samples it nor dumps the
-      shadow stack; a pending uretprobe replaces the return address
-      on the ordinary stack and keeps the original only in kernel
-      memory. In all three cases (`shstk_ra`, `zicfiss`,
-      `uretprobe` in `perf-backtrace-test-progs`) no DWARF-based
+      shadow stack. In both cases (`shstk_ra` and `zicfiss` in
+      `perf-backtrace-test-progs`) no DWARF-based
       remote unwinder can recover the caller from what perf records,
       so require a clean stop at the frame whose return address is
-      unavailable — never a caller read from the zeroed slot or the
-      `[uprobes]` trampoline address — and require the control and
-      signal variants (`shstk_control`, `shstk_signal`,
-      `uprobe_entry`) to keep unwinding fully, verified by
-      recording. Revisit only if perf grows a shadow-stack dump
-      or a standard way to expose the uretprobe original.
-  - [ ] Use synchronous `fp` as the uretprobe control. Since Linux 6.11
-        the kernel [repairs trampoline IPs](https://github.com/torvalds/linux/blob/v7.4/kernel/events/callchain.c#L254)
-        on that path. Deferred capture returns before the repair.
-        [DWARF sampling copies bytes at SP](https://github.com/torvalds/linux/blob/v7.4/kernel/events/core.c#L8122),
-        including any trampoline address.
-- [ ] Record the `s390_packed` scenario, whose walk must
-      [end at the frame without CFI](docs/intended-behaviour.md#s390x-walks-end-at-a-frame-without-unwind-information),
-      and the fixture's legacy (`svc 119`) and RT (`svc 173`) restorers.
+      unavailable, never a caller read from the zeroed slot, and require
+      the control and signal variants (`shstk_control`, `shstk_signal`) to
+      keep unwinding fully, verified by recording. Revisit only if perf
+      grows a shadow-stack dump.
 
 ## Coverage notes for fallbacks
 

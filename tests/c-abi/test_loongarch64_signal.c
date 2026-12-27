@@ -4,10 +4,10 @@
 
 /* Native LoongArch64 fixture for both library namespaces. Resume a live Linux signal
  * frame after changing its PC and integer return register. The kernel must also restore
- * its signal mask and alternate stack, and the interrupted t0 must survive.
+ * its signal mask and alternate stack, and the interrupted a4 must survive.
  * Built with -DFAILED_SCAN, the interrupted function has no CFI and starts with a
  * branch. The step after the signal frame returns 0 at the interrupted PC, and the frame
- * must still resume with t0 and the signal mask (`loongarch64-signal-retry`). */
+ * must still resume with a4 and the signal mask (`loongarch64-signal-retry`). */
 #define _GNU_SOURCE
 #include <assert.h>
 #include <libunwind.h>
@@ -23,7 +23,7 @@
 
 struct recovered {
     uint64_t argument;
-    uint64_t temporary;
+    uint64_t preserved;
 };
 
 extern void interrupt_frame(struct recovered *, long tid, int signal);
@@ -31,7 +31,7 @@ extern char interrupted[], resume_here[];
 static unsigned char alternate_stack[256 * 1024] __attribute__((aligned(16)));
 
 /* Linux tkill(2) delivers to this thread on return from syscall 0. Keep
-   the output pointer in a3 and a distinctive value in the interrupted t0.
+   the output pointer in a3 and a distinctive value in a4. The kernel does not save t0-t8 of a system call.
    LoongArch Procedure Call Standard, "General-purpose registers". */
 __asm__(".text\n"
         ".type interrupt_frame,@function\n"
@@ -45,14 +45,14 @@ __asm__(".text\n"
         "move $a3,$a0\n"
         "move $a0,$a1\n"
         "move $a1,$a2\n"
-        "li.w $t0,0x1234\n"
+        "li.w $a4,0x1234\n"
         "li.w $a7," STRINGIFY(__NR_tkill) "\n"
         "syscall 0\n"
         ".globl interrupted\n"
         "interrupted: break 0\n"
         ".globl resume_here\n"
         "resume_here: st.d $a0,$a3,0\n"
-        "st.d $t0,$a3,8\n"
+        "st.d $a4,$a3,8\n"
         "jr $ra\n"
 #ifndef FAILED_SCAN
         ".cfi_endproc\n"
@@ -174,7 +174,7 @@ int main(int argc, char **argv)
 #endif
     struct recovered state = {0};
     interrupt_frame(&state, syscall(SYS_gettid), SIGUSR1);
-    assert(state.argument == 0xabcd && state.temporary == 0x1234);
+    assert(state.argument == 0xabcd && state.preserved == 0x1234);
     assert(sigprocmask(SIG_SETMASK, NULL, &mask) == 0);
     assert(sigismember(&mask, SIGUSR2) == 1 && sigismember(&mask, SIGUSR1) == 0);
     assert(sigaltstack(NULL, &stack) == 0 && !(stack.ss_flags & SS_ONSTACK));

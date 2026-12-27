@@ -6,6 +6,9 @@
    run-coredump-native.sh also reads a core of a copy whose .eh_frame_hdr
    has an unknown version. */
 #define _GNU_SOURCE
+/* The kernel writes 32-bit times on 32-bit targets, but struct elf_prstatus of glibc follows
+   _TIME_BITS, which is 64 by default in the armhf compiler of Ubuntu 24.04. */
+#undef _TIME_BITS
 #include "coredump_sparse.h"
 #include <fcntl.h>
 #include <signal.h>

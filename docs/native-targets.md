@@ -49,8 +49,9 @@ for differences in fixture coverage.
 QEMU user mode builds its own signal frames and has no ptrace. To check
 both against a real kernel, run the cross-built tests in a full-system VM.
 [`qemu-vm.sh`](../scripts/qemu-vm.sh) boots Ubuntu 24.04 kernels for Armv7,
-AArch64 with 4 KiB or 64 KiB pages, RV64 and s390x. No KVM is needed. For
-example, with the AArch64 cross tools and `qemu-system-aarch64`:
+AArch64 with 4 KiB or 64 KiB pages, RV64 and s390x. No KVM is needed. It
+[builds a kernel](#guests-with-their-own-kernel) for LoongArch64 and for
+AArch64 with SME. For example, with the AArch64 cross tools and `qemu-system-aarch64`:
 
 ```sh
 ./scripts/qemu-vm.sh prepare aarch64
@@ -69,10 +70,41 @@ from the directories given to `start`. Pass the directory that holds a
 `REF_<ARCH>_NATIVE_LIBDIR`, too. The AArch64 guests also run armhf
 programs, for `ARM_COMPAT_RUNNER`. The emulated Cortex-A72 has neither SVE
 nor pointer authentication. Runs with a `-cpu` option stay in QEMU user
-mode. Ubuntu has no LoongArch64 kernel.
+mode.
 
 On 2026-12-26 the native and ptrace suites passed in all five guests on
 Linux 6.8 (RV64: 7.0). So did the vDSO lookups, with 4 KiB and 64 KiB pages.
+
+#### Guests with their own kernel
+
+Ubuntu has no LoongArch64 kernel, and its AArch64 kernels have SME disabled.
+For the `loongarch64` and `aarch64-max` guests, `prepare` builds a small
+kernel from `KERNEL_SOURCE` with the options in
+[`qemu-vm.config`](../scripts/qemu-vm.config). This takes about four minutes
+with four cores. The LoongArch64 guest also needs a static BusyBox and UEFI
+firmware, such as Ubuntu 25.04's `qemu-efi-loongarch64`. QEMU 8.2 accepts
+only the first 4 MiB of that file. The rest is padding.
+
+```sh
+export KERNEL_SOURCE=$HOME/linux-source-7.3.0 BUSYBOX=$HOME/busybox/busybox
+export LOONGARCH64_EFI=$PWD/target/loongarch64-efi.fd
+export LOONGARCH64_CC=loongarch64-linux-gnu-gcc-14
+head -c 4M QEMU_EFI.fd >"$LOONGARCH64_EFI"
+./scripts/qemu-vm.sh prepare loongarch64
+./scripts/qemu-vm.sh start loongarch64 target
+./scripts/qemu-vm.sh link loongarch64 target/vm-qemu
+./scripts/qemu-vm.sh link-runner loongarch64 target/vm-runner
+LOONGARCH64_QEMU=$PWD/target/vm-qemu ./scripts/verify-loongarch64-native.sh
+CC=$LOONGARCH64_CC PTRACE_TARGET=loongarch64-unknown-linux-gnu \
+    CARGO_TARGET_LOONGARCH64_UNKNOWN_LINUX_GNU_LINKER=$LOONGARCH64_CC \
+    RUSTFLAGS=-Clinker-flavor=gcc PTRACE_RUNNER=$PWD/target/vm-runner \
+    ./scripts/verify-ptrace-native.sh
+```
+
+On 2026-12-27 both suites passed on Linux 7.3 in the LoongArch64 guest.
+The AArch64 native suite passed in `aarch64-max`, too.
+On that kernel, let `perf record` write to `/tmp` in the guest and copy the
+file. In a shared directory it fails with `EFAULT`.
 
 ### AArch64
 

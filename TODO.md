@@ -228,9 +228,6 @@ The full verification of December 17, 2026 passed on x86-64
 and, under QEMU, on all six foreign targets with the workarounds in
 [cross-toolchain notes](docs/native-targets.md#cross-toolchain-notes).
 
-- [ ] Run the live signal and ptrace tests on a LoongArch64 kernel, as
-      `scripts/qemu-vm.sh` does for the other architectures. Ubuntu has no
-      LoongArch64 kernel, and qemu-user builds its own signal frames.
 - [ ] Upgrade `ruzstd` and `miniz_oxide` in
       [elf.rs](tools/elf-unwind-audit/src/elf.rs) once releases after
       `0.9.1` are published. zstd-rs `master` adds three unreleased

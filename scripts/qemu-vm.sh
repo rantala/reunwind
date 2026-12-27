@@ -6,7 +6,8 @@
 # builds its own signal frames and has no ptrace, so it cannot check either.
 #
 # Usage:
-#   scripts/qemu-vm.sh prepare GUEST       download an Ubuntu 24.04 kernel and BusyBox
+#   scripts/qemu-vm.sh prepare GUEST       download an Ubuntu 24.04 kernel and BusyBox, or
+#                                          build the kernel from KERNEL_SOURCE
 #   scripts/qemu-vm.sh start GUEST [DIR...]
 #                                          boot. The guest sees this checkout, the cross
 #                                          sysroot and each DIR at their host paths, and
@@ -19,9 +20,14 @@
 #                                          create FILE for PTRACE_RUNNER and
 #                                          ARM_COMPAT_RUNNER: LIBDIR PROGRAM
 #
-# Guests: arm, aarch64, aarch64-64k (64 KiB pages), riscv64 and s390x. The aarch64 guest
-# also runs armhf programs. Files are kept in QEMU_VM_DIR (default: target/qemu-vm).
+# Guests: arm, aarch64, aarch64-64k (64 KiB pages), aarch64-max (SVE and SME), loongarch64,
+# riscv64 and s390x. The aarch64 guest also runs armhf programs. Files are kept in QEMU_VM_DIR
+# (default: target/qemu-vm).
 # Needs curl, cpio, dpkg-deb, modprobe, zstd and the qemu-system emulator.
+#
+# Ubuntu has no kernel for aarch64-max and loongarch64. Set KERNEL_SOURCE to a Linux tree, and
+# for loongarch64 also BUSYBOX to a static LoongArch64 BusyBox. That guest boots with the
+# firmware in LOONGARCH64_EFI (default: /usr/share/qemu-efi-loongarch64/QEMU_EFI.fd).
 set -euo pipefail
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -30,7 +36,7 @@ die() {
     exit 1
 }
 usage() {
-    sed -n '8,25p' "${BASH_SOURCE[0]}" >&2
+    sed -n '8,31p' "${BASH_SOURCE[0]}" >&2
     exit 2
 }
 
@@ -41,6 +47,8 @@ shift 2
 
 console=ttyAMA0
 flavour=generic
+# To build the kernel: its name for the architecture, cross compiler and image.
+kernel_build=()
 case "$guest" in
     arm)
         deb=armhf
@@ -49,13 +57,27 @@ case "$guest" in
         # Without highmem=off, this kernel finds no PCI bus.
         machine=(qemu-system-arm -M "virt,highmem=off" -cpu cortex-a15)
         ;;
-    aarch64 | aarch64-64k)
+    aarch64 | aarch64-64k | aarch64-max)
         deb=arm64
         user=qemu-aarch64
         triplets=(aarch64-linux-gnu arm-linux-gnueabihf)
         [[ $guest == aarch64-64k ]] && flavour=generic-64k
         # Cortex-A72 also runs AArch32 programs.
         machine=(qemu-system-aarch64 -M virt -cpu cortex-a72)
+        if [[ $guest == aarch64-max ]]; then
+            machine=(qemu-system-aarch64 -M virt -cpu max)
+            kernel_build=(arm64 aarch64-linux-gnu-gcc arch/arm64/boot/Image)
+        fi
+        ;;
+    loongarch64)
+        deb=
+        user=qemu-loongarch64
+        triplets=(loongarch64-linux-gnu)
+        console=ttyS0
+        machine=(qemu-system-loongarch64 -M virt -cpu max
+            -bios "${LOONGARCH64_EFI:-/usr/share/qemu-efi-loongarch64/QEMU_EFI.fd}")
+        kernel_build=(loongarch "${LOONGARCH64_CC:-loongarch64-linux-gnu-gcc}"
+            arch/loongarch/boot/vmlinux.efi)
         ;;
     riscv64)
         deb=riscv64
@@ -96,40 +118,62 @@ fetch() {
     rm "$dir/package.deb"
 }
 
+build_kernel() {
+    local arch=$1 cc=$2 image=$3 make
+    [[ -f ${KERNEL_SOURCE:-}/Kbuild ]] || die "set KERNEL_SOURCE to a Linux source tree"
+    make=(make -s -C "$KERNEL_SOURCE" "O=$dir/build" "ARCH=$arch" "CC=$cc"
+        "CROSS_COMPILE=${cc%gcc*}")
+    mkdir -p "$dir/build"
+    "${make[@]}" "KCONFIG_ALLCONFIG=$repo/scripts/qemu-vm.config" allnoconfig
+    "${make[@]}" "-j$(nproc)" "${image##*/}"
+    cp "$dir/build/$image" "$dir/kernel"
+    version=$("${make[@]}" kernelrelease)
+}
+
 prepare() {
     local mirror=${QEMU_VM_MIRROR:-http://ports.ubuntu.com} suite image version module
-    rm -rf "${dir:?}/root" "${dir:?}/initrd"
-    for suite in noble-updates noble; do
-        curl -fsS "$mirror/dists/$suite/main/binary-$deb/Packages.xz" | xz -d
-    done >"$dir/packages"
-    image=$(package_field "linux-image-$flavour" Depends | grep -o "linux-image-[0-9][^ ,]*" | head -n 1)
-    [[ -n $image ]] || die "no kernel for $guest"
-    version=${image#linux-image-}
-    fetch "$image"
-    fetch "linux-modules-$version"
-    fetch busybox-static
-
     local initrd="$dir/initrd"
+    rm -rf "${dir:?}/root" "${dir:?}/initrd"
     mkdir -p "$initrd"/{bin,modules}
-    cp "$(find "$dir/root" -type f -name busybox)" "$initrd/bin/busybox"
+    if [[ -n $deb ]]; then
+        for suite in noble-updates noble; do
+            curl -fsS "$mirror/dists/$suite/main/binary-$deb/Packages.xz" | xz -d
+        done >"$dir/packages"
+        fetch busybox-static
+        cp "$(find "$dir/root" -type f -name busybox)" "$initrd/bin/busybox"
+    else
+        [[ -x ${BUSYBOX:-} ]] || die "set BUSYBOX to a static BusyBox for $guest"
+        cp "$BUSYBOX" "$initrd/bin/busybox"
+    fi
     ln -s busybox "$initrd/bin/sh"
-    depmod -b "$dir/root" "$version" 2>/dev/null ||
-        depmod -b "$dir/root/usr" "$version"
-    local count=100
-    for name in 9pnet_virtio 9p; do
-        while read -r _ module _; do
-            count=$((count + 1))
-            case "$module" in
-                *.zst) zstd -dqc "$module" >"$initrd/modules/$count.ko" ;;
-                *) cp "$module" "$initrd/modules/$count.ko" ;;
-            esac
-        done < <(modprobe -d "$dir/root" -S "$version" --show-depends "$name" | grep '^insmod')
-    done
-    cp "$(find "$dir/root" -name "vmlinu[xz]-$version")" "$dir/kernel"
+    if ((${#kernel_build[@]})); then
+        build_kernel "${kernel_build[@]}"
+    else
+        image=$(package_field "linux-image-$flavour" Depends |
+            grep -o "linux-image-[0-9][^ ,]*" | head -n 1)
+        [[ -n $image ]] || die "no kernel for $guest"
+        version=${image#linux-image-}
+        fetch "$image"
+        fetch "linux-modules-$version"
+        depmod -b "$dir/root" "$version" 2>/dev/null ||
+            depmod -b "$dir/root/usr" "$version"
+        local count=100
+        for name in 9pnet_virtio 9p; do
+            while read -r _ module _; do
+                count=$((count + 1))
+                case "$module" in
+                    *.zst) zstd -dqc "$module" >"$initrd/modules/$count.ko" ;;
+                    *) cp "$module" "$initrd/modules/$count.ko" ;;
+                esac
+            done < <(modprobe -d "$dir/root" -S "$version" --show-depends "$name" | grep '^insmod')
+        done
+        cp "$(find "$dir/root" -name "vmlinu[xz]-$version")" "$dir/kernel"
+    fi
     cat >"$initrd/init" <<'INIT'
 #!/bin/sh
 b=/bin/busybox
 $b mkdir -p /proc /sys /dev /tmp /host /jobs /lib /etc
+$b ln -s lib /lib64
 $b mount -t proc proc /proc
 $b mount -t sysfs sysfs /sys
 $b mount -t devtmpfs dev /dev
@@ -172,7 +216,7 @@ done
 INIT
     chmod +x "$initrd/init"
     (cd "$initrd" && find . | cpio -o -H newc --quiet | gzip -1) >"$dir/initrd.gz"
-    rm -rf "${dir:?}/root" "${dir:?}/initrd" "$dir/packages"
+    rm -rf "${dir:?}/root" "${dir:?}/initrd" "$dir/packages" "${dir:?}/build"
     echo "Prepared $guest with Linux $version in $dir"
 }
 

@@ -140,16 +140,39 @@ static const unsigned char eh_frame[] = {
    perf for UNW_INFO_FORMAT_REMOTE_TABLE. Both offsets use CFI_ADDR as base. */
 static const int32_t search_table[] = {CODE_START - CFI_ADDR, 0x14};
 
+#ifdef __FreeBSD__
+/* struct sigframe in <machine/frame.h>, and the code that the handler returns to in
+   sys/arm64/arm64/sigtramp.S. */
+enum {
+    SIGNAL_GPRS = 96, SIGNAL_VECTORS = SIGNAL_GPRS + 34 * 8,
+    SIGNAL_FLAGS = SIGNAL_VECTORS + 528, SIGNAL_RECORDS = SIGNAL_FLAGS + 8,
+};
+static const uint32_t trampoline[] = {
+    0x910003e0, 0x91014000, 0xd2803428, 0xd4000001, 0xd503201f, 0x910003e0,
+};
+#else
+enum { SIGNAL_GPRS = 312, SIGNAL_VECTORS = 592 + 16 };
+/* Linux arm64 vDSO sigreturn.S: mov x8, #__NR_rt_sigreturn; svc #0. Place another MOV at the
+   end of a word. The SVC after it is unreadable. */
+static const uint32_t trampoline[] = {
+    0xd2801168, 0xd4000001, 0xd503201f, 0xd503201f, 0xd503201f, 0xd2801168,
+};
+#endif
+
 /* Linux arm64 rt_sigframe starts with siginfo followed by the kernel ucontext
    (arch/arm64/kernel/signal.c and arch/arm64/include/uapi/asm/sigcontext.h).
    The reserved context area begins with a zero terminator. */
 static const unw_word_t signal_frame[] = {
-    [(312 + UNW_AARCH64_X29 * 8) / 8] = CALLER_FP,
-    [(312 + UNW_AARCH64_X30 * 8) / 8] = CALLER_PC,
-    [560 / 8] = INTERRUPTED_SP,
-    [568 / 8] = INTERRUPTED_PC,
-    [576 / 8] = 0x60000000, /* Linux sigcontext.pstate */
+    [(SIGNAL_GPRS + UNW_AARCH64_X29 * 8) / 8] = CALLER_FP,
+    [(SIGNAL_GPRS + UNW_AARCH64_X30 * 8) / 8] = CALLER_PC,
+    [(SIGNAL_GPRS + UNW_AARCH64_SP * 8) / 8] = INTERRUPTED_SP,
+    [(SIGNAL_GPRS + UNW_AARCH64_PC * 8) / 8] = INTERRUPTED_PC,
+    [(SIGNAL_GPRS + UNW_AARCH64_PSTATE * 8) / 8] = 0x60000000,
+#ifdef __FreeBSD__
+    [SIGNAL_RECORDS / 8] = 0,
+#else
     [592 / 8] = 0,
+#endif
 };
 
 struct fixture {
@@ -186,9 +209,19 @@ static int access_mem(unw_addr_space_t as, unw_word_t addr, unw_word_t *value,
     unw_word_t *slot = NULL;
     if (addr >= STACK_ADDR - 24 && addr < STACK_ADDR)
         slot = &fixture->spill[(addr - (STACK_ADDR - 24)) / 8];
+#ifdef __FreeBSD__
+    if (addr >= SIGNAL_FRAME_ADDR + SIGNAL_VECTORS &&
+        addr < SIGNAL_FRAME_ADDR + SIGNAL_VECTORS + 32 * 16)
+        slot = &fixture->fpsimd[2 + (addr - (SIGNAL_FRAME_ADDR + SIGNAL_VECTORS)) / 8];
+    if (addr == SIGNAL_FRAME_ADDR + SIGNAL_FLAGS && !write) {
+        *value = fixture->fpsimd[0] != 0; /* _MC_FP_VALID */
+        return 0;
+    }
+#else
     if (addr >= SIGNAL_FRAME_ADDR + 592 &&
         addr <= SIGNAL_FRAME_ADDR + 592 + sizeof(fixture->fpsimd) - 8)
         slot = &fixture->fpsimd[(addr - (SIGNAL_FRAME_ADDR + 592)) / 8];
+#endif
     if (slot) {
         assert(addr % 8 == 0);
         if (write)
@@ -223,14 +256,9 @@ static int access_mem(unw_addr_space_t as, unw_word_t addr, unw_word_t *value,
     else if (fixture->stop_code_read &&
              (addr == TRAMPOLINE_ADDR + 32 || addr == TRAMPOLINE_ADDR + 24))
         return -UNW_ESTOPUNWIND;
-    else if (addr == TRAMPOLINE_ADDR + 16)
-        /* Place the MOV at the end of a word. The SVC is unreadable. */
-        *value = UINT64_C(0xd2801168d503201f);
-    else if (addr == TRAMPOLINE_ADDR)
-        /* Linux arm64 vDSO sigreturn.S: mov x8, #__NR_rt_sigreturn; svc #0. */
-        *value = UINT64_C(0xd4000001d2801168);
-    else if (addr == TRAMPOLINE_ADDR + 4)
-        *value = UINT64_C(0xd503201fd4000001);
+    else if (addr >= TRAMPOLINE_ADDR &&
+             addr <= TRAMPOLINE_ADDR + sizeof(trampoline) - sizeof(*value))
+        memcpy(value, (const char *)trampoline + (addr - TRAMPOLINE_ADDR), sizeof(*value));
     else if (addr >= PLT_ADDR && addr < PLT_ADDR + 16) {
         /* Arm SysV ABI standard PLT entry: ADRP/LDR followed by ADD/BR. */
         const uint32_t plt[] = {0x90000010, 0xf9400211, 0x91000210, 0xd61f0220, 0xd503201f};
@@ -240,7 +268,7 @@ static int access_mem(unw_addr_space_t as, unw_word_t addr, unw_word_t *value,
         *value = addr == CALLER_FP ? 0 : CALLER_PC + 0x100;
     else if (addr >= SIGNAL_FRAME_ADDR &&
              addr <= SIGNAL_FRAME_ADDR + sizeof(signal_frame) - sizeof(*value)) {
-        if (fixture->zero_signal_pc && addr == SIGNAL_FRAME_ADDR + 568)
+        if (fixture->zero_signal_pc && addr == SIGNAL_FRAME_ADDR + SIGNAL_GPRS + UNW_AARCH64_PC * 8)
             *value = 0;
         else
             memcpy(value, (const char *)signal_frame + (addr - SIGNAL_FRAME_ADDR), sizeof(*value));
@@ -695,19 +723,23 @@ static void check_signal(unw_addr_space_t as)
 
     unw_save_loc_t loc;
     assert(unw_get_save_loc(&cursor, UNW_AARCH64_PC, &loc) == 0);
-    assert(loc.type == UNW_SLT_MEMORY && loc.u.addr == SIGNAL_FRAME_ADDR + 568);
+    assert(loc.type == UNW_SLT_MEMORY && loc.u.addr == SIGNAL_FRAME_ADDR + SIGNAL_GPRS + UNW_AARCH64_PC * 8);
     assert(unw_get_save_loc(&cursor, UNW_REG_SP, &loc) == 0);
-    assert(loc.type == UNW_SLT_MEMORY && loc.u.addr == SIGNAL_FRAME_ADDR + 560);
+    assert(loc.type == UNW_SLT_MEMORY && loc.u.addr == SIGNAL_FRAME_ADDR + SIGNAL_GPRS + UNW_AARCH64_SP * 8);
     assert(reg_value(&cursor, UNW_AARCH64_PSTATE) == 0x60000000);
     assert(unw_get_save_loc(&cursor, UNW_AARCH64_PSTATE, &loc) == 0);
-    assert(loc.type == UNW_SLT_MEMORY && loc.u.addr == SIGNAL_FRAME_ADDR + 576);
+    assert(loc.type == UNW_SLT_MEMORY && loc.u.addr == SIGNAL_FRAME_ADDR + SIGNAL_GPRS + UNW_AARCH64_PSTATE * 8);
     assert(unw_set_reg(&cursor, UNW_AARCH64_PC, CALLER_PC) == -UNW_EREADONLYREG);
     assert(reg_value(&cursor, UNW_AARCH64_PC) == INTERRUPTED_PC);
 
     /* aarch64-sigreturn-svc applies only to the standalone Rust cursor. */
     fixture.regs[UNW_AARCH64_PC] = TRAMPOLINE_ADDR + 4;
     assert(unw_init_remote(&cursor, as, &fixture) == 0);
+#ifdef __FreeBSD__
+    assert(unw_is_signal_frame(&cursor) == 1);
+#else
     assert(unw_is_signal_frame(&cursor) == 0);
+#endif
 }
 
 static int save_state(void *token, void *state, size_t size, unw_word_t start, unw_word_t end)
@@ -938,7 +970,11 @@ static void check_signal_vectors(unw_addr_space_t as)
 
     f.regs[UNW_AARCH64_PC] = TRAMPOLINE_ADDR;
     f.regs[UNW_AARCH64_SP] = SIGNAL_FRAME_ADDR;
+#ifdef __FreeBSD__
+    f.fpsimd[0] = 0;
+#else
     f.fpsimd[0] = (UINT64_C(16) << 32) | 0x46508001;
+#endif
     assert(unw_init_remote(&c, as, &f) == 0 && unw_step(&c) == 1);
     assert(unw_get_fpreg(&c, UNW_AARCH64_V8, &v) == -UNW_EBADREG);
 }
@@ -1016,8 +1052,13 @@ static void check_accessor_stops(unw_addr_space_t as)
         },
     };
     const unw_word_t stops[] = {
+#ifdef __FreeBSD__
+        SIGNAL_FRAME_ADDR + SIGNAL_FLAGS,
+        SIGNAL_FRAME_ADDR + SIGNAL_RECORDS,
+#else
         SIGNAL_FRAME_ADDR + 592,
         SIGNAL_FRAME_ADDR + 592 + 528,
+#endif
     };
     for (size_t i = 0; i < sizeof(stops) / sizeof(stops[0]); ++i) {
         sig.stop_mem_addr = stops[i];
@@ -1031,6 +1072,7 @@ static void check_accessor_stops(unw_addr_space_t as)
         assert(reg_value(&cursor, UNW_REG_SP) == INTERRUPTED_SP);
     }
 
+#ifndef __FreeBSD__
     /* Also stop when reading an extra_context record after FPSIMD. */
     const unw_word_t extra_data = SIGNAL_FRAME_ADDR + 0x2000;
     struct fixture esig = {
@@ -1046,6 +1088,7 @@ static void check_accessor_stops(unw_addr_space_t as)
     assert(unw_step(&cursor) == -UNW_ESTOPUNWIND);
     assert(reg_value(&cursor, UNW_REG_IP) == TRAMPOLINE_ADDR);
     assert(reg_value(&cursor, UNW_REG_SP) == SIGNAL_FRAME_ADDR);
+#endif
 }
 
 static void check_null_call(unw_addr_space_t as)

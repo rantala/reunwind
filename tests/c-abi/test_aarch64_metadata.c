@@ -5,7 +5,7 @@
 /* Native AArch64 procedure and ELF metadata fixture under QEMU, built for the
  * local libunwind.so.11 (UNW_LOCAL_ONLY) and the generic
  * libunwind-aarch64.so.11, and under ASan by verify-aarch64-asan.sh.
- * - _Uaarch64_get_exe_image_path returns "/proc/self/exe".
+ * - _Uaarch64_get_exe_image_path returns "/proc/self/exe", or the real path on FreeBSD.
  * - unw_get_proc_name and unw_get_proc_name_by_ip report the function and its
  *   offset. A truncated cursor name returns -UNW_ENOMEM with the offset of
  *   the lookup IP (IP - 1).
@@ -27,6 +27,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "test_alloc.h"
 
@@ -35,8 +36,10 @@ extern void _Uaarch64_get_exe_image_path(char *);
 static int check_range(struct dl_phdr_info *image, size_t size, void *arg) {
     (void)size;
     const unw_proc_info_t *expected = arg;
+#ifndef __FreeBSD__ /* It gives the path of the executable, which comes first. */
     if (*image->dlpi_name)
         return 0;
+#endif
 
     for (ElfW(Half) i = 0; i < image->dlpi_phnum; ++i) {
         const ElfW(Phdr) *phdr = &image->dlpi_phdr[i];
@@ -161,9 +164,17 @@ static void check_access_mem(void) {
 }
 
 int main(void) {
+    #ifdef __FreeBSD__
+    char *path = test_alloc(PATH_MAX);
+#else
     char *path = test_alloc(sizeof("/proc/self/exe"));
+#endif
     _Uaarch64_get_exe_image_path(path);
+#ifdef __FreeBSD__
+    assert(path[0] == '/' && access(path, X_OK) == 0);
+#else
     assert(strcmp(path, "/proc/self/exe") == 0);
+#endif
     free(path);
     check_cursor_metadata();
     check_missing_metadata();

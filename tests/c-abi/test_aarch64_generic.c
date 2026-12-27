@@ -20,6 +20,8 @@
 #include <link.h>
 #include <libunwind.h>
 
+#include "aarch64_context.h"
+
 extern int _ULaarch64_init_local(unw_cursor_t *, unw_context_t *);
 extern int _ULaarch64_step(unw_cursor_t *);
 extern int _ULaarch64_get_reg(unw_cursor_t *, int, unw_word_t *);
@@ -61,15 +63,15 @@ __attribute__((noinline)) static void check_local(void)
          * refer to its captured context after stepping to another frame. */
         unw_word_t raw = 0;
         assert(acc->access_reg(unw_local_addr_space, UNW_AARCH64_X30, &raw, 0, &generic) == 0);
-        assert(raw == context.uc_mcontext.regs[30]);
+        assert(raw == CONTEXT_X(&context)[30]);
         unw_fpreg_t fp = 0x1.123456789abcdef1p+8L, out = 0;
         assert(acc->access_fpreg(unw_local_addr_space, UNW_AARCH64_V0, &fp, 1, &generic) == 0);
         assert(acc->access_fpreg(unw_local_addr_space, UNW_AARCH64_V0, &out, 0, &generic) == 0);
         assert(out == fp);
         if (frame == 0) {
-            unw_word_t saved = context.uc_mcontext.regs[19], input = 0x12345678;
+            unw_word_t saved = CONTEXT_X(&context)[19], input = 0x12345678;
             assert(acc->access_reg(unw_local_addr_space, UNW_AARCH64_X19, &input, 1, &generic) == 0);
-            assert(context.uc_mcontext.regs[19] == input);
+            assert(CONTEXT_X(&context)[19] == input);
             assert(acc->access_reg(unw_local_addr_space, UNW_AARCH64_X19, &saved, 1, &generic) == 0);
         }
         for (unsigned i = 0; i < sizeof(cursors) / sizeof(cursors[0]); ++i) {

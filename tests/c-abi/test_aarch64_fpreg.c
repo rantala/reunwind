@@ -22,6 +22,8 @@
 #include <string.h>
 #include <libunwind.h>
 
+#include "aarch64_context.h"
+
 /* Keep both halves nonzero to exercise AAPCS64 §6.8.2 (quad precision in q0). */
 static unw_fpreg_t pattern(unsigned n)
 {
@@ -82,8 +84,8 @@ static void handler(int sig, siginfo_t *info, void *raw)
     assert(unw_init_local2(&cursor, (unw_context_t *)&ctx, UNW_INIT_SIGNAL_FRAME) == 0);
     if (sig == SIGTRAP) {
         unw_word_t word;
-        assert(ctx.uc_mcontext.regs[30] == 0 && ctx.uc_mcontext.regs[19] == 0);
-        ((ucontext_t *)raw)->uc_mcontext.pc += 4; /* A64 BRK instruction */
+        assert(CONTEXT_X(&ctx)[30] == 0 && CONTEXT_X(&ctx)[19] == 0);
+        CONTEXT_PC((ucontext_t *)raw) += 4; /* A64 BRK instruction */
 #ifndef UNW_LOCAL_ONLY
         /* aarch64-simd-sources: the pinned generic library rejects V0. */
         if (pinned) {
@@ -92,10 +94,10 @@ static void handler(int sig, siginfo_t *info, void *raw)
         }
 #endif
         assert(unw_step(&cursor) == 1);
-        assert(unw_get_reg(&cursor, UNW_REG_IP, &word) == 0 && word == ctx.uc_mcontext.regs[2]);
+        assert(unw_get_reg(&cursor, UNW_REG_IP, &word) == 0 && word == CONTEXT_X(&ctx)[2]);
         assert(unw_get_reg(&cursor, UNW_AARCH64_X19, &word) == 0);
         /* aarch64-fpreg-width: the pinned D1 slot reads V0’s high lane. */
-        assert(word == (pinned ? 0 : ctx.uc_mcontext.regs[3]));
+        assert(word == (pinned ? 0 : CONTEXT_X(&ctx)[3]));
         return;
     }
     check_context(&cursor);
@@ -114,9 +116,12 @@ __attribute__((noinline)) static void check_saved(void)
         assert(unw_get_fpreg(&cursor, UNW_AARCH64_X0, &value) == -UNW_EBADREG);
         assert(unw_set_fpreg(&cursor, -1, pattern(0)) == -UNW_EBADREG);
         assert(unw_get_fpreg(&cursor, UNW_AARCH64_V8, &value) == 0);
+#ifndef __FreeBSD__
+        /* On FreeBSD unw_getcontext() captures no V registers. */
         uint64_t bits;
         memcpy(&bits, &value, sizeof(bits));
         assert(bits == UINT64_C(0x2a2a2a2a2a2a2a2a));
+#endif
     }
     check_context(&cursor);
     assert(unw_step(&cursor) == 1);

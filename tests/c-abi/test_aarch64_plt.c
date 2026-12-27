@@ -8,6 +8,8 @@
 #define UNW_LOCAL_ONLY
 #include <assert.h>
 #include <libunwind.h>
+
+#include "aarch64_context.h"
 #include <stdint.h>
 #include <string.h>
 
@@ -22,7 +24,7 @@ static int classify(unw_word_t pc)
     unw_context_t ctx = {0};
     unw_cursor_t c;
     assert(unw_getcontext(&ctx) == 0);
-    ctx.uc_mcontext.pc = pc;
+    CONTEXT_PC(&ctx) = pc;
     assert(unw_init_local(&c, &ctx) == 0);
     return unw_is_plt_entry(&c);
 }

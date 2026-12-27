@@ -112,25 +112,27 @@ CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
 
 ### FreeBSD
 
-The local and generic x86-64 libraries and the ptrace, coredump
-and setjmp companions build for FreeBSD amd64.
+The local and generic libraries build for FreeBSD amd64 and arm64, and the
+ptrace, coredump and setjmp companions for amd64.
 Always set `RUSTFLAGS=-Cforce-unwind-tables=yes`. Rust leaves the tables
 out on FreeBSD when panics abort, and a walk from `unw_backtrace` then stops
 in its first frame.
 
 [check-freebsd.sh](../scripts/check-freebsd.sh) lints the packages that
 build for FreeBSD. It needs only the Rust target, because Clippy does not
-link.
+link. Set `FREEBSD_TARGET` to check another target than amd64.
 
 ```sh
-rustup target add x86_64-unknown-freebsd
+rustup target add x86_64-unknown-freebsd aarch64-unknown-freebsd
 ./scripts/check-freebsd.sh
+FREEBSD_TARGET=aarch64-unknown-freebsd ./scripts/check-freebsd.sh
 ```
 
 [verify-freebsd.sh](../scripts/verify-freebsd.sh) builds these
 libraries and runs the C ABI fixtures that apply to FreeBSD. On a FreeBSD
 machine it needs Bash, Rust, xz and the libunwind submodule. On Linux,
-point it to a sysroot and to a FreeBSD machine or VM.
+point it to a sysroot and to a FreeBSD machine or VM. `FREEBSD_TARGET`
+selects arm64 here too.
 
 ```sh
 FREEBSD_SYSROOT=/path/to/sysroot FREEBSD_RUNNER='ssh root@freebsd' \
@@ -139,7 +141,7 @@ FREEBSD_SYSROOT=/path/to/sysroot FREEBSD_RUNNER='ssh root@freebsd' \
 
 The [FreeBSD workflow](../.github/workflows/freebsd.yml) runs the Rust tests
 in VMs on FreeBSD 14.5 and 15.2 amd64 and 15.2 arm64, and the C fixtures on
-both amd64 versions.
+all three.
 
 For the sysroot, unpack `lib`, `usr/lib` and `usr/include` from the
 release's `base.txz`. To run the `reunwind-os` tests by hand, cross-link the
@@ -156,7 +158,9 @@ RUSTFLAGS="-Clink-arg=--target=x86_64-unknown-freebsd15 \
 
 The `BASIC-CI` images on download.freebsd.org accept SSH logins as root
 with an empty password. In QEMU without KVM, use `-cpu Nehalem`. With
-`-cpu max`, `sshd` from FreeBSD 15.2 crashed. Keep such a VM off the network.
+`-cpu max`, `sshd` from FreeBSD 15.2 crashed. The arm64 image boots with
+`-M virt -cpu max` and the UEFI firmware, and that CPU has SVE. Keep such
+a VM off the network.
 
 For a broader, opt-in audit, run
 

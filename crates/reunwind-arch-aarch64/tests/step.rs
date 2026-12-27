@@ -302,188 +302,194 @@ fn pac_uses_target_mask_only_for_signed_return_addresses() {
     assert_eq!(cursor.pc(), pc | mask);
 }
 
-#[test]
-fn linux_sigreturn_restores_exact_pc_and_distinct_lr() {
-    // Linux arm64 vdso/sigreturn.S, followed by rt_sigframe at SP.
-    let mut bytes = [0u8; 608];
-    bytes[..8].copy_from_slice(&[0x68, 0x11, 0x80, 0xd2, 0x01, 0, 0, 0xd4]);
-    let sp = 0x1010;
-    let gprs = 16 + 312;
-    bytes[gprs..][..8].copy_from_slice(&42_u64.to_le_bytes());
-    bytes[gprs + LR as usize * 8..][..8].copy_from_slice(&0x4004_u64.to_le_bytes());
-    bytes[gprs + SP as usize * 8..][..8].copy_from_slice(&0x9000_u64.to_le_bytes());
-    bytes[gprs + PC as usize * 8..][..8].copy_from_slice(&0x3000_u64.to_le_bytes());
-    let memory = SliceMemory::new(0x1000, &bytes);
+/// On FreeBSD the cursor matches the layout of FreeBSD instead.
+#[cfg(not(target_os = "freebsd"))]
+mod linux_signal {
+    use super::*;
 
-    // aarch64-sigreturn-svc: only the standalone cursor accepts the second instruction.
-    for pc in [0x1000, 0x1004] {
-        let compatible = Cursor::new_remote(&captured(pc, sp, 0)).unwrap();
-        assert_eq!(compatible.is_linux_signal_trampoline(&memory), pc == 0x1000);
-        let registers = captured(pc, sp, 0);
+    #[test]
+    fn linux_sigreturn_restores_exact_pc_and_distinct_lr() {
+        // Linux arm64 vdso/sigreturn.S, followed by rt_sigframe at SP.
+        let mut bytes = [0u8; 608];
+        bytes[..8].copy_from_slice(&[0x68, 0x11, 0x80, 0xd2, 0x01, 0, 0, 0xd4]);
+        let sp = 0x1010;
+        let gprs = 16 + 312;
+        bytes[gprs..][..8].copy_from_slice(&42_u64.to_le_bytes());
+        bytes[gprs + LR as usize * 8..][..8].copy_from_slice(&0x4004_u64.to_le_bytes());
+        bytes[gprs + SP as usize * 8..][..8].copy_from_slice(&0x9000_u64.to_le_bytes());
+        bytes[gprs + PC as usize * 8..][..8].copy_from_slice(&0x3000_u64.to_le_bytes());
+        let memory = SliceMemory::new(0x1000, &bytes);
+
+        // aarch64-sigreturn-svc: only the standalone cursor accepts the second instruction.
+        for pc in [0x1000, 0x1004] {
+            let compatible = Cursor::new_remote(&captured(pc, sp, 0)).unwrap();
+            assert_eq!(compatible.is_signal_trampoline(&memory), pc == 0x1000);
+            let registers = captured(pc, sp, 0);
+            let mut cursor = Cursor::new(&registers).unwrap();
+            assert!(cursor.is_signal_trampoline(&memory));
+            assert!(cursor.step_signal(&memory).unwrap());
+            // The reserved area is past the end of this snapshot. aarch64-signal-vg:
+            // the missing record does not keep the handler VG or reject the step.
+            assert_eq!(cursor.location(VG), RegisterLocation::Null);
+            assert!(cursor.is_activation());
+            assert_eq!(cursor.lookup_ip(), 0x3000);
+            assert_eq!(cursor.read_reg(0, &memory, &registers).unwrap(), 42);
+            assert_eq!(cursor.read_reg(SP, &memory, &registers).unwrap(), 0x9000);
+            assert_eq!(cursor.read_reg(LR, &memory, &registers).unwrap(), 0x4004);
+            assert!(!cursor.is_signal_trampoline(&memory));
+            assert!(
+                cursor
+                    .step_dwarf(&row(SP, 0), &memory, &memory, &registers, None)
+                    .unwrap()
+            );
+            assert_eq!(cursor.pc(), 0x4004);
+        }
+    }
+
+    #[test]
+    fn truncated_signal_frame_does_not_change_cursor() {
+        let code = [0x68, 0x11, 0x80, 0xd2, 0x01, 0, 0, 0xd4];
+        let memory = SliceMemory::new(0x1000, &code);
+        let registers = captured(0x1000, 0x8000, 0x9000);
         let mut cursor = Cursor::new(&registers).unwrap();
-        assert!(cursor.is_linux_signal_trampoline(&memory));
-        assert!(cursor.step_linux_signal(&memory).unwrap());
-        // The reserved area is past the end of this snapshot. aarch64-signal-vg:
-        // the missing record does not keep the handler VG or reject the step.
-        assert_eq!(cursor.location(VG), RegisterLocation::Null);
-        assert!(cursor.is_activation());
-        assert_eq!(cursor.lookup_ip(), 0x3000);
-        assert_eq!(cursor.read_reg(0, &memory, &registers).unwrap(), 42);
-        assert_eq!(cursor.read_reg(SP, &memory, &registers).unwrap(), 0x9000);
-        assert_eq!(cursor.read_reg(LR, &memory, &registers).unwrap(), 0x4004);
-        assert!(!cursor.is_linux_signal_trampoline(&memory));
+        assert_eq!(cursor.step_signal(&memory), Err(UnwindError::Invalid));
+        assert_eq!(cursor.pc(), 0x1000);
+        assert_eq!(cursor.read_reg(SP, &memory, &registers).unwrap(), 0x8000);
+    }
+
+    const IMAGE: u64 = 0x1000;
+    const FRAME: u64 = 0x2000;
+
+    fn sve_header(vl: u16, flags: u16) -> [u8; 24] {
+        let mut rec = [0u8; 24];
+        rec[..4].copy_from_slice(&0x5356_4501u32.to_le_bytes());
+        rec[4..8].copy_from_slice(&16u32.to_le_bytes());
+        rec[8..10].copy_from_slice(&vl.to_le_bytes());
+        rec[10..12].copy_from_slice(&flags.to_le_bytes());
+        rec
+    }
+
+    fn signal_image(records: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0u8; (FRAME - IMAGE) as usize + 592 + records.len()];
+        bytes[..8].copy_from_slice(&[0x68, 0x11, 0x80, 0xd2, 0x01, 0, 0, 0xd4]);
+        // DWARF 5 §2.5.1.3 DW_OP_bregx VG, 0. The unavailable-VG row uses it as its CFA.
+        bytes[8..11].copy_from_slice(&[0x92, 0x2e, 0x00]);
+        let gpr = (FRAME - IMAGE) as usize + 312;
+        bytes[gpr..gpr + 8].copy_from_slice(&42u64.to_le_bytes());
+        bytes[gpr + 30 * 8..][..8].copy_from_slice(&0x4004u64.to_le_bytes());
+        bytes[gpr + 31 * 8..][..8].copy_from_slice(&0x9000u64.to_le_bytes());
+        bytes[gpr + 32 * 8..][..8].copy_from_slice(&0x3000u64.to_le_bytes());
+        let reserved = (FRAME - IMAGE) as usize + 592;
+        bytes[reserved..reserved + records.len()].copy_from_slice(records);
+        let slot = (FRAME - 16 - IMAGE) as usize;
+        bytes[slot..slot + 8].copy_from_slice(&2u64.to_le_bytes());
+        bytes
+    }
+
+    fn cross_signal(bytes: &[u8]) -> Cursor {
+        let memory = SliceMemory::new(IMAGE, bytes);
+        let registers = captured(0x5000, FRAME, IMAGE);
+        let mut cursor = Cursor::new(&registers).unwrap();
+        let mut row = row(SP, 0);
+        row.set_reg_rule(VG, RegRule::Offset(-16)).unwrap();
         assert!(
             cursor
-                .step_dwarf(&row(SP, 0), &memory, &memory, &registers, None)
+                .step_dwarf(&row, &memory, &memory, &registers, None)
                 .unwrap()
         );
-        assert_eq!(cursor.pc(), 0x4004);
-    }
-}
-
-#[test]
-fn truncated_signal_frame_does_not_change_cursor() {
-    let code = [0x68, 0x11, 0x80, 0xd2, 0x01, 0, 0, 0xd4];
-    let memory = SliceMemory::new(0x1000, &code);
-    let registers = captured(0x1000, 0x8000, 0x9000);
-    let mut cursor = Cursor::new(&registers).unwrap();
-    assert_eq!(cursor.step_linux_signal(&memory), Err(UnwindError::Invalid));
-    assert_eq!(cursor.pc(), 0x1000);
-    assert_eq!(cursor.read_reg(SP, &memory, &registers).unwrap(), 0x8000);
-}
-
-const IMAGE: u64 = 0x1000;
-const FRAME: u64 = 0x2000;
-
-fn sve_header(vl: u16, flags: u16) -> [u8; 24] {
-    let mut rec = [0u8; 24];
-    rec[..4].copy_from_slice(&0x5356_4501u32.to_le_bytes());
-    rec[4..8].copy_from_slice(&16u32.to_le_bytes());
-    rec[8..10].copy_from_slice(&vl.to_le_bytes());
-    rec[10..12].copy_from_slice(&flags.to_le_bytes());
-    rec
-}
-
-fn signal_image(records: &[u8]) -> Vec<u8> {
-    let mut bytes = vec![0u8; (FRAME - IMAGE) as usize + 592 + records.len()];
-    bytes[..8].copy_from_slice(&[0x68, 0x11, 0x80, 0xd2, 0x01, 0, 0, 0xd4]);
-    // DWARF 5 §2.5.1.3 DW_OP_bregx VG, 0. The unavailable-VG row uses it as its CFA.
-    bytes[8..11].copy_from_slice(&[0x92, 0x2e, 0x00]);
-    let gpr = (FRAME - IMAGE) as usize + 312;
-    bytes[gpr..gpr + 8].copy_from_slice(&42u64.to_le_bytes());
-    bytes[gpr + 30 * 8..][..8].copy_from_slice(&0x4004u64.to_le_bytes());
-    bytes[gpr + 31 * 8..][..8].copy_from_slice(&0x9000u64.to_le_bytes());
-    bytes[gpr + 32 * 8..][..8].copy_from_slice(&0x3000u64.to_le_bytes());
-    let reserved = (FRAME - IMAGE) as usize + 592;
-    bytes[reserved..reserved + records.len()].copy_from_slice(records);
-    let slot = (FRAME - 16 - IMAGE) as usize;
-    bytes[slot..slot + 8].copy_from_slice(&2u64.to_le_bytes());
-    bytes
-}
-
-fn cross_signal(bytes: &[u8]) -> Cursor {
-    let memory = SliceMemory::new(IMAGE, bytes);
-    let registers = captured(0x5000, FRAME, IMAGE);
-    let mut cursor = Cursor::new(&registers).unwrap();
-    let mut row = row(SP, 0);
-    row.set_reg_rule(VG, RegRule::Offset(-16)).unwrap();
-    assert!(
+        assert_eq!(cursor.location(VG), RegisterLocation::Mem(FRAME - 16));
+        assert!(cursor.step_signal(&memory).unwrap());
         cursor
-            .step_dwarf(&row, &memory, &memory, &registers, None)
-            .unwrap()
-    );
-    assert_eq!(cursor.location(VG), RegisterLocation::Mem(FRAME - 16));
-    assert!(cursor.step_linux_signal(&memory).unwrap());
-    cursor
-}
-
-#[test]
-fn signal_vg_uses_the_interrupted_length_not_the_handler_save() {
-    // AADWARF64 §4.1 and Linux arm64 sigcontext.h. SME documentation §4: the
-    // handler runs with streaming mode off, so its saved VG is not the
-    // interrupted length. vl 64 with SVE_SIG_FLAG_SM is VG 8; vl 32 without
-    // the flag is VG 4. The handler slot holds 2.
-    for (vl, flags, vg) in [(64u16, 1u16, 8u64), (32, 0, 4)] {
-        let bytes = signal_image(&sve_header(vl, flags));
-        let memory = SliceMemory::new(IMAGE, &bytes);
-        let registers = captured(0, 0, 0);
-        let mut cursor = cross_signal(&bytes);
-        assert_eq!(cursor.location(VG), RegisterLocation::Val(vg));
-        assert_eq!(cursor.read_reg(VG, &memory, &registers).unwrap(), vg);
-        assert_eq!(cursor.pc(), 0x3000);
-        assert_eq!(cursor.read_reg(0, &memory, &registers).unwrap(), 42);
-        assert!(
-            cursor
-                .step_dwarf(&row(SP, 0), &memory, &memory, &registers, None)
-                .unwrap()
-        );
-        assert_eq!(cursor.pc(), 0x4004);
-        assert_eq!(cursor.read_reg(VG, &memory, &registers).unwrap(), vg);
     }
-}
 
-#[test]
-fn signal_vg_in_an_extended_context() {
-    for pad in [8u64, 16] {
-        let payload = 32 + pad;
-        let reserved = FRAME + 592;
-        let data = reserved + payload;
-        let mut records = vec![0u8; payload as usize + 32];
-        records[..4].copy_from_slice(&0x4558_5401u32.to_le_bytes());
-        records[4..8].copy_from_slice(&32u32.to_le_bytes());
-        records[8..16].copy_from_slice(&data.to_le_bytes());
-        records[16..20].copy_from_slice(&32u32.to_le_bytes());
-        let sve = payload as usize;
-        records[sve..sve + 4].copy_from_slice(&0x5356_4501u32.to_le_bytes());
-        records[sve + 4..sve + 8].copy_from_slice(&16u32.to_le_bytes());
-        records[sve + 8..sve + 10].copy_from_slice(&128u16.to_le_bytes());
-        records[sve + 10..sve + 12].copy_from_slice(&1u16.to_le_bytes());
-        let bytes = signal_image(&records);
-        let memory = SliceMemory::new(IMAGE, &bytes);
-        let cursor = cross_signal(&bytes);
-        assert_eq!(
-            cursor.read_reg(VG, &memory, &captured(0, 0, 0)).unwrap(),
-            16
-        );
+    #[test]
+    fn signal_vg_uses_the_interrupted_length_not_the_handler_save() {
+        // AADWARF64 §4.1 and Linux arm64 sigcontext.h. SME documentation §4: the
+        // handler runs with streaming mode off, so its saved VG is not the
+        // interrupted length. vl 64 with SVE_SIG_FLAG_SM is VG 8; vl 32 without
+        // the flag is VG 4. The handler slot holds 2.
+        for (vl, flags, vg) in [(64u16, 1u16, 8u64), (32, 0, 4)] {
+            let bytes = signal_image(&sve_header(vl, flags));
+            let memory = SliceMemory::new(IMAGE, &bytes);
+            let registers = captured(0, 0, 0);
+            let mut cursor = cross_signal(&bytes);
+            assert_eq!(cursor.location(VG), RegisterLocation::Val(vg));
+            assert_eq!(cursor.read_reg(VG, &memory, &registers).unwrap(), vg);
+            assert_eq!(cursor.pc(), 0x3000);
+            assert_eq!(cursor.read_reg(0, &memory, &registers).unwrap(), 42);
+            assert!(
+                cursor
+                    .step_dwarf(&row(SP, 0), &memory, &memory, &registers, None)
+                    .unwrap()
+            );
+            assert_eq!(cursor.pc(), 0x4004);
+            assert_eq!(cursor.read_reg(VG, &memory, &registers).unwrap(), vg);
+        }
     }
-}
 
-#[test]
-fn unavailable_signal_vg_does_not_block_a_row_that_ignores_it() {
-    let missing = [0u8; 8];
-    let unknown_flag = sve_header(64, 2);
-    let bad_vl = sve_header(24, 0);
-    let header = sve_header(64, 1);
-    let truncated = &header[..8];
-    for records in [
-        &[][..],
-        &missing[..],
-        &unknown_flag[..],
-        &bad_vl[..],
-        truncated,
-    ] {
-        let bytes = signal_image(records);
-        let memory = SliceMemory::new(IMAGE, &bytes);
-        let registers = captured(0, 0, 0);
-        let mut cursor = cross_signal(&bytes);
-        assert_eq!(cursor.location(VG), RegisterLocation::Null);
-        assert_eq!(cursor.pc(), 0x3000);
-        let mut uses_vg = row(SP, 0);
-        uses_vg.cfa = CfaRule::Expression {
-            addr: IMAGE + 8,
-            len: 3,
-        };
-        assert_eq!(
-            cursor.step_dwarf(&uses_vg, &memory, &memory, &registers, None),
-            Err(UnwindError::BadReg)
-        );
-        assert_eq!(cursor.pc(), 0x3000);
-        assert!(
-            cursor
-                .step_dwarf(&row(SP, 0), &memory, &memory, &registers, None)
-                .unwrap()
-        );
-        assert_eq!(cursor.pc(), 0x4004);
+    #[test]
+    fn signal_vg_in_an_extended_context() {
+        for pad in [8u64, 16] {
+            let payload = 32 + pad;
+            let reserved = FRAME + 592;
+            let data = reserved + payload;
+            let mut records = vec![0u8; payload as usize + 32];
+            records[..4].copy_from_slice(&0x4558_5401u32.to_le_bytes());
+            records[4..8].copy_from_slice(&32u32.to_le_bytes());
+            records[8..16].copy_from_slice(&data.to_le_bytes());
+            records[16..20].copy_from_slice(&32u32.to_le_bytes());
+            let sve = payload as usize;
+            records[sve..sve + 4].copy_from_slice(&0x5356_4501u32.to_le_bytes());
+            records[sve + 4..sve + 8].copy_from_slice(&16u32.to_le_bytes());
+            records[sve + 8..sve + 10].copy_from_slice(&128u16.to_le_bytes());
+            records[sve + 10..sve + 12].copy_from_slice(&1u16.to_le_bytes());
+            let bytes = signal_image(&records);
+            let memory = SliceMemory::new(IMAGE, &bytes);
+            let cursor = cross_signal(&bytes);
+            assert_eq!(
+                cursor.read_reg(VG, &memory, &captured(0, 0, 0)).unwrap(),
+                16
+            );
+        }
+    }
+
+    #[test]
+    fn unavailable_signal_vg_does_not_block_a_row_that_ignores_it() {
+        let missing = [0u8; 8];
+        let unknown_flag = sve_header(64, 2);
+        let bad_vl = sve_header(24, 0);
+        let header = sve_header(64, 1);
+        let truncated = &header[..8];
+        for records in [
+            &[][..],
+            &missing[..],
+            &unknown_flag[..],
+            &bad_vl[..],
+            truncated,
+        ] {
+            let bytes = signal_image(records);
+            let memory = SliceMemory::new(IMAGE, &bytes);
+            let registers = captured(0, 0, 0);
+            let mut cursor = cross_signal(&bytes);
+            assert_eq!(cursor.location(VG), RegisterLocation::Null);
+            assert_eq!(cursor.pc(), 0x3000);
+            let mut uses_vg = row(SP, 0);
+            uses_vg.cfa = CfaRule::Expression {
+                addr: IMAGE + 8,
+                len: 3,
+            };
+            assert_eq!(
+                cursor.step_dwarf(&uses_vg, &memory, &memory, &registers, None),
+                Err(UnwindError::BadReg)
+            );
+            assert_eq!(cursor.pc(), 0x3000);
+            assert!(
+                cursor
+                    .step_dwarf(&row(SP, 0), &memory, &memory, &registers, None)
+                    .unwrap()
+            );
+            assert_eq!(cursor.pc(), 0x4004);
+        }
     }
 }
 
@@ -503,7 +509,10 @@ fn unsupported_return_column_is_a_bad_frame() {
     assert_eq!(cursor.pc(), 0x1000);
 }
 
-#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "freebsd")
+))]
 // AAPCS64 §6.4.6 frame record with AADWARF64 §4.4 signing state.
 // HINT encodings for PACIASP/AUTIASP also run on pre-PAuth cores.
 core::arch::global_asm!(
@@ -538,7 +547,10 @@ core::arch::global_asm!(
     ".size aarch64_pac_fixture, .-aarch64_pac_fixture",
 );
 
-#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "freebsd")
+))]
 #[test]
 fn assembles_and_unwinds_a_pac_frame() {
     use reunwind_dwarf::{PointerBases, TableFormat, evaluate_cfi, parse_fde, search_unwind_table};

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
 
-//! Native Linux AArch64 unwinding from a public unwind context or signal context.
+//! Native AArch64 unwinding from a public unwind context or signal context.
 
 use reunwind_core::{MemoryAccess, UnwindError};
 use reunwind_dwarf::{CfiRegState, RegisterLocation, RegisterReader};
@@ -14,17 +14,13 @@ use reunwind_os::mem_validate;
 use crate::{Cursor, NUM_REGS, PC, PSTATE, SP, VG, fp_index};
 
 mod fallback;
-use crate::signal_vectors::{
-    FPSIMD_MAGIC, FPSIMD_SIZE, SIGINFO_SIZE, SIGNAL_RECORDS, signal_fp_base,
+use crate::context::{
+    self, SIGINFO_SIZE, UCONTEXT_GPRS, captured_fp, signal_fp_base, signal_vector_granule,
 };
 
-// libunwind-aarch64.h and Linux arm64 uapi/asm/{ucontext,sigcontext}.h: the
-// compact and full Linux contexts share the prefix up through PSTATE. The
-// aligned ucontext prefix (176) and fault_address (8) precede x0.
-const UCONTEXT_GPRS: u64 = 184;
 const REG_BYTES: usize = size_of::<u64>();
 
-/// A cursor for the integer and SIMD registers of the current Linux AArch64 process.
+/// A cursor for the integer and SIMD registers of the current AArch64 process.
 #[derive(Clone, Debug)]
 pub struct LocalCursor {
     cursor: Cursor,
@@ -36,7 +32,7 @@ pub struct LocalCursor {
 }
 
 impl LocalCursor {
-    /// Copy the integer registers from a Linux `unw_context_t` or signal `ucontext_t`.
+    /// Copy the integer registers from an `unw_context_t` or signal `ucontext_t`.
     ///
     /// Set `signal_frame` for the kernel-provided context passed to a signal handler.
     /// The public `unw_getcontext` macro leaves PSTATE uninitialized, so other contexts
@@ -74,15 +70,7 @@ impl LocalCursor {
         let (fp_base, initialized_fp) = if signal_frame {
             (signal_fp_base(&LocalMemory, address)?, u32::MAX)
         } else if has_fp_storage {
-            let record = address
-                .checked_add(SIGNAL_RECORDS)
-                .ok_or(UnwindError::BadFrame)?;
-            let base = record.checked_add(16).ok_or(UnwindError::BadFrame)?;
-            // Older libunwind-aarch64.h macros captured only integer registers.
-            // Their reserved slots remain accessible through the public FP API.
-            let size_slot = record.checked_add(4).ok_or(UnwindError::BadFrame)?;
-            let initialized = LocalMemory.read_u32(record) == Ok(FPSIMD_MAGIC)
-                && LocalMemory.read_u32(size_slot) == Ok(FPSIMD_SIZE as u32);
+            let (base, initialized) = captured_fp(address)?;
             (Some(base), if initialized { u32::MAX } else { 0 })
         } else {
             (None, 0)
@@ -113,7 +101,7 @@ impl LocalCursor {
             // interrupted VL as trampoline traversal, including extra_context.
             // Why: commit 7001a99f only searches the inline signal records,
             // and commit 3dfb1000 reads the handler's VG if there is none.
-            crate::linux::signal_vector_granule(&LocalMemory, frame)?
+            signal_vector_granule(&LocalMemory, frame)?
         } else {
             reunwind_os::local_dwarf::live_vector_granule()
                 .map_or(RegisterLocation::Null, RegisterLocation::Val)
@@ -155,19 +143,29 @@ impl LocalCursor {
         self.signal_frame
     }
 
-    /// Address of V0 in the kernel FPSIMD record used for signal resume.
+    /// Address of V0 in the signal frame, used for signal resume.
     pub fn signal_fpreg_base(&self) -> Option<u64> {
         self.signal_frame.and(self.fp_base)
     }
 
-    /// Whether the current frame is the Linux signal restorer.
+    /// Locate the first Z register and its byte stride in the signal frame when SVE is live
+    /// and resuming needs them to agree with the V registers.
+    pub fn signal_sve_registers(&self) -> Result<Option<(u64, u64)>, UnwindError> {
+        let frame = self.signal_frame.ok_or(UnwindError::BadFrame)?;
+        let ucontext = frame
+            .checked_add(SIGINFO_SIZE)
+            .ok_or(UnwindError::BadFrame)?;
+        context::signal_sve_registers(ucontext)
+    }
+
+    /// Whether the current frame is the signal trampoline.
     pub fn is_signal_frame(&self) -> bool {
-        self.cursor.is_linux_signal_trampoline(&LocalMemory)
+        self.cursor.is_signal_trampoline(&LocalMemory)
     }
 
     /// Explicit query for unw_is_signal_frame(3), including unavailable code.
     pub fn try_is_signal_frame(&self) -> Result<bool, UnwindError> {
-        self.cursor.try_is_linux_signal_trampoline(&LocalMemory)
+        self.cursor.try_is_signal_trampoline(&LocalMemory)
     }
 
     /// Classify the current PC using fault-checked local instruction reads.
@@ -377,7 +375,7 @@ impl LocalCursor {
         Ok(())
     }
 
-    /// Advance through a Linux signal trampoline, a loaded ELF's DWARF row, or a frame record.
+    /// Advance through a signal trampoline, a loaded ELF's DWARF row, or a frame record.
     pub fn step(&mut self) -> Result<bool, UnwindError> {
         // SAFETY: No foreign iterator is used by the standalone cursor.
         self.step_with(|ip| unsafe { dwarf_row(ip, None).map(|(_, _, row)| row) })

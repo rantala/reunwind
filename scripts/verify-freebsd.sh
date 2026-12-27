@@ -2,14 +2,30 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 # Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
 
-# Build the x86-64 C libraries for FreeBSD and run the C ABI fixtures that apply there.
+# Build the C libraries for FreeBSD and run the C ABI fixtures that apply there.
 # On FreeBSD everything happens on the machine itself. Elsewhere, set FREEBSD_SYSROOT to
 # cross-compile with Clang and LLD, and FREEBSD_RUNNER to a command, such as
 # `ssh root@host`, that runs its last argument in a shell on a FreeBSD machine.
+# FREEBSD_TARGET selects x86_64-unknown-freebsd or aarch64-unknown-freebsd.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-target=x86_64-unknown-freebsd
+if [[ $(uname -s) == FreeBSD ]]; then
+    case $(uname -p) in
+        amd64) host=x86_64 ;;
+        *) host=$(uname -p) ;;
+    esac
+fi
+target=${FREEBSD_TARGET:-${host:-x86_64}-unknown-freebsd}
+arch=${target%%-*}
+case $arch in
+    x86_64) packages=(-plibunwind-{ptrace,coredump,setjmp}-cabi) ;;
+    aarch64) packages=() ;;
+    *)
+        echo "ERROR: No fixtures for $target" >&2
+        exit 1
+        ;;
+esac
 profile=${REUNWIND_PROFILE:-debug}
 target_dir=${CARGO_TARGET_DIR:-target}
 cargo_args=()
@@ -19,18 +35,18 @@ compiler=(cc)
 # Rust omits unwind tables on FreeBSD by default when panics abort.
 rustflags=-Cforce-unwind-tables=yes
 if [[ $(uname -s) != FreeBSD ]]; then
-    : "${FREEBSD_SYSROOT:?set it to the root of a FreeBSD amd64 base system}"
+    : "${FREEBSD_SYSROOT:?set it to the root of a FreeBSD base system}"
     : "${FREEBSD_RUNNER:?set it to a command that runs a shell command on FreeBSD}"
-    compiler=(clang --target=x86_64-unknown-freebsd "--sysroot=$FREEBSD_SYSROOT" -fuse-ld=lld)
-    export CARGO_TARGET_X86_64_UNKNOWN_FREEBSD_LINKER=clang
-    export CC_x86_64_unknown_freebsd="${compiler[*]}"
+    compiler=(clang "--target=$target" "--sysroot=$FREEBSD_SYSROOT" -fuse-ld=lld)
+    export "CARGO_TARGET_${arch^^}_UNKNOWN_FREEBSD_LINKER=clang"
+    export "CC_${target//-/_}=${compiler[*]}"
     for flag in "${compiler[@]:1}"; do rustflags+=" -Clink-arg=$flag"; done
 fi
-export CARGO_TARGET_X86_64_UNKNOWN_FREEBSD_RUSTFLAGS="$rustflags${RUSTFLAGS:+ $RUSTFLAGS}"
+export "CARGO_TARGET_${arch^^}_UNKNOWN_FREEBSD_RUSTFLAGS=$rustflags${RUSTFLAGS:+ $RUSTFLAGS}"
 unset RUSTFLAGS
 
-cargo build --locked --target "$target" "${cargo_args[@]}" -p libunwind-cabi -p libunwind-cabi-x86_64 \
-    -p libunwind-ptrace-cabi -p libunwind-coredump-cabi -p libunwind-setjmp-cabi
+cargo build --locked --target "$target" "${cargo_args[@]}" -p libunwind-cabi \
+    -p "libunwind-cabi-$arch" "${packages[@]}"
 
 stage=$target_dir/freebsd-stage
 rm -rf "$stage"
@@ -38,18 +54,26 @@ mkdir -p "$stage/lib" "$stage/include" "$stage/bin"
 scripts/stage-headers.sh "$stage/include"
 mkdir "$stage/upstream-test-include"
 cp vendor/libunwind/include/compiler.h "$stage/upstream-test-include/"
-for soname in libunwind.so.11 libunwind-x86_64.so.11 libunwind-ptrace.so.0 \
-    libunwind-coredump.so.0 libunwind-setjmp.so.0; do
+sonames=(libunwind.so.11 "libunwind-$arch.so.11")
+if [[ $arch == x86_64 ]]; then
+    sonames+=(libunwind-ptrace.so.0 libunwind-coredump.so.0 libunwind-setjmp.so.0)
+fi
+for soname in "${sonames[@]}"; do
     name=${soname%.so.*}
     built=$target_dir/$target/$profile/${name//-/_}
     cp "$built.so" "$stage/lib/$soname"
     ln -s "$soname" "$stage/lib/$name.so"
     cp "$built.a" "$stage/lib/$name.a"
 done
-scripts/check-symbols.sh "$stage/lib/libunwind.so.11" "$stage/lib/libunwind-x86_64.so.11"
-scripts/check-symbols.sh --ptrace "$stage/lib/libunwind-ptrace.so.0"
-scripts/check-symbols.sh --coredump "$stage/lib/libunwind-coredump.so.0"
-scripts/check-symbols.sh --setjmp-freebsd "$stage/lib/libunwind-setjmp.so.0"
+if [[ $arch == x86_64 ]]; then
+    scripts/check-symbols.sh "$stage/lib/libunwind.so.11" "$stage/lib/libunwind-x86_64.so.11"
+    scripts/check-symbols.sh --ptrace "$stage/lib/libunwind-ptrace.so.0"
+    scripts/check-symbols.sh --coredump "$stage/lib/libunwind-coredump.so.0"
+    scripts/check-symbols.sh --setjmp-freebsd "$stage/lib/libunwind-setjmp.so.0"
+else
+    scripts/check-symbols.sh "--$arch-native" "$stage/lib/libunwind.so.11"
+    scripts/check-symbols.sh "--$arch-native-generic" "$stage/lib/libunwind-$arch.so.11"
+fi
 
 # Also used by build-name-fixtures.sh.
 cc() {
@@ -83,81 +107,83 @@ fixture() {
     echo >>"$stage/run.sh"
 }
 
-shared=(-L"$stage/lib" -lunwind-x86_64 -lunwind)
-static=("$stage/lib/libunwind-x86_64.a" "$stage/lib/libunwind.a")
-local_shared=(-DUNW_LOCAL_ONLY -L"$stage/lib" -lunwind)
-local_static=(-DUNW_LOCAL_ONLY "$stage/lib/libunwind.a")
+shared=(-L"$stage/lib" "-lunwind-$arch" -lunwind)
+static=("$stage/lib/libunwind-$arch.a" "$stage/lib/libunwind.a")
+local_shared=(-DUNW_LOCAL_ONLY= -L"$stage/lib" -lunwind)
+local_static=(-DUNW_LOCAL_ONLY= "$stage/lib/libunwind.a")
 tests=tests/c-abi
 upstream=vendor/libunwind/tests
 
-fixture test-local -- $tests/test_layout_and_symbols.c "${local_shared[@]}"
-fixture test-local-static -- $tests/test_layout_and_symbols.c "${local_static[@]}" \
-    -Wl,--export-dynamic-symbol=unw_backtrace2
-fixture test-generic -- $tests/test_layout_and_symbols.c "${shared[@]}"
-fixture test-generic-static -- $tests/test_layout_and_symbols.c "${static[@]}"
-fixture test-perf-probe -- $tests/test_perf_probe.c "${shared[@]}"
-fixture test-remote-unwind -- -rdynamic $tests/test_remote_unwind.c \
-    $upstream/x64-test-dwarf-expressions.S "${shared[@]}"
-fixture upstream-test-init-remote -- -w -I"$stage/upstream-test-include" \
-    $upstream/test-init-remote.c "${static[@]}"
-fixture test-eh-frame-hdr -- $tests/test_eh_frame_hdr.c "${local_shared[@]}"
-fixture test-local-stack "$profile" -- -O2 $tests/test_local_stack.c "$stage/lib/libunwind.a"
 cc -O2 -shared -fPIC -fomit-frame-pointer -fasynchronous-unwind-tables \
     -fno-optimize-sibling-calls $tests/unlinked.c -o "$stage/lib/unlinked.so"
-fixture test-sigprof ../lib/unlinked.so -- -O2 $tests/test_sigprof.c "${local_shared[@]:1}"
-fixture test-phase3-apis -- -fno-omit-frame-pointer $tests/test_phase3_apis.c "${local_shared[@]}"
-for variant in local generic; do
-    libs=("${local_shared[@]}")
-    if [[ $variant == generic ]]; then libs=("${shared[@]}"); fi
-    fixture "test-resume-signal-$variant" -- $tests/test_resume_signal.c "${libs[@]}"
-    fixture "test-cancel-$variant" -- $tests/test_cancel.c "${libs[@]}"
-    fixture "test-dyn-cache-$variant" -- -fno-omit-frame-pointer $tests/test_dyn_cache.c "${libs[@]}"
-done
-fixture test-debug-frame -- -fno-omit-frame-pointer $tests/test_debug_frame.c \
-    $tests/debug_frame_fixture.S "${shared[@]}"
-# Clang does not assemble the directives in test_expression_stack.c.
-for name in native_cache overlapping_fdes no_frame_header; do
-    extra=()
-    if [[ $name == overlapping_fdes ]]; then extra=($tests/overlapping_fdes.S); fi
-    if [[ $name == no_frame_header ]]; then extra=(-Wl,--no-eh-frame-hdr); fi
-    fixture "test-$name" -- "$tests/test_$name.c" "${extra[@]}" "${local_shared[@]}"
-done
-pie=(-fno-pie)
-fixture test-plt-entry -- $tests/test_plt_entry.c "${local_shared[@]}"
-pie=(-fPIE -pie)
 
-source scripts/build-name-fixtures.sh
-# PATH_MAX is 1024.
-build_name_fixtures "$stage/bin" $tests/test_name_lookup.c 3
-names=("${NAME_FIXTURES[@]/#"$stage/bin"/.}")
-fixture test-name-lookup-local "${names[@]}" -- $tests/test_name_lookup.c "${local_shared[@]}"
-fixture test-name-lookup-generic "${names[@]}" -- $tests/test_name_lookup.c "${shared[@]}"
-fixture test-name-lookup-generic-static "${names[@]}" -- $tests/test_name_lookup.c "${static[@]}"
+x86_64_fixtures() {
+    fixture test-local -- $tests/test_layout_and_symbols.c "${local_shared[@]}"
+    fixture test-local-static -- $tests/test_layout_and_symbols.c "${local_static[@]}" \
+        -Wl,--export-dynamic-symbol=unw_backtrace2
+    fixture test-generic -- $tests/test_layout_and_symbols.c "${shared[@]}"
+    fixture test-generic-static -- $tests/test_layout_and_symbols.c "${static[@]}"
+    fixture test-perf-probe -- $tests/test_perf_probe.c "${shared[@]}"
+    fixture test-remote-unwind -- -rdynamic $tests/test_remote_unwind.c \
+        $upstream/x64-test-dwarf-expressions.S "${shared[@]}"
+    fixture upstream-test-init-remote -- -w -I"$stage/upstream-test-include" \
+        $upstream/test-init-remote.c "${static[@]}"
+    fixture test-eh-frame-hdr -- $tests/test_eh_frame_hdr.c "${local_shared[@]}"
+    fixture test-local-stack "$profile" -- -O2 $tests/test_local_stack.c "$stage/lib/libunwind.a"
+    fixture test-sigprof ../lib/unlinked.so -- -O2 $tests/test_sigprof.c "${local_shared[@]:1}"
+    fixture test-phase3-apis -- -fno-omit-frame-pointer $tests/test_phase3_apis.c "${local_shared[@]}"
+    for variant in local generic; do
+        libs=("${local_shared[@]}")
+        if [[ $variant == generic ]]; then libs=("${shared[@]}"); fi
+        fixture "test-resume-signal-$variant" -- $tests/test_resume_signal.c "${libs[@]}"
+        fixture "test-cancel-$variant" -- $tests/test_cancel.c "${libs[@]}"
+        fixture "test-dyn-cache-$variant" -- -fno-omit-frame-pointer $tests/test_dyn_cache.c "${libs[@]}"
+    done
+    fixture test-debug-frame -- -fno-omit-frame-pointer $tests/test_debug_frame.c \
+        $tests/debug_frame_fixture.S "${shared[@]}"
+    # Clang does not assemble the directives in test_expression_stack.c.
+    for name in native_cache overlapping_fdes no_frame_header; do
+        extra=()
+        if [[ $name == overlapping_fdes ]]; then extra=($tests/overlapping_fdes.S); fi
+        if [[ $name == no_frame_header ]]; then extra=(-Wl,--no-eh-frame-hdr); fi
+        fixture "test-$name" -- "$tests/test_$name.c" "${extra[@]}" "${local_shared[@]}"
+    done
+    pie=(-fno-pie)
+    fixture test-plt-entry -- $tests/test_plt_entry.c "${local_shared[@]}"
+    pie=(-fPIE -pie)
 
-for opt in -O0 -O2; do
-    setjmp=("$opt" -DUNWIND_LONGJMP $tests/test_setjmp.c)
-    fixture "test-setjmp$opt" -- "${setjmp[@]}" -L"$stage/lib" -lunwind-setjmp "${local_shared[@]:1}"
-    fixture "test-setjmp-static$opt" -- "${setjmp[@]}" "$stage/lib/libunwind-setjmp.a" "$stage/lib/libunwind.a"
-done
-fixture upstream-test-setjmp -- -w -I"$stage/upstream-test-include" $upstream/test-setjmp.c \
-    -L"$stage/lib" -lunwind-setjmp "${local_shared[@]:1}"
+    source scripts/build-name-fixtures.sh
+    # PATH_MAX is 1024.
+    build_name_fixtures "$stage/bin" $tests/test_name_lookup.c 3
+    names=("${NAME_FIXTURES[@]/#"$stage/bin"/.}")
+    fixture test-name-lookup-local "${names[@]}" -- $tests/test_name_lookup.c "${local_shared[@]}"
+    fixture test-name-lookup-generic "${names[@]}" -- $tests/test_name_lookup.c "${shared[@]}"
+    fixture test-name-lookup-generic-static "${names[@]}" -- $tests/test_name_lookup.c "${static[@]}"
 
-ptrace_sources=($tests/test_ptrace.c $tests/x86_64_ptrace_frames.S)
-backend=(-O2 -DPTRACE_BACKEND_TEST "${ptrace_sources[@]}" $tests/x86_64_ptrace_accessors.c)
-companion=(-L"$stage/lib" -lunwind-ptrace "${shared[@]}")
-fixture ptrace-native -- -O2 -DPTRACE_NATIVE_COMPANION "${ptrace_sources[@]}" "${companion[@]}"
-fixture ptrace-shared -- "${backend[@]}" "${companion[@]}"
-fixture ptrace-debug-frame -- -DPTRACE_DEBUG_FRAME "${backend[@]}" "${companion[@]}"
-fixture ptrace-static -- "${backend[@]}" "$stage/lib/libunwind-ptrace.a" "${static[@]}"
-echo 'export PTRACE_TEST_DEBUG_FILE=$PWD/ptrace.debug' >>"$stage/run.sh"
-fixture ptrace-debuglink -- -DPTRACE_TEST_DEBUGLINK "${backend[@]}" "${companion[@]}"
-objcopy --only-keep-debug "$stage/bin/ptrace-debuglink" "$stage/bin/ptrace.debug"
-objcopy --strip-all --add-gnu-debuglink="$stage/bin/ptrace.debug" "$stage/bin/ptrace-debuglink"
+    for opt in -O0 -O2; do
+        setjmp=("$opt" -DUNWIND_LONGJMP $tests/test_setjmp.c)
+        fixture "test-setjmp$opt" -- "${setjmp[@]}" -L"$stage/lib" -lunwind-setjmp "${local_shared[@]:1}"
+        fixture "test-setjmp-static$opt" -- "${setjmp[@]}" "$stage/lib/libunwind-setjmp.a" "$stage/lib/libunwind.a"
+    done
+    fixture upstream-test-setjmp -- -w -I"$stage/upstream-test-include" $upstream/test-setjmp.c \
+        -L"$stage/lib" -lunwind-setjmp "${local_shared[@]:1}"
 
-compile core-frames -O1 $tests/coredump_frames.c
-compile core-walk -O2 $tests/test_coredump.c -L"$stage/lib" -lunwind-coredump "${shared[@]}"
-compile core-walk-static -O2 $tests/test_coredump.c "$stage/lib/libunwind-coredump.a" "${static[@]}"
-cat >>"$stage/run.sh" <<'RUN'
+    ptrace_sources=($tests/test_ptrace.c $tests/x86_64_ptrace_frames.S)
+    backend=(-O2 -DPTRACE_BACKEND_TEST "${ptrace_sources[@]}" $tests/x86_64_ptrace_accessors.c)
+    companion=(-L"$stage/lib" -lunwind-ptrace "${shared[@]}")
+    fixture ptrace-native -- -O2 -DPTRACE_NATIVE_COMPANION "${ptrace_sources[@]}" "${companion[@]}"
+    fixture ptrace-shared -- "${backend[@]}" "${companion[@]}"
+    fixture ptrace-debug-frame -- -DPTRACE_DEBUG_FRAME "${backend[@]}" "${companion[@]}"
+    fixture ptrace-static -- "${backend[@]}" "$stage/lib/libunwind-ptrace.a" "${static[@]}"
+    echo 'export PTRACE_TEST_DEBUG_FILE=$PWD/ptrace.debug' >>"$stage/run.sh"
+    fixture ptrace-debuglink -- -DPTRACE_TEST_DEBUGLINK "${backend[@]}" "${companion[@]}"
+    objcopy --only-keep-debug "$stage/bin/ptrace-debuglink" "$stage/bin/ptrace.debug"
+    objcopy --strip-all --add-gnu-debuglink="$stage/bin/ptrace.debug" "$stage/bin/ptrace-debuglink"
+
+    compile core-frames -O1 $tests/coredump_frames.c
+    compile core-walk -O2 $tests/test_coredump.c -L"$stage/lib" -lunwind-coredump "${shared[@]}"
+    compile core-walk-static -O2 $tests/test_coredump.c "$stage/lib/libunwind-coredump.a" "${static[@]}"
+    cat >>"$stage/run.sh" <<'RUN'
 if [ "$(sysctl -n kern.corefile)" != %N.core ]; then
     echo "ERROR: kern.corefile must have its default value, %N.core" >&2
     exit 1
@@ -173,6 +199,41 @@ for mode in "" signal; do
     cmp walk.txt walk-static.txt
 done
 RUN
+}
+
+aarch64_fixtures() {
+    local name variant libs opt=(-std=gnu11 -O2)
+    fixture test-remote -- "${opt[@]}" $tests/test_aarch64_remote.c "${shared[@]}"
+    for name in native metadata fpreg signal_fpreg phdr local_only tables plt pac live_vg backtrace layout; do
+        fixture "test-aarch64-$name" -- "${opt[@]}" "$tests/test_aarch64_$name.c" "${local_shared[@]}"
+    done
+    echo './test-aarch64-phdr ../lib/unlinked.so' >>"$stage/run.sh"
+    for name in generic native metadata fpreg tables pac; do
+        fixture "test-aarch64-$name-generic" -- "${opt[@]}" "$tests/test_aarch64_$name.c" "${shared[@]}"
+    done
+    fixture test-generic-static -- "${opt[@]}" $tests/test_aarch64_generic.c "${static[@]}"
+    for variant in local generic; do
+        libs=("${local_shared[@]}")
+        if [[ $variant == generic ]]; then libs=("${shared[@]}"); fi
+        for name in cache reg_state dynamic; do
+            fixture "test-$name-$variant" -- "${opt[@]}" "$tests/test_native_$name.c" "${libs[@]}"
+        done
+        fixture "test-no-frame-header-$variant" -- "${opt[@]}" $tests/test_no_frame_header.c \
+            -Wl,--no-eh-frame-hdr "${libs[@]}"
+        fixture "test-debug-frame-$variant" -- "${opt[@]}" $tests/test_find_debug_frame.c \
+            $tests/find_debug_frame.S "${libs[@]}"
+        fixture "test-cancel-$variant" -- $tests/test_cancel.c "${libs[@]}"
+    done
+    # aarch64-test-signal-frame and aarch64-test-vg-fallback skip themselves on FreeBSD.
+    for name in test-reg-state test-iterate-phdr-reentry test-iterate-phdr-cache-null; do
+        fixture "upstream-$name" -- "${opt[@]}" -w -DHAVE_LINK_H -I"$stage/upstream-test-include" \
+            "$upstream/$name.c" "${local_shared[@]}"
+    done
+    fixture upstream-lr-fallback -- "${opt[@]}" -w -I"$stage/upstream-test-include" -I$upstream \
+        $upstream/aarch64-test-lr-fallback.c $upstream/aarch64-test-lr-fallback-asm.S "${local_shared[@]}"
+}
+
+"${arch}_fixtures"
 
 if [[ -n ${FREEBSD_RUNNER:-} ]]; then
     # shellcheck disable=SC2016 # Expanded on the other machine.

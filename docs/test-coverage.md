@@ -169,7 +169,7 @@ Measured on December 9, 2026.
 | Generic C ABI (`libunwind-cabi-aarch64/src`) | 394 / 473 (83.30%) |
 | Native cursor (`reunwind-arch-aarch64/src/local.rs`) | 467 / 534 (87.45%) |
 | Leaf stack-pointer recovery (`local/fallback.rs`) | 100 / 115 (86.96%) |
-| Signal vector records (`local/signal_vectors.rs`) | 57 / 66 (86.36%) |
+| Signal vector records (`context/linux.rs`) | 57 / 66 (86.36%) |
 
 ### RV64 LP64D
 

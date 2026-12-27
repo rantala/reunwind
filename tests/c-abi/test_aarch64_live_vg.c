@@ -4,11 +4,18 @@
 // Test initial VG and CFA for live and interrupted contexts (aarch64-signal-vg).
 #define UNW_LOCAL_ONLY
 #include <libunwind.h>
-#include <asm/hwcap.h>
+
+#include "aarch64_context.h"
+
+/* Linux arm64 elf_hwcaps.rst and FreeBSD <machine/elf.h>. */
+#ifndef HWCAP_SVE
+#define HWCAP_SVE (1 << 22)
+#endif
+#ifndef __FreeBSD__
 #include <asm/sigcontext.h>
-#include <assert.h>
-#include <sys/auxv.h>
 #include <sys/prctl.h>
+#endif
+#include <assert.h>
 #include <string.h>
 
 // DWARF 5 §6.4.2.2, §2.5.1 and AADWARF64 §4.1. CFA = SP + VG * 8.
@@ -26,14 +33,31 @@ static void check(unsigned vl, int mode)
     const uintptr_t pc = (uintptr_t)vg_frame + 4;
     if (!mode) {
         assert(unw_getcontext(&live) == 0);
-        live.uc_mcontext.pc = pc;
-        live.uc_mcontext.regs[30] = (uintptr_t)check;
-        live.uc_mcontext.sp = (uintptr_t)stack;
+        CONTEXT_PC(&live) = pc;
+        CONTEXT_X(&live)[30] = (uintptr_t)check;
+        CONTEXT_SP(&live) = (uintptr_t)stack;
         assert(unw_init_local(&cursor, &live) == 0);
     } else {
-        signal.uc_mcontext.pc = pc;
-        signal.uc_mcontext.regs[30] = (uintptr_t)check;
-        signal.uc_mcontext.sp = (uintptr_t)stack;
+        CONTEXT_PC(&signal) = pc;
+        CONTEXT_X(&signal)[30] = (uintptr_t)check;
+        CONTEXT_SP(&signal) = (uintptr_t)stack;
+#ifdef __FreeBSD__
+        // <machine/ucontext.h>: mc_ptr names a list that ARM64_CTX_END ends.
+        // Precede the SVE record by an unknown one in the second mode.
+        static struct {
+            struct arm64_reg_context unknown;
+            uint64_t payload;
+            struct sve_context sve;
+            struct arm64_reg_context end;
+        } records;
+        const struct arm64_reg_context end = {ARM64_CTX_END, sizeof end};
+        memset(&records, 0, sizeof records);
+        records.unknown = (struct arm64_reg_context){0x1234, 16};
+        records.sve.sve_ctx = vl ? (struct arm64_reg_context){ARM64_CTX_SVE, sizeof records.sve} : end;
+        records.sve.sve_vector_len = vl;
+        records.end = end;
+        signal.uc_mcontext.mc_ptr = mode == 2 ? (uintptr_t)&records : (uintptr_t)&records.sve;
+#else
         // Linux arm64 uapi/asm/sigcontext.h. Zero padding terminates each list.
         unsigned char *p = signal.uc_mcontext.__reserved;
         if (mode == 2) {
@@ -48,6 +72,7 @@ static void check(unsigned vl, int mode)
             struct sve_context sve = {.head = {SVE_MAGIC, sizeof sve}, .vl = vl};
             memcpy(p, &sve, sizeof sve);
         }
+#endif
         assert(unw_init_local2(&cursor, (unw_context_t *)&signal, UNW_INIT_SIGNAL_FRAME) == 0);
     }
     if (!vl) {
@@ -61,10 +86,21 @@ static void check(unsigned vl, int mode)
 
 int main(void)
 {
-    if (!(getauxval(AT_HWCAP) & HWCAP_SVE)) {
+    if (!(hardware_capabilities() & HWCAP_SVE)) {
         check(0, 0);
         return 0;
     }
+#ifdef __FreeBSD__
+    unsigned long live;
+    // The vector length of a process is fixed.
+    asm(".arch_extension sve\nrdvl %0, #1" : "=r"(live));
+    check(live, 0);
+    for (unsigned vl = 16; vl <= 256; vl *= 4) {
+        check(vl, 1);
+        check(vl, 2);
+    }
+    check(0, 2);
+#else
     for (unsigned vl = 16; vl <= 256; vl *= 4) {
         assert(prctl(PR_SVE_SET_VL, vl, 0, 0, 0) == (int)vl);
         check(vl, 0);
@@ -72,6 +108,7 @@ int main(void)
         check(vl, 1);
         check(vl, 2);
     }
+#endif
     check(0, 1);
     return 0;
 }

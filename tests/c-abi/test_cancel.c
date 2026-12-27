@@ -45,7 +45,7 @@ static int open_descriptors(void) {
     return count;
 }
 
-static void call_library(int which) {
+__attribute__((noinline)) static void call_library(int which) {
     unw_context_t uc;
     unw_cursor_t cursor;
     unw_word_t offset;

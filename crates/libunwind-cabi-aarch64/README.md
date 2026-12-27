@@ -3,7 +3,7 @@
 
 # libunwind-cabi-aarch64
 
-Generic AArch64 libunwind C ABI. Build on AArch64 Linux for native local and remote cursors, or on x86-64 Linux for callback-driven walks of an AArch64 target.
+Generic AArch64 libunwind C ABI. Build on AArch64 Linux or FreeBSD for native local and remote cursors, or on x86-64 Linux for callback-driven walks of an AArch64 target.
 The public C interface is declared in `libunwind-aarch64.h`,
 included in this package's `include/` directory.
 

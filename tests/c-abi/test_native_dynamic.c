@@ -42,6 +42,9 @@
 #include <signal.h>
 #include <string.h>
 
+#ifdef __aarch64__
+#include "aarch64_context.h"
+#endif
 #include "test_alloc.h"
 
 extern unw_word_t _U_dyn_info_list_addr(void);
@@ -201,7 +204,7 @@ static int sample_reg(unw_addr_space_t as, unw_regnum_t reg, unw_word_t *value, 
 #ifdef __aarch64__
     if (reg != UNW_AARCH64_PC && reg != UNW_REG_SP)
         return -UNW_EBADREG;
-    *value = reg == UNW_AARCH64_PC ? ctx->uc_mcontext.pc : ctx->uc_mcontext.sp;
+    *value = reg == UNW_AARCH64_PC ? CONTEXT_PC(ctx) : CONTEXT_SP(ctx);
 #else
     if (reg != UNW_REG_IP && reg != UNW_REG_SP)
         return -UNW_EBADREG;
@@ -358,10 +361,10 @@ int main(int argc, char **argv)
     ctx.regs[UNW_ARM_R13] = (unw_word_t)stack;
     ctx.regs[UNW_ARM_R14] = ra;
 #elif defined(__aarch64__)
-    ctx.uc_mcontext.pc = pc;
-    ctx.uc_mcontext.sp = (unw_word_t)stack;
-    ctx.uc_mcontext.regs[30] = ra;
-    ctx.uc_mcontext.regs[29] = (unw_word_t)stack;
+    CONTEXT_PC(&ctx) = pc;
+    CONTEXT_SP(&ctx) = (unw_word_t)stack;
+    CONTEXT_X(&ctx)[30] = ra;
+    CONTEXT_X(&ctx)[29] = (unw_word_t)stack;
 #elif defined(__loongarch64)
     ctx.uc_mcontext.__pc = pc;
     ctx.uc_mcontext.__gregs[1] = ra;

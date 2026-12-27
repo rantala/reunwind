@@ -20,17 +20,23 @@
             target_arch = "x86"
         )
     ),
-    all(target_os = "freebsd", target_arch = "x86_64")
+    all(
+        target_os = "freebsd",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
 )))]
 compile_error!(
     "libunwind-cabi supports Linux x86_64, aarch64, arm, loongarch64, riscv64, s390x, and x86, \
-     and FreeBSD x86_64 only"
+     and FreeBSD x86_64 and aarch64 only"
 );
 
 #[cfg(not(test))]
 extern crate reunwind_panic;
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "freebsd"),
+    target_arch = "aarch64"
+))]
 mod aarch64;
 #[cfg(all(target_os = "linux", target_arch = "riscv64"))]
 mod riscv64;
@@ -39,7 +45,10 @@ mod riscv64;
     target_arch = "x86_64"
 ))]
 mod x86_64;
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "freebsd"),
+    target_arch = "aarch64"
+))]
 pub use aarch64::*;
 #[cfg(all(target_os = "linux", target_arch = "riscv64"))]
 pub use riscv64::*;
@@ -69,9 +78,12 @@ mod loongarch64;
 #[cfg(all(target_os = "linux", target_arch = "loongarch64"))]
 pub use loongarch64::*;
 
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "aarch64", target_arch = "loongarch64")
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "loongarch64")
+    ),
+    all(target_os = "freebsd", target_arch = "aarch64")
 ))]
 #[path = "native64/signal_edits.rs"]
 mod signal_edits;

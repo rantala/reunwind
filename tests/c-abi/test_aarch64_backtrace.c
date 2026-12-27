@@ -25,9 +25,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <ucontext.h>
 
 #include <libunwind.h>
+
+#include "aarch64_context.h"
 #include "asan.h"
 
 /* AAPCS64 §6.5: BLR places its exact continuation in X30. End
@@ -142,13 +143,13 @@ static void check_explicit_context(void)
     poison_region(buffer + 2, 2 * sizeof(*buffer));
     assert(unw_backtrace2(buffer, 2, &context, 0) == 2);
     unpoison_region(buffer + 2, 2 * sizeof(*buffer));
-    assert(buffer[0] == (void *)(uintptr_t)context.uc_mcontext.pc);
+    assert(buffer[0] == (void *)(uintptr_t)CONTEXT_PC(&context));
     assert(buffer[1] == __builtin_extract_return_addr(__builtin_return_address(0)));
     assert(buffer[2] == NULL);
     print_frames("unw_backtrace2(context)", buffer, 2, NULL);
 
     assert(unw_backtrace2(buffer, 4, &context, 99) == 0);
-    assert(buffer[0] == (void *)(uintptr_t)context.uc_mcontext.pc);
+    assert(buffer[0] == (void *)(uintptr_t)CONTEXT_PC(&context));
     poison_region(buffer, 4 * sizeof(*buffer));
     assert(unw_backtrace2(buffer, 0, &context, 0) == 0);
     assert(unw_backtrace(buffer, -1) == 0);
@@ -172,7 +173,7 @@ static void check_signal_context(int signal, siginfo_t *info, void *raw_context)
     (void)info;
     const ucontext_t *context = raw_context;
     signal_ok = unw_backtrace2(signal_frames, 2, raw_context, UNW_INIT_SIGNAL_FRAME) == 2 &&
-                signal_frames[0] == (void *)(uintptr_t)context->uc_mcontext.pc &&
+                signal_frames[0] == (void *)(uintptr_t)CONTEXT_PC(context) &&
                 signal_frames[1] != NULL;
 }
 

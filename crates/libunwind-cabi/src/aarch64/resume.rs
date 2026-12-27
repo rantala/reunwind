@@ -4,7 +4,7 @@
 use core::ffi::c_int;
 
 use reunwind_arch_aarch64::local::LocalCursor;
-use reunwind_arch_aarch64::{FP, LR, PC, SP};
+use reunwind_arch_aarch64::{CONTEXT_GPRS, FP, LR, PC, SIGNAL_CONTEXT, SIGNAL_FRAME_BYTES, SP};
 use reunwind_core::UnwindError;
 use reunwind_os::mem_validate;
 
@@ -21,13 +21,14 @@ const FIRST_PRESERVED_FPR: u64 = 72;
 const PRESERVED_FPR_COUNT: usize = 8;
 const WORD_BYTES: usize = size_of::<u64>();
 
-// Linux arm64 kernel/signal.c and uapi/asm/{ucontext,sigcontext}.h: siginfo
-// and the ucontext prefix precede sigcontext. Its fault_address is before x0.
-const SIGNAL_GPRS: u64 = 128 + 176 + 8;
-const SIGNAL_FRAME_BYTES: usize = 128 + 176 + 288 + 4096;
+const SIGNAL_GPRS: u64 = SIGNAL_CONTEXT + CONTEXT_GPRS as u64;
 const SIGNAL_RESUME_WORDS: usize = PC as usize + 1;
 // Linux uapi/asm-generic/unistd.h, __NR_rt_sigreturn.
+#[cfg(target_os = "linux")]
 const SYS_RT_SIGRETURN: u32 = 139;
+// FreeBSD <sys/syscall.h>.
+#[cfg(target_os = "freebsd")]
+const SYS_SIGRETURN: u32 = 417;
 
 #[repr(C)]
 struct ReturnRegisters {
@@ -264,9 +265,10 @@ unsafe extern "C" fn return_to_frame(_registers: &ReturnRegisters) -> ! {
     );
 }
 
-// SAFETY: frame must point to a live Linux arm64 rt_sigframe on this
-// thread. The syscall replaces SP, restores the signal mask with the saved
-// state, and resumes the target without returning to this call.
+// SAFETY: frame must point to a live kernel signal frame on this thread.
+// The syscall replaces SP, restores the signal mask with the saved state, and
+// resumes the target without returning to this call.
+#[cfg(target_os = "linux")]
 #[unsafe(naked)]
 unsafe extern "C" fn sigreturn(_frame: u64) -> ! {
     core::arch::naked_asm!(
@@ -275,5 +277,19 @@ unsafe extern "C" fn sigreturn(_frame: u64) -> ! {
         "svc #0",
         "brk #0",
         syscall = const SYS_RT_SIGRETURN,
+    );
+}
+
+// SAFETY: As on Linux. sigreturn(2) takes the address of the ucontext_t.
+#[cfg(target_os = "freebsd")]
+#[unsafe(naked)]
+unsafe extern "C" fn sigreturn(_frame: u64) -> ! {
+    core::arch::naked_asm!(
+        "add x0, x0, #{context}",
+        "mov x8, #{syscall}",
+        "svc #0",
+        "brk #0",
+        context = const SIGNAL_CONTEXT,
+        syscall = const SYS_SIGRETURN,
     );
 }

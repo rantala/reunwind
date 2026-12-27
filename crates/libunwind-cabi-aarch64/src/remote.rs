@@ -202,7 +202,7 @@ impl RemoteCursor {
                 target.instruction_mask(),
             );
         }
-        if let Some(stepped) = self.frame.try_step_linux_signal(&memory)? {
+        if let Some(stepped) = self.frame.try_step_signal(&memory)? {
             self.pc_location = self.frame.location(PC);
             return Ok(stepped);
         }
@@ -512,7 +512,7 @@ pub unsafe fn get_save_loc(cursor: *mut UnwCursor, reg: c_int, loc: *mut UnwSave
 pub unsafe fn is_signal_frame(cursor: *mut UnwCursor) -> c_int {
     // SAFETY: The C caller supplies exclusive access to its cursor.
     unsafe { RemoteCursor::from_raw(cursor) }
-        .and_then(|c| c.frame.try_is_linux_signal_trampoline(&c.target.memory()?))
+        .and_then(|c| c.frame.try_is_signal_trampoline(&c.target.memory()?))
         .map_or_else(UnwindError::to_c_return, c_int::from)
 }
 

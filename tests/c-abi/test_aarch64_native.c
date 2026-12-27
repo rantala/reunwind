@@ -26,10 +26,11 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
-#include <ucontext.h>
 #include <unistd.h>
 
 #include <libunwind.h>
+
+#include "aarch64_context.h"
 
 /* AAPCS64 §6.1.1 makes X19 callee-saved. Give the two frames distinct values
  * so a step must recover the saved value from the caller. */
@@ -57,20 +58,20 @@ static void check_callee(unw_word_t caller_sp, int pinned)
 
     assert(unw_getcontext(&context) == 0);
     __asm__ volatile (".cfi_restore 46" : : "r"(x19));
-    assert(context.uc_mcontext.regs[UNW_AARCH64_X19] == callee_x19);
+    assert(CONTEXT_X(&context)[UNW_AARCH64_X19] == callee_x19);
     assert(unw_init_local2(&cursor, &context, 99) == -UNW_EINVAL);
     assert(unw_init_local2(&cursor, &context, 0) == 0);
-    assert(reg_equals(&cursor, UNW_REG_IP, context.uc_mcontext.pc));
+    assert(reg_equals(&cursor, UNW_REG_IP, CONTEXT_PC(&context)));
 
     assert(unw_init_local(&cursor, &context) == 0);
-    assert(reg_equals(&cursor, UNW_REG_IP, context.uc_mcontext.pc));
-    assert(reg_equals(&cursor, UNW_AARCH64_PC, context.uc_mcontext.pc));
-    assert(reg_equals(&cursor, UNW_REG_SP, context.uc_mcontext.sp));
+    assert(reg_equals(&cursor, UNW_REG_IP, CONTEXT_PC(&context)));
+    assert(reg_equals(&cursor, UNW_AARCH64_PC, CONTEXT_PC(&context)));
+    assert(reg_equals(&cursor, UNW_REG_SP, CONTEXT_SP(&context)));
     assert(reg_equals(&cursor, UNW_AARCH64_X19, callee_x19));
     assert(unw_get_save_loc(&cursor, UNW_AARCH64_X19, &location) == 0);
 #ifdef UNW_LOCAL_ONLY
     assert(location.type == UNW_SLT_MEMORY);
-    assert(location.u.addr == (unw_word_t)&context.uc_mcontext.regs[UNW_AARCH64_X19]);
+    assert(location.u.addr == (unw_word_t)&CONTEXT_X(&context)[UNW_AARCH64_X19]);
 #else
     assert(location.type == UNW_SLT_REG && location.u.regnum == UNW_AARCH64_X19);
 #endif
@@ -82,10 +83,10 @@ static void check_callee(unw_word_t caller_sp, int pinned)
         __builtin_return_address(0));
     assert(reg_equals(&cursor, UNW_REG_IP, return_ip));
     /* The separately numbered PC register still refers to the captured context. */
-    assert(reg_equals(&cursor, UNW_AARCH64_PC, context.uc_mcontext.pc));
+    assert(reg_equals(&cursor, UNW_AARCH64_PC, CONTEXT_PC(&context)));
     assert(reg_equals(&cursor, UNW_REG_SP, caller_sp));
     assert(reg_equals(&cursor, UNW_AARCH64_X19, caller_x19));
-    assert(reg_equals(&cursor, UNW_AARCH64_X1, context.uc_mcontext.regs[UNW_AARCH64_X1]));
+    assert(reg_equals(&cursor, UNW_AARCH64_X1, CONTEXT_X(&context)[UNW_AARCH64_X1]));
     assert(unw_get_save_loc(&cursor, UNW_AARCH64_X19, &location) == 0);
     assert(location.type == UNW_SLT_MEMORY);
     assert(*(const unw_word_t *)location.u.addr == caller_x19);
@@ -97,7 +98,7 @@ static void check_callee(unw_word_t caller_sp, int pinned)
         assert(reg_equals(&cursor, UNW_AARCH64_VG, callee_x19));
 #ifdef UNW_LOCAL_ONLY
         assert(location.type == UNW_SLT_MEMORY);
-        assert(location.u.addr == (unw_word_t)&context.uc_mcontext.regs[UNW_AARCH64_X19]);
+        assert(location.u.addr == (unw_word_t)&CONTEXT_X(&context)[UNW_AARCH64_X19]);
 #else
         assert(location.type == UNW_SLT_REG && location.u.regnum == UNW_AARCH64_X19);
 #endif
@@ -116,7 +117,7 @@ static void check_unreadable_pc(void)
     unw_context_t context = {0};
     unw_cursor_t cursor;
     assert(unw_getcontext(&context) == 0);
-    context.uc_mcontext.pc = (unw_word_t)page;
+    CONTEXT_PC(&context) = (unw_word_t)page;
     assert(unw_init_local(&cursor, &context) == 0);
     assert(unw_is_signal_frame(&cursor) == -UNW_ENOINFO);
     assert(munmap(page, size) == 0);
@@ -180,9 +181,9 @@ static void handle_signal(int signo, siginfo_t *info, void *raw_context)
     (void)signo;
     (void)info;
     const ucontext_t *interrupted = raw_context;
-    const unw_word_t ip = interrupted->uc_mcontext.pc;
-    const unw_word_t sp = interrupted->uc_mcontext.sp;
-    const unw_word_t x19 = interrupted->uc_mcontext.regs[UNW_AARCH64_X19];
+    const unw_word_t ip = CONTEXT_PC(interrupted);
+    const unw_word_t sp = CONTEXT_SP(interrupted);
+    const unw_word_t x19 = CONTEXT_X(interrupted)[UNW_AARCH64_X19];
     unw_context_t context = {0};
     unw_cursor_t cursor;
     sigset_t mask;
@@ -203,6 +204,11 @@ static void handle_signal(int signo, siginfo_t *info, void *raw_context)
     SIGNAL_CHECK(unw_init_local(&cursor, &context) == 0);
     SIGNAL_CHECK(unw_is_signal_frame(&cursor) == 0);
     SIGNAL_CHECK(unw_step(&cursor) == 1);
+#ifdef __FreeBSD__
+    /* The thread library calls the handler. */
+    while (unw_is_signal_frame(&cursor) == 0)
+        SIGNAL_CHECK(unw_step(&cursor) == 1);
+#endif
     SIGNAL_CHECK(unw_is_signal_frame(&cursor) > 0);
     SIGNAL_CHECK(unw_step(&cursor) == 1);
     SIGNAL_CHECK(unw_is_signal_frame(&cursor) == 0);
@@ -227,8 +233,8 @@ static void handle_pending_signal(int signo, siginfo_t *info, void *raw_context)
     const ucontext_t *interrupted = raw_context;
 
     pending_signal_status =
-        interrupted->uc_mcontext.pc == atomic_load_explicit(&resume_ip, memory_order_relaxed) &&
-        interrupted->uc_mcontext.sp == atomic_load_explicit(&resume_sp, memory_order_relaxed) &&
+        (unw_word_t)CONTEXT_PC(interrupted) == atomic_load_explicit(&resume_ip, memory_order_relaxed) &&
+        (unw_word_t)CONTEXT_SP(interrupted) == atomic_load_explicit(&resume_sp, memory_order_relaxed) &&
         sigismember(&interrupted->uc_sigmask, SIGUSR1) == 0 &&
         sigismember(&interrupted->uc_sigmask, SIGUSR2) == 0;
 }
@@ -297,7 +303,7 @@ static void handle_null_call(int sig, siginfo_t *info, void *arg)
     unw_context_t cap;
     unw_cursor_t c;
     unw_word_t pc = 0;
-    assert(sig == SIGSEGV && info != NULL && uc->uc_mcontext.pc == 0);
+    assert(sig == SIGSEGV && info != NULL && CONTEXT_PC(uc) == 0);
 
     /* Walk 1: initialized directly from the signal ucontext. */
     assert(unw_init_local2(&c, arg, UNW_INIT_SIGNAL_FRAME) == 0);
@@ -321,7 +327,7 @@ static void handle_null_call(int sig, siginfo_t *info, void *arg)
     assert(pc > (uintptr_t)aarch64_null_outer_start && pc < (uintptr_t)aarch64_null_outer_end);
     assert(unw_step(&c) == 1);
 
-    uc->uc_mcontext.pc = (uintptr_t)aarch64_after_zero;
+    CONTEXT_PC(uc) = (uintptr_t)aarch64_after_zero;
     saw_null_call = 1;
 }
 

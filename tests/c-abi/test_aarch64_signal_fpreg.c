@@ -15,14 +15,21 @@
 #define _GNU_SOURCE
 #define UNW_LOCAL_ONLY
 #include <assert.h>
-#include <asm/hwcap.h>
+#ifndef __FreeBSD__
+#include <sys/prctl.h>
+#endif
 #include <signal.h>
 #include <stdint.h>
 #include <string.h>
-#include <sys/auxv.h>
-#include <sys/prctl.h>
 #include <unistd.h>
 #include <libunwind.h>
+
+#include "aarch64_context.h"
+
+/* Linux arm64 elf_hwcaps.rst and FreeBSD <machine/elf.h>. */
+#ifndef HWCAP_SVE
+#define HWCAP_SVE (1 << 22)
+#endif
 
 extern void run_interrupted(uint64_t result[5], int sve);
 extern char caller_continuation[];
@@ -135,7 +142,7 @@ static void handler(int sig, siginfo_t *info, void *raw)
         unw_step(&cursor) != 1 || unw_get_reg(&cursor, UNW_REG_IP, &pc) != 0 ||
         pc != (uintptr_t)caller_continuation)
         _exit(2);
-    if (((ucontext_t *)raw)->uc_mcontext.regs[1] == 2)
+    if (CONTEXT_X((ucontext_t *)raw)[1] == 2)
         edit_saved_vector(&cursor);
     unw_resume(&cursor);
     _exit(3);
@@ -171,7 +178,17 @@ int main(int argc, char **argv)
     check_resume(0, pinned);
     if (pinned)
         return 0;
-    if (getauxval(AT_HWCAP) & HWCAP_SVE) {
+    if (hardware_capabilities() & HWCAP_SVE) {
+#ifdef __FreeBSD__
+        /* The vector length of a process is fixed. sigreturn(2) marks the thread so that the
+           kernel (vfp_save_state_common) drops the upper bits of the Z registers at the next
+           signal, unless another system call comes first. */
+        assert(getpid() > 0);
+        check_resume(1, pinned);
+        assert(getpid() > 0);
+        check_resume(2, pinned);
+        check_resume(3, pinned);
+#else
         /* Linux arm64 SVE ABI §6: the kernel rounds VL to a supported
          * length. At 256 bytes the record requires extra_context. */
         assert(prctl(PR_SVE_SET_VL, 16) >= 0);
@@ -182,5 +199,6 @@ int main(int argc, char **argv)
         check_resume(1, pinned);
         check_resume(2, pinned);
         check_resume(3, pinned);
+#endif
     }
 }

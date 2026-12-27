@@ -21,6 +21,8 @@
 #include <link.h>
 #include <unistd.h>
 #include <libunwind.h>
+
+#include "aarch64_context.h"
 #include <string.h>
 
 static struct dl_phdr_info executable;
@@ -30,8 +32,11 @@ static int save_executable(struct dl_phdr_info *info, size_t size, void *arg)
 {
     (void)size;
     (void)arg;
+    /* FreeBSD gives the path of the executable, which comes first. */
+#ifndef __FreeBSD__
     if (info->dlpi_name[0] != '\0')
         return 0;
+#endif
     executable = *info;
     return 1;
 }
@@ -89,7 +94,7 @@ __attribute__((noinline)) static void check_lookup(int pinned)
 
     assert(unw_getcontext(&ctx) == 0);
     assert(unw_init_local(&cursor, &ctx) == 0);
-    assert(unw_get_proc_info_by_ip(unw_local_addr_space, ctx.uc_mcontext.pc,
+    assert(unw_get_proc_info_by_ip(unw_local_addr_space, CONTEXT_PC(&ctx),
                                    &original, NULL) == 0);
 
     unw_set_iterate_phdr_function(unw_local_addr_space, only_executable);
@@ -107,7 +112,7 @@ __attribute__((noinline)) static void check_lookup(int pinned)
     unw_set_iterate_phdr_function(unw_local_addr_space, substitute_header);
     unw_flush_cache(unw_local_addr_space, 0, 0);
     calls = 0;
-    int rc = unw_get_proc_info_by_ip(unw_local_addr_space, ctx.uc_mcontext.pc, &info, NULL);
+    int rc = unw_get_proc_info_by_ip(unw_local_addr_space, CONTEXT_PC(&ctx), &info, NULL);
     assert(calls);
     if (pinned) {
         assert(rc == -UNW_ENOINFO);
@@ -116,7 +121,7 @@ __attribute__((noinline)) static void check_lookup(int pinned)
         for (variant = 1; variant <= 2; ++variant) {
             unw_flush_cache(unw_local_addr_space, 0, 0);
             calls = 0;
-            assert(unw_get_proc_info_by_ip(unw_local_addr_space, ctx.uc_mcontext.pc,
+            assert(unw_get_proc_info_by_ip(unw_local_addr_space, CONTEXT_PC(&ctx),
                                            &info, NULL) == -UNW_EBADVERSION);
             assert(calls);
         }
@@ -125,13 +130,13 @@ __attribute__((noinline)) static void check_lookup(int pinned)
     unw_set_iterate_phdr_function(unw_local_addr_space, no_objects);
     unw_flush_cache(unw_local_addr_space, 0, 0);
     calls = 0;
-    assert(unw_get_proc_info_by_ip(unw_local_addr_space, ctx.uc_mcontext.pc,
+    assert(unw_get_proc_info_by_ip(unw_local_addr_space, CONTEXT_PC(&ctx),
                                    &info, NULL) == -UNW_ENOINFO);
     assert(calls);
     unw_set_iterate_phdr_function(unw_local_addr_space, NULL);
     unw_flush_cache(unw_local_addr_space, 0, 0);
     calls = 0;
-    assert(unw_get_proc_info_by_ip(unw_local_addr_space, ctx.uc_mcontext.pc, &info, NULL) == 0);
+    assert(unw_get_proc_info_by_ip(unw_local_addr_space, CONTEXT_PC(&ctx), &info, NULL) == 0);
     assert(!calls && info.start_ip == original.start_ip);
 }
 

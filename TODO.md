@@ -66,18 +66,16 @@ compatibility decisions.
         do not plan a kernel i386 backend. FreeBSD has no `loongarch64`
         or `s390x` port. `PT_*` in FreeBSD's `sys/sys/ptrace.h` does
         not match Linux `PTRACE_*` numbering.
-  - [ ] Port the arm64, armv7 and riscv64 cursors, as
-        `reunwind-arch-x86_64/src/context/freebsd.rs` does for amd64: the
-        machine context layout, the signal frame and register restore.
-        Then enable `libunwind-cabi` and the generic libraries there.
-  - [ ] Handle signal trampolines without CFI. `arm64` and `riscv64` still
-        emit raw `sigcode` bytes. Recognize those with
-        `SignalTrampoline::query` rather than probing instructions at `PC`,
-        and add their `sigframe` register offsets.
-  - [ ] Look up local images on arm64, armv7 and riscv64 without
-        `dl_iterate_phdr`. The runtime linker takes its locks for writing
-        there, so a signal handler can deadlock. amd64 already reads the
-        live program headers through `KERN_PROC_VMMAP`.
+  - [ ] Support `libunwind-ptrace` and `libunwind-coredump` on arm64.
+  - [ ] Port the armv7 and riscv64 cursors, as
+        `reunwind-arch-aarch64/src/context/freebsd.rs` does for arm64: the
+        machine context layout, the signal trampoline and frame, and
+        register restore. Then enable `libunwind-cabi` and the generic
+        libraries there.
+  - [ ] Look up local images on armv7 without `dl_iterate_phdr`. The
+        runtime linker takes its locks for writing there, so a signal
+        handler can deadlock. The 64-bit targets read the program headers
+        through `KERN_PROC_VMMAP`.
 
 ## Linux ptrace and coredump backends
 

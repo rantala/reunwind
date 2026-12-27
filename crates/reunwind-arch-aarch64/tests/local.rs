@@ -2,17 +2,37 @@
 // Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
 
 #![cfg(test)]
-#![cfg(all(target_arch = "aarch64", target_os = "linux", target_endian = "little"))]
+#![cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "freebsd"),
+    target_endian = "little"
+))]
 
 use core::ffi::c_void;
 
 use reunwind_arch_aarch64::{
-    CfaRule, CfiRegState, LR, PSTATE, RegRule, RegisterLocation, SP, VG, local::LocalCursor,
+    CONTEXT_GPRS, CfaRule, CfiRegState, FP, LR, PC, PSTATE, RegRule, RegisterLocation, SP, VG,
+    local::LocalCursor,
 };
 use reunwind_core::UnwindError;
 
+/// The compact Linux `unw_tdep_context_t` of libunwind-aarch64.h or FreeBSD's `ucontext_t`.
 #[repr(C, align(16))]
-struct Context([u8; 992]); // libunwind-aarch64.h: compact Linux unw_tdep_context_t.
+struct Context([u8; SIZE]);
+const SIZE: usize = if cfg!(target_os = "freebsd") {
+    960
+} else {
+    992
+};
+
+/// Offset of a register in the context.
+const fn slot(reg: u64) -> usize {
+    CONTEXT_GPRS + 8 * reg as usize
+}
+
+fn set(context: &mut [u8], reg: u64, value: u64) {
+    context[slot(reg)..slot(reg) + 8].copy_from_slice(&value.to_ne_bytes());
+}
 
 #[derive(Default)]
 struct Observation {
@@ -31,8 +51,6 @@ unsafe extern "C" {
 
 // AAPCS64 §6.4.5–6.4.6 and AADWARF64 §4.4: keep a saved FP and signed LR on the stack
 // but leave the live FP zero, so reaching the caller requires the linked DWARF FDE.
-// The compact Linux context places x29, x30, SP and PC at offsets 416 through 440
-// (libunwind-aarch64.h and Linux arm64 uapi/asm/{ucontext,sigcontext}.h).
 core::arch::global_asm!(
     ".text",
     ".globl local_walk_fixture",
@@ -51,9 +69,9 @@ core::arch::global_asm!(
     "mov x9, x2",
     "mov x10, sp",
     "adr x2, 1f",
-    "str x29, [x0, #416]",
-    "stp x30, x10, [x0, #424]",
-    "str x2, [x0, #440]",
+    "str x29, [x0, #{fp}]",
+    "stp x30, x10, [x0, #{lr}]",
+    "str x2, [x0, #{pc}]",
     "add x4, sp, #16",
     "1: blr x9",
     "ldp x29, x30, [sp], #16",
@@ -99,13 +117,16 @@ core::arch::global_asm!(
     "nop",
     "ret",
     ".size local_leaf_with_simd_post_index, .-local_leaf_with_simd_post_index",
+    fp = const slot(FP),
+    lr = const slot(LR),
+    pc = const slot(PC),
 );
 
 #[test]
-fn unwinds_native_linux_contexts() {
+fn unwinds_native_contexts() {
     // QEMU linux-user 8.2 can crash emulating /proc/self/maps while another guest
     // thread changes its mappings. Run these cases on a single test thread.
-    steps_real_pac_frame_from_linux_context_without_a_frame_pointer();
+    steps_real_pac_frame_from_context_without_a_frame_pointer();
     strips_pac_from_live_lr_and_frame_record_without_dwarf();
     steps_leaf_with_a_stack_allocation_without_dwarf();
     reads_processor_state_only_for_signal_contexts();
@@ -113,15 +134,14 @@ fn unwinds_native_linux_contexts() {
 }
 
 fn restores_vg_without_a_live_vector_length() {
-    // Linux arm64 sigcontext.h. A zero terminator without an SVE record
+    // Linux arm64 sigcontext.h and FreeBSD <machine/ucontext.h>. No SVE record
     // leaves VG unknown even when the thread running the test has SVE.
     #[repr(C, align(16))]
     struct SignalContext([u8; 464 + 4096]);
     let mut context = SignalContext([0; 464 + 4096]);
     let stack = [8u64, 0x2004];
-    // libunwind-aarch64.h: Linux context offsets of SP and PC.
-    context.0[432..440].copy_from_slice(&(stack.as_ptr() as u64).to_ne_bytes());
-    context.0[440..448].copy_from_slice(&0x1000u64.to_ne_bytes());
+    set(&mut context.0, SP, stack.as_ptr() as u64);
+    set(&mut context.0, PC, 0x1000u64);
     let mut cursor = LocalCursor::from_ucontext(context.0.as_ptr() as u64, true).unwrap();
     assert_eq!(cursor.read_reg(VG), Err(UnwindError::BadReg));
     assert_eq!(cursor.generic_save_location(VG), RegisterLocation::Null);
@@ -141,18 +161,17 @@ fn restores_vg_without_a_live_vector_length() {
 
 fn steps_leaf_with_a_stack_allocation_without_dwarf() {
     let start = local_leaf_without_cfi as *const () as u64;
-    let mut context = Context([0; 992]);
-    // libunwind-aarch64.h: compact Linux context offsets of x29, x30, SP, PC.
+    let mut context = Context([0; SIZE]);
     let return_pc = 0x2000_u64;
     let caller_sp = 0x9000_u64;
-    context.0[424..432].copy_from_slice(&return_pc.to_ne_bytes());
+    set(&mut context.0, LR, return_pc);
     // aarch64-frameless-leaf: the scan must restore SP even if X29 is zero.
     for fp in [0_u64, 0xa000] {
-        context.0[416..424].copy_from_slice(&fp.to_ne_bytes());
+        set(&mut context.0, FP, fp);
         for (index, allocated) in [0, 32, 64, 80, 64, 32, 0].into_iter().enumerate() {
             let stopped_pc = start + 4 * index as u64;
-            context.0[432..440].copy_from_slice(&(caller_sp - allocated).to_ne_bytes());
-            context.0[440..448].copy_from_slice(&stopped_pc.to_ne_bytes());
+            set(&mut context.0, SP, caller_sp - allocated);
+            set(&mut context.0, PC, stopped_pc);
             let mut cursor =
                 LocalCursor::from_libunwind_context(context.0.as_ptr() as u64, false).unwrap();
             assert_eq!(cursor.step(), Ok(true));
@@ -176,8 +195,8 @@ fn steps_leaf_with_a_stack_allocation_without_dwarf() {
         local_leaf_with_simd_post_index as *const (),
     ] {
         let stopped_pc = symbol as u64 + 8;
-        context.0[432..440].copy_from_slice(&caller_sp.to_ne_bytes());
-        context.0[440..448].copy_from_slice(&stopped_pc.to_ne_bytes());
+        set(&mut context.0, SP, caller_sp);
+        set(&mut context.0, PC, stopped_pc);
         let mut cursor =
             LocalCursor::from_libunwind_context(context.0.as_ptr() as u64, false).unwrap();
         assert_eq!(cursor.step(), Ok(true));
@@ -186,7 +205,7 @@ fn steps_leaf_with_a_stack_allocation_without_dwarf() {
     }
 }
 
-fn steps_real_pac_frame_from_linux_context_without_a_frame_pointer() {
+fn steps_real_pac_frame_from_context_without_a_frame_pointer() {
     extern "C" fn inspect(
         context: *const c_void,
         result: *mut c_void,
@@ -207,7 +226,7 @@ fn steps_real_pac_frame_from_linux_context_without_a_frame_pointer() {
         })());
     }
 
-    let mut context = Context([0; 992]);
+    let mut context = Context([0; SIZE]);
     let mut result = Observation::default();
     // SAFETY: The assembly fixture writes captured registers into the provided context
     // and calls `inspect` with that buffer and the live `result` before unwinding its frame.
@@ -245,12 +264,11 @@ fn strips_pac_from_live_lr_and_frame_record_without_dwarf() {
     records.0[0] = fp + 16;
     // Keep the frame record materialized for the unwinder's kernel-mediated memory read.
     let fp = core::hint::black_box(&records).0.as_ptr() as u64;
-    let mut context = Context([0; 992]);
-    // libunwind-aarch64.h: compact Linux context offsets of x29, x30, SP, PC.
-    context.0[416..424].copy_from_slice(&fp.to_ne_bytes());
-    context.0[424..432].copy_from_slice(&sign(0x180).to_ne_bytes());
-    context.0[432..440].copy_from_slice(&fp.to_ne_bytes());
-    context.0[440..448].copy_from_slice(&0x100_u64.to_ne_bytes());
+    let mut context = Context([0; SIZE]);
+    set(&mut context.0, FP, fp);
+    set(&mut context.0, LR, sign(0x180));
+    set(&mut context.0, SP, fp);
+    set(&mut context.0, PC, 0x100_u64);
 
     let mut cursor = LocalCursor::from_ucontext(context.0.as_ptr() as u64, false).unwrap();
     assert_eq!(cursor.step(), Ok(true));
@@ -261,9 +279,8 @@ fn strips_pac_from_live_lr_and_frame_record_without_dwarf() {
 }
 
 fn reads_processor_state_only_for_signal_contexts() {
-    let mut context = Context([0; 992]);
-    // Linux arm64 uapi/asm/{ucontext,sigcontext}.h: the PSTATE word follows PC.
-    context.0[448..456].copy_from_slice(&0xa000_0000u64.to_ne_bytes());
+    let mut context = Context([0; SIZE]);
+    set(&mut context.0, PSTATE, 0xa000_0000u64);
     let address = context.0.as_ptr() as u64;
     assert_eq!(
         LocalCursor::from_ucontext(address, true)

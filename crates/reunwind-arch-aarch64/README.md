@@ -8,7 +8,7 @@ Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
 Walk captured AArch64 frames with a `no_std` cursor. Supply registers by
 DWARF number and target memory through `MemoryAccess`. The cursor can run on
 another host. Native context handling in `local` targets little-endian
-AArch64 Linux.
+AArch64 on Linux and FreeBSD.
 
 At a sampled leaf, the return address can still be in x30. This row
 describes a frame with no stack allocation (AADWARF64 §4 and AAPCS64 §6).
@@ -35,8 +35,9 @@ signed, pass the target's instruction PAC mask to `step_dwarf`. For remote
 walks without CFI, pass the target mask to `step_frame_pointer_masked`.
 `Cursor::new_remote` selects libunwind's register-location defaults.
 
-For Linux signal frames, the `linux` module recovers the interrupted PC,
-SP and general-purpose registers. `fpreg_location` reports the location
+`step_signal` crosses the kernel's signal frame and recovers the interrupted
+PC, SP and general-purpose registers. A build for FreeBSD expects the frame
+of FreeBSD, and any other build that of Linux. `fpreg_location` reports the location
 and width of a vector save. A D spill supplies eight bytes. A Linux
 FPSIMD slot or the overlapping part of a Z spill supplies 16 bytes.
 See AADWARF64 §4.1, notes 5 and 7.

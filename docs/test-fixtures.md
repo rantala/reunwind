@@ -121,6 +121,7 @@ by `verify-aarch64-native.sh`.
 
 | Fixture | Checks | Deviations |
 | --- | --- | --- |
+| [aarch64_context.h](../tests/c-abi/aarch64_context.h) | Registers of the Linux and FreeBSD arm64 `ucontext_t`, and `AT_HWCAP`. | — |
 | [test_aarch64_backtrace.c](../tests/c-abi/test_aarch64_backtrace.c) | Native local libunwind.so.11 backtrace APIs: backtrace alias, implicit/explicit/signal contexts, buffer bounds, --dump diff against libunwind. | — |
 | [test_aarch64_debug_level.c](../tests/c-abi/test_aarch64_debug_level.c) | Exe image path and writable _UIaarch64_debug_level in libunwind.so.11 and libunwind-aarch64.so.11 under QEMU. | — |
 | [test_aarch64_fpreg.c](../tests/c-abi/test_aarch64_fpreg.c) | Native local/generic V0–V31 access, D8/D9 spill width and writes, X30/X19 recovered from D0/D1 after BRK. | [`aarch64-fpreg-width`](deviations.md#aarch64-fpreg-width-aadwarf64-41), [`aarch64-simd-sources`](deviations.md#aarch64-simd-sources-aadwarf64-41) |

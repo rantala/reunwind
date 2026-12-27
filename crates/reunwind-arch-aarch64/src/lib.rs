@@ -8,11 +8,25 @@ pub use reunwind_core::{ByteOrder, MemoryAccess, SliceMemory, UnwindError};
 use reunwind_dwarf::FrameRules;
 pub use reunwind_dwarf::{CfaRule, CfiRegState, RegRule, RegisterLocation, RegisterReader};
 
+#[cfg_attr(target_os = "freebsd", path = "context/freebsd.rs")]
+#[cfg_attr(not(target_os = "freebsd"), path = "context/linux.rs")]
+mod context;
 mod leaf;
-pub mod linux;
-#[cfg(all(target_arch = "aarch64", target_os = "linux", target_endian = "little"))]
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "freebsd"),
+    target_endian = "little"
+))]
 pub mod local;
-mod signal_vectors;
+mod signal;
+
+/// Offset of x0 in the platform's `unw_context_t` and `ucontext_t`.
+pub const CONTEXT_GPRS: usize = context::UCONTEXT_GPRS as usize;
+/// Offset of the `ucontext_t` in the kernel's signal frame.
+pub const SIGNAL_CONTEXT: u64 = context::SIGINFO_SIZE;
+/// Bytes of the signal frame that must be readable to resume through it.
+#[cfg(target_arch = "aarch64")]
+pub const SIGNAL_FRAME_BYTES: usize = context::SIGNAL_FRAME_BYTES;
 
 /// Frame pointer (x29, AAPCS64 §6.1.1 and AADWARF64 §4.1).
 pub const FP: u64 = 29;
@@ -31,7 +45,7 @@ pub const VG: u64 = 46;
 const FIRST_FP: u64 = 64;
 const FP_COUNT: usize = 32;
 // DEVIATION(aarch64-elr-mode, AADWARF64 §4.1): Reject ELR_mode as
-// a DWARF source. It has no slot in Linux user_pt_regs.
+// a DWARF source. It has no slot in the kernel's register sets.
 // Why: libunwind (commit 7980a47f) resolves column 33 as the
 // public PSTATE register and can install condition flags as a caller PC.
 const ELR_MODE: u64 = 33;

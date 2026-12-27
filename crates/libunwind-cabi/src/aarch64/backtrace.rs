@@ -5,13 +5,10 @@ use core::arch::naked_asm;
 use core::ffi::{c_int, c_void};
 
 use reunwind_arch_aarch64::local::LocalCursor;
-use reunwind_arch_aarch64::{LR, PC};
+use reunwind_arch_aarch64::{CONTEXT_GPRS, LR, PC};
 
 use super::UNW_INIT_SIGNAL_FRAME;
 
-// libunwind-aarch64.h and Linux arm64 uapi/asm/{ucontext,sigcontext}.h:
-// x0 follows the aligned ucontext prefix and the fault address.
-const CONTEXT_GPRS: usize = 176 + 8;
 const LR_OFFSET: usize = CONTEXT_GPRS + LR as usize * size_of::<u64>();
 const PC_OFFSET: usize = CONTEXT_GPRS + PC as usize * size_of::<u64>();
 // AAPCS64 §6.4.5: SP must be aligned to 16 bytes at a public interface.

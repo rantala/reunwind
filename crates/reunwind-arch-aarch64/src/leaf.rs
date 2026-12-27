@@ -12,7 +12,11 @@ const MAX_INSTRUCTIONS: usize = 64;
 // AAPCS64 §6.4.5: SP must be aligned at a public interface.
 const STACK_ALIGNMENT: u64 = 16;
 
-#[cfg(all(target_arch = "aarch64", target_os = "linux", target_endian = "little"))]
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "freebsd"),
+    target_endian = "little"
+))]
 pub(super) fn local_sp(
     memory: &dyn MemoryAccess,
     range: core::ops::Range<u64>,
@@ -60,7 +64,7 @@ pub(super) fn remote_sp(
     let watch = StopWatch::new(memory);
     let sp = scan(start, MAX_INSTRUCTIONS, pc, sp, |i| {
         let address = start.checked_add((i * INSTRUCTION_BYTES) as u64)?;
-        super::linux::read_instruction(&watch, address).ok()
+        super::signal::read_instruction(&watch, address).ok()
     });
     watch.result()?;
     Ok(sp)

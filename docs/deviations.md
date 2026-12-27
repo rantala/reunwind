@@ -22,7 +22,7 @@ When a frame has no CFI, -UNW_ESTOPUNWIND from get_proc_name, from access_mem wh
 
 **Why:** libunwind drops these stops in fallback and dynamic-list paths (commits 85558977, c5f1d12c, and 7980a47f); only find_proc_info's stop is documented. unw_create_addr_space(3): the optional get_proc_name accessor reports the distance from the procedure start on success. unw_create_addr_space(3): on success offp gives the distance from the procedure start. A missing or truncated name is optional.
 
-Code: `crates/libunwind-cabi-aarch64/src/remote.rs`, `crates/libunwind-cabi-loongarch64/src/remote.rs`, `crates/libunwind-cabi-riscv/src/remote.rs`, `crates/libunwind-cabi-s390x/src/remote.rs`, `crates/reunwind-arch-aarch64/src/leaf.rs`, `crates/reunwind-arch-aarch64/src/linux.rs`, `crates/reunwind-arch-loongarch64/src/prologue.rs`, `crates/reunwind-arch-riscv/src/prologue.rs`, `crates/reunwind-arch-s390x/src/lib.rs`, `crates/reunwind-arch-x86/src/lib.rs`, `crates/reunwind-arch-x86/src/linux.rs`, `crates/reunwind-arch-x86_64/src/remote.rs`, `crates/reunwind-cabi-common/src/dwarf/registration.rs`
+Code: `crates/libunwind-cabi-aarch64/src/remote.rs`, `crates/libunwind-cabi-loongarch64/src/remote.rs`, `crates/libunwind-cabi-riscv/src/remote.rs`, `crates/libunwind-cabi-s390x/src/remote.rs`, `crates/reunwind-arch-aarch64/src/context/freebsd.rs`, `crates/reunwind-arch-aarch64/src/context/linux.rs`, `crates/reunwind-arch-aarch64/src/leaf.rs`, `crates/reunwind-arch-aarch64/src/signal.rs`, `crates/reunwind-arch-loongarch64/src/prologue.rs`, `crates/reunwind-arch-riscv/src/prologue.rs`, `crates/reunwind-arch-s390x/src/lib.rs`, `crates/reunwind-arch-x86/src/lib.rs`, `crates/reunwind-arch-x86/src/linux.rs`, `crates/reunwind-arch-x86_64/src/remote.rs`, `crates/reunwind-cabi-common/src/dwarf/registration.rs`
 
 ## `resume-zero-ip` (unw_resume man page)
 
@@ -234,7 +234,7 @@ Code: `crates/libunwind-setjmp-cabi/src/jump.rs`
 
 ## `aarch64-elr-mode` (AADWARF64 §4.1)
 
-Reject ELR_mode as a DWARF source. It has no slot in Linux user_pt_regs.
+Reject ELR_mode as a DWARF source. It has no slot in the kernel's register sets.
 
 **Why:** libunwind ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) resolves column 33 as the public PSTATE register and can install condition flags as a caller PC.
 
@@ -288,29 +288,29 @@ Require a word-aligned ordinary return PC after PAC removal. Preserve exact faul
 
 Code: `crates/reunwind-arch-aarch64/src/lib.rs`
 
+## `aarch64-signal-vg` (AADWARF64 §4.1)
+
+Use the same interrupted VL as trampoline traversal, including extra_context.
+
+**Why:** [commit 7001a99f](https://github.com/libunwind/libunwind/commit/7001a99f) only searches the inline signal records, and [commit 3dfb1000](https://github.com/libunwind/libunwind/commit/3dfb1000) reads the handler's VG if there is none.
+
+Code: `crates/reunwind-arch-aarch64/src/local.rs`, `crates/reunwind-arch-aarch64/src/signal.rs`
+
 ## `aarch64-signal-read` (unw_is_signal_frame man page)
 
 Return ENOINFO for unavailable instructions. Preserve accessor stop requests.
 
 **Why:** The pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) reports EINVAL for unreadable code. The documented ENOINFO distinguishes failed classification from invalid arguments without requiring code bytes for ordinary stepping.
 
-Code: `crates/reunwind-arch-aarch64/src/linux.rs`
+Code: `crates/reunwind-arch-aarch64/src/signal.rs`
 
 ## `aarch64-sigreturn-svc` (unw_is_signal_frame man page)
 
-The standalone cursor recognizes a sample at the SVC instruction and restores the interrupted registers from rt_sigframe. The C ABI retains upstream's start-of-pair check.
+The standalone cursor recognizes a sample at the SVC instruction and restores the interrupted registers from rt_sigframe. The C ABI retains upstream's start-of-pair check. On FreeBSD both recognize every instruction.
 
 **Why:** [PR #1098](https://github.com/libunwind/libunwind/pull/1098) ([commit ef97ad7c](https://github.com/libunwind/libunwind/commit/ef97ad7c)) fixed false signal frames by comparing the exact Linux instruction pair at the IP. Here the same pair can also end at the IP.
 
-Code: `crates/reunwind-arch-aarch64/src/linux.rs`
-
-## `aarch64-signal-vg` (AADWARF64 §4.1)
-
-Replace the handler's VG with sve_context.vl divided by eight, including a record reached through extra_context. A missing, truncated, or malformed record leaves VG unavailable and the integer registers are still restored. Pinned libunwind stores the address of that u16 inside __reserved only, scales it when the register is read, and fails the signal step when the scan returns an error. Interop impact: a perf snapshot that truncates __reserved still reaches the interrupted caller here; the pin stops at the trampoline. A streaming length stored only in the extra area is visible here and not to the pin. Without a record, a local pinned cursor reads the handler's own VG.
-
-**Why:** [commit 7001a99f](https://github.com/libunwind/libunwind/commit/7001a99f) scans only the 4096-byte reserved area and returns its read error from the signal step. Linux sigcontext.h places an oversized SVE record in extra_context. SME documentation §4 enters the handler with streaming mode off, so the handler's VG is not the interrupted length. AADWARF64 §4.1 defines VG as the current vector size in bits divided by 64, which is vl in bytes divided by eight. The pin reads the live VG since [commit 3dfb1000](https://github.com/libunwind/libunwind/commit/3dfb1000), which cannot know a length changed at signal entry.
-
-Code: `crates/reunwind-arch-aarch64/src/linux.rs`, `crates/reunwind-arch-aarch64/src/local.rs`
+Code: `crates/reunwind-arch-aarch64/src/signal.rs`
 
 ## `arm-exidx-reserved-bits` (EHABI32 §§6 and 7.3)
 

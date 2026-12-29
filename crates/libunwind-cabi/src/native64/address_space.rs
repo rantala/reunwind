@@ -262,9 +262,12 @@ unsafe extern "C" fn access_fpreg(
         return UnwindError::Invalid.to_c_return();
     }
     // SAFETY: The caller supplies the initialized cursor as the local accessor argument.
-    let address = match unsafe { super::CCursor::from_raw(arg.cast()) }
-        .and_then(|c| c.frame.context_fpreg_address(reg as u64))
-    {
+    #[cfg_attr(not(target_arch = "aarch64"), allow(unused_mut))]
+    let mut cursor = match unsafe { super::CCursor::from_raw(arg.cast()) } {
+        Ok(cursor) => cursor,
+        Err(e) => return e.to_c_return(),
+    };
+    let address = match cursor.frame.context_fpreg_address(reg as u64) {
         Ok(address) => address,
         Err(e) => return e.to_c_return(),
     };
@@ -284,6 +287,8 @@ unsafe extern "C" fn access_fpreg(
     if !unsafe { mem_validate::write(address, bytes) } {
         return UnwindError::BadFrame.to_c_return();
     }
+    #[cfg(target_arch = "aarch64")]
+    cursor.frame.mark_captured_fpreg_initialized(reg as u64);
     0
 }
 

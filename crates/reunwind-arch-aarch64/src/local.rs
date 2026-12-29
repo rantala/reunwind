@@ -375,6 +375,14 @@ impl LocalCursor {
         Ok(())
     }
 
+    /// Record that a captured V-register slot in the context buffer was written through
+    /// `access_fpreg`, so subsequent DWARF reads and resume treat it as initialized.
+    pub fn mark_captured_fpreg_initialized(&mut self, reg: u64) {
+        if let Some(index) = fp_index(reg) {
+            self.registers.initialized_fp |= 1 << index;
+        }
+    }
+
     /// Advance through a signal trampoline, a loaded ELF's DWARF row, or a frame record.
     pub fn step(&mut self) -> Result<bool, UnwindError> {
         // SAFETY: No foreign iterator is used by the standalone cursor.

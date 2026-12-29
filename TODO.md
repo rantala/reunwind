@@ -292,9 +292,6 @@ access, three recovered frames and a second stop after resume.
 - [ ] On FreeBSD arm64, validate only the context required for direct
       `sigreturn`. Test a context at page start. On FreeBSD RV64, roll
       back saved PC and FP changes if `enable_saved_fp` fails.
-- [ ] Synchronize AArch64 `access_fpreg` writes with the cursor's
-      initialized FP mask. Test a write to an uncaptured slot followed
-      by a cursor read and resume.
 
 ### reunwind-cabi-common
 

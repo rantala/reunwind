@@ -118,6 +118,7 @@ struct Handle<'a> {
     thread_area: Option<NoteAreas>,
     file_area: Option<NoteAreas>,
     images: List<Image, 4>,
+    dumped_indices: List<(Word, usize, FrameIndexCheck), 32>,
     explicit: List<Explicit, 4>,
     /// `NT_X86_XSAVE_LAYOUT` payload, one for all threads.
     #[cfg(target_arch = "x86_64")]
@@ -245,13 +246,25 @@ impl<'a> Handle<'a> {
         #[cfg(target_os = "freebsd")]
         let image = target::vdso(&self.core, ip).unwrap_or(image);
         let (start, bytes) = image;
+        let start = Word::try_from(start).ok()?;
+        let elf = NativeElf::parse(bytes)?;
+        let index = self
+            .dumped_indices
+            .iter()
+            .find(|(s, len, _)| *s == start && *len == bytes.len())
+            .map(|(_, _, idx)| idx)
+            .or_else(|| {
+                self.dumped_indices
+                    .push((start, bytes.len(), FrameIndexCheck::default()))
+                    .map(|(_, _, idx)| idx)
+            });
         Some(Module {
-            elf: NativeElf::parse(bytes)?,
-            start: Word::try_from(start).ok()?,
+            elf,
+            start,
             offset: 0,
             path: c"",
             debug: None,
-            index: None,
+            index,
         })
     }
 
@@ -380,8 +393,15 @@ fn collect_files<'a>(
     core: &CoreFile<'a>,
     notes: impl Iterator<Item = Note<'a>>,
 ) -> Option<List<target::Mappings<'a>, 32>> {
-    let list = List::new();
+    // List iterates newest-first. Collect in file order and reverse so Handle::mapping
+    // visits earlier notes before later ones, matching within-note order, explicit
+    // registrations and program-header order.
+    let reversed = List::<target::Mappings<'a>, 32>::new();
     for maps in notes.filter_map(|note| target::mappings(core, &note)) {
+        reversed.push(maps)?;
+    }
+    let list = List::new();
+    for &maps in reversed.iter() {
         list.push(maps)?;
     }
     Some(list)
@@ -435,6 +455,7 @@ pub unsafe extern "C" fn _UCD_create(filename: *const c_char) -> *mut c_void {
             thread_area: None,
             file_area: None,
             images: List::new(),
+            dumped_indices: List::new(),
             explicit: List::new(),
             #[cfg(target_arch = "x86_64")]
             xsave_layout,
@@ -790,6 +811,8 @@ struct CorePhdr {
     backing_index: i32,
     map_offset: u64,
 }
+
+const _: () = assert!(size_of::<CorePhdr>() == if cfg!(target_arch = "x86") { 60 } else { 64 });
 
 // Keep the common single PT_NOTE inline. Loader inputs can be reused and
 // modified by C callers, so compare owned offsets and sizes in header order.

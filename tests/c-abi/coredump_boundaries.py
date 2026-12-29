@@ -142,6 +142,18 @@ assert read(core, base + 16) is None  # The broad backing file ends here.
 assert read(core, base + 8) == b"01234567"
 assert read(core, base + 4) == b"efgh0123"
 lib._UCD_destroy(core)
+# Overlapping ranges across two separate NT_FILE notes resolve earliest-note-wins,
+# matching within-note order and explicit backing-file registrations.
+first_nt_file = struct.pack("<5Q", 1, 1, base + 8, base + 16, 0) + bytes(new) + b"\0"
+second_nt_file = struct.pack("<5Q", 1, 1, base, base + 32, 4096) + bytes(back) + b"\0"
+two_notes = note(1, bytes(336)) + note(0x46494C45, first_nt_file) + note(0x46494C45, second_nt_file)
+path.write_bytes(header + phdr.pack(4, 0, offset, 0, 0, len(two_notes), 0, 4)
+                 + phdr.pack(1, 4, 0, base, 0, 0, 32, 1) + two_notes)
+core = lib._UCD_create(bytes(path))
+assert core
+assert read(core, base + 8) == b"01234567"
+assert read(core, base + 4) == b"efgh0123"
+lib._UCD_destroy(core)
 for length in (30, offset - 1):
     path.write_bytes(image[:length])
     assert not lib._UCD_create(bytes(path))
@@ -243,3 +255,62 @@ assert lib._UCD_get_proc_name(None, clock, buf, len(buf), c.byref(off), core) ==
 assert buf.value.endswith(b"clock_gettime") and off.value == 0
 lib._UCD_destroy(core)
 print("PASS: symbol lookup in a core-owned vDSO image")
+
+# A core-owned anonymous ELF (vDSO) whose PT_GNU_EH_FRAME and .eh_frame_hdr
+# section are both absent still finds FDEs by scanning .eh_frame directly, just
+# like file-backed images. Also place five dumped copies in one core so the
+# fifth image exercises dumped_indices beyond four entries.
+unindexed_vdso = bytearray(vdso)
+(e_phoff, e_shoff, _, _, e_phentsize, e_phnum, e_shentsize, e_shnum,
+ e_shstrndx) = struct.unpack_from("<QQIHHHHHH", unindexed_vdso, 32)
+cleared_phdr = False
+for i in range(e_phnum):
+    pos = e_phoff + i * e_phentsize
+    if struct.unpack_from("<I", unindexed_vdso, pos)[0] == 0x6474E550:  # PT_GNU_EH_FRAME
+        struct.pack_into("<I", unindexed_vdso, pos, 0)  # PT_NULL
+        cleared_phdr = True
+assert cleared_phdr, "expected PT_GNU_EH_FRAME in host vDSO"
+if e_shoff and e_shentsize and e_shnum and e_shstrndx < e_shnum:
+    shstr_off = struct.unpack_from("<Q", unindexed_vdso,
+                                   e_shoff + e_shstrndx * e_shentsize + 24)[0]
+    for i in range(e_shnum):
+        pos = e_shoff + i * e_shentsize
+        sh_name = struct.unpack_from("<I", unindexed_vdso, pos)[0]
+        name_start = shstr_off + sh_name
+        name_end = unindexed_vdso.find(b"\0", name_start)
+        if name_end > name_start and unindexed_vdso[name_start:name_end] == b".eh_frame_hdr":
+            struct.pack_into("<I", unindexed_vdso, pos + 4, 0)  # sh_type = SHT_NULL
+            unindexed_vdso[name_start:name_end] = b"_" * (name_end - name_start)
+
+n_copies = 5
+phnum_multi = 1 + n_copies
+multi_header = struct.pack(
+    "<16sHHIQQQIHHHHHH",
+    b"\x7fELF\x02\x01\x01" + bytes(9), 4, 62, 1, 0, 64, 0, 0, 64, 56, phnum_multi, 0, 0, 0,
+)
+multi_offset = 64 + phnum_multi * 56
+multi_phdrs = phdr.pack(4, 0, multi_offset, 0, 0, len(notes), 0, 4)
+vdso_off = multi_offset + len(notes)
+clock_delta = clock - start
+copy_bases = [start + k * 0x20000 for k in range(n_copies)]
+for vbase in copy_bases:
+    multi_phdrs += phdr.pack(1, 5, vdso_off, vbase, 0, len(unindexed_vdso), len(unindexed_vdso), 1)
+path.write_bytes(multi_header + multi_phdrs + notes + bytes(unindexed_vdso))
+core = lib._UCD_create(bytes(path))
+assert core
+unw = c.CDLL("libunwind-x86_64.so.11")
+unw._Ux86_64_create_addr_space.argtypes = [c.c_void_p, c.c_int]
+unw._Ux86_64_create_addr_space.restype = c.c_void_p
+unw._Ux86_64_destroy_addr_space.argtypes = [c.c_void_p]
+lib._UCD_find_proc_info.argtypes = [c.c_void_p, c.c_ulong, c.c_void_p, c.c_int, c.c_void_p]
+space = unw._Ux86_64_create_addr_space(c.addressof(c.c_byte.in_dll(lib, "_UCD_accessors")), 0)
+assert space
+for vbase in copy_bases:
+    pi = c.create_string_buffer(72)
+    target_ip = vbase + clock_delta
+    assert lib._UCD_find_proc_info(space, target_ip, pi, 1, core) == 0
+    start_ip, end_ip = struct.unpack_from("<QQ", pi, 0)
+    assert start_ip <= target_ip < end_ip
+unw._Ux86_64_destroy_addr_space(space)
+lib._UCD_destroy(core)
+print("PASS: unindexed .eh_frame scan in 5 core-owned vDSO images without .eh_frame_hdr")

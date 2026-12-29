@@ -51,15 +51,21 @@ const AT_KPRELOAD: u64 = 34;
 
 /// Value of an entry in the auxiliary vector of the process.
 fn auxv(core: &CoreFile<'_>, kind: u64) -> Option<u64> {
+    const RECORD_SIZE: usize = 2 * size_of::<usize>();
     let note = core
         .notes()
         .find(|n| n.owner == OWNER && n.kind == NT_PROCSTAT_AUXV)?;
-    // An int with the size of a record precedes the Elf64_Auxinfo or Elf32_Auxinfo records.
+    // An int with the size of a record precedes the AT_NULL-terminated
+    // Elf64_Auxinfo or Elf32_Auxinfo records (sys/kern/imgact_elf.c).
+    if core.order.u32(note.data, 0)? as usize != RECORD_SIZE {
+        return None;
+    }
     let (_, records) = note.data.split_at_checked(4)?;
     let record = records
-        .as_chunks::<{ 2 * size_of::<usize>() }>()
+        .as_chunks::<RECORD_SIZE>()
         .0
         .iter()
+        .take_while(|record| word(core.order, &record[..], 0) != Some(0))
         .find(|record| word(core.order, &record[..], 0) == Some(kind))?;
     word(core.order, record, size_of::<usize>())
 }
@@ -107,10 +113,11 @@ pub fn mappings<'a>(core: &CoreFile<'a>, note: &Note<'a>) -> Option<Mappings<'a>
         let path = text.get(..text.iter().position(|&byte| byte == 0)?)?;
         path.starts_with(b"/").then_some((file, path))
     };
-    Some(Mappings {
+    let maps = Mappings {
         entries,
         executable: executable(),
-    })
+    };
+    maps.into_iter().next().is_some().then_some(maps)
 }
 
 impl<'a> Iterator for Mappings<'a> {

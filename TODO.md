@@ -77,19 +77,6 @@ access, three recovered frames and a second stop after resume.
 | s390x | Big-endian PSW address, stack offsets and saved R6. |
 | LoongArch64 | Kernel R3 and `csr_era` checked directly at the first stop. |
 
-### libunwind-coredump-cabi
-
-- [ ] Give anonymous ELF images in dumped segments the same unindexed
-      `.eh_frame` fallback as file-backed images. Test a vDSO without
-      `.eh_frame_hdr` or a backing file.
-- [ ] Reject FreeBSD map reloads with no usable file entries without
-      discarding earlier mappings. In `auxv`, check the record size and
-      stop at `AT_NULL`.
-- [ ] **Verify** precedence for overlapping ranges in separate `NT_FILE`
-      or `VMMAP` notes. `collect_files` pushes notes in file order and
-      the list returns the last note first. Compare with two overlapping
-      entries in one note.
-
 ## Shared C ABI
 
 - [ ] Route a local-first Rust `unw_flush_cache` to libunwind when its

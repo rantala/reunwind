@@ -23,7 +23,7 @@ pub(super) fn read_reg(context: usize, reg: c_int) -> Result<u32, UnwindError> {
     // ucontext supplies the interrupted frame directly or through the
     // local address-space register accessor.
     // Why: Linux UAPI asm/sigcontext.h, sigcontext_32 separates the six
-    // selectors from their padding. The pin (commit 80cf9885) exposes and
+    // selectors from their padding. libunwind (commit 80cf9885) exposes and
     // overwrites both halves of the greg even for a single selector.
 
     // GNU/Linux sys/ucontext.h: uc_mcontext follows uc_flags, uc_link and stack_t.
@@ -159,7 +159,7 @@ pub unsafe fn resume_local(
     // DEVIATION(x86-resume-write-error, unw_resume man page): Return register-recovery,
     // MXCSR-validation and signal-frame installation errors before invoking setcontext
     // or sigreturn.
-    // Why: The i386 pin (commit 80cf9885) ignores failed register restores on resume.
+    // Why: The i386 libunwind (commit 80cf9885) ignores failed register restores on resume.
     // Snapshot the sources before writing to a possibly aliased signal frame.
     // The frame used for sigreturn can outlive the interrupted activation.
     let mut registers = [None; DWARF_TO_UNW.len()];
@@ -284,7 +284,7 @@ fn install_signal(
     }
     // DEVIATION(x86-signal-eflags, unw_resume man page): Stage explicit saves including
     // EFLAGS into the live sigcontext before sigreturn.
-    // Why: The i386 pin (commit 80cf9885) omits EFLAGS on resume, so a resumed
+    // Why: The i386 libunwind (commit 80cf9885) omits EFLAGS on resume, so a resumed
     // conditional branch can take the wrong path.
     others.each(|reg, value| match value {
         // Linux asm/sigcontext.h: a selector has a two-byte slot, EFLAGS, cw and sw four.

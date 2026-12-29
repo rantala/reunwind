@@ -143,7 +143,7 @@ pub(in super::super) unsafe extern "C" fn local_get_elf_filename(
 // of an i386 file that has no .eh_frame_hdr. libunwind finds no CFI for it and
 // follows EBP instead.
 // Why: .eh_frame_hdr is only an index, and GNU ld writes it only for
-// --eh-frame-hdr. In a -O2 program without it, the pin (commit 80cf9885)
+// --eh-frame-hdr. In a -O2 program without it, libunwind (commit 80cf9885)
 // reported one PC in libc over and over. It reads the section on 64-bit
 // targets.
 fn unindexed_info(elf: &Elf32File<'_>, bias: u32, ip: u32, need: c_int) -> Option<UnwProcInfo> {

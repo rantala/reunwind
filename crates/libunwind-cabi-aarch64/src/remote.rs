@@ -288,8 +288,8 @@ impl RemoteCursor {
     fn restore(&self) -> Result<(), UnwindError> {
         // DEVIATION(resume-zero-ip, unw_resume man page): Report an instruction pointer of zero
         // as -UNW_EINVALIDIP.
-        // Why: The AArch64, Arm and LoongArch64 pins (commit 80cf9885) refuse to resume there
-        // too, but return -UNW_EINVAL, which the man page does not list.
+        // Why: On AArch64, Arm and LoongArch64, libunwind (commit 80cf9885) refuses to resume
+        // there too, but returns -UNW_EINVAL, which the man page does not list.
         if self.frame.pc() == 0 {
             return Err(UnwindError::InvalidIp);
         }
@@ -320,7 +320,7 @@ impl RemoteCursor {
         }
         // DEVIATION(aarch64-resume-write-error, unw_resume man page): Reject
         // failed register installations before invoking the resume callback.
-        // Why: The pin (commit 80cf9885) can continue after a failed write.
+        // Why: libunwind (commit 80cf9885) can continue after a failed write.
         // unw_create_addr_space(3) allows the callback to resume immediately.
         // Previous writes may already have reached the stopped thread.
         self.restore_vectors()?;

@@ -156,7 +156,7 @@ impl Cursor {
 
     // DEVIATION(aarch64-simd-sources, AADWARF64 §4.1): Resolve integer
     // CFI sources through the current SIMD bank, including earlier spills.
-    // Why: The pinned generic library (commit 80cf9885) returns EBADREG
+    // Why: libunwind's generic library (commit 80cf9885) returns EBADREG
     // when an interrupted function saves LR in D0. Note 5 specifies the
     // least significant 64 bits for a save without other size information.
     fn dwarf_location(&self, reg: u64) -> Result<RegisterLocation, UnwindError> {
@@ -288,7 +288,7 @@ impl Cursor {
             let Some(i) = fp_index(v) else { continue };
             // DEVIATION(aarch64-z-alias, AADWARF64 §4.1): Use the low 128
             // bits of a Z spill if no separate V rule describes this lane.
-            // Why: The pin (commit 80cf9885) ignores Z8–Z15 saves, so
+            // Why: libunwind (commit 80cf9885) ignores Z8–Z15 saves, so
             // unw_get_fpreg and resume can use the callee's register.
             if v != reg && row.reg_rule(v) != RegRule::Default {
                 continue;
@@ -383,7 +383,7 @@ impl Cursor {
         };
         // DEVIATION(aarch64-fallback-pac, AAPCS64 §6.4.6): Strip the
         // reported instruction PAC bits from both LR and frame records.
-        // Why: The pinned symbol-free fallback (commit 80cf9885) keeps
+        // Why: libunwind's symbol-free fallback (commit 80cf9885) keeps
         // signed addresses, preventing lookup of the caller's FDE.
         self.step_frame_pointer_with(memory, registers, |pc| pc & !instruction_mask, caller_sp)
     }
@@ -454,7 +454,7 @@ impl Cursor {
     ) -> Result<bool, UnwindError> {
         // DEVIATION(aarch64-return-pc, AAPCS64 §6.5): Require a word-aligned
         // ordinary return PC after PAC removal. Preserve exact fault PCs.
-        // Why: The pin (commit 80cf9885) accepts misaligned return addresses
+        // Why: libunwind (commit 80cf9885) accepts misaligned return addresses
         // even though A64 instructions are 4-byte aligned (Arm ARM, A64 ISA).
         if !activation && !pc.is_multiple_of(4) {
             return Err(UnwindError::InvalidIp);

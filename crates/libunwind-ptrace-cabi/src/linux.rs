@@ -340,7 +340,7 @@ pub(crate) unsafe fn transfer(
     #[cfg(target_arch = "x86")]
     // DEVIATION(x86-fp-controls, unw_create_addr_space man page): Write
     // through FXSAVE, letting Linux xfpregs_set validate mxcsr_feature_mask.
-    // Why: The pin (commit 80cf9885) lacks mappings for the x87 control fields and MXCSR.
+    // Why: libunwind (commit 80cf9885) lacks mappings for the x87 control fields and MXCSR.
     let tag;
     #[cfg(target_arch = "x86")]
     let input = match reg {
@@ -419,8 +419,8 @@ pub(crate) fn read_extended(pid: c_int, register: ExtendedRegister) -> Option<u6
 
 // DEVIATION(arm-ptrace-instruction-set, AAPCS32 §6.3): Continue in the instruction set that bit 0
 // of the written PC selects, as an interworking return does.
-// Why: The pin leaves CPSR.T alone, so Thumb code runs as Arm code or the reverse
-// (commit 80cf9885).
+// Why: libunwind (commit 80cf9885) leaves CPSR.T alone, so Thumb code runs as Arm code or the
+// reverse.
 #[cfg(target_arch = "arm")]
 pub(crate) fn select_instruction_set(handle: &mut Handle) -> bool {
     let Some(write) = handle.pc_write else {

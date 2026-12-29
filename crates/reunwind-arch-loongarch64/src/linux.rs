@@ -120,7 +120,7 @@ impl Cursor {
             // DEVIATION(loongarch64-signal-ip, unw_set_reg man page): After a signal
             // step UNW_REG_IP names the saved PC, so a write to it does not replace
             // the interrupted `$ra`, which unw_resume restores separately.
-            // Why: The pin (commit 80cf9885) reports and writes the saved r1.
+            // Why: libunwind (commit 80cf9885) reports and writes the saved r1.
             ip_save: Some(RegisterLocation::Mem(context)),
             sp,
             activation: true,

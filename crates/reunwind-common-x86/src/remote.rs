@@ -376,7 +376,7 @@ impl RemoteCursor {
         };
         // DEVIATION(x86-saved-pc-error, unw_step man page): Only a missing
         // recipe permits EBP recovery. Propagate NoInfo while applying a row.
-        // Why: The pin (commit 80cf9885) retries the EBP chain on a failed
+        // Why: libunwind (commit 80cf9885) retries the EBP chain on a failed
         // saved-PC read, potentially reporting an unrelated caller. Even
         // when returning Invalid it advances ESP. Keep the cursor unchanged.
         match result {
@@ -515,7 +515,7 @@ impl RemoteCursor {
         }
         // DEVIATION(x86-readonly-esp, unw_set_reg man page): Reject writes to
         // ESP even when its reported save location is a memory address.
-        // Why: The i386 pin (commit 80cf9885) accepts ESP writes and can
+        // Why: The i386 libunwind (commit 80cf9885) accepts ESP writes and can
         // overwrite the first word of the caller's stack at a computed CFA.
         if reg == CFA || unw_to_dwarf(reg) == Some(ESP) {
             return UnwindError::ReadOnlyReg.to_c_return();

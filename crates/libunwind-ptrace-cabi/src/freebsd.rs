@@ -232,9 +232,9 @@ pub(crate) unsafe fn transfer(
 // DEVIATION(arm-ptrace-instruction-set, AAPCS32 §6.3): Continue in the instruction set that bit 0
 // of the written PC selects, as an interworking return does. FreeBSD does not let a debugger
 // change it, so there the resume fails if the tracee is in the other one.
-// Why: The pin leaves CPSR.T alone, so Thumb code runs as Arm code or the reverse
-// (commit 80cf9885). FreeBSD's `set_regs` in sys/arm/arm/machdep_kdb.c takes only the condition
-// flags of the new CPSR.
+// Why: libunwind (commit 80cf9885) leaves CPSR.T alone, so Thumb code runs as Arm code or the
+// reverse. FreeBSD's `set_regs` in sys/arm/arm/machdep_kdb.c takes only the condition flags of
+// the new CPSR.
 #[cfg(target_arch = "arm")]
 pub(crate) fn select_instruction_set(handle: &mut Handle) -> bool {
     let Some(write) = handle.pc_write else {

@@ -299,7 +299,7 @@ fn search_undeclared_entries<T>(
     // DEVIATION(eh-frame-hdr-scan-fallback, LSB 5.0 §10.6.2): After a miss above the last
     // declared entry, also search the entries between it and .eh_frame. If that section comes
     // first, search those that the header declares.
-    // Why: A caller such as perf passes a short count on unchecked, and the pinned search
+    // Why: A caller such as perf passes a short count on unchecked, and libunwind's search
     // (commit f020b240) stops there. Unused slots that LLD leaves are zero, so they end the
     // sorted part. The lookup costs one more read otherwise.
     let known = match count.checked_sub(1) {
@@ -475,7 +475,7 @@ fn search_neighbors<T>(
     // check nearby entries for a misplaced predecessor. This recovers the
     // swapped entries in `eh-hdr-unsorted` even through perf. A remote
     // table alone cannot recover entries omitted by `eh-hdr-short`.
-    // Why: The pinned binary search (commit f020b240) assumes sorted
+    // Why: libunwind's binary search (commit f020b240) assumes sorted
     // entries. Bound speculative reads independently of the caller's
     // count so gaps in large tables still cost O(log n).
     let mut nearby = [None; 2 * NEIGHBORS as usize];

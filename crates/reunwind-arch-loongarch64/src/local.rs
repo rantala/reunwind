@@ -189,7 +189,7 @@ impl LocalCursor {
                         .step_without_info_local(start, &LocalMemory, &self.context);
                 // DEVIATION(loongarch64-signal-retry, unw_resume man page): A
                 // failed scan leaves the interrupted frame available for resume.
-                // Why: The pin (commit 80cf9885) loses the restored mask and t0
+                // Why: libunwind (commit 80cf9885) loses the restored mask and t0
                 // when the next step stops without moving the cursor.
                 if matches!(stepped, Ok(true)) || self.pc() == 0 {
                     self.signal_frame = None;

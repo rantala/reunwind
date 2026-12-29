@@ -82,7 +82,7 @@ pub unsafe extern "C" fn access_fpreg(
 ) -> c_int {
     // DEVIATION(arm-local-vfp-alias, unw_create_addr_space man page): Accept
     // the same D-register aliases that the generic cursor reports as saves.
-    // Why: The pin (commit 80cf9885) reports slots S0..S15 for D0..D15.
+    // Why: libunwind (commit 80cf9885) reports slots S0..S15 for D0..D15.
     // These are accessor numbers, not AADWARF32 single-precision columns.
     let reg = if (crate::S0..crate::S0 + 16).contains(&reg) {
         D0 + (reg - crate::S0)

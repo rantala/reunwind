@@ -392,7 +392,7 @@ fn decompressed_section(image: &MappedElf) -> Option<&'static [u8]> {
 fn embedded_section(image: &MappedElf) -> Option<&'static [u8]> {
     // DEVIATION(minidebuginfo-cfi, GDB Manual §18.4): Search a .debug_frame in MiniDebugInfo,
     // except in local steps.
-    // Why: The pinned lookup (commit 80cf9885) takes only procedure names from it. A file
+    // Why: libunwind's lookup (commit 80cf9885) takes only procedure names from it. A file
     // stripped of .debug_frame can keep it there.
     #[cfg(target_pointer_width = "32")]
     let stream = image.elf32()?.gnu_debugdata();
@@ -406,7 +406,7 @@ pub fn compressed_contents(section: Option<CompressedSection<'_>>) -> Option<&'s
     // DEVIATION(compressed-debug-frame, SysV gABI Ch. 4): Decompress a zlib or
     // zstd .debug_frame in remote and explicit table discovery. Local steps skip it, as they
     // must not take the time and memory in a signal handler.
-    // Why: The pinned lookup (commit 80cf9885) does not use a compressed section. Go
+    // Why: libunwind's lookup (commit 80cf9885) does not use a compressed section. Go
     // compresses .debug_frame and has no other CFI, so callers of a Go main were missing.
     crate::decoded::contents(&section?)
 }

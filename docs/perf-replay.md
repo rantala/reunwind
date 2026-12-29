@@ -109,8 +109,8 @@ Alpine's musl has call frame information for only a few functions, so a walk tha
 passes through another libc function, such as `raise`, ends there.
 
 On December 27, 2026 all checks passed with perf 7.3, Ubuntu 24.04 and
-Alpine 3.22 containers, and the callchains were the same as those of the pinned
-libunwind (`7980a47f`).
+Alpine 3.22 containers, and the callchains were the same as those of
+libunwind (commit `7980a47f`).
 
 CI runs [verify-container-replay.sh](../scripts/verify-container-replay.sh)
 instead. It needs no perf: a small C program samples a container and replays

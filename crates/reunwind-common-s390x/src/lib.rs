@@ -83,7 +83,7 @@ pub extern "C" fn _Us390x_strerror(code: c_int) -> *const c_char {
 pub extern "C" fn _Us390x_regname(reg: UnwRegnum) -> *const c_char {
     if is_fpreg(reg) {
         // DEVIATION(s390x-fpreg-names, unw_regname man page): Name every FPR.
-        // Why: The pin (commit 80cf9885) returns NULL where callers expect a static string.
+        // Why: libunwind (commit 80cf9885) returns NULL where callers expect a static string.
         return FPR_NAMES[reg as usize - GPR_NAMES.len()].as_ptr();
     }
     // Upstream's s390x regname table (src/s390x/regname.c) stops at IP (32);

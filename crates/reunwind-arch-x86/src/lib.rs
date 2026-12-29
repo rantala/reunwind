@@ -385,7 +385,7 @@ impl Cursor {
         // DEVIATION(x86-simd-cfi, SysV Intel386 psABI v1.2 §2.2.1): Use
         // explicit XMM and MXCSR rules. Only the MXCSR control bits
         // are preserved by default. Status bits are unspecified.
-        // Why: The pin (commit 80cf9885) does not track these DWARF save locations.
+        // Why: libunwind (commit 80cf9885) does not track these DWARF save locations.
         let mut simd = [PackedLocation::Null; 9];
         for (i, column) in SIMD_COLUMNS.into_iter().enumerate() {
             let default = if column == 39 {

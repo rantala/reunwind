@@ -186,7 +186,7 @@ impl Cursor {
             // ELF ABI §1.6.4 specifies same_value for r15. A spill
             // rule can restore it independently of the computed CFA.
             // DEVIATION(s390x-register-defaults, DWARF 5 §6.4.1): Drop unspecified volatile saves.
-            // Why: The pin (commit 80cf9885) retains them, contrary to s390x ELF ABI §1.6.4.
+            // Why: libunwind (commit 80cf9885) retains them, contrary to s390x ELF ABI §1.6.4.
             // Match public numbers after mapping the interleaved FPR columns.
             let default = match reg {
                 0..=5 | 16..=23 => RegisterLocation::Null,
@@ -250,8 +250,8 @@ impl Cursor {
         // initial or signal-interrupted PC of zero from a zero return address
         // ending the walk. Recover the caller from the live r14.
         // Why: An indirect call to zero faults before the callee runs, leaving
-        // the return address in r14; pinned libunwind already recovers callers
-        // on x86-64, AArch64, and frame-pointer i386 (commit 80cf9885).
+        // the return address in r14; libunwind (commit 80cf9885) already
+        // recovers callers on x86-64, AArch64, and frame-pointer i386.
         if self.pc != 0 || !self.is_interrupted() {
             return Ok(false);
         }
@@ -291,7 +291,7 @@ impl Cursor {
         activation: bool,
     ) -> Result<bool, UnwindError> {
         // DEVIATION(s390x-frame-alignment, unw_step man page): Reject impossible callers.
-        // Why: The pin (commit 80cf9885) accepts odd PCs and misaligned ordinary frames.
+        // Why: libunwind (commit 80cf9885) accepts odd PCs and misaligned ordinary frames.
         // z/Architecture Principles of Operation §5 (instruction address)
         // requires halfword alignment. ELF ABI §1.2.2 aligns SP to 8 bytes.
         if !pc.is_multiple_of(2) {

@@ -320,7 +320,7 @@ pub unsafe extern "C" fn get_proc_info(cursor: *mut UnwCursor, pi: *mut UnwProcI
         return 0;
     }
     // DEVIATION(s390x-proc-info, unw_get_proc_info man page): Propagate lookup failures.
-    // Why: The pin (commit 80cf9885) fabricates a one-byte range even for a rejected FDE.
+    // Why: libunwind (commit 80cf9885) fabricates a one-byte range even for a rejected FDE.
     rc
 }
 

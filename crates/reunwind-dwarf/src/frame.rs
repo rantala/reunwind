@@ -145,21 +145,24 @@ impl<'a> FrameRules<'a> {
     }
 
     /// Apply the explicit rules for the extra columns. A register whose rule cannot be
-    /// evaluated becomes unavailable, so its saves never fail a step that does not need it.
-    pub fn apply_extra_registers(&self, next: &mut [RegisterLocation]) {
+    /// evaluated becomes unavailable, except an explicit `StopUnwind` which ends the step.
+    pub fn apply_extra_registers(&self, next: &mut [RegisterLocation]) -> Result<(), UnwindError> {
         for (reg, rule) in self.row.reg_rules() {
             if let Some(slot) = (self.extra.index)(reg).and_then(|index| next.get_mut(index)) {
-                *slot = self
-                    .apply_rule(
-                        reg,
-                        rule,
-                        *slot,
-                        |reg| self.previous(reg),
-                        core::convert::identity,
-                    )
-                    .unwrap_or(RegisterLocation::Null);
+                *slot = match self.apply_rule(
+                    reg,
+                    rule,
+                    *slot,
+                    |reg| self.previous(reg),
+                    core::convert::identity,
+                ) {
+                    Ok(loc) => loc,
+                    Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+                    Err(_) => RegisterLocation::Null,
+                };
             }
         }
+        Ok(())
     }
 
     /// Apply a rule for a register whose location may require architecture-specific composition.
@@ -452,7 +455,7 @@ mod tests {
         let caller = [RegisterLocation::Null, extra[0], dense[2]];
         assert_eq!(next, caller);
         let mut next = extra;
-        rules.apply_extra_registers(&mut next);
+        rules.apply_extra_registers(&mut next).unwrap();
         assert_eq!(
             next,
             [RegisterLocation::Mem(0x6ff8), RegisterLocation::Null]
@@ -566,5 +569,42 @@ mod tests {
         assert_eq!(next[R13 as usize], RegisterLocation::Mem(0x7008));
         assert_eq!(next[R14 as usize], RegisterLocation::Mem(0x7000));
         assert_eq!(next[RA as usize], RegisterLocation::Reg(R14 as UnwRegnum));
+    }
+
+    #[test]
+    fn extra_columns_propagate_stop_unwind() {
+        struct StopRegs;
+        impl RegisterReader for StopRegs {
+            fn read_dwarf_reg(&self, reg: u64) -> Result<u64, UnwindError> {
+                if reg == 7 {
+                    Ok(0x1000)
+                } else {
+                    Err(UnwindError::StopUnwind)
+                }
+            }
+        }
+        // Expression for extra column 118: DW_OP_breg3(0) -> reads reg 3 -> StopUnwind.
+        let expr = [0x73u8, 0x00];
+        let mem = reunwind_core::SliceMemory::new(0x2000, &expr);
+        let mut row = CfiRegState::new(16, 8, false);
+        row.cfa = CfaRule::RegisterOffset { reg: 7, offset: 8 };
+        row.set_reg_rule(
+            118,
+            RegRule::Expression {
+                addr: 0x2000,
+                len: expr.len() as u64,
+            },
+        )
+        .unwrap();
+        let dense = [RegisterLocation::Null; 17];
+        let extra = [RegisterLocation::Reg(118)];
+        let mut next = extra;
+        let rules = FrameRules::new(&row, &mem, &mem, &StopRegs, &dense)
+            .unwrap()
+            .with_extra_columns(&extra, |col| (col == 118).then_some(0));
+        assert_eq!(
+            rules.apply_extra_registers(&mut next),
+            Err(UnwindError::StopUnwind)
+        );
     }
 }

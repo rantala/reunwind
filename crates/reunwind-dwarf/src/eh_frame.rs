@@ -846,7 +846,9 @@ impl EhFrameHdr {
             bases,
             ip,
         ) {
-            Err(_) if table_error != UnwindError::NoInfo => Err(table_error),
+            Err(e) if e != UnwindError::StopUnwind && table_error != UnwindError::NoInfo => {
+                Err(table_error)
+            }
             result => result,
         }
     }
@@ -1307,15 +1309,21 @@ pub fn scan_section_for_fde<M: MemoryAccess + ?Sized>(
 
 /// Skip whole blocks of zero padding from `cur`. Zero-filled sections can be
 /// large, and four bytes at a time would make them slow to reject.
-fn skip_zero_blocks<M: MemoryAccess + ?Sized>(mem: &M, mut cur: u64, end: u64) -> u64 {
+fn skip_zero_blocks<M: MemoryAccess + ?Sized>(
+    mem: &M,
+    mut cur: u64,
+    end: u64,
+) -> Result<u64, UnwindError> {
     let mut block = [0u8; 64];
-    while end - cur >= block.len() as u64
-        && mem.read_bytes(cur, &mut block).is_ok()
-        && block == [0; 64]
-    {
-        cur += block.len() as u64;
+    while end - cur >= block.len() as u64 {
+        match mem.read_bytes(cur, &mut block) {
+            Ok(()) if block == [0; 64] => cur += block.len() as u64,
+            Ok(()) => break,
+            Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+            Err(_) => break,
+        }
     }
-    cur
+    Ok(cur)
 }
 
 /// Visit each decodable FDE in section order (DWARF 5 §6.4.1).
@@ -1345,11 +1353,12 @@ pub fn visit_section_fdes<M: MemoryAccess + ?Sized>(
                 // Zero-length terminator ends `.eh_frame` (LSB Core 5.0 §10.6.1);
                 // in `.debug_frame` skip 4-byte zero padding if bytes remain.
                 if is_debug_frame {
-                    cur = skip_zero_blocks(mem, hdr_cur, section_end);
+                    cur = skip_zero_blocks(mem, hdr_cur, section_end)?;
                     continue;
                 }
                 break;
             }
+            Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
             // As in libunwind (commit 10cd681a), a `.debug_frame` record that does not fit
             // in the section ends the search.
             _ if is_debug_frame => break,
@@ -1367,6 +1376,7 @@ pub fn visit_section_fdes<M: MemoryAccess + ?Sized>(
                 &mut last_cie,
             ) {
                 Ok(fde) => fde,
+                Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
                 // As in libunwind (commit 10cd681a), skip a `.debug_frame` FDE that cannot be
                 // parsed, such as one whose CIE pointer leaves the section.
                 Err(_) if is_debug_frame => {
@@ -2593,5 +2603,96 @@ mod tests {
             Ok,
         );
         assert_eq!(missing, Err(UnwindError::NoInfo));
+    }
+
+    #[test]
+    fn stop_unwind_propagates_through_hdr_recovery_and_debug_frame_scans() {
+        use crate::pe::{DW_EH_PE_DATAREL, DW_EH_PE_UDATA4};
+
+        struct StopAt<'a> {
+            inner: SliceMemory<'a>,
+            stop_from: u64,
+        }
+        impl MemoryAccess for StopAt<'_> {
+            fn read_u8(&self, addr: u64) -> Result<u8, UnwindError> {
+                if addr >= self.stop_from {
+                    return Err(UnwindError::StopUnwind);
+                }
+                self.inner.read_u8(addr)
+            }
+            fn read_u16(&self, addr: u64) -> Result<u16, UnwindError> {
+                if addr >= self.stop_from {
+                    return Err(UnwindError::StopUnwind);
+                }
+                self.inner.read_u16(addr)
+            }
+            fn read_u32(&self, addr: u64) -> Result<u32, UnwindError> {
+                if addr >= self.stop_from {
+                    return Err(UnwindError::StopUnwind);
+                }
+                self.inner.read_u32(addr)
+            }
+            fn read_u64(&self, addr: u64) -> Result<u64, UnwindError> {
+                if addr >= self.stop_from {
+                    return Err(UnwindError::StopUnwind);
+                }
+                self.inner.read_u64(addr)
+            }
+        }
+
+        // 1. EhFrameHdr::find_fde: index fails with BadFrame (corrupt FDE target), then
+        // fallback scan_section_for_fde hits StopUnwind and must not be masked by table_error.
+        const HDR: u64 = 0x3000;
+        const EH: u64 = HDR + 20;
+        let mut hdr_buf = [0u8; 40];
+        hdr_buf[0] = 1;
+        hdr_buf[1] = DW_EH_PE_PCREL | DW_EH_PE_SDATA4;
+        hdr_buf[2] = DW_EH_PE_UDATA4;
+        hdr_buf[3] = DW_EH_PE_DATAREL | DW_EH_PE_SDATA4;
+        hdr_buf[4..8].copy_from_slice(&((EH - (HDR + 4)) as i32).to_le_bytes());
+        hdr_buf[8..12].copy_from_slice(&1u32.to_le_bytes());
+        // Table entry 0 points at an invalid FDE offset (before EH) -> index lookup fails with BadFrame.
+        hdr_buf[12..16].copy_from_slice(&((0x1000i64 - HDR as i64) as i32).to_le_bytes());
+        hdr_buf[16..20].copy_from_slice(&(-16i32).to_le_bytes());
+        let bases = PointerBases::new_64(Some(HDR));
+        let hdr = parse_eh_frame_hdr(&SliceMemory::new(HDR, &hdr_buf), HDR, EH, &bases).unwrap();
+        let stop_on_eh = StopAt {
+            inner: SliceMemory::new(HDR, &hdr_buf),
+            stop_from: EH,
+        };
+        assert_eq!(
+            hdr.find_fde(&stop_on_eh, Some((EH, HDR + 40)), &bases, 0x1000),
+            Err(UnwindError::StopUnwind)
+        );
+
+        // 2. visit_section_fdes in .debug_frame: StopUnwind during skip_zero_blocks.
+        let zeros = [0u8; 128];
+        let stop_zeros = StopAt {
+            inner: SliceMemory::new(0x5000, &zeros),
+            stop_from: 0x5010,
+        };
+        assert_eq!(
+            visit_section_fdes(&stop_zeros, 0x5000, 128, true, 0, &bases, |_| true),
+            Err(UnwindError::StopUnwind)
+        );
+
+        // 3. visit_section_fdes in .debug_frame: StopUnwind inside parse_fde_within.
+        let mut df = [0u8; 48];
+        df[0..4].copy_from_slice(&16u32.to_le_bytes());
+        df[4..8].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+        df[8..15].copy_from_slice(&[4, 0, 8, 0, 1, 0x78, 16]);
+        df[20..24].copy_from_slice(&24u32.to_le_bytes());
+        df[24..28].copy_from_slice(&0u32.to_le_bytes());
+        df[28..36].copy_from_slice(&0x1100u64.to_le_bytes());
+        df[36..44].copy_from_slice(&0x50u64.to_le_bytes());
+        let stop_fde = StopAt {
+            inner: SliceMemory::new(0x6000, &df),
+            // Let initial length + CIE reference at 0x6014..0x601c succeed, then stop during FDE body.
+            stop_from: 0x601c,
+        };
+        assert_eq!(
+            visit_section_fdes(&stop_fde, 0x6000, 48, true, 0, &bases, |_| true),
+            Err(UnwindError::StopUnwind)
+        );
     }
 }

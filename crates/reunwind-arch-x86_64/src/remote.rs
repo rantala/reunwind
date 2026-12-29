@@ -1240,7 +1240,7 @@ fn step_extended(
     };
     FrameRules::new(cfi, unwind_data, target_mem, c, &c.locs)?
         .with_extra_columns(&c.extended, extended_index)
-        .apply_extra_registers(&mut next);
+        .apply_extra_registers(&mut next)?;
     for slot in &mut next {
         if *slot == RegLoc::Mem(0) {
             *slot = RegLoc::Null;

@@ -356,9 +356,6 @@ access, three recovered frames and a second stop after resume.
 
 ## reunwind-dwarf
 
-- [ ] Preserve `StopUnwind` through index recovery, zero-padding reads,
-      malformed `.debug_frame` record skips and `apply_extra_registers`.
-      Test that an earlier index error cannot mask the explicit stop.
 - [ ] Validate pointer application bits before the zero shortcut in
       `pe.rs`. Test reserved encodings, indirect relative nulls and
       relocation of aligned operands in `DW_OP_GNU_encoded_addr`.

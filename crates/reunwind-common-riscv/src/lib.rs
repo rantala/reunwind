@@ -129,7 +129,18 @@ pub unsafe extern "C" fn _Uriscv_flush_cache(
     end: UnwWord,
 ) {
     // SAFETY: Forwards the caller's address space handle.
-    unsafe { addr_space::flush_cache(as_ptr, start, end) }
+    unsafe {
+        addr_space::flush_cache_for_arch(
+            as_ptr,
+            start,
+            end,
+            _Uriscv_flush_cache as *const () as usize,
+            b"libunwind-riscv.so.11",
+            b"_Uriscv_flush_cache",
+            b"_Uriscv_local_addr_space",
+            b"_ULriscv_local_addr_space",
+        );
+    }
 }
 
 /// # Safety

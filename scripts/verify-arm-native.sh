@@ -80,10 +80,10 @@ if [[ -n "$ref" ]]; then
     mkdir -p "$mixed"
     ln -sfn "$stage/lib/libunwind-arm.so.11" "$mixed/libunwind-arm.so.11"
     ln -sfn "$ref/libunwind.so.11" "$mixed/libunwind.so.11"
-    CC="$cc" scripts/verify-mixed-flush.sh arm "$stage" "$ref" "$qemu" -L "$sysroot"
 else
     echo "SKIP: mixed Arm library checks (REF_ARM_NATIVE_LIBDIR unset)"
 fi
+CC="$cc" scripts/verify-mixed-flush.sh arm "$stage" "$ref" "$qemu" -L "$sysroot"
 for test in remote remote_vfp; do
     fixture="$stage/bin/test-arm-$test"
     "$cc" "${cflags[@]}" "tests/c-abi/test_arm_$test.c" \

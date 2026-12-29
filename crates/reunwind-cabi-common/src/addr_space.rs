@@ -5,6 +5,8 @@
 
 use core::cell::Cell;
 use core::ffi::{c_char, c_int, c_void};
+#[cfg(target_os = "linux")]
+use core::sync::atomic::AtomicUsize;
 use core::sync::atomic::Ordering;
 
 use reunwind_core::{ByteOrder, MemoryAccess, UnwindError};
@@ -92,12 +94,10 @@ pub unsafe fn flush_cache<const N: usize, W: CAbiWord, F: Copy>(
     hi: W,
 ) {
     // DEVIATION(foreign-addr-space, unw_create_addr_space man page): Skip a foreign
-    // space's cache.
+    // space's cache when no peer library routing context is supplied.
     //
     // SAFETY: The caller passes a valid address space. Flush only this
-    // implementation's own cache. With local-first symbol binding there
-    // may be no route to the foreign owner's flush (docs/native-targets.md,
-    // "Mixing with libunwind").
+    // implementation's own cache.
     if !unsafe { UnwAddrSpace::is_own(as_ptr) } {
         return;
     }
@@ -106,6 +106,177 @@ pub unsafe fn flush_cache<const N: usize, W: CAbiWord, F: Copy>(
     // signal handler that interrupted a cache lookup on this thread.
     let cache = unsafe { UnwAddrSpace::cache(as_ptr) };
     cache.flush(lo.into(), hi.into());
+}
+
+/// Forwarded flushes in progress, by thread ID. Lock-free, so signal handlers can use it.
+///
+/// It bounds the recursion of a peer library that sends the flush back to this one. Flushes on
+/// other threads, and in handlers that interrupt a flush, are independent and must all reach
+/// the peer.
+#[cfg(target_os = "linux")]
+struct ActiveForwards([AtomicUsize; 32]);
+
+#[cfg(target_os = "linux")]
+impl ActiveForwards {
+    /// Forwards that one thread can nest.
+    const MAX_NESTED: usize = 4;
+
+    const fn new() -> Self {
+        Self([const { AtomicUsize::new(0) }; 32])
+    }
+
+    /// Register a forward on `thread`, a nonzero ID, or return `None` if it recurses too deeply.
+    fn enter(&self, thread: usize) -> Option<ForwardGuard<'_>> {
+        let nested = self
+            .0
+            .iter()
+            .filter(|slot| slot.load(Ordering::Acquire) == thread)
+            .count();
+        if nested >= Self::MAX_NESTED {
+            return None;
+        }
+        // Forward without a slot when all are busy: a lost flush leaves stale rows behind.
+        Some(ForwardGuard(self.0.iter().find(|slot| {
+            slot.compare_exchange(0, thread, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        })))
+    }
+}
+
+/// Releases the slot of a finished forward.
+#[cfg(target_os = "linux")]
+struct ForwardGuard<'a>(Option<&'a AtomicUsize>);
+
+#[cfg(target_os = "linux")]
+impl Drop for ForwardGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.0 {
+            slot.store(0, Ordering::Release);
+        }
+    }
+}
+
+/// Flush the address space's register-state cache, routing foreign address spaces
+/// to the peer libunwind DSO (`libunwind-<arch>.so.11` or `libunwind.so.11`) when
+/// mixed installs bind this library's `unw_flush_cache` first.
+///
+/// Async-signal-safe: resolves candidate peer DSOs live from `/proc/self/maps`
+/// without locks or heap allocations, requires an executable mapping and a
+/// readable non-null `*_local_addr_space` without [`crate::abi::ADDR_SPACE_MAGIC`],
+/// declines forwarding when ownership is ambiguous across duplicate copies, and
+/// bounds recursion through the peer.
+///
+/// # Safety
+/// A non-null pointer must be a live address space whose owning library remains
+/// loaded for the duration of the call.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn flush_cache_for_arch<const N: usize, W: CAbiWord, F: Copy>(
+    as_ptr: UnwAddrSpacePtr<N, W, F>,
+    lo: W,
+    hi: W,
+    self_fn: usize,
+    generic_soname: &[u8],
+    flush_sym: &[u8],
+    generic_local_space_sym: &[u8],
+    local_space_sym: &[u8],
+) {
+    if as_ptr.is_null() {
+        return;
+    }
+    // SAFETY: The caller passes a valid address space.
+    if unsafe { UnwAddrSpace::is_own(as_ptr) } {
+        // SAFETY: Only `rs_cache` is borrowed shared; `flush` is atomic and lock-free.
+        let cache = unsafe { UnwAddrSpace::cache(as_ptr) };
+        cache.flush(lo.into(), hi.into());
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        static ACTIVE_FORWARDS: ActiveForwards = ActiveForwards::new();
+        let Some(_guard) = ACTIVE_FORWARDS.enter(reunwind_os::thread_id()) else {
+            return;
+        };
+
+        let key = as_ptr as usize;
+        let magic_off = core::mem::offset_of!(UnwAddrSpace<N, W, F>, owner_magic) as u64;
+        for (soname, space_sym) in [
+            (generic_soname, generic_local_space_sym),
+            (b"libunwind.so.11".as_slice(), local_space_sym),
+        ] {
+            let mut exact_match: Option<u64> = None;
+            let mut unique_peer: Option<u64> = None;
+            let mut peer_count = 0usize;
+
+            reunwind_os::foreign_dso::for_each_dso_symbol_pair(
+                self_fn,
+                soname,
+                flush_sym,
+                space_sym,
+                |flush_addr, space_var_addr| {
+                    // Require a live, non-null, readable `*_local_addr_space` pointer that
+                    // does NOT carry `ADDR_SPACE_MAGIC`. This rejects other reunwind copies
+                    // (including cross-arch libraries with a null local space) and uninitialized
+                    // mappings.
+                    let mut ptr_bytes = [0u8; size_of::<usize>()];
+                    if !reunwind_os::mem_validate::read(space_var_addr, &mut ptr_bytes) {
+                        return;
+                    }
+                    let peer_space = usize::from_ne_bytes(ptr_bytes);
+                    if peer_space == 0 {
+                        return;
+                    }
+                    let Some(magic) = (peer_space as u64)
+                        .checked_add(magic_off)
+                        .and_then(reunwind_os::mem_validate::read_u64)
+                    else {
+                        return;
+                    };
+                    if magic == crate::abi::ADDR_SPACE_MAGIC {
+                        return;
+                    }
+                    if peer_space == key {
+                        exact_match = Some(flush_addr);
+                    }
+                    peer_count += 1;
+                    if peer_count == 1 {
+                        unique_peer = Some(flush_addr);
+                    }
+                },
+            );
+
+            let target_flush = exact_match.or(if peer_count == 1 { unique_peer } else { None });
+            if let Some(flush_addr) = target_flush {
+                let probe_addr = if cfg!(target_arch = "arm") {
+                    flush_addr & !1
+                } else {
+                    flush_addr
+                };
+                // Re-probe the target code word immediately before calling.
+                if reunwind_os::mem_validate::read_u32(probe_addr).is_none() {
+                    return;
+                }
+                type FlushFn<const N: usize, W, F> =
+                    unsafe extern "C" fn(UnwAddrSpacePtr<N, W, F>, W, W);
+                // SAFETY: `flush_addr` was resolved from an executable mapping of the live
+                // owning peer DSO's dynamic symbol table for `flush_sym` with the public
+                // `unw_flush_cache` C ABI, and the caller keeps the owning library loaded
+                // while `as_ptr` is live.
+                let flush: FlushFn<N, W, F> =
+                    unsafe { core::mem::transmute::<usize, FlushFn<N, W, F>>(flush_addr as usize) };
+                // SAFETY: `as_ptr` is the caller's live foreign address space.
+                unsafe { flush(as_ptr, lo, hi) };
+                return;
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (
+        self_fn,
+        generic_soname,
+        flush_sym,
+        generic_local_space_sym,
+        local_space_sym,
+    );
 }
 
 /// Return the address space's accessor table.
@@ -669,6 +840,29 @@ impl<const N: usize, W: CAbiWord, F: Copy> MemoryAccess for AccessorMemory<N, W,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn active_forwards_stop_only_deep_recursion() {
+        let active = ActiveForwards::new();
+        let nested: [_; ActiveForwards::MAX_NESTED] =
+            core::array::from_fn(|_| active.enter(1).unwrap());
+        assert!(active.enter(1).is_none());
+        // Another thread is not affected, and a finished forward frees its slot.
+        assert!(active.enter(2).is_some());
+        drop(nested);
+        assert!(active.enter(1).is_some());
+        // With every slot busy, further threads still forward.
+        let busy: [_; 32] = core::array::from_fn(|i| active.enter(i + 1).unwrap());
+        assert!(active.enter(33).unwrap().0.is_none());
+        drop(busy);
+        assert!(
+            active
+                .0
+                .iter()
+                .all(|slot| slot.load(Ordering::Relaxed) == 0)
+        );
+    }
 
     #[test]
     fn a_short_perf_read_ends_the_walk() {

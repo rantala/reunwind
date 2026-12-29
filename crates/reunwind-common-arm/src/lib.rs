@@ -214,7 +214,18 @@ pub extern "C" fn _Uarm_is_fpreg(reg: UnwRegnum) -> c_int {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _Uarm_flush_cache(as_ptr: UnwAddrSpacePtr, start: UnwWord, end: UnwWord) {
     // SAFETY: Forwards the caller's address space handle.
-    unsafe { addr_space::flush_cache(as_ptr, start, end) }
+    unsafe {
+        addr_space::flush_cache_for_arch(
+            as_ptr,
+            start,
+            end,
+            _Uarm_flush_cache as *const () as usize,
+            b"libunwind-arm.so.11",
+            b"_Uarm_flush_cache",
+            b"_Uarm_local_addr_space",
+            b"_ULarm_local_addr_space",
+        );
+    }
 }
 
 /// # Safety

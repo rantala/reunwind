@@ -110,7 +110,18 @@ pub const fn is_fpreg(reg: UnwRegnum) -> bool {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _Ux86_flush_cache(as_ptr: UnwAddrSpacePtr, start: UnwWord, end: UnwWord) {
     // SAFETY: Forwards the caller's address space handle.
-    unsafe { addr_space::flush_cache(as_ptr, start, end) }
+    unsafe {
+        addr_space::flush_cache_for_arch(
+            as_ptr,
+            start,
+            end,
+            _Ux86_flush_cache as *const () as usize,
+            b"libunwind-x86.so.11",
+            b"_Ux86_flush_cache",
+            b"_Ux86_local_addr_space",
+            b"_ULx86_local_addr_space",
+        );
+    }
 }
 
 /// # Safety

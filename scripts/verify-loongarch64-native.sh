@@ -66,11 +66,7 @@ run_guest() {
     shift
     "$qemu" -L "$sysroot" -E LD_LIBRARY_PATH="$libs" "$@"
 }
-if [[ -n "$ref" ]]; then
-    CC="$cc" scripts/verify-mixed-flush.sh loongarch64 "$stage" "$ref" "$qemu" -L "$sysroot"
-else
-    echo "SKIP: mixed LoongArch64 cache flushes (REF_LOONGARCH64_NATIVE_LIBDIR unset)"
-fi
+CC="$cc" scripts/verify-mixed-flush.sh loongarch64 "$stage" "$ref" "$qemu" -L "$sysroot"
 for variant in local generic; do
     for name in loongarch64_native loongarch64_signal native64_proc_info native_reg_state native_cache native_dynamic; do
         fixture="$stage/bin/$variant-$name"

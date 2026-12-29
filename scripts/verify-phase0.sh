@@ -360,10 +360,10 @@ if [[ -n ${REF_PTRACE_LIBDIR:-} ]]; then
     ln -sfn "$STAGE/lib/libunwind-x86_64.so.11" "$STAGE/jit-mixed/libunwind-x86_64.so.11"
     ln -sfn "$REF_PTRACE_LIBDIR/libunwind.so.11" "$STAGE/jit-mixed/libunwind.so.11"
     LD_LIBRARY_PATH="$STAGE/jit-mixed" "$STAGE/bin/test-jit-standalone-shared" --pinned-local
-    scripts/verify-mixed-flush.sh x86_64 "$STAGE" "$REF_PTRACE_LIBDIR"
 else
-    echo "SKIP: mixed x86-64 JIT, foreign cursor and cache flush checks (REF_PTRACE_LIBDIR unset)"
+    echo "SKIP: mixed x86-64 JIT and foreign cursor checks (REF_PTRACE_LIBDIR unset)"
 fi
+scripts/verify-mixed-flush.sh x86_64 "$STAGE" "${REF_PTRACE_LIBDIR:-}"
 
 if [[ $PROFILE == release ]]; then
     # Exercise the benchmark runner without imposing a timing threshold.

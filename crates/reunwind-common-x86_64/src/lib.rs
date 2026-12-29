@@ -35,7 +35,18 @@ pub extern "C" fn _Ux86_64_is_fpreg(reg: c_int) -> c_int {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _Ux86_64_flush_cache(as_ptr: UnwAddrSpacePtr, lo: UnwWord, hi: UnwWord) {
     // SAFETY: Forwards the caller's address space handle.
-    unsafe { reunwind_arch_x86_64::remote::flush_cache(as_ptr, lo, hi) }
+    unsafe {
+        reunwind_arch_x86_64::remote::flush_cache_for_arch(
+            as_ptr,
+            lo,
+            hi,
+            _Ux86_64_flush_cache as *const () as usize,
+            b"libunwind-x86_64.so.11",
+            b"_Ux86_64_flush_cache",
+            b"_Ux86_64_local_addr_space",
+            b"_ULx86_64_local_addr_space",
+        );
+    }
 }
 
 ///

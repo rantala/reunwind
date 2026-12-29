@@ -10,8 +10,8 @@
  * base in both orders, and on both matched pairs in both orders.
  *
  * - The Rust local setter rejects libunwind's generic local space
- *   (foreign-addr-space). List callbacks on a remote space expose the
- *   lost local-first flush and verify the generic owner's flush.
+ *   (foreign-addr-space). List callbacks on a remote space verify that
+ *   unw_flush_cache flushes the generic owner's cache in both link orders.
  * - With a libunwind base, the Rust generic library searches a host
  *   table and a supplied range on a remote space it created.
  * - unw_get_proc_info_by_ip() and unw_get_proc_name_by_ip() on the local
@@ -96,9 +96,9 @@ static int no_info(unw_addr_space_t as, unw_word_t ip, unw_proc_info_t *pi, int 
 }
 
 /* The generic library owns this remote space. Count list address fetches
- * to distinguish an actual flush from the local-first no-op tracked in
- * TODO.md. The owner's own flush provides a positive control. */
-static void check_foreign_cache(int local_first)
+ * to verify that unw_flush_cache flushes the owner's cache in both link
+ * orders, alongside the owner's own flush as a positive control. */
+static void check_foreign_cache(void)
 {
     check_owner((const void *)_ULaarch64_set_cache_size, "libunwind.so.11");
     assert(_ULaarch64_set_cache_size(unw_local_addr_space, 64, 0) == -UNW_EINVAL);
@@ -112,14 +112,14 @@ static void check_foreign_cache(int local_first)
     assert(queries == 1);
     unw_flush_cache(as, 0, 0);
     assert(unw_get_proc_info_by_ip(as, 0x1000, &pi, NULL) == -UNW_ENOINFO);
-    assert(queries == (local_first ? 1u : 2u));
+    assert(queries == 2u);
     void *owner = dlopen("libunwind-aarch64.so.11", RTLD_NOW | RTLD_NOLOAD);
     assert(owner);
     __typeof__(&unw_flush_cache) flush = dlsym(owner, "_Uaarch64_flush_cache");
     check_owner((const void *)flush, "libunwind-aarch64.so.11");
     flush(as, 0, 0);
     assert(unw_get_proc_info_by_ip(as, 0x1000, &pi, NULL) == -UNW_ENOINFO);
-    assert(queries == (local_first ? 2u : 3u));
+    assert(queries == 3u);
     unw_destroy_addr_space(as);
     assert(dlclose(owner) == 0);
 }
@@ -192,7 +192,7 @@ int main(int argc, char **argv)
     check_by_ip();
     if (argc == 4) {
         if (strcmp(argv[3], "rust-local") == 0)
-            check_foreign_cache(strcmp(argv[1], "libunwind.so.11") == 0);
+            check_foreign_cache();
         else {
             assert(strcmp(argv[3], "rust-generic") == 0);
             check_remote_tables();

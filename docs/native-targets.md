@@ -301,13 +301,16 @@ and the one that comes first in link order receives every call.
 | `unw_flush_cache` comes from | Address space created by libunwind | Address space created by this project |
 | --- | --- | --- |
 | libunwind | Flushed | Flushed |
-| This project | **Not flushed** | Flushed |
+| This project | Flushed | Flushed |
 
-**Link the library that comes from libunwind first**, for example
-`-lunwind-x86_64 -lunwind` when only the generic library is libunwind's. In the
-other order the Rust flush recognizes the foreign address space and leaves it
-alone. libunwind then keeps its cached rows and dynamic list address after a
-`dlclose()` or a JIT update.
+When libunwind's `unw_flush_cache` receives an address space created by this
+project, the reserved foreign-flush header in `UnwAddrSpace` detects the flush
+on the next cache access. When this project's `unw_flush_cache` receives an
+address space created by libunwind, it resolves the owning peer libunwind DSO
+live from `/proc/self/maps` (async-signal-safely, without locks or cached
+pointers, requiring an executable mapping and unambiguous ownership) and
+forwards the flush. The owning peer library must remain loaded while any of its
+address spaces is live.
 
 One case fails in both orders. With libunwind's local library and the Rust
 generic library on AArch64, RV64, LoongArch64 and s390x, local cursors use
@@ -316,8 +319,10 @@ does not reach it, because libunwind exports no function that does.
 
 [verify-mixed-flush.sh](../scripts/verify-mixed-flush.sh) runs the
 [mixed flush fixture](../tests/c-abi/test_mixed_flush.c) in the orders that
-work. The native verifiers call it when their `REF_*_NATIVE_LIBDIR` is set, and
-`verify-phase0.sh` when `REF_PTRACE_LIBDIR` is.
+work. That part needs libunwind's libraries in `REF_*_NATIVE_LIBDIR`, or in
+`REF_PTRACE_LIBDIR` for `verify-phase0.sh`. Without them the script still runs the
+[forwarding fixture](../tests/c-abi/test_flush_forward.c), whose stand-in peer
+library checks that overlapping flushes all arrive.
 
 ## Reference comparisons
 

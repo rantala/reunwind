@@ -85,11 +85,7 @@ echo "PASS: RV64 vector CFA and ft0 return address"
 # Shared, generic, and static callers use the same staged public headers.
 libdir="$stage/lib"
 ref="${REF_RISCV_NATIVE_LIBDIR:-}"
-if [[ -n "$ref" ]]; then
-    CC="$cc" scripts/verify-mixed-flush.sh riscv "$stage" "$ref" "$qemu" -L "$sysroot"
-else
-    echo "SKIP: mixed RV64 cache flushes (REF_RISCV_NATIVE_LIBDIR unset)"
-fi
+CC="$cc" scripts/verify-mixed-flush.sh riscv "$stage" "$ref" "$qemu" -L "$sysroot"
 run_fixture() {
     local source="$1" name="$2" variant="$3"
     shift 3

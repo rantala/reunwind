@@ -9,6 +9,8 @@
 # usage: verify-mixed-flush.sh <arch> <stage> <reference libdir> [runner...]
 #   <arch>    suffix of the generic library, such as x86_64 or riscv
 #   <stage>   directory with include/ and lib/ of this project
+#   <reference libdir>  libunwind's libraries. Without them, or with "", check
+#             only that this project's flush reaches a stand-in for libunwind
 #   runner    command that runs a target program, such as qemu-arm -L <sysroot>
 # CC selects the target compiler, and LIBDIR a library directory other than
 # <stage>/lib.
@@ -19,11 +21,27 @@ arch="$1" stage="$2" ref="$3"
 shift 3
 libdir="${LIBDIR:-"$stage/lib"}"
 local=libunwind.so.11 generic="libunwind-$arch.so.11"
+work="$stage/mixed-flush"
+
+# The forwarding itself needs only a stand-in for libunwind's generic library.
+forward="$work/forward"
+mkdir -p "$forward"
+ln -sfn "$(realpath "$libdir/$local")" "$forward/$local"
+forward_flags=(-std=gnu11 -O2 -Wall -Wextra -Werror -I"$stage/include" tests/c-abi/test_flush_forward.c)
+"${CC:-cc}" -DPEER -shared -fPIC -Wl,-soname,"$generic" "${forward_flags[@]}" -o "$forward/$generic"
+"${CC:-cc}" -fPIC -pie "${forward_flags[@]}" -Wl,--no-as-needed "$forward/$local" "$forward/$generic" \
+    -pthread -o "$forward/test"
+echo "== $arch: flushes forwarded to a peer library"
+if [[ $# -gt 0 ]]; then
+    "$@" -E "LD_LIBRARY_PATH=$forward" "$forward/test"
+else
+    LD_LIBRARY_PATH="$forward" "$forward/test"
+fi
+
 if [[ ! -f "$ref/$local" || ! -f "$ref/$generic" ]]; then
     echo "SKIP: mixed $arch cache flushes (need both libraries in $ref)"
     exit 0
 fi
-work="$stage/mixed-flush"
 mkdir -p "$work/rust-generic" "$work/rust-local"
 ln -sfn "$(realpath "$ref/$local")" "$work/rust-generic/$local"
 ln -sfn "$(realpath "$libdir/$generic")" "$work/rust-generic/$generic"
@@ -68,6 +86,8 @@ check "Rust generic library first, libunwind local library" \
     "$work/rust-generic" generic-first "$generic" "$generic" "${kept[@]}"
 # Only rows from DWARF are cached.
 if [[ "$arch" == arm ]]; then guest_env=(UNW_ARM_UNWIND_METHOD=1); fi
+check "Rust local library first, libunwind generic library" \
+    "$work/rust-local" local-first "$local" "$generic"
 check "libunwind generic library first, Rust local library" \
     "$work/rust-local" local-only "$generic" "$local"
 for libs in "$libdir" "$ref"; do

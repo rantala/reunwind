@@ -77,18 +77,6 @@ access, three recovered frames and a second stop after resume.
 | s390x | Big-endian PSW address, stack offsets and saved R6. |
 | LoongArch64 | Kernel R3 and `csr_era` checked directly at the first stop. |
 
-## Shared C ABI
-
-- [ ] Route a local-first Rust `unw_flush_cache` to libunwind when its
-      generic library owns the address space. The Rust ownership check
-      currently leaves the foreign cache intact. A stale dynamic list
-      address can then survive a flush. Keep the operation async-signal-safe
-      and avoid assumptions about the owner's private layout or lifetime.
-      [The mixed cache fixture](tests/c-abi/test_mixed_cache.c) counts list
-      address fetches before and after each library's flush. Once fixed,
-      require a fresh lookup in both link orders and remove the limit from
-      [Mixing with libunwind](docs/native-targets.md#mixing-with-libunwind).
-
 ## reunwind-dwarf
 
 - [ ] **AArch64 `DW_OP_AARCH64_operation` (`0xea`).** AADWARF64

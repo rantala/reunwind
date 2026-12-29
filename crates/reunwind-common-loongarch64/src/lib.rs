@@ -129,7 +129,18 @@ pub unsafe extern "C" fn _Uloongarch64_flush_cache(
     end: UnwWord,
 ) {
     // SAFETY: Forwards the caller's address space handle.
-    unsafe { addr_space::flush_cache(as_ptr, start, end) }
+    unsafe {
+        addr_space::flush_cache_for_arch(
+            as_ptr,
+            start,
+            end,
+            _Uloongarch64_flush_cache as *const () as usize,
+            b"libunwind-loongarch64.so.11",
+            b"_Uloongarch64_flush_cache",
+            b"_Uloongarch64_local_addr_space",
+            b"_ULloongarch64_local_addr_space",
+        );
+    }
 }
 
 /// # Safety

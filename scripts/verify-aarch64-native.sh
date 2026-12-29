@@ -100,12 +100,12 @@ done
 
 # Mixed pairs: the local library exports _Uaarch64_flush_cache besides
 # the generic library, so link order picks which DSO flushes the generic
-# library's unw_local_addr_space. A Rust entry point given libunwind's
-# local space only loses the foreign cache flush, and a Rust generic
-# library on libunwind's local base hands that base its own local space
+# library's unw_local_addr_space. A Rust entry point given a foreign
+# space routes the flush to the peer DSO, and a Rust generic library on
+# libunwind's local base hands that base its own local space
 # (foreign-addr-space). The fixture asserts the bindings through dladdr
 # so a silently re-bound run cannot pass. verify-mixed-flush.sh checks
-# what libunwind's flush does to a Rust address space.
+# cache flushes in both directions across mixed libraries.
 ref="${REF_AARCH64_NATIVE_LIBDIR:-}"
 if [[ -n "$ref" && -f "$ref/libunwind.so.11" && -f "$ref/libunwind-aarch64.so.11" ]]; then
     mixed_a="$stage/mixed-pinned-generic"
@@ -139,10 +139,10 @@ if [[ -n "$ref" && -f "$ref/libunwind.so.11" && -f "$ref/libunwind-aarch64.so.11
         "$qemu" -L "$sysroot" -E LD_LIBRARY_PATH="$libdir" \
             "$stage/bin/test-aarch64-mixed-cache-generic-first" "${generic_first[@]}"
     done
-    CC="$cc" scripts/verify-mixed-flush.sh aarch64 "$stage" "$ref" "$qemu" -L "$sysroot"
 else
     echo "SKIP: mixed AArch64 cache and table checks (need both libraries in REF_AARCH64_NATIVE_LIBDIR)"
 fi
+CC="$cc" scripts/verify-mixed-flush.sh aarch64 "$stage" "$ref" "$qemu" -L "$sysroot"
 
 # Exercise both archives in a single process, including their overlapping
 # symbols and the native generic library's references to the local ABI.

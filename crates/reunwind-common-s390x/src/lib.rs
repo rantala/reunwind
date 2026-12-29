@@ -123,7 +123,18 @@ pub unsafe extern "C" fn _Us390x_flush_cache(
     end: UnwWord,
 ) {
     // SAFETY: Forwards the caller's address space handle.
-    unsafe { addr_space::flush_cache(as_ptr, start, end) }
+    unsafe {
+        addr_space::flush_cache_for_arch(
+            as_ptr,
+            start,
+            end,
+            _Us390x_flush_cache as *const () as usize,
+            b"libunwind-s390x.so.11",
+            b"_Us390x_flush_cache",
+            b"_Us390x_local_addr_space",
+            b"_ULs390x_local_addr_space",
+        );
+    }
 }
 
 /// # Safety

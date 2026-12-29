@@ -30,9 +30,9 @@ const NUM_REGS: usize = 17;
 type ExtendedLocs = [RegLoc; ExtendedRegister::COUNT];
 
 pub use reunwind_cabi_common::addr_space::{
-    create_addr_space, destroy_addr_space, flush_cache, get_accessors, get_elf_filename_by_ip,
-    get_proc_info_by_ip, get_proc_name_by_ip, set_cache_size, set_caching_policy,
-    set_iterate_phdr_function,
+    create_addr_space, destroy_addr_space, flush_cache, flush_cache_for_arch, get_accessors,
+    get_elf_filename_by_ip, get_proc_info_by_ip, get_proc_name_by_ip, set_cache_size,
+    set_caching_policy, set_iterate_phdr_function,
 };
 pub use reunwind_cabi_common::cache::{
     RS_CACHE_ENTRIES, RS_CACHE_SHARD_ENTRIES, RS_CACHE_SHARDS, RsCache, RsCacheEpoch,

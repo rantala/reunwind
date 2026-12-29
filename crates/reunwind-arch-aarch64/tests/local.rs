@@ -130,6 +130,7 @@ fn unwinds_native_contexts() {
     strips_pac_from_live_lr_and_frame_record_without_dwarf();
     steps_leaf_with_a_stack_allocation_without_dwarf();
     reads_processor_state_only_for_signal_contexts();
+    generic_save_location_tracks_pstate_and_vectors_and_narrow_fp_slot();
     restores_vg_without_a_live_vector_length();
 }
 
@@ -298,4 +299,80 @@ fn reads_processor_state_only_for_signal_contexts() {
         LocalCursor::from_ucontext(0, false),
         Err(UnwindError::Invalid)
     ));
+}
+
+fn generic_save_location_tracks_pstate_and_vectors_and_narrow_fp_slot() {
+    #[repr(C, align(16))]
+    struct SignalContext([u8; 4560]);
+    let mut context = SignalContext([0; 4560]);
+    set(&mut context.0, 31, 0x8000u64);
+    set(&mut context.0, 30, 0x2004u64);
+    set(&mut context.0, 32, 0x1000u64);
+    set(&mut context.0, PSTATE, 0x6000_0000u64);
+    #[cfg(target_os = "linux")]
+    {
+        // Install a valid FPSIMD record header at SIGNAL_RECORDS (offset 464), followed by
+        // the zero terminator at offset 992 within the 4096-byte __reserved array.
+        context.0[464..468].copy_from_slice(&0x4650_8001u32.to_le_bytes());
+        context.0[468..472].copy_from_slice(&528u32.to_le_bytes());
+    }
+    let address = context.0.as_ptr() as u64;
+
+    // Without has_pstate (ordinary capture), generic_save_location(PSTATE) is Null.
+    let ordinary = LocalCursor::from_libunwind_context(address, false).unwrap();
+    assert_eq!(
+        ordinary.generic_save_location(PSTATE),
+        RegisterLocation::Null
+    );
+    // V8 (column 72) is reported by generic_save_location instead of dropped.
+    assert_eq!(
+        ordinary.generic_save_location(72),
+        RegisterLocation::Reg(72)
+    );
+
+    // With signal_frame = true, PSTATE starts as Reg(PSTATE).
+    let sig = LocalCursor::from_libunwind_context(address, true).unwrap();
+    assert_eq!(
+        sig.generic_save_location(PSTATE),
+        RegisterLocation::Reg(PSTATE as i32)
+    );
+
+    // Standalone from_ucontext narrows unsaved V8 to 8 bytes after a step; writing V8 must
+    // preserve the upper 8 bytes of the context slot, and reading V8 zero-extends 8 bytes.
+    let mut standalone = LocalCursor::from_ucontext(address, false).unwrap();
+    let v8_orig = [
+        0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+        0x01,
+    ];
+    // SAFETY: `context` stays live on the stack for the entire test.
+    let wrote = unsafe { standalone.write_fpreg(72, &v8_orig) };
+    assert_eq!(wrote, Ok(()));
+    let mut row = CfiRegState::new(LR, 8, false);
+    row.cfa = CfaRule::RegisterOffset { reg: SP, offset: 0 };
+    assert_eq!(standalone.apply_dwarf_row(&row), Ok(true));
+    assert_eq!(
+        standalone.read_fpreg(72).unwrap(),
+        [
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0, 0, 0, 0, 0, 0, 0, 0
+        ]
+    );
+    // An 8-byte write replaces only the low half and leaves the upper 8 bytes intact.
+    let updated = [
+        0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11, 0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba,
+        0xbe,
+    ];
+    // SAFETY: `context` stays live on the stack for the entire test.
+    let wrote = unsafe { standalone.write_fpreg(72, &updated) };
+    assert_eq!(wrote, Ok(()));
+    let full = LocalCursor::from_ucontext(address, false)
+        .unwrap()
+        .read_fpreg(72)
+        .unwrap();
+    assert_eq!(
+        full,
+        [
+            0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+            0xff, 0x01
+        ]
+    );
 }

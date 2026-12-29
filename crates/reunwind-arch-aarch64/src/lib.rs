@@ -318,7 +318,10 @@ impl Cursor {
 
         let ra = locations[row.return_addr_reg as usize];
         if ra == RegisterLocation::Null {
-            return self.finish_step(locations, vg, 0, self.sp, false);
+            let stepped = self.finish_step(locations, vg, 0, self.sp, false)?;
+            self.fp = fp;
+            self.wide_fp = wide_fp;
+            return Ok(stepped);
         }
         let mut pc = read_location(ra, memory, registers)?;
         if pc != 0 && row.ra_sign_state.is_signed() {

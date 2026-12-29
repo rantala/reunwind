@@ -251,7 +251,7 @@ fn keep(found: Option<u64>, error: UnwindError) -> Result<Option<u64>, UnwindErr
 
 /// Whether an integer-only `unw_getcontext` capture also holds the V registers, and the
 /// address where V0 belongs.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_os = "linux", target_endian = "little"))]
 pub(crate) fn captured_fp(address: u64) -> Result<(u64, bool), UnwindError> {
     let memory = &crate::local::LocalMemory;
     let record = address
@@ -267,7 +267,7 @@ pub(crate) fn captured_fp(address: u64) -> Result<(u64, bool), UnwindError> {
 }
 
 /// Locate the first Z register and its byte stride in a signal context when SVE is live.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_os = "linux", target_endian = "little"))]
 pub(crate) fn signal_sve_registers(ucontext: u64) -> Result<Option<(u64, u64)>, UnwindError> {
     let memory = &crate::local::LocalMemory;
     let Some((addr, size)) = find_record(memory, ucontext, SVE_MAGIC)? else {

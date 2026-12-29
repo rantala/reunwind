@@ -209,7 +209,7 @@ impl LocalCursor {
                 location => location,
             };
         }
-        if reg > PSTATE {
+        if reg > PSTATE && fp_index(reg).is_none() {
             return RegisterLocation::Null;
         }
         if reg == PC || (reg == SP && !self.stepped) {
@@ -220,7 +220,14 @@ impl LocalCursor {
             return location;
         }
         if reg == PSTATE {
-            return RegisterLocation::Reg(PSTATE as i32);
+            return match self.location(PSTATE) {
+                RegisterLocation::Reg(source)
+                    if source == PSTATE as i32 && !self.registers.has_pstate =>
+                {
+                    RegisterLocation::Null
+                }
+                location => location,
+            };
         }
         self.location(reg)
     }
@@ -326,9 +333,9 @@ impl LocalCursor {
                 RegisterLocation::Mem(address) => Some((
                     address,
                     if fp_index(source as u64).is_some() {
-                        16
+                        width
                     } else {
-                        REG_BYTES
+                        width.min(REG_BYTES)
                     },
                 )),
                 _ => None,

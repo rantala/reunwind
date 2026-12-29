@@ -847,3 +847,48 @@ fn z_spills_cover_the_overlapping_v_registers() {
         Ok((RegisterLocation::Mem(0x8070), 16))
     );
 }
+
+#[test]
+fn terminal_undefined_ra_row_commits_fp_locations_and_widths() {
+    let registers = captured(0x1000, 0x8000, 0x2004);
+    let mut cursor = Cursor::new(&registers).unwrap();
+    let stack = SliceMemory::new(0x8000, &[]);
+    let mut last = row(SP, 16);
+    last.set_reg_rule(LR, RegRule::Undefined).unwrap();
+    last.set_reg_rule(72, RegRule::Offset(-16)).unwrap(); // V8 saved on stack
+    last.set_reg_rule(73, RegRule::Undefined).unwrap(); // V9 undefined
+    assert_eq!(
+        cursor.step_dwarf(&last, &stack, &stack, &registers, None),
+        Ok(false)
+    );
+    assert_eq!(
+        cursor.fpreg_location(72),
+        Ok((RegisterLocation::Mem(0x8000), 8))
+    );
+    assert_eq!(cursor.fpreg_location(73), Ok((RegisterLocation::Null, 8)));
+}
+
+#[test]
+fn signal_trampoline_wraps_cleanly_at_address_boundaries() {
+    // At PC = u64::MAX - 3, the first Linux trampoline word matches mov x8, #139,
+    // and checking the second word overflows u64 -> Ok(false), not Err(NoInfo).
+    const MOV_X8_RT_SIGRETURN: u32 = 0xd280_1168;
+    const SVC_0: u32 = 0xd400_0001;
+    let bytes = MOV_X8_RT_SIGRETURN.to_le_bytes();
+    let top_mem = SliceMemory::new(u64::MAX - 3, &bytes);
+    let regs_top = captured(u64::MAX - 3, 0x8000, 0);
+    let cursor_top = Cursor::new(&regs_top).unwrap();
+    assert_eq!(cursor_top.try_is_signal_trampoline(&top_mem), Ok(false));
+
+    // At PC = 0, PC is rejected as null -> Ok(false).
+    // At PC = 4 with svc #0, checking PC - 4 = 0 reads an unreadable address when not mapped
+    // (on Linux standalone), and a readable mismatching word rules it out.
+    let svc_bytes = SVC_0.to_le_bytes();
+    let svc_mem = SliceMemory::new(0x1000, &svc_bytes);
+    let regs_svc = captured(0x1000, 0x8000, 0);
+    let cursor_svc = Cursor::new(&regs_svc).unwrap();
+    assert_eq!(
+        cursor_svc.try_is_signal_trampoline(&svc_mem),
+        Err(UnwindError::NoInfo)
+    );
+}

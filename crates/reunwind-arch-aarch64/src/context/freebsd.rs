@@ -69,10 +69,14 @@ pub(crate) fn signal_vector_granule(
 }
 
 fn sve_vector_length(memory: &dyn MemoryAccess, frame: u64) -> Result<Option<u16>, UnwindError> {
-    /// `ARM64_CTX_SVE`.
+    /// `ARM64_CTX_SVE` (`<machine/ucontext.h>`).
     const SVE: u32 = 0x0065_7673;
+    /// `ARM64_CTX_END` (`<machine/ucontext.h>`).
+    const END: u32 = 0xa5a5_a5a5;
     /// `sizeof(struct arm64_reg_context)`.
     const HEADER: u32 = 8;
+    /// `sizeof(struct sve_context)`.
+    const SVE_SIZE: u32 = 16;
     /// `SVE` is the only record type. Allow for a few more.
     const MAX_RECORDS: usize = 8;
 
@@ -85,14 +89,19 @@ fn sve_vector_length(memory: &dyn MemoryAccess, frame: u64) -> Result<Option<u16
         }
         let field = |offset| addr.checked_add(offset).ok_or(bad);
         let id = memory.read_u32(addr)?;
+        let size = memory.read_u32(field(4)?)?;
+        if id == END {
+            return Ok(None);
+        }
         if id == SVE {
+            if size < SVE_SIZE {
+                return Ok(None);
+            }
             let vl = memory.read_u16(field(8)?)?;
             // Arm ARM: vector lengths are multiples of 128 bits up to 2048 bits.
             let valid = (16..=256).contains(&vl) && vl.is_multiple_of(16);
             return Ok(valid.then_some(vl));
         }
-        // `ARM64_CTX_END` has the size of the header. An unknown record has a larger one.
-        let size = memory.read_u32(field(4)?)?;
         if size <= HEADER {
             return Ok(None);
         }
@@ -105,7 +114,11 @@ fn sve_vector_length(memory: &dyn MemoryAccess, frame: u64) -> Result<Option<u16
 /// address where V0 belongs.
 ///
 /// The macro in `libunwind-aarch64.h` stores neither them nor `mc_flags`.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(
+    target_arch = "aarch64",
+    target_os = "freebsd",
+    target_endian = "little"
+))]
 pub(crate) fn captured_fp(address: u64) -> Result<(u64, bool), UnwindError> {
     let base = address.checked_add(FPREGS).ok_or(UnwindError::BadFrame)?;
     Ok((base, false))
@@ -114,7 +127,11 @@ pub(crate) fn captured_fp(address: u64) -> Result<(u64, bool), UnwindError> {
 /// The Z registers of a signal context that a resume must keep equal to the V registers: none.
 ///
 /// `sys_sigreturn` copies the V registers over the low parts of the Z registers.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(
+    target_arch = "aarch64",
+    target_os = "freebsd",
+    target_endian = "little"
+))]
 pub(crate) fn signal_sve_registers(_ucontext: u64) -> Result<Option<(u64, u64)>, UnwindError> {
     Ok(None)
 }

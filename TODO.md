@@ -62,20 +62,6 @@ The review found no new work for `reunwind-core`, `reunwind-panic`,
 
 ## Cursor and architecture reviews
 
-### reunwind-arch-aarch64
-
-- [ ] Preserve the signal frame's PSTATE location and tracked V0–V31
-      locations in `generic_save_location`. Compare local and generic
-      `unw_get_save_loc` after stepping out of a handler.
-- [ ] Honour the tracked width in `fp_slot` when a D-register save resolves
-      to a captured V register. Test that an eight-byte write preserves
-      the high half. Commit FP locations and widths on the undefined-RA
-      exit of `step_dwarf_with` as well.
-- [ ] **Verify** trampoline recognition across a page boundary. An unreadable
-      prefix can hide a readable word that rules out the candidate. Reject
-      address wrap and validate FreeBSD SVE record sizes and the end marker
-      before reading the vector length.
-
 ### libunwind-cabi-aarch64
 
 - [ ] **Verify** native remote `TABLE` searches with a prefilled

@@ -92,20 +92,28 @@ impl Cursor {
         if index != 0 && self.libunwind_remote && !ABI_CURSOR_MATCHES_INSIDE {
             return Ok(false);
         }
-        let start = self
-            .pc
-            .checked_sub(index as u64 * INSN_SIZE)
-            .ok_or(UnwindError::NoInfo)?;
+        let Some(start) = self.pc.checked_sub(index as u64 * INSN_SIZE) else {
+            return Ok(false);
+        };
+        // Check every readable slot before reporting an unreadable prefix as NoInfo:
+        // a readable mismatch rules out the trampoline across a page boundary.
+        let mut missing = false;
         for (i, &insn) in TRAMPOLINE.iter().enumerate() {
             if i == index {
                 continue;
             }
-            let addr = start
-                .checked_add(i as u64 * INSN_SIZE)
-                .ok_or(UnwindError::NoInfo)?;
-            if read(addr)? != insn {
+            let Some(addr) = start.checked_add(i as u64 * INSN_SIZE) else {
                 return Ok(false);
+            };
+            match read(addr) {
+                Ok(word) if word != insn => return Ok(false),
+                Ok(_) => {}
+                Err(UnwindError::NoInfo) => missing = true,
+                Err(e) => return Err(e),
             }
+        }
+        if missing {
+            return Err(UnwindError::NoInfo);
         }
         Ok(true)
     }

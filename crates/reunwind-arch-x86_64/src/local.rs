@@ -706,8 +706,13 @@ unsafe extern "C" fn local_resume(
         if !unsafe { prepare_sigreturn_frame(sigctx, &snapshot) } {
             return UnwindError::BadFrame.to_c_return();
         }
+        #[cfg(target_arch = "x86_64")]
         // SAFETY: The direct or walked signal frame now holds the target registers.
-        unsafe { sigreturn_x86_64(sigctx) }
+        unsafe {
+            sigreturn_x86_64(sigctx)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        return UnwindError::Invalid.to_c_return();
     }
 
     let mut uc = ResumeUcontextBuf([0; context::RESUME_BYTES]);
@@ -731,8 +736,13 @@ unsafe extern "C" fn local_resume(
         }
         context::set_fp_controls(&mut uc.0, &controls);
     }
+    #[cfg(target_arch = "x86_64")]
     // SAFETY: The GPRs and optional control slots stay live until the transfer.
-    unsafe { setcontext_x86_64(uc.0.as_ptr().cast::<c_void>()) }
+    unsafe {
+        setcontext_x86_64(uc.0.as_ptr().cast::<c_void>())
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    UnwindError::Invalid.to_c_return()
 }
 
 /// Resolve a name with the registry and ELF readers in this library.
@@ -925,16 +935,24 @@ pub unsafe fn backtrace_local(
     buffer: *mut *mut c_void,
     size: c_int,
 ) -> c_int {
-    if buffer.is_null() || size <= 0 {
-        return 0;
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (local_as, buffer, size);
+        0
     }
-    let mut uc = LocalUcontextBuf::zeroed();
-    // SAFETY: `uc` is 1024-byte aligned storage for `ucontext_t`.
-    if unsafe { getcontext_x86_64(uc.as_mut_ptr()) } != 0 {
-        return 0;
+    #[cfg(target_arch = "x86_64")]
+    {
+        if buffer.is_null() || size <= 0 {
+            return 0;
+        }
+        let mut uc = LocalUcontextBuf::zeroed();
+        // SAFETY: `uc` is 1024-byte aligned storage for `ucontext_t`.
+        if unsafe { getcontext_x86_64(uc.as_mut_ptr()) } != 0 {
+            return 0;
+        }
+        // SAFETY: `uc` captured `backtrace_local`'s own frame; skip it so slot 0 is our caller.
+        unsafe { backtrace_skip_first(local_as, buffer, size, uc.as_mut_ptr()) }
     }
-    // SAFETY: `uc` captured `backtrace_local`'s own frame; skip it so slot 0 is our caller.
-    unsafe { backtrace_skip_first(local_as, buffer, size, uc.as_mut_ptr()) }
 }
 
 /// Collect up to `size` instruction pointers starting from an explicit `ucontext_t` (`unw_backtrace2`).

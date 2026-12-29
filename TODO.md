@@ -78,9 +78,6 @@ The review found no new work for `reunwind-core`, `reunwind-panic`,
       on the second write.
 - [ ] Update `after_sigframe` only when the cursor advances. Test both a
       signal-interrupted null call and a failed fallback without CFI.
-- [ ] **Reproduced** with `cargo check -p reunwind-arch-x86_64
-      --target aarch64-unknown-linux-gnu`. Gate the calls in `local.rs` to
-      the three x86-64 context routines with their definitions.
 
 ### reunwind-common-x86_64
 

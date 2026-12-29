@@ -3,6 +3,7 @@
 
 //! FreeBSD amd64 `ucontext_t` and signal frame.
 
+#[cfg(target_arch = "x86_64")]
 use core::ffi::{c_int, c_void};
 
 use reunwind_core::MemoryAccess;
@@ -167,6 +168,7 @@ pub(crate) fn live_signal_context(uc: u64) -> bool {
 }
 
 /// `SYS_sigreturn` (`<sys/syscall.h>`).
+#[cfg(target_arch = "x86_64")]
 const SYS_SIGRETURN: u32 = 417;
 
 /// Resume the context saved in a signal frame with `sigreturn(2)`.

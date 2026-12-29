@@ -3,6 +3,7 @@
 
 //! Linux x86-64 `ucontext_t` and signal frame.
 
+#[cfg(target_arch = "x86_64")]
 use core::ffi::{c_int, c_void};
 
 use reunwind_core::MemoryAccess;
@@ -144,6 +145,7 @@ pub(crate) fn live_signal_context(uc: u64) -> bool {
 }
 
 /// `__NR_rt_sigreturn` on x86-64 (Linux `arch/x86/entry/syscalls/syscall_64.tbl`).
+#[cfg(target_arch = "x86_64")]
 const SYS_RT_SIGRETURN: u32 = 15;
 
 /// Resume the context saved in a Linux x86-64 signal frame with `rt_sigreturn(2)`.

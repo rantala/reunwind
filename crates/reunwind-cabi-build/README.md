@@ -20,10 +20,12 @@ fn main() {
 }
 ```
 
-On 32-bit Arm Linux, `link_generic_library` and `link_companion_library`
-also link `libgcc_s.so.1`. It resolves the EHABI personality routines that
-Rust's `core` unwind tables reference. A `cdylib` that uses neither helper,
-such as the local library, calls `link_arm_personality_routines` directly.
+On 32-bit Arm Linux with glibc (`target_env = "gnu"`), `link_generic_library`
+and `link_companion_library` also link `libgcc_s.so.1`. It resolves the EHABI
+personality routines that Rust's `core` unwind tables reference. A `cdylib`
+that uses neither helper, such as the local library, calls
+`link_arm_personality_routines` directly. The self-contained musl build links
+with LLD and skips `-lgcc_s`.
 
 On Linux the build script needs a C compiler driver for Cargo's compilation
 target. It looks up `CC_<target>` (with hyphens replaced by underscores), then

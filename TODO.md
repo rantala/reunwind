@@ -63,12 +63,6 @@ The review found no new work for `reunwind-core`, `reunwind-panic`,
 
 ## Cursor and architecture reviews
 
-### reunwind-common-x86_64
-
-- [ ] Correct the two image helper contracts in `src/lib.rs`. FreeBSD
-      `get_exe_image_path` requires `PATH_MAX` bytes. `get_elf_image`
-      rejects negative PIDs, including `-1` (see `test_phase3_apis.c`).
-
 ### reunwind-arch-aarch64
 
 - [ ] Preserve the signal frame's PSTATE location and tracked V0–V31
@@ -82,11 +76,6 @@ The review found no new work for `reunwind-core`, `reunwind-panic`,
       prefix can hide a readable word that rules out the candidate. Reject
       address wrap and validate FreeBSD SVE record sizes and the end marker
       before reading the vector length.
-
-### reunwind-common-aarch64
-
-- [ ] Document the FreeBSD `PATH_MAX` output requirement for
-      `_Uaarch64_get_exe_image_path` in `src/lib.rs`.
 
 ### libunwind-cabi-aarch64
 
@@ -112,11 +101,6 @@ The review found no new work for `reunwind-core`, `reunwind-panic`,
       in the signal probe. Test a compressed instruction at page end.
       Propagate unreadable instruction errors from local
       `unw_is_signal_frame` as the remote query does.
-
-### reunwind-common-riscv
-
-- [ ] Document the FreeBSD `PATH_MAX` output requirement for
-      `_Uriscv_get_exe_image_path` in `src/lib.rs`.
 
 ### libunwind-cabi-riscv
 
@@ -157,8 +141,6 @@ The review found no new work for `reunwind-core`, `reunwind-panic`,
 - [ ] Track the original context type independently of the current
       signal frame in `get_save_loc`. Check nested signals and a CFI
       signal row after `UNW_INIT_SIGNAL_FRAME`.
-- [ ] Document the FreeBSD `PATH_MAX` output requirement for
-      `_Uarm_get_exe_image_path` in `src/native.rs`.
 
 ### reunwind-arch-x86
 
@@ -347,12 +329,6 @@ kernels and retain the existing paths where the interfaces are unavailable.
       without consuming an operand. Compare the CIE decoders.
 - [ ] Pass native paths to both external tools with an option terminator.
       Test a leading dash and a non-UTF-8 filename.
-
-## reunwind-cabi-build
-
-- [ ] Qualify the README's 32-bit Arm Linux `libgcc_s` link rule.
-      `link_arm_personality_routines` checks for the GNU environment and
-      skips the self-contained musl build.
 
 ## Perf compatibility
 

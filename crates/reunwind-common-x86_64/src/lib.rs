@@ -49,18 +49,22 @@ pub unsafe extern "C" fn _Ux86_64_get_accessors(as_ptr: UnwAddrSpacePtr) -> *mut
 
 ///
 /// # Safety
-/// A non-null `path` must be writable for the 15 bytes of `"/proc/self/exe"` and
-/// its terminator. The link itself is not resolved.
+/// On Linux, a non-null `path` must be writable for the 15 bytes of `"/proc/self/exe"` and
+/// its terminator; the link itself is not resolved. On FreeBSD, a non-null `path` must be
+/// writable for `PATH_MAX` bytes and receives the resolved executable pathname (or an empty
+/// string if the kernel does not know the name).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _Ux86_64_get_exe_image_path(path: *mut c_char) {
     // SAFETY: The caller supplies a writable executable pathname buffer.
     unsafe { reunwind_cabi_common::elf::get_exe_image_path(path) };
 }
 
-/// Map the ELF image backing `ip` in process `pid` (`-1` for the calling process) and report
+/// Map the ELF image backing `ip` in process `pid` and report
 /// its load segment and pathname, following libunwind's `tdep_get_elf_image()`
 /// (`src/os-linux.c`, an exported internal with no man page):
 ///
+/// - a negative `pid` (including `-1`) fails with `-UNW_EUNSPEC`; callers must pass `getpid()`
+///   for their own process;
 /// - a non-null `path` with `pathlen == 0` fails with `-UNW_ENOMEM`;
 /// - with a null `ei`, only the pathname is reported: it is stored in `path` (a null `path` too
 ///   is `-UNW_EINVAL`), truncated with `-UNW_ENOMEM` when it does not fit;

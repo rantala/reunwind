@@ -43,8 +43,10 @@ pub mod native {
     pub use reunwind_native_debug::DEBUG_LEVEL as _UIaarch64_debug_level;
 
     /// # Safety
-    /// SAFETY: A non-null `path` must be writable for the 15 bytes of `"/proc/self/exe"` and
-    /// its terminator. The link itself is not resolved.
+    /// SAFETY: On Linux, a non-null `path` must be writable for the 15 bytes of `"/proc/self/exe"`
+    /// and its terminator; the link itself is not resolved. On FreeBSD, a non-null `path` must be
+    /// writable for `PATH_MAX` bytes and receives the resolved executable pathname (or an empty
+    /// string if the kernel does not know the name).
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn _Uaarch64_get_exe_image_path(path: *mut c_char) {
         // SAFETY: Forward the caller's path buffer to the OS-specific image helper.

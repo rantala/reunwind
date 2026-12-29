@@ -369,6 +369,30 @@ static void stale_sibling(void)
     stale_sibling_inner();
 }
 
+/* Writing the whole array keeps the compiler from shrinking it. */
+NOINLINE static void returned_large(void)
+{
+    volatile char pad[256];
+    for (size_t i = 0; i < sizeof(pad); ++i) pad[i] = (char)i;
+    if (setjmp(plain)) _exit(3);
+    sink += (unsigned)pad[1];
+}
+
+static size_t sibling_size;
+NOINLINE static void stale_sized_inner(size_t size)
+{
+    volatile char *more = alloca(size);
+    more[0] = more[size - 1] = 1;
+    longjmp(plain, 1);
+    sink += (unsigned)more[0];
+}
+
+static void stale_sized_sibling(void)
+{
+    returned_large();
+    stale_sized_inner(sibling_size);
+}
+
 static void stale_handler(int sig)
 {
     (void)sig;
@@ -410,6 +434,9 @@ static void test_stale_frame(void)
 {
     run_stale_case(stale_direct);
     run_stale_case(stale_sibling);
+    /* The frame of the sibling is first smaller than that of returned_large, then equal, then
+       larger. */
+    for (sibling_size = 16; sibling_size <= 512; sibling_size += 16) run_stale_case(stale_sized_sibling);
     run_stale_case(stale_lower_altstack);
 }
 #endif

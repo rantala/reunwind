@@ -585,13 +585,13 @@ impl<const N: usize, W: CAbiWord, F: Copy> AccessorMemory<N, W, F> {
     /// hold it. A failure to store the second puts the first back.
     pub fn write_word(&self, addr: u64, value: W) -> c_int {
         self.cached_word.set(None);
+        if addr > W::MAX_ADDRESS - Self::WORD_MASK {
+            return UnwindError::Invalid.to_c_return();
+        }
         let value: u64 = value.into();
         let low = addr & !Self::WORD_MASK;
         if addr == low {
             return self.write_raw_word(addr, value);
-        }
-        if addr > W::MAX_ADDRESS - Self::WORD_MASK {
-            return UnwindError::Invalid.to_c_return();
         }
         let high = low + Self::WORD_SIZE;
         let (first, second) = match (self.read_raw_word(low), self.read_raw_word(high)) {
@@ -872,6 +872,34 @@ mod tests {
                     mem.write_word(addr, value),
                     UnwindError::Invalid.to_c_return()
                 );
+            }
+            if W::MAX_ADDRESS < u64::MAX {
+                let mut called = false;
+                unsafe extern "C" fn panic_on_call<W: CAbiWord>(
+                    _as_ptr: UnwAddrSpacePtr<1, W>,
+                    _addr: W,
+                    _word: *mut W,
+                    _write: c_int,
+                    arg: *mut c_void,
+                ) -> c_int {
+                    // SAFETY: Test passes `&mut called`.
+                    unsafe { *arg.cast::<bool>() = true };
+                    0
+                }
+                let mut acc = UnwAccessors::<1, W>::empty();
+                acc.access_mem = Some(panic_on_call::<W>);
+                let mut guard_space = UnwAddrSpace::new_local(acc);
+                guard_space.byte_order = order;
+                // SAFETY: `guard_space` and `called` stay live through `write_word`.
+                let guard_mem = unsafe {
+                    AccessorMemory::from_addr_space(&mut guard_space, (&raw mut called).cast())
+                        .unwrap()
+                };
+                assert_eq!(
+                    guard_mem.write_word(W::MAX_ADDRESS + 1, value),
+                    UnwindError::Invalid.to_c_return()
+                );
+                assert!(!called);
             }
             assert_eq!(target.bytes, filler);
         }

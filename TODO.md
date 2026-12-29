@@ -309,10 +309,6 @@ access, three recovered frames and a second stop after resume.
 
 ### reunwind-cabi-common
 
-- [ ] Check the full target address before the aligned fast path in
-      [write_word](crates/reunwind-cabi-common/src/addr_space.rs).
-      With 32-bit words, `0x1_0000_0000` reaches the callback as zero.
-      Require an error without a callback.
 - [ ] Bound decoded section sizes before mapping output in `decoded.rs`.
       Enforce the 128 MiB history limit even for larger outputs. Retain
       only the key for a failed decode. Test a leading skippable Zstandard

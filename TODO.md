@@ -62,17 +62,6 @@ The review found no new work for `reunwind-core`, `reunwind-panic`,
 
 ## Cursor and architecture reviews
 
-### reunwind-arch-loongarch64
-
-- [ ] **Verify** signal CFI with a separate return column, an explicit SP
-      rule and an independently saved r1. `apply_row` requires column 1,
-      uses the CFA as public SP and clears r1. Compare both cursor APIs.
-- [ ] **Verify** that prologue scanning on native hosts cannot leave an
-      FP location usable after a later integer-only step. Preserve the
-      [documented FP limits](docs/intended-behaviour.md).
-- [ ] **Verify** a sample at the second instruction of the Linux signal
-      restorer. Check recovery at both the load and the syscall.
-
 ### reunwind-arch-s390x
 
 - [ ] **Verify** a nonzero return PC with SP zero and successive rows

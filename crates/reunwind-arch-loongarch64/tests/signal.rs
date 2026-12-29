@@ -20,11 +20,21 @@ fn trampoline_requires_the_complete_aligned_instruction_pair() {
     assert_eq!(cursor.step_linux_signal(&empty), Err(UnwindError::NoInfo));
     assert_eq!(cursor.try_step_linux_signal(&empty), Ok(None));
     // The pair may start on a four-byte boundary within an eight-byte word.
+    // loongarch64-sigreturn-syscall: both `ori a7,zero,139` (0x1004) and `syscall 0` (0x1008)
+    // are recognized as the signal restorer.
     let bytes = [[0; 4].as_slice(), &TRAMPOLINE].concat();
     let mem = SliceMemory::new(0x1000, &bytes);
-    assert!(Cursor::new(0x1004, 0).is_linux_signal_trampoline(&mem));
-    for ip in [0, 0x1000, 0x1005, 0x1008, 0x100c] {
-        assert!(!Cursor::new(ip, 0).is_linux_signal_trampoline(&mem));
+    for ip in [0x1004, 0x1008] {
+        assert!(
+            Cursor::new(ip, 0).is_linux_signal_trampoline(&mem),
+            "{ip:#x}"
+        );
+    }
+    for ip in [0, 0x1000, 0x1005, 0x100c] {
+        assert!(
+            !Cursor::new(ip, 0).is_linux_signal_trampoline(&mem),
+            "{ip:#x}"
+        );
     }
     for i in [0, 4] {
         let mut wrong = TRAMPOLINE;
@@ -51,22 +61,25 @@ fn signal_restores_interrupted_registers_and_exact_lookup_ip() {
         image.extend((0x4000 + r * 16).to_le_bytes());
     }
     let mem = SliceMemory::new(code, &image);
-    let mut cursor = Cursor::new(code, sp);
-    assert_eq!(cursor.step_linux_signal(&mem), Ok(true));
-    assert_eq!(
-        (cursor.lookup_ip(), cursor.pc(), cursor.sp()),
-        (0x3100, 0x3100, 0x4030)
-    );
-    let unavailable = [0u64; 0];
-    assert_eq!(cursor.read_reg(0, &mem, &unavailable), Ok(0));
-    for r in 1..32 {
-        assert_eq!(cursor.read_reg(r, &mem, &unavailable), Ok(0x4000 + r * 16));
+    // loongarch64-sigreturn-syscall: recovery at both `ori a7,zero,139` and `syscall 0`.
+    for pc in [code, code + 4] {
+        let mut cursor = Cursor::new(pc, sp);
+        assert_eq!(cursor.step_linux_signal(&mem), Ok(true), "{pc:#x}");
+        assert_eq!(
+            (cursor.lookup_ip(), cursor.pc(), cursor.sp()),
+            (0x3100, 0x3100, 0x4030)
+        );
+        let unavailable = [0u64; 0];
+        assert_eq!(cursor.read_reg(0, &mem, &unavailable), Ok(0));
+        for r in 1..32 {
+            assert_eq!(cursor.read_reg(r, &mem, &unavailable), Ok(0x4000 + r * 16));
+        }
+        // A leaf interrupted before spilling r1 can still return using the restored r1.
+        let mut row = CfiRegState::new(RA, 8, false);
+        row.cfa = CfaRule::RegisterOffset { reg: SP, offset: 0 };
+        assert_eq!(cursor.step_dwarf(&row, &mem, &mem, &unavailable), Ok(true));
+        assert_eq!((cursor.pc(), cursor.lookup_ip()), (0x4010, 0x400f));
     }
-    // A leaf interrupted before spilling r1 can still return using the restored r1.
-    let mut row = CfiRegState::new(RA, 8, false);
-    row.cfa = CfaRule::RegisterOffset { reg: SP, offset: 0 };
-    assert_eq!(cursor.step_dwarf(&row, &mem, &mem, &unavailable), Ok(true));
-    assert_eq!((cursor.pc(), cursor.lookup_ip()), (0x4010, 0x400f));
 }
 
 #[test]

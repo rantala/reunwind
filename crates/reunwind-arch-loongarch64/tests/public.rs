@@ -174,3 +174,99 @@ fn missing_cfi_keeps_the_last_frame_and_capture_lookup_respects_init_flags() {
     assert_eq!((cursor.pc(), cursor.sp()), (0x1100, 0x8100));
     assert_eq!(cursor.save_location(RA), RegisterLocation::Reg(1));
 }
+
+#[test]
+fn signal_cfi_with_return_column_zero_restores_pc_sp_and_ra() {
+    // Shape of Linux arch/loongarch/vdso/sigreturn.S (__vdso_rt_sigreturn):
+    // .cfi_signal_frame, .cfi_return_column 0, CFA = sp + 304 (sigcontext),
+    // sc_pc at CFA + 0, sc_regs[1] ($ra) at CFA + 16, sc_regs[3] ($sp) at CFA + 32.
+    let mut sc = vec![0u8; 32 + 32 * 8];
+    sc[0..8].copy_from_slice(&0x3100_u64.to_le_bytes()); // sc_pc
+    sc[16..24].copy_from_slice(&0x4200_u64.to_le_bytes()); // sc_regs[1] ($ra)
+    sc[32..40].copy_from_slice(&0x9000_u64.to_le_bytes()); // sc_regs[3] ($sp)
+    let mem = SliceMemory::new(0x8000 + 304, &sc);
+    let regs = [0u64; 34];
+
+    let mut sig_row = CfiRegState::new(0, 8, true);
+    sig_row.cfa = CfaRule::RegisterOffset {
+        reg: SP,
+        offset: 304,
+    };
+    sig_row.set_reg_rule(0, RegRule::Offset(0)).unwrap();
+    sig_row.set_reg_rule(RA, RegRule::Offset(16)).unwrap();
+    sig_row.set_reg_rule(SP, RegRule::Offset(32)).unwrap();
+
+    // Both step_dwarf_remote (public ABI) and step_dwarf (standalone) must restore
+    // interrupted PC, SP and $ra without clobbering $r0, allowing an interrupted
+    // leaf frame to step to its caller via the restored $ra.
+    for public_abi in [true, false] {
+        let mut cursor = Cursor::new(0x2000, 0x8000);
+        let stepped = if public_abi {
+            cursor.step_dwarf_remote(&sig_row, &mem, &mem, &regs)
+        } else {
+            cursor.step_dwarf(&sig_row, &mem, &mem, &regs)
+        };
+        assert_eq!(stepped, Ok(true));
+        assert_eq!(cursor.pc(), 0x3100);
+        assert_eq!(cursor.lookup_ip(), 0x3100);
+        assert_eq!(cursor.sp(), 0x9000);
+        assert_eq!(cursor.read_reg(0, &mem, &regs), Ok(0));
+        assert_eq!(cursor.read_reg(RA, &mem, &regs), Ok(0x4200));
+        assert_eq!(
+            cursor.save_location(PC),
+            RegisterLocation::Mem(0x8000 + 304)
+        );
+        if public_abi {
+            assert_eq!(
+                cursor.save_location(RA),
+                RegisterLocation::Mem(0x8000 + 304)
+            );
+            assert_eq!(cursor.save_location(0), RegisterLocation::Reg(0));
+        }
+        assert_eq!(
+            cursor.link_location(),
+            RegisterLocation::Mem(0x8000 + 304 + 16)
+        );
+
+        let mut leaf = CfiRegState::new(RA, 8, false);
+        leaf.cfa = CfaRule::RegisterOffset { reg: SP, offset: 0 };
+        let stepped = if public_abi {
+            cursor.step_dwarf_remote(&leaf, &mem, &mem, &regs)
+        } else {
+            cursor.step_dwarf(&leaf, &mem, &mem, &regs)
+        };
+        assert_eq!(stepped, Ok(true));
+        assert_eq!((cursor.pc(), cursor.sp()), (0x4200, 0x9000));
+    }
+}
+
+#[test]
+fn non_fp_prologue_scan_does_not_leak_fp_spill_into_later_dwarf_steps() {
+    // ADDI.D sp,sp,-16; ST.D ra,sp,0; FST.D fs0,sp,8
+    let mut code_and_stack = vec![0u8; 0x100];
+    for (slot, insn) in [0x02ff_c063u32, 0x29c0_0061, 0x2bc0_2078]
+        .into_iter()
+        .enumerate()
+    {
+        code_and_stack[slot * 4..slot * 4 + 4].copy_from_slice(&insn.to_le_bytes());
+    }
+    // Frame 0 at SP = 0x1080: saved RA = 0x2200 at [0x1080], saved fs0 = 0x4400 at [0x1088].
+    code_and_stack[0x80..0x88].copy_from_slice(&0x2200_u64.to_le_bytes());
+    code_and_stack[0x88..0x90].copy_from_slice(&0x4400_u64.to_le_bytes());
+    let mem = SliceMemory::new(0x1000, &code_and_stack);
+    let regs = [0u64; 34];
+
+    let mut cursor = Cursor::new(0x100c, 0x1080);
+    assert_eq!(
+        cursor.step_without_info_public(Some(0x1000), &mem, &regs),
+        Ok(true)
+    );
+    assert_eq!((cursor.pc(), cursor.sp()), (0x2200, 0x1090));
+
+    // A later DWARF row referencing f24 (column 56) as RA must end the walk cleanly
+    // instead of reading frame 0's stale fs0 stack slot, even on native loongarch64 hosts.
+    let mut row = CfiRegState::new(RA, 8, false);
+    row.cfa = CfaRule::RegisterOffset { reg: SP, offset: 0 };
+    row.set_reg_rule(RA, RegRule::Register(56)).unwrap();
+    assert_eq!(cursor.step_dwarf_remote(&row, &mem, &mem, &regs), Ok(false));
+}

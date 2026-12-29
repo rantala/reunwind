@@ -384,6 +384,14 @@ Match a complete Arm or Thumb restorer at its syscall instruction as well as at 
 
 Code: `crates/reunwind-arch-arm/src/signal/linux.rs`, `crates/reunwind-common-arm/src/remote.rs`
 
+## `loongarch64-sigreturn-syscall` (unw_is_signal_frame man page)
+
+Recognize the Linux vDSO rt_sigreturn restorer at both `ori a7,zero,139` and `syscall 0`. libunwind compares the instruction pair starting at the PC only, so a profiling sample, ptrace stop or nested signal at `syscall 0` is not recognized as a signal frame there. Interop impact: such a frame unwinds through its rt_sigframe here instead of falling back to vDSO CFI or stopping.
+
+**Why:** The LoongArch port ([commit c5f1d12c](https://github.com/libunwind/libunwind/commit/c5f1d12c)) checks only the instruction pair starting at PC, matching the RISC-V check documented in riscv-sigreturn-ecall.
+
+Code: `crates/reunwind-arch-loongarch64/src/linux.rs`
+
 ## `loongarch64-signal-ip` (unw_set_reg man page)
 
 After a signal step UNW_REG_IP names the saved PC, so a write to it does not replace the interrupted `$ra`, which unw_resume restores separately.

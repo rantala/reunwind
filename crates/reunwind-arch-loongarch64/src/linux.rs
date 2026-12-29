@@ -36,7 +36,7 @@ pub(crate) fn register_slot(mcontext: u64, reg: u64) -> Result<u64, UnwindError>
 }
 
 impl Cursor {
-    /// Recognize the Linux vDSO signal restorer at its entry PC.
+    /// Recognize the Linux vDSO signal restorer at either of its instructions.
     pub fn is_linux_signal_trampoline(&self, memory: &dyn MemoryAccess) -> bool {
         self.signal_trampoline(memory).unwrap_or(false)
     }
@@ -46,13 +46,28 @@ impl Cursor {
         if self.pc == 0 || !self.pc.is_multiple_of(INSN_SIZE) {
             return Ok(false);
         }
-        let next = self
-            .pc
-            .checked_add(INSN_SIZE)
-            .ok_or(UnwindError::BadFrame)?;
-        let syscall = memory.read_u32(next)?;
-        let load = memory.read_u32(self.pc)?;
-        Ok(load == LOAD_RT_SIGRETURN && syscall == SYSCALL)
+        // DEVIATION(loongarch64-sigreturn-syscall, unw_is_signal_frame man page): Recognize
+        // the Linux vDSO rt_sigreturn restorer at both `ori a7,zero,139` and `syscall 0`.
+        // libunwind compares the instruction pair starting at the PC only, so a profiling
+        // sample, ptrace stop or nested signal at `syscall 0` is not recognized as a signal
+        // frame there. Interop impact: such a frame unwinds through its rt_sigframe here
+        // instead of falling back to vDSO CFI or stopping.
+        // Why: The LoongArch port (commit c5f1d12c) checks only the instruction pair
+        // starting at PC, matching the RISC-V check documented in riscv-sigreturn-ecall.
+        let current = memory.read_u32(self.pc)?;
+        if current == LOAD_RT_SIGRETURN {
+            let Some(next) = self.pc.checked_add(INSN_SIZE) else {
+                return Ok(false);
+            };
+            return Ok(memory.read_u32(next)? == SYSCALL);
+        }
+        if current == SYSCALL {
+            let Some(prev) = self.pc.checked_sub(INSN_SIZE) else {
+                return Ok(false);
+            };
+            return Ok(memory.read_u32(prev)? == LOAD_RT_SIGRETURN);
+        }
+        Ok(false)
     }
 
     /// Recover the interrupted integer context from the signal restorer's stack.

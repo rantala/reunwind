@@ -155,7 +155,7 @@ impl LocalCursor {
             }
             let stepped = self
                 .frame
-                .step_without_info_public(None, &LocalMemory, &self.context);
+                .step_without_info_local(None, &LocalMemory, &self.context);
             if matches!(stepped, Ok(true)) || !self.frame.is_activation() {
                 self.signal_frame = None;
             }
@@ -186,7 +186,7 @@ impl LocalCursor {
                     .flatten();
                 let stepped =
                     self.frame
-                        .step_without_info_public(start, &LocalMemory, &self.context);
+                        .step_without_info_local(start, &LocalMemory, &self.context);
                 // DEVIATION(loongarch64-signal-retry, unw_resume man page): A
                 // failed scan leaves the interrupted frame available for resume.
                 // Why: The pin (commit 7980a47f) loses the restored mask and t0

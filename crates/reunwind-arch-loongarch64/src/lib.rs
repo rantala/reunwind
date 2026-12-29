@@ -244,11 +244,12 @@ impl Cursor {
         if self.pc == 0 && !self.activation {
             return Ok(false);
         }
-        // LoongArch LP64 data model and DWARF ABI, "CIE".
-        if row.addr_size != size_of::<u64>() as u8 || row.return_addr_reg != RA {
+        // LoongArch LP64 data model and DWARF ABI, "CIE": accept GPR return columns
+        // (including column 0 used by Linux's __vdso_rt_sigreturn) and reject FP columns.
+        if row.addr_size != size_of::<u64>() as u8 || row.return_addr_reg >= GPRS as u64 {
             return Err(UnwindError::BadFrame);
         }
-        let current = FrameRegisters {
+        let current = FrameRegisters::<TRACK_FP> {
             cursor: self,
             memory,
             registers,
@@ -258,15 +259,30 @@ impl Cursor {
         // public register has a separate writable backing location.
         previous[0] = RegisterLocation::Val(0);
         previous[SP as usize] = RegisterLocation::Val(self.sp);
-        let rules = FrameRules::new(row, unwind_data, memory, &current, &previous)?;
+        let prev_slice = if TRACK_FP {
+            &previous[..]
+        } else {
+            &previous[..GPRS]
+        };
+        let rules = FrameRules::new(row, unwind_data, memory, &current, prev_slice)?;
         let mut next = self.caller_locations(public_abi);
+        if !TRACK_FP {
+            next[GPRS..].fill(RegisterLocation::Null);
+        }
         next[SP as usize] = RegisterLocation::Val(rules.cfa());
+        let prev_r0 = next[0];
         if TRACK_FP {
             rules.apply_registers(&mut next)?;
         } else {
             rules.apply_registers(&mut next[..GPRS])?;
         }
-        let return_address = next[RA as usize];
+        let return_address = if row.return_addr_reg == 0 {
+            let ra = rules.register(0, RegisterLocation::Null)?;
+            next[0] = prev_r0;
+            ra
+        } else {
+            next[row.return_addr_reg as usize]
+        };
         let activation = row.is_signal_frame && return_address != RegisterLocation::Null;
         let pc = match return_address {
             RegisterLocation::Null => 0,
@@ -282,7 +298,9 @@ impl Cursor {
         if !activation && !pc.is_multiple_of(prologue::INSN_BYTES) {
             return Err(UnwindError::InvalidIp);
         }
-        let sp = if public_abi {
+        // For signal frames (e.g. __vdso_rt_sigreturn), CFA points to sigcontext while an
+        // explicit rule on SP restores the interrupted stack pointer.
+        let sp = if public_abi && !row.is_signal_frame {
             rules.cfa()
         } else {
             read(next[SP as usize], memory, registers)?
@@ -291,8 +309,15 @@ impl Cursor {
             return Err(UnwindError::BadFrame);
         }
         self.ip_save = public_abi.then_some(return_address);
-        // Keep the public IP save separate from the caller's DWARF r1.
-        next[RA as usize] = RegisterLocation::Null;
+        if row.is_signal_frame {
+            self.pc_location = return_address;
+        }
+        // When RA was consumed as the return column, keep the public IP save separate
+        // from the caller's DWARF r1. When another column (such as column 0 in a signal
+        // frame) supplied the return address, preserve r1's recovered location.
+        if row.return_addr_reg == RA {
+            next[RA as usize] = RegisterLocation::Null;
+        }
         self.locations = next;
         self.pc = pc;
         self.sp = sp;
@@ -316,14 +341,17 @@ fn eh_index(reg: u64) -> Option<usize> {
     (index < EH_COUNT as u64).then_some(index as usize)
 }
 
-struct FrameRegisters<'a> {
+struct FrameRegisters<'a, const TRACK_FP: bool> {
     cursor: &'a Cursor,
     memory: &'a dyn MemoryAccess,
     registers: &'a dyn RegisterReader,
 }
 
-impl RegisterReader for FrameRegisters<'_> {
+impl<const TRACK_FP: bool> RegisterReader for FrameRegisters<'_, TRACK_FP> {
     fn read_dwarf_reg(&self, reg: u64) -> Result<u64, UnwindError> {
+        if !TRACK_FP && reg >= GPRS as u64 {
+            return Err(UnwindError::BadReg);
+        }
         self.cursor.read_reg(reg, self.memory, self.registers)
     }
 }

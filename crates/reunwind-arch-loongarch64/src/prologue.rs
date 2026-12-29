@@ -50,7 +50,7 @@ impl Cursor {
         memory: &dyn MemoryAccess,
         registers: &dyn RegisterReader,
     ) -> Result<bool, UnwindError> {
-        self.scan_caller(start, memory, registers, false)
+        self.scan_caller::<false>(start, memory, registers, false)
     }
 
     /// Like [`Self::step_without_info`], retaining the C ABI's writable
@@ -61,10 +61,20 @@ impl Cursor {
         memory: &dyn MemoryAccess,
         registers: &dyn RegisterReader,
     ) -> Result<bool, UnwindError> {
-        self.scan_caller(start, memory, registers, true)
+        self.scan_caller::<false>(start, memory, registers, true)
     }
 
-    fn scan_caller(
+    #[cfg(all(target_os = "linux", target_arch = "loongarch64"))]
+    pub(crate) fn step_without_info_local(
+        &mut self,
+        start: Option<u64>,
+        memory: &dyn MemoryAccess,
+        registers: &dyn RegisterReader,
+    ) -> Result<bool, UnwindError> {
+        self.scan_caller::<true>(start, memory, registers, true)
+    }
+
+    fn scan_caller<const TRACK_FP: bool>(
         &mut self,
         start: Option<u64>,
         memory: &dyn MemoryAccess,
@@ -125,9 +135,12 @@ impl Cursor {
             return Ok(false);
         }
         let mut next = self.caller_locations(public_abi);
+        if !TRACK_FP {
+            next[GPRS..].fill(RegisterLocation::Null);
+        }
         // Floating-point locations exist only where the cursor tracks them.
         for reg in (RA..=RA).chain(FP..=S8).chain(FS0..=FS7) {
-            if reg as usize >= COLUMNS {
+            if (!TRACK_FP && reg >= GPRS as u64) || reg as usize >= COLUMNS {
                 continue;
             }
             next[reg as usize] = match frame.saved[reg as usize] {

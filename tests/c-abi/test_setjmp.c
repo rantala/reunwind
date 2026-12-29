@@ -2,8 +2,8 @@
 /* Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com> */
 
 /* Non-local gotos in a program linked with libunwind-setjmp: return values,
-   preserved registers, a caller that extends its frame after setjmp, signal
-   masks, and jumps out of handlers on alternate stacks below and above the
+   preserved registers, a caller that extends its frame after setjmp, also in
+   a function that the compiler splits into hot and cold parts, signal masks, and jumps out of handlers on alternate stacks below and above the
    thread's stack. With -DUNWIND_LONGJMP (x86-64 musl and FreeBSD) also check that
    longjmp aborts when the frame of setjmp has returned.
    Deviation: setjmp-extended-frame. */
@@ -83,6 +83,14 @@ static void test_values(void)
             }
             CHECK(got == (values[i] ? values[i] : 1));
         }
+    /* Exercise a jmp_buf placed at an 8-byte (non-16-byte) offset. */
+    struct { long tag; jmp_buf env; } offset_buf;
+    offset_buf.tag = 0x55aa;
+    if (!setjmp(offset_buf.env)) {
+        longjmp(offset_buf.env, 7);
+        CHECK(!"longjmp returned");
+    }
+    CHECK(offset_buf.tag == 0x55aa);
 }
 
 /* The locals do not change after setjmp, so C17 7.13.2.1p3 preserves them. */
@@ -105,6 +113,40 @@ NOINLINE static void extended_frame(size_t size)
     volatile char *more = alloca(size);
     more[0] = more[size - 1] = 1;
     descend(3, 1, 0);
+}
+
+__attribute__((cold, noinline)) static void unlikely(void)
+{
+    sink += 1;
+}
+
+/* At -O2, GCC moves the unlikely block with longjmp into split_frame.cold, which has its
+   own unwind information. */
+NOINLINE static int split_frame(int size)
+{
+    if (setjmp(plain)) return 7;
+    volatile char *more = alloca((size_t)size);
+    more[0] = 1;
+    if (__builtin_expect(!stop, 0)) {
+        unlikely();
+        longjmp(plain, 1);
+    }
+    for (int i = 0; i < size; ++i) more[i] = (char)i;
+    return more[size - 1];
+}
+
+/* The same with setjmp in the cold part and longjmp in the hot one. */
+NOINLINE static int split_setjmp(int size)
+{
+    if (__builtin_expect(!stop, 0)) {
+        unlikely();
+        if (setjmp(plain)) return 7;
+        unlikely();
+    }
+    volatile char *more = alloca((size_t)size);
+    for (int i = 0; i < size; ++i) more[i] = (char)i;
+    if (__builtin_expect(more[1] == 1, 1)) longjmp(plain, 1);
+    return more[size - 1];
 }
 
 static sigset_t only(int sig)
@@ -208,10 +250,28 @@ NOINLINE static void trap(int depth)
     sink += (unsigned)pad[0];
 }
 
+NOINLINE static void direct_trap_in_setjmp_frame(int use_alloca)
+{
+    int got = sigsetjmp(masked, 1);
+    if (!got) {
+        if (use_alloca) {
+            volatile char *buf = alloca(256);
+            buf[0] = 7;
+            sink += (unsigned)buf[0];
+        }
+        TRAP();
+    }
+    CHECK(got == TRAP_SIGNAL);
+    sigset_t now;
+    CHECK(!pthread_sigmask(SIG_SETMASK, NULL, &now) && !sigismember(&now, got));
+}
+
 static void *jump_from_handlers(void *alternate)
 {
     stack_t stack = {.ss_sp = alternate, .ss_size = STACK};
     CHECK(!sigaltstack(&stack, NULL));
+    direct_trap_in_setjmp_frame(0);
+    direct_trap_in_setjmp_frame(1);
     for (volatile int i = 0; i < 20; ++i) {
         int got = sigsetjmp(masked, 1);
         if (!got) trap(i);
@@ -228,6 +288,12 @@ static void *jump_from_handlers(void *alternate)
 static void test_handlers(void)
 {
     struct sigaction action = {.sa_handler = handler, .sa_flags = SA_ONSTACK};
+    CHECK(!sigaction(TRAP_SIGNAL, &action, NULL));
+    /* Also test a direct trap on the ordinary thread stack (no SA_ONSTACK altstack). */
+    struct sigaction plain_action = {.sa_handler = handler};
+    CHECK(!sigaction(TRAP_SIGNAL, &plain_action, NULL));
+    direct_trap_in_setjmp_frame(0);
+    direct_trap_in_setjmp_frame(1);
     CHECK(!sigaction(TRAP_SIGNAL, &action, NULL));
     char *area = mmap(NULL, 3 * STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     CHECK(area != MAP_FAILED);
@@ -259,15 +325,15 @@ void longjmperror(void)
 }
 #endif
 
-static void test_stale_frame(void)
+static void run_stale_case(void (*fn)(void))
 {
     pid_t pid = fork();
     CHECK(pid >= 0);
     if (!pid) {
         const struct rlimit no_core = {0, 0};
         setrlimit(RLIMIT_CORE, &no_core);
-        returned();
-        longjmp(plain, 1);
+        fn();
+        _exit(2);
     }
     int status;
     CHECK(waitpid(pid, &status, 0) == pid);
@@ -275,11 +341,76 @@ static void test_stale_frame(void)
     if (!error_returns) {
         CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 4);
         error_returns = 1;
-        test_stale_frame();
+        run_stale_case(fn);
         return;
     }
 #endif
     CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+}
+
+static void stale_direct(void)
+{
+    returned();
+    longjmp(plain, 1);
+}
+
+NOINLINE static void stale_sibling_inner(void)
+{
+    volatile char pad[512];
+    pad[0] = 1;
+    pad[511] = 2;
+    longjmp(plain, 1);
+    sink += (unsigned)pad[0];
+}
+
+static void stale_sibling(void)
+{
+    returned();
+    stale_sibling_inner();
+}
+
+static void stale_handler(int sig)
+{
+    (void)sig;
+    siglongjmp(masked, 1);
+}
+
+NOINLINE static void returned_sig(void)
+{
+    volatile char pad[256];
+    pad[0] = 0;
+    if (sigsetjmp(masked, 1)) _exit(3);
+    sink += (unsigned)pad[0];
+}
+
+static void *stale_altstack_thread(void *alternate)
+{
+    stack_t stack = {.ss_sp = alternate, .ss_size = STACK};
+    CHECK(!sigaltstack(&stack, NULL));
+    struct sigaction action = {.sa_handler = stale_handler, .sa_flags = SA_ONSTACK};
+    CHECK(!sigaction(TRAP_SIGNAL, &action, NULL));
+    returned_sig();
+    TRAP();
+    return NULL;
+}
+
+static void stale_lower_altstack(void)
+{
+    char *area = mmap(NULL, 2 * STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(area != MAP_FAILED);
+    pthread_attr_t attr;
+    pthread_t thread;
+    /* Alternate stack at [area, area + STACK) sits below thread stack [area + STACK, area + 2*STACK). */
+    CHECK(!pthread_attr_init(&attr) && !pthread_attr_setstack(&attr, area + STACK, STACK));
+    CHECK(!pthread_create(&thread, &attr, stale_altstack_thread, area));
+    CHECK(!pthread_join(thread, NULL));
+}
+
+static void test_stale_frame(void)
+{
+    run_stale_case(stale_direct);
+    run_stale_case(stale_sibling);
+    run_stale_case(stale_lower_altstack);
 }
 #endif
 
@@ -290,6 +421,8 @@ int main(void)
     CHECK(preserved_double(1, 2, 3, 4) == 1 + 4 + 9 + 20);
     extended_frame(100);
     extended_frame(5000);
+    CHECK(split_frame(5000) == 7);
+    CHECK(split_setjmp(5000) == 7);
     test_masks();
 #if defined(__FreeBSD__) && defined(__x86_64__)
     test_rounding();

@@ -30,6 +30,15 @@ pub struct JumpBuffer {
 const _: () = assert!(core::mem::offset_of!(JumpBuffer, mask) == 22 * 8);
 const _: () = assert!(size_of::<JumpBuffer>() == (31 + 1) * 16);
 
+impl JumpBuffer {
+    /// # Safety
+    /// `env` must point to a filled jump buffer.
+    pub unsafe fn saved_return_ip(env: *const Self) -> usize {
+        // SAFETY: `general[11]` is `x30` (LR).
+        unsafe { (&raw const (*env).general[11]).read() as usize }
+    }
+}
+
 /// Define a function that saves its caller's registers and ends with the given instructions. A
 /// call preserves x19 to x29, the stack pointer and the lower halves of v8 to v15 (AAPCS64
 /// §6.1). It never changes the stack pointer, so it needs no unwind information.

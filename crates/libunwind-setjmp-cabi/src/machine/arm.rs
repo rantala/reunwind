@@ -3,7 +3,7 @@
 
 //! The local unwinder and the entry of the jump functions on FreeBSD armv7.
 
-use core::ffi::{c_int, c_void};
+use core::ffi::{c_char, c_int, c_void};
 
 /// `UNW_TDEP_CURSOR_LEN` in `<libunwind-arm.h>`.
 pub const CURSOR_WORDS: usize = 4096;
@@ -17,6 +17,28 @@ unsafe extern "C" {
     pub fn step(cursor: *mut c_void) -> c_int;
     #[link_name = "_ULarm_get_reg"]
     pub fn get_reg(cursor: *mut c_void, reg: c_int, value: *mut usize) -> c_int;
+    #[link_name = "_ULarm_is_signal_frame"]
+    pub fn is_signal_frame(cursor: *mut c_void) -> c_int;
+    #[link_name = "_ULarm_get_proc_info"]
+    pub fn get_proc_info(cursor: *mut c_void, pi: *mut c_void) -> c_int;
+    #[link_name = "_ULarm_local_addr_space"]
+    pub static LOCAL_ADDR_SPACE: *mut c_void;
+    #[link_name = "_ULarm_get_proc_info_by_ip"]
+    pub fn get_proc_info_by_ip(
+        space: *mut c_void,
+        ip: usize,
+        pi: *mut c_void,
+        arg: *mut c_void,
+    ) -> c_int;
+    #[link_name = "_ULarm_get_proc_name_by_ip"]
+    pub fn get_proc_name_by_ip(
+        space: *mut c_void,
+        ip: usize,
+        name: *mut c_char,
+        len: usize,
+        offset: *mut usize,
+        arg: *mut c_void,
+    ) -> c_int;
 }
 
 /// Capture the caller's registers. libunwind has only a C macro for this on Arm.
@@ -41,6 +63,9 @@ pub unsafe extern "C" fn getcontext(context: *mut c_void) -> c_int {
 /// Define a function that adds its caller's stack pointer (r2) and the function after `=>`
 /// (r3) as arguments and continues in [`jump`](crate::jump::jump). The tail jump leaves no
 /// frame, so it needs no unwind information.
+///
+/// `pc + 8` (Armv7-A/R §A2.3) needs A32 code, the default of `armv7-unknown-freebsd`. rustc
+/// rejects `#[instruction_set(arm::a32)]` for this target.
 macro_rules! jump_function {
     ($(#[$doc:meta])* $name:ident => $finish:ident) => {
         $(#[$doc])*

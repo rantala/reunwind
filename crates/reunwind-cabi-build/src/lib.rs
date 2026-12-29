@@ -457,6 +457,48 @@ pub fn link_generic_library(architecture: Architecture) {
     link_arm_personality_routines();
 }
 
+/// The only variable among the names of [`companion_local_symbols`].
+const LOCAL_ADDR_SPACE: &str = "L:local_addr_space";
+
+/// Names that a companion library imports from `libunwind.so.11`. `L:` marks the names of the
+/// local-only namespace.
+fn companion_local_symbols(companion: &str) -> &'static [&'static str] {
+    if companion == "setjmp" {
+        &[
+            "getcontext",
+            "L:init_local",
+            "L:step",
+            "L:get_reg",
+            "L:is_signal_frame",
+            "L:get_proc_info",
+            "L:get_proc_info_by_ip",
+            "L:get_proc_name_by_ip",
+            LOCAL_ADDR_SPACE,
+        ]
+    } else {
+        &["get_accessors"]
+    }
+}
+
+/// The ELF name of an entry of [`companion_local_symbols`].
+fn companion_symbol(arch: &str, name: &str) -> String {
+    match name.strip_prefix("L:") {
+        Some(name) => format!("_UL{arch}_{name}"),
+        None => format!("_U{arch}_{name}"),
+    }
+}
+
+/// C source that defines an entry of [`companion_local_symbols`] with the symbol type of the real
+/// library: `STT_OBJECT` for a variable and `STT_FUNC` for a function (System V gABI ch. 4).
+fn companion_definition(arch: &str, name: &str) -> String {
+    let symbol = companion_symbol(arch, name);
+    if name == LOCAL_ADDR_SPACE {
+        format!("extern void *{symbol};\nvoid *{symbol};\n")
+    } else {
+        format!("void {symbol}(void);\nvoid {symbol}(void) {{}}\n")
+    }
+}
+
 /// Link against the native local and generic SONAMEs from the Linux ABI
 /// baseline. Only the public architecture entry points are used at runtime.
 ///
@@ -486,12 +528,7 @@ pub fn link_companion_library(companion: &str) {
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
     let compiler = target_compiler();
-    // `L:` marks the names of the local-only namespace.
-    let local: &[&str] = if companion == "setjmp" {
-        &["getcontext", "L:init_local", "L:step", "L:get_reg"]
-    } else {
-        &["get_accessors"]
-    };
+    let local = companion_local_symbols(companion);
     // The pinned companion ABI lists the generic and local SONAMEs in DT_NEEDED.
     linker_args(&["--push-state", "--no-as-needed"]);
     for (soname, symbols) in [
@@ -511,11 +548,7 @@ pub fn link_companion_library(companion: &str) {
         let interface = out.join(&soname);
         let source: String = symbols
             .iter()
-            .map(|name| match name.strip_prefix("L:") {
-                Some(name) => format!("_UL{arch}_{name}"),
-                None => format!("_U{arch}_{name}"),
-            })
-            .map(|name| format!("void {name}(void);\nvoid {name}(void) {{}}\n"))
+            .map(|name| companion_definition(arch, name))
             .collect();
         build_interface(&compiler, &soname, &source, &interface);
         if soname == "libunwind.so.11" {
@@ -644,6 +677,43 @@ mod tests {
             }
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The jump functions exist only on x86-64 musl and FreeBSD, so a glibc build does not notice
+    /// a name that is missing from the link interface. The published package has no sibling
+    /// crates to check.
+    #[test]
+    #[cfg_attr(miri, ignore = "reads another crate's sources")]
+    fn setjmp_link_interface_matches_every_import() {
+        let machine =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../libunwind-setjmp-cabi/src/machine");
+        if !machine.is_dir() {
+            return;
+        }
+        for (file, arch) in [
+            ("aarch64", "aarch64"),
+            ("arm", "arm"),
+            ("riscv64", "riscv"),
+            ("x86_64", "x86_64"),
+        ] {
+            let source = fs::read_to_string(machine.join(file).with_extension("rs")).unwrap();
+            let imports: Vec<_> = source.split("#[link_name = \"").skip(1).collect();
+            assert!(imports.len() >= 5, "{file}: {}", imports.len());
+            for import in imports {
+                let (symbol, declaration) = import.split_once("\"]").unwrap();
+                let name = companion_local_symbols("setjmp")
+                    .iter()
+                    .find(|name| companion_symbol(arch, name) == symbol)
+                    .unwrap_or_else(|| panic!("{file}: {symbol} is not listed"));
+                let expected = if declaration.trim_start().starts_with("pub static ") {
+                    format!("void *{symbol};")
+                } else {
+                    format!("void {symbol}(void) {{}}")
+                };
+                let definition = companion_definition(arch, name);
+                assert!(definition.contains(&expected), "{file}: {definition}");
+            }
+        }
     }
 
     #[test]

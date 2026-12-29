@@ -13,7 +13,8 @@ pub const MAGIC_UNDERSCORE: usize = 0xbe87_fd8a_2910_af00;
 pub const MAGIC: usize = MAGIC_UNDERSCORE + 1;
 
 /// `struct _jmp_buf` in `<machine/setjmp.h>`, as FreeBSD's `lib/libc/riscv/gen` fills it in.
-#[repr(C, align(16))]
+/// FreeBSD defines `jmp_buf` as an array of `long` (8-byte alignment on RV64).
+#[repr(C)]
 pub struct JumpBuffer {
     pub magic: usize,
     pub sp: usize,
@@ -29,6 +30,15 @@ pub struct JumpBuffer {
 // `_JB_SIGMASK` is 27, and `_JBLEN` is 63.
 const _: () = assert!(core::mem::offset_of!(JumpBuffer, mask) == 27 * 8);
 const _: () = assert!(size_of::<JumpBuffer>() == (63 + 1) * 8);
+
+impl JumpBuffer {
+    /// # Safety
+    /// `env` must point to a filled jump buffer.
+    pub unsafe fn saved_return_ip(env: *const Self) -> usize {
+        // SAFETY: `general[12]` is `ra`.
+        unsafe { (&raw const (*env).general[12]).read() as usize }
+    }
+}
 
 /// Define a function that saves its caller's registers and ends with the given instructions. A
 /// call preserves s0 to s11, the stack pointer and fs0 to fs11 (RISC-V psABI §1.1 and §1.2). It

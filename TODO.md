@@ -89,17 +89,6 @@ access, three recovered frames and a second stop after resume.
       require a fresh lookup in both link orders and remove the limit from
       [Mixing with libunwind](docs/native-targets.md#mixing-with-libunwind).
 
-### libunwind-setjmp-cabi
-
-- [ ] Test `frame_is_active` with a returned frame and a handler on a
-      lower alternate stack. The range between consecutive SPs can
-      span two stacks. Preserve jumps past a live frame's `alloca`.
-- [ ] **Verify** FreeBSD RV64 `jmp_buf` alignment and measure the 32 KiB
-      temporary cursor plus signal frame on a default alternate stack.
-- [ ] **Verify** FreeBSD Arm VFP jump-buffer tags against libc in both
-      directions. Check the PC-relative address calculation in
-      `jump_function!` under Thumb-2 compilation.
-
 ## reunwind-dwarf
 
 - [ ] **AArch64 `DW_OP_AARCH64_operation` (`0xea`).** AADWARF64

@@ -35,8 +35,24 @@ const _: () = assert!(size_of::<JumpBuffer>() == 12 * 8);
 
 impl JumpBuffer {
     /// The stack pointer of the function that called `setjmp`.
-    pub fn caller_sp(&self) -> usize {
-        self.sp.wrapping_add(8)
+    ///
+    /// # Safety
+    /// `env` must point to a buffer filled in by FreeBSD libc's `setjmp`/`sigsetjmp`.
+    pub unsafe fn caller_sp(env: *const Self) -> usize {
+        // SAFETY: Caller provides a valid readable buffer.
+        unsafe { (&raw const (*env).sp).read() }.wrapping_add(8)
+    }
+
+    /// The return IP in the caller of `setjmp`/`_setjmp`/`sigsetjmp`.
+    ///
+    /// # Safety
+    /// `env` must point to a buffer filled in by FreeBSD libc's `setjmp`/`sigsetjmp`.
+    pub unsafe fn return_ip(
+        env: *const Self,
+        _finish: unsafe extern "C" fn(*const Self, c_int) -> !,
+    ) -> Option<usize> {
+        // SAFETY: Caller provides a valid readable buffer.
+        Some(unsafe { (&raw const (*env).pc).read() } as usize)
     }
 }
 

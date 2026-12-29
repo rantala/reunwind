@@ -7,9 +7,9 @@ use core::ffi::c_int;
 
 use super::save_mask;
 
-/// `_JB_MAGIC__SETJMP` in `<machine/setjmp.h>`.
-pub const MAGIC_UNDERSCORE: usize = 0x4278_f500;
-/// `_JB_MAGIC_SETJMP`.
+/// `_JB_MAGIC__SETJMP_VFP` in `<machine/setjmp.h>` (VFP hard-float ABI saves d8–d15 and fpscr).
+pub const MAGIC_UNDERSCORE: usize = 0x4278_f502;
+/// `_JB_MAGIC_SETJMP_VFP`.
 pub const MAGIC: usize = MAGIC_UNDERSCORE + 1;
 
 /// `struct _jmp_buf` in `<machine/setjmp.h>`, as FreeBSD's `lib/libc/arm/gen` fills it in.
@@ -35,6 +35,16 @@ const _: () = assert!(core::mem::offset_of!(JumpBuffer, general) == 14 * 4);
 const _: () = assert!(core::mem::offset_of!(JumpBuffer, mask) == 25 * 4);
 const _: () = assert!(core::mem::offset_of!(JumpBuffer, float) == 32 * 4);
 const _: () = assert!(size_of::<JumpBuffer>() == (64 + 1) * 4);
+
+impl JumpBuffer {
+    /// # Safety
+    /// `env` must point to a filled jump buffer.
+    pub unsafe fn saved_return_ip(env: *const Self) -> usize {
+        // Clear the Thumb interworking bit to match unwound code addresses.
+        // SAFETY: Caller provides a valid readable buffer.
+        (unsafe { (&raw const (*env).lr).read() } & !1) as usize
+    }
+}
 
 /// Define a function that saves its caller's registers and ends with the given instructions. A
 /// call preserves r4 to r11, the stack pointer and d8 to d15 (AAPCS32 §6.1). libc saves r12, too.
@@ -113,12 +123,16 @@ pub unsafe extern "C" fn sigsetjmp(env: *mut JumpBuffer, save: c_int) -> c_int {
 #[unsafe(naked)]
 pub unsafe extern "C" fn restore(env: *const JumpBuffer, value: c_int) -> ! {
     // The arguments are in r0 and r1, and r0 holds the result (AAPCS32 §6.4 and §6.5). BX
-    // returns to Arm or Thumb code.
+    // returns to Arm or Thumb code. Bit 1 of `magic` marks VFP state (`_JB_MAGIC_*_VFP`).
     core::arch::naked_asm!(
+        "ldr r2, [r0, #{magic}]",
+        "tst r2, #2",
+        "beq 1f",
         "add r2, r0, #{float}",
         "vldmia r2, {{d8-d15}}",
         "ldr r2, [r0, #{fpscr}]",
         "vmsr fpscr, r2",
+        "1:",
         "add r2, r0, #{general}",
         "ldm r2, {{r4-r12}}",
         "ldr sp, [r0, #{sp}]",
@@ -126,6 +140,7 @@ pub unsafe extern "C" fn restore(env: *const JumpBuffer, value: c_int) -> ! {
         "movs r0, r1",
         "moveq r0, #1",
         "bx lr",
+        magic = const core::mem::offset_of!(JumpBuffer, magic),
         fpscr = const core::mem::offset_of!(JumpBuffer, fpscr),
         general = const core::mem::offset_of!(JumpBuffer, general),
         sp = const core::mem::offset_of!(JumpBuffer, sp),

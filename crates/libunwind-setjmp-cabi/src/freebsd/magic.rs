@@ -41,8 +41,36 @@ const SIG_BLOCK: c_int = 1;
 
 impl JumpBuffer {
     /// The stack pointer of the function that called `setjmp`.
-    pub fn caller_sp(&self) -> usize {
-        self.sp
+    ///
+    /// # Safety
+    /// `env` must point to a filled jump buffer.
+    pub unsafe fn caller_sp(env: *const Self) -> usize {
+        // SAFETY: Caller provides a valid readable buffer.
+        unsafe { (&raw const (*env).sp).read() }
+    }
+
+    /// The return IP in the caller of `setjmp`/`_setjmp`/`sigsetjmp`.
+    ///
+    /// # Safety
+    /// `env` must point to a filled jump buffer.
+    pub unsafe fn return_ip(
+        env: *const Self,
+        _finish: unsafe extern "C" fn(*const Self, c_int) -> !,
+    ) -> Option<usize> {
+        // SAFETY: Caller provides a valid readable buffer.
+        Some(unsafe { Self::saved_return_ip(env) })
+    }
+}
+
+fn matches_magic(magic: usize, expected: usize) -> bool {
+    #[cfg(target_arch = "arm")]
+    {
+        // FreeBSD `<machine/setjmp.h>` bit 1 distinguishes `_JB_MAGIC_*_VFP` from non-VFP.
+        (magic & !2) == (expected & !2)
+    }
+    #[cfg(not(target_arch = "arm"))]
+    {
+        magic == expected
     }
 }
 
@@ -65,7 +93,7 @@ unsafe extern "C" fn save_mask(env: *mut JumpBuffer) -> c_int {
 unsafe extern "C" fn finish_underscore(env: *const JumpBuffer, value: c_int) -> ! {
     // SAFETY: The magic number shows that `_setjmp` filled in the buffer.
     unsafe {
-        if (*env).magic != MAGIC_UNDERSCORE {
+        if !matches_magic((&raw const (*env).magic).read(), MAGIC_UNDERSCORE) {
             stale_frame();
         }
         restore(env, value)
@@ -79,7 +107,7 @@ unsafe extern "C" fn finish_underscore(env: *const JumpBuffer, value: c_int) -> 
 unsafe extern "C" fn finish_plain(env: *const JumpBuffer, value: c_int) -> ! {
     // SAFETY: The magic number shows that `setjmp` filled in the buffer, including the mask.
     unsafe {
-        if (*env).magic != MAGIC {
+        if !matches_magic((&raw const (*env).magic).read(), MAGIC) {
             stale_frame();
         }
         sigprocmask(
@@ -98,7 +126,7 @@ unsafe extern "C" fn finish_plain(env: *const JumpBuffer, value: c_int) -> ! {
 unsafe extern "C" fn finish_signal(env: *const JumpBuffer, value: c_int) -> ! {
     // SAFETY: As for the caller.
     unsafe {
-        if (*env).magic == MAGIC_UNDERSCORE {
+        if matches_magic((&raw const (*env).magic).read(), MAGIC_UNDERSCORE) {
             finish_underscore(env, value)
         } else {
             finish_plain(env, value)

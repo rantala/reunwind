@@ -738,3 +738,83 @@ fn extended_section_numbering_and_shstrtab_handling() {
     );
     assert!(!missing.contains("sym-func-overlap"), "{missing}");
 }
+
+/// An Arm Thumb function (odd `st_value`) immediately followed by an Arm function must not
+/// report a false overlap, and a `.debug_frame` FDE at the even Thumb start matches its symbol.
+#[test]
+fn arm_thumb_symbol_tag_is_cleared_for_coverage_and_overlap() {
+    let dir = TempDir::new("arm-thumb");
+    let words = |w: &[u32]| w.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+    // Minimal .debug_frame (DWARF v1, 4-byte addrs): 1 CIE + 2 FDEs covering
+    // [0x1000, 0x1010) (Thumb fn) and [0x1010, 0x1020) (Arm fn).
+    let mut debug_frame = Vec::new();
+    // CIE at 0: len=12, id=0xffff_ffff, ver=1, aug="", code_align=2, data_align=-4 (0x7c),
+    // ra=14, DW_CFA_def_cfa r13, 0 (0x0c, 13, 0), pad 0.
+    debug_frame.extend_from_slice(&12u32.to_le_bytes());
+    debug_frame.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+    debug_frame.extend_from_slice(&[1, 0, 2, 0x7c, 14, 0x0c, 13, 0]);
+    assert_eq!(debug_frame.len(), 16);
+    for (start, len) in [(0x1000u32, 0x10u32), (0x1010u32, 0x10u32)] {
+        // FDE: len=12, cie_ptr=0, initial_loc=start, range=len.
+        debug_frame.extend_from_slice(&12u32.to_le_bytes());
+        debug_frame.extend_from_slice(&0u32.to_le_bytes());
+        debug_frame.extend_from_slice(&start.to_le_bytes());
+        debug_frame.extend_from_slice(&len.to_le_bytes());
+    }
+
+    let strtab = b"\0$t\0thumb_fn\0arm_fn\0";
+    // ELF32 symbols (16 bytes each): null, $t at 0x1000, thumb_fn at 0x1001 size 0x10,
+    // arm_fn at 0x1010 size 0x10.
+    let mut symtab = vec![0u8; 64];
+    let put_sym = |buf: &mut [u8], idx: usize, name: u32, val: u32, sz: u32, info: u8, sh: u16| {
+        let b = idx * 16;
+        buf[b..b + 4].copy_from_slice(&name.to_le_bytes());
+        buf[b + 4..b + 8].copy_from_slice(&val.to_le_bytes());
+        buf[b + 8..b + 12].copy_from_slice(&sz.to_le_bytes());
+        buf[b + 12] = info;
+        buf[b + 14..b + 16].copy_from_slice(&sh.to_le_bytes());
+    };
+    put_sym(&mut symtab, 1, 1, 0x1000, 0, 0x00, 1); // $t mapping symbol
+    put_sym(&mut symtab, 2, 4, 0x1001, 0x10, 0x12, 1); // thumb_fn (Thumb bit set)
+    put_sym(&mut symtab, 3, 13, 0x1010, 0x10, 0x12, 1); // arm_fn immediately after
+
+    let shstrtab = b"\0.text\0.debug_frame\0.symtab\0.strtab\0.shstrtab\0";
+    let mut out = b"\x7fELF\x01\x01\x01".to_vec();
+    out.resize(0x200, 0);
+    let mut put = |at: usize, data: &[u8]| {
+        out.resize(out.len().max(at + data.len()), 0);
+        out[at..at + data.len()].copy_from_slice(data);
+    };
+    // ELF32 header: ET_DYN, EM_ARM (40), 1 phdr at 52, 6 shdrs at 0x300, shstrndx=5.
+    put(16, &words(&[3 | 40 << 16, 1, 0, 52, 0x300, 0x0500_0000]));
+    put(40, &words(&[52 | 32 << 16, 1 | 40 << 16, 6 | 5 << 16]));
+    // PT_LOAD covering [0x1000, 0x1020) with PF_R|PF_X (5) at file offset 0x100.
+    put(
+        52,
+        &words(&[PT_LOAD, 0x100, 0x1000, 0x1000, 0x20, 0x20, 5, 4]),
+    );
+    put(0x100, &[0u8; 0x20]); // .text
+    put(0x140, &debug_frame);
+    put(0x1c0, &symtab);
+    put(0x220, strtab);
+    put(0x260, shstrtab);
+    // Section headers (40 bytes each at 0x300):
+    // [name, type, flags, addr, offset, size, link, info, addralign, entsize]
+    let shdrs: [[u32; 10]; 6] = [
+        [0; 10],
+        [1, 1, 6, 0x1000, 0x100, 0x20, 0, 0, 4, 0], // 1: .text
+        [7, 1, 0, 0, 0x140, debug_frame.len() as u32, 0, 0, 4, 0], // 2: .debug_frame
+        [20, 2, 0, 0, 0x1c0, symtab.len() as u32, 4, 2, 4, 16], // 3: .symtab -> .strtab (4)
+        [28, 3, 0, 0, 0x220, strtab.len() as u32, 0, 0, 1, 0], // 4: .strtab
+        [36, 3, 0, 0, 0x260, shstrtab.len() as u32, 0, 0, 1, 0], // 5: .shstrtab
+    ];
+    for (i, h) in shdrs.iter().enumerate() {
+        put(0x300 + i * 40, &words(h));
+    }
+
+    let text = records(&dir.write("arm_thumb", &out));
+    assert!(!text.contains("sym-func-overlap"), "{text}");
+    assert!(!text.contains("func-without-fde"), "{text}");
+    assert!(!text.contains("fde-start-without-symbol"), "{text}");
+    assert!(text.contains("funcs-checked\t2\n"), "{text}");
+}

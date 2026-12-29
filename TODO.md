@@ -310,10 +310,6 @@ kernels and retain the existing paths where the interfaces are unavailable.
 
 ## elf-unwind-audit
 
-- [ ] Index CIE offsets once in `audit_cfi_section`. Repeated references
-      to a forward or undecodable CIE currently rescan all records.
-- [ ] Clear the Thumb tag on Arm function addresses for symbol matching
-      and coverage. Test adjacent Thumb and Arm functions.
 - [ ] Recognize LoongArch `$sp`, floating-point ABI names and LLVM
       `F<n>_64` columns. Report unmapped CIE register names too.
 - [ ] Accept an omitted personality pointer in `cfi::skip_encoded`

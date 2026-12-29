@@ -3,7 +3,7 @@
 
 //! Per-file audit: inventory, structure, CFA programs, coverage, and differential checks.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use reunwind_core::{ByteOrder, MemoryAccess};
@@ -615,6 +615,27 @@ impl Syms {
     }
 }
 
+/// Effective code address of a symbol: AAELF32 §5.5.3 tags Thumb function
+/// symbols in bit 0 of `st_value`, while code ranges and FDEs use even addresses.
+fn sym_addr(machine: u16, s: &elf::Sym) -> u64 {
+    if machine == elf::EM_ARM && matches!(s.st_type, elf::STT_FUNC | elf::STT_GNU_IFUNC) {
+        s.value & !1
+    } else {
+        s.value
+    }
+}
+
+/// Arm ELF mapping symbols `$a`, `$t`, `$d` (and `$a.*`/`$t.*`/`$d.*`, AAELF32 §5.5.5).
+fn is_arm_mapping_symbol(s: &elf::Sym) -> bool {
+    if s.st_type != elf::STT_NOTYPE {
+        return false;
+    }
+    let b = s.name.as_bytes();
+    matches!(b.first(), Some(b'$'))
+        && matches!(b.get(1), Some(b'a' | b't' | b'd'))
+        && matches!(b.get(2), None | Some(b'.'))
+}
+
 fn symbols(ctx: &mut Ctx, elf: &Elf) -> Syms {
     let mut problems = Vec::new();
     let mut read = |sh_type| {
@@ -630,8 +651,11 @@ fn symbols(ctx: &mut Ctx, elf: &Elf) -> Syms {
     }
     let mut by_addr: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
     for (i, s) in list.iter().enumerate() {
-        if s.section_index.is_some() && !s.name.is_empty() {
-            by_addr.entry(s.value).or_default().push(i);
+        if s.section_index.is_some()
+            && !s.name.is_empty()
+            && !(elf.machine == elf::EM_ARM && is_arm_mapping_symbol(s))
+        {
+            by_addr.entry(sym_addr(elf.machine, s)).or_default().push(i);
         }
     }
     Syms {
@@ -706,6 +730,14 @@ fn audit_cfi_section(
     }
 
     let addr_size = elf.addr_size();
+    let cie_offs: HashSet<u64> = walk
+        .records
+        .iter()
+        .filter_map(|r| match *r {
+            RawRecord::Cie { off, .. } => Some(off),
+            RawRecord::Fde { .. } => None,
+        })
+        .collect();
     let mut cie_hdrs: BTreeMap<u64, cfi::CieHdr> = BTreeMap::new();
     let mut fdes: Vec<FdeRec> = Vec::new();
     let mut n_fde = 0u64;
@@ -751,11 +783,7 @@ fn audit_cfi_section(
                     Kind::Debug => Some(*cie_ptr),
                 };
                 if cie_off.is_none_or(|c| !cie_hdrs.contains_key(&c)) {
-                    let cie = cie_off.filter(|c| {
-                        walk.records
-                            .iter()
-                            .any(|r| matches!(r, RawRecord::Cie { off, .. } if off == c))
-                    });
+                    let cie = cie_off.filter(|c| cie_offs.contains(c));
                     match cie {
                         // DWARF 5 §6.4.1: a .debug_frame CIE can be anywhere in the section.
                         Some(c) if c > off => {
@@ -1644,6 +1672,7 @@ fn coverage_checks(ctx: &mut Ctx, elf: &Elf, syms: &Syms, sections: &[CfiSection
         1,
     );
 
+    let addr = |s: &elf::Sym| sym_addr(elf.machine, s);
     let mut funcs: Vec<&elf::Sym> = Vec::new();
     for s in &syms.list {
         if s.section_index.is_none() {
@@ -1652,7 +1681,7 @@ fn coverage_checks(ctx: &mut Ctx, elf: &Elf, syms: &Syms, sections: &[CfiSection
         match s.st_type {
             elf::STT_FUNC if in_exec_sec(s) => {
                 if s.size == 0 {
-                    ctx.anom("sym-func-zero-size", s.value, s.name.clone(), &[]);
+                    ctx.anom("sym-func-zero-size", addr(s), s.name.clone(), &[]);
                 } else {
                     funcs.push(s);
                 }
@@ -1673,11 +1702,12 @@ fn coverage_checks(ctx: &mut Ctx, elf: &Elf, syms: &Syms, sections: &[CfiSection
     if has_cfi && !arm_exidx {
         let mut uncovered = 0u64;
         for s in &funcs {
-            if !covered(s.value) {
+            let a = addr(s);
+            if !covered(a) {
                 uncovered += 1;
                 ctx.anom(
                     "func-without-fde",
-                    s.value,
+                    a,
                     format!("{} size {:#x} [{producers}]", s.name, s.size),
                     &[],
                 );
@@ -1692,24 +1722,25 @@ fn coverage_checks(ctx: &mut Ctx, elf: &Elf, syms: &Syms, sections: &[CfiSection
         ctx.count("funcs-checked", funcs.len() as u64);
     }
     // Overlapping function symbols with different start addresses.
-    funcs.sort_by_key(|s| (s.value, s.size));
+    funcs.sort_by_key(|s| (addr(s), s.size));
     let mut prev: Option<&elf::Sym> = None;
     for s in &funcs {
-        if let Some(p) = prev
-            && s.value > p.value
-            && s.value < p.value.saturating_add(p.size)
-        {
-            ctx.anom(
-                "sym-func-overlap",
-                s.value,
-                format!(
-                    "{} [{:#x},+{:#x}) inside {} [{:#x},+{:#x})",
-                    s.name, s.value, s.size, p.name, p.value, p.size
-                ),
-                &[],
-            );
+        let sa = addr(s);
+        if let Some(p) = prev {
+            let pa = addr(p);
+            if sa > pa && sa < pa.saturating_add(p.size) {
+                ctx.anom(
+                    "sym-func-overlap",
+                    sa,
+                    format!(
+                        "{} [{:#x},+{:#x}) inside {} [{:#x},+{:#x})",
+                        s.name, sa, s.size, p.name, pa, p.size
+                    ),
+                    &[],
+                );
+            }
         }
-        if prev.is_none_or(|p| s.value.saturating_add(s.size) > p.value.saturating_add(p.size)) {
+        if prev.is_none_or(|p| sa.saturating_add(s.size) > addr(p).saturating_add(p.size)) {
             prev = Some(s);
         }
     }

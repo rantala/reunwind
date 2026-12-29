@@ -94,15 +94,9 @@ impl<'a> CoreFile<'a> {
         let (headers, count, machine, order, word_size) = if let Some(elf) = Elf64File::parse(bytes)
         {
             let hdr = elf.header();
-            // ELF gABI: PN_XNUM stores the extended program header count in sh_info[0].
-            let count = if hdr.e_phnum == u16::MAX {
-                elf.shdr(0)?.sh_info as usize
-            } else {
-                hdr.e_phnum.into()
-            };
             (
                 Headers::Wide(elf),
-                count,
+                elf.program_header_count(),
                 hdr.e_machine,
                 elf.byte_order(),
                 8,
@@ -593,6 +587,41 @@ mod tests {
             (b"CORE\0".as_slice(), [42].as_slice())
         );
         assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn pn_xnum_elf64_core_without_enumerable_sections_parses() {
+        // ELF64 header (64) + 1 PT_LOAD phdr (56) + section header 0 (64) + 8 bytes payload.
+        let phoff = 64u64;
+        let shoff = phoff + 56;
+        let data_off = shoff + 64;
+        let mut bytes = [0u8; 64 + 56 + 64 + 8];
+        // ELF64 little-endian ET_CORE for x86-64.
+        bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        bytes[16..18].copy_from_slice(&4u16.to_le_bytes()); // e_type = ET_CORE
+        bytes[18..20].copy_from_slice(&62u16.to_le_bytes()); // e_machine = EM_X86_64
+        bytes[32..40].copy_from_slice(&phoff.to_le_bytes()); // e_phoff
+        bytes[40..48].copy_from_slice(&shoff.to_le_bytes()); // e_shoff
+        bytes[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        bytes[56..58].copy_from_slice(&u16::MAX.to_le_bytes()); // e_phnum = PN_XNUM
+        bytes[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        bytes[60..62].copy_from_slice(&0u16.to_le_bytes()); // e_shnum = 0 (only shdr[0])
+        // One PT_LOAD mapping [0x4000, 0x4008) from `data_off`.
+        let ph = &mut bytes[64..120];
+        ph[0..4].copy_from_slice(&PT_LOAD.to_le_bytes());
+        ph[8..16].copy_from_slice(&data_off.to_le_bytes());
+        ph[16..24].copy_from_slice(&0x4000u64.to_le_bytes());
+        ph[32..40].copy_from_slice(&8u64.to_le_bytes());
+        ph[40..48].copy_from_slice(&8u64.to_le_bytes());
+        // Section header 0: sh_size = 0 (no enumerable sections), sh_info = 1 (phnum).
+        let sh0 = &mut bytes[120..184];
+        sh0[44..48].copy_from_slice(&1u32.to_le_bytes());
+        bytes[184..192].copy_from_slice(b"pnxnum64");
+
+        let core = CoreFile::parse(&bytes).expect("PN_XNUM core with sh_size=0 must parse");
+        let mut out = [0u8; 8];
+        core.read_memory(0x4000, &mut out, |_, _| None).unwrap();
+        assert_eq!(&out, b"pnxnum64");
     }
 }
 

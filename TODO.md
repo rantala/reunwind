@@ -396,9 +396,6 @@ kernels and retain the existing paths where the interfaces are unavailable.
 
 ## reunwind-elf
 
-- [ ] Reuse `Elf64File::program_header_count` in `CoreFile::parse`.
-      Test a `PN_XNUM` core with the count in section zero and no
-      enumerable sections. The second `shdr(0)` lookup can lose the count.
 - [ ] Bound repeated string-table scans in ELF32 and ELF64 lookups.
       Test many improving symbol candidates sharing one long name and
       many section names sharing a long suffix. Compare named sections

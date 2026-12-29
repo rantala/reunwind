@@ -131,16 +131,21 @@ pub(super) unsafe extern "C" fn local_find_proc_info(
         return UnwindError::Invalid.to_c_return();
     }
     super::init_unwind_method();
-    // SAFETY: The live space owns its method word and iterator registration.
-    let (method, hook) = unsafe {
-        (
+    // DEVIATION(foreign-addr-space, unw_create_addr_space man page): Only read
+    // the private method pointer from an address space owned by this library.
+    // SAFETY: `is_own` validates ownership before dereferencing private fields.
+    let method = unsafe {
+        if reunwind_common_arm::UnwAddrSpace::is_own(space) {
             (*space)
                 .arm_unwind_method
                 .unwrap_or(&super::_Uarm_unwind_method)
-                .load(Ordering::Relaxed),
-            addr_space::iterate_phdr_function(space),
-        )
-    };
+        } else {
+            &super::_Uarm_unwind_method
+        }
+    }
+    .load(Ordering::Relaxed);
+    // SAFETY: `iterate_phdr_function` checks ownership before reading the hook.
+    let hook = unsafe { addr_space::iterate_phdr_function(space) };
     let (method, need) = if need == reunwind_common_arm::native::LOCAL_DWARF_ONLY {
         (METHOD_DWARF, 1)
     } else {
@@ -270,7 +275,11 @@ pub unsafe extern "C" fn _ULarm_dwarf_search_unwind_table(
     need: c_int,
     arg: *mut c_void,
 ) -> c_int {
-    if space.is_null() || di.is_null() || pi.is_null() {
+    // DEVIATION(foreign-addr-space, unw_create_addr_space man page): Reject
+    // foreign address spaces before searching even host-memory TABLE entries.
+    // SAFETY: The caller keeps a non-null handle live for the call.
+    if !unsafe { reunwind_common_arm::UnwAddrSpace::is_own(space) } || di.is_null() || pi.is_null()
+    {
         return UnwindError::Invalid.to_c_return();
     }
     // SAFETY: The table and accessor argument remain live during the search.

@@ -29,9 +29,12 @@
 #            process. Older perf builds can then replay these recordings without
 #            picking a stale libc mapping left by an exec in a wrapper such as env
 #            or sh. The summary flags any sample that reaches a C or C++ runtime
-#            outside the rootfs. Build IDs are not recorded: to find them, perf
-#            would unwind every sample with libdw, which elfutils 0.190 does not
-#            survive for cfi-edge:deref_size.
+#            outside the rootfs. Build IDs are skipped except for programs with a
+#            pre-strip symbol map (which record build IDs into perf.data with
+#            --no-buildid-cache so compare.py --symbol-map can verify them): for
+#            other workloads, collecting build IDs lets perf unwind every sample
+#            with libdw, which elfutils 0.190 does not survive for
+#            cfi-edge:deref_size.
 #   compare  Report every recording with unwind.style=libunwind and the pinned
 #            upstream libunwind ($REF_LIB) and reunwind ($RUST_LIB), and compare
 #            the callchains sample by sample. With LIBDW=1 (default), also run
@@ -299,6 +302,11 @@ for f in $libs; do readlink -f "$(dirname "$f")"; done | awk "!seen[\$0]++" >lib
 mkdir -p /stage/work
 cp -a bin programs.txt toolchain.txt libdirs.txt build/make.log /stage/work/
 [ -f build/notes.txt ] && cp build/notes.txt /stage/work/
+for f in build/frame/*.syms.json; do
+    [ -f "$f" ] || continue
+    mkdir -p /stage/work/symmaps
+    cp "$f" /stage/work/symmaps/
+done
 sort -u build/stage.list | tar -cf - -T - 2>/dev/null | tar -C /stage -xf -
 find /stage -type l -lname "/*" | while read -r link; do
     ln -sfnr "/stage$(readlink "$link")" "$link"
@@ -333,6 +341,14 @@ build_release() {
     mkdir -p "$dir"
     if [ -f "$dir/rootfs/work/programs.txt" ] && [ -z "$REBUILD" ]; then
         echo "$rel: reusing $dir/rootfs"
+        if [ -d "$dir/rootfs/work/symmaps" ] && [ ! -d "$dir/symmaps" ]; then
+            cp -a "$dir/rootfs/work/symmaps" "$dir/symmaps"
+        fi
+        # A rootfs built before this script staged symbol maps has none.
+        if grep -Eq '^eh-split-phdr-sstrip(:|$)' "$dir/rootfs/work/programs.txt" &&
+            [ -z "$(symbol_map_of "$rel" eh-split-phdr-sstrip)" ]; then
+            echo "$rel: no symbol map for eh-split-phdr-sstrip, rebuild with REBUILD=1" >&2
+        fi
         return
     fi
     echo "$rel: building"
@@ -350,6 +366,8 @@ build_release() {
     for f in programs.txt toolchain.txt make.log notes.txt; do
         [ ! -f "$dir/rootfs/work/$f" ] || cp "$dir/rootfs/work/$f" "$dir/$f"
     done
+    remove_tree "$dir/symmaps"
+    [ ! -d "$dir/rootfs/work/symmaps" ] || cp -a "$dir/rootfs/work/symmaps" "$dir/symmaps"
     if [ ! -s "$dir/rootfs/work/programs.txt" ]; then
         echo "$rel: nothing built, see $dir/build.log" >&2
         return 1
@@ -370,8 +388,19 @@ release_libpath() {
     echo "$path"
 }
 
+symbol_map_of() {
+    local rel=$1 base=${2%%:*} f
+    for f in "$OUT/$rel/symmaps/$base.syms.json" "$OUT/$rel/rootfs/work/symmaps/$base.syms.json"; do
+        if [ -f "$f" ]; then
+            echo "$f"
+            return
+        fi
+    done
+}
+
 record_one() {
     local rel=$1 p=${2/:/.} root=$OUT/$1/rootfs dir=$OUT/$1 bin loader beside libpath= workload status
+    local buildid_arg=--no-buildid
     bin=$root/work/bin/${2%%:*}
     mkdir -p "$dir/data"
     workload=("$bin" "$ROUNDS")
@@ -389,11 +418,15 @@ record_one() {
         [ -e "$beside" ] || cp "$loader" "$beside"
         workload=("$beside" "${workload[@]}")
     fi
+    if [ -n "$(symbol_map_of "$rel" "$2")" ]; then
+        # compare.py --symbol-map verifies the recorded build ID.
+        buildid_arg=--no-buildid-cache
+    fi
     # The workload inherits LD_LIBRARY_PATH, which unlike --library-path also survives
     # corner's fork+execv; perf gets its libunwind through --library-path instead.
     status=0
     LD_LIBRARY_PATH=$libpath "$PERF_LOADER" --library-path "$REF_LIB" "$PERF" record -q \
-        --no-buildid -m "$MMAP_PAGES" -e "$EVENT" -F "$FREQ" --call-graph "dwarf,$STACK" \
+        "$buildid_arg" -m "$MMAP_PAGES" -e "$EVENT" -F "$FREQ" --call-graph "dwarf,$STACK" \
         -o "$dir/data/$p.data" -- "${workload[@]}" >/dev/null 2>"$dir/data/$p.rec.err" || status=$?
     echo "$status" >"$dir/data/$p.rec.status"
 }
@@ -443,18 +476,24 @@ for chain in ref:
 print(rel, prog, pset, n, differ, srec, status["ref"], status["rust"], len(foreign),
       ",".join(sorted(foreign)) or "-")
 PY
+    local symmap symmap_args=()
+    symmap=$(symbol_map_of "$rel" "$2")
+    [ -z "$symmap" ] || symmap_args=(--symbol-map "$symmap")
     if [[ $2 == *:* ]]; then
         for name in ref rust; do
             lib=$REF_LIB
             [ "$name" = rust ] && lib=$RUST_LIB
+            status=0
             LD_LIBRARY_PATH=$lib python3 -I "$PROGS/tools/compare.py" --perf "$PERF" \
-                --scenario "${2#*:}" "$data" >"$cmp/$p.$name.chain" 2>&1 || true
+                "${symmap_args[@]}" --scenario "${2#*:}" "$data" \
+                >"$cmp/$p.$name.chain" 2>&1 || status=$?
+            echo "$status" >"$cmp/$p.$name.chain.status"
         done
     fi
     if [ "$LIBDW" != 0 ]; then
         mkdir -p "$dir/libdw"
-        LD_LIBRARY_PATH=$REF_LIB python3 -I "$PROGS/tools/compare.py" --perf "$PERF" "$data" \
-            >"$dir/libdw/$p.txt" 2>&1 || true
+        LD_LIBRARY_PATH=$REF_LIB python3 -I "$PROGS/tools/compare.py" --perf "$PERF" \
+            "${symmap_args[@]}" "$data" >"$dir/libdw/$p.txt" 2>&1 || true
     fi
 }
 
@@ -523,10 +562,8 @@ for rel in $RELEASES; do
     for step in $STEPS; do
         case $step in
             build)
-                # A pruned release needs its rootfs again to record.
-                if [ ! -d "$OUT/$rel/rootfs" ] || [ -n "$REBUILD" ]; then
-                    build_release "$rel" || continue 2
-                fi
+                # Reuses a finished rootfs. A pruned release needs it again to record.
+                build_release "$rel" || continue 2
                 ;;
             record)
                 if [ ! -d "$OUT/$rel/rootfs" ]; then
@@ -562,6 +599,7 @@ done >"$OUT/summary.raw"
 python3 -I - "$OUT/summary.raw" "$OUT" >"$summary" <<'PY'
 import collections
 import os
+import re
 import sys
 
 raw, out = sys.argv[1:]
@@ -587,22 +625,134 @@ print(f"{'release':8} {'program':42} {'samples':>7} {'differ':>6} record ref rus
 for rel, prog, n, differ, srec, sref, srust, foreign in bad:
     print(f"{rel:8} {prog:42} {n:>7} {differ:>6} {srec:>6} {sref:>3} {srust:>4} {foreign}")
 
-# The expected callchain of each scenario, from the first libunwind line that
-# tools/compare.py prints: "3/4 chains matched", or a count for each expected frame.
+# Expected callchains of each scenario, one row per expected chain (multi-chain
+# scenarios include the leaf name in brackets), plus any checker errors.
+def parse_chain(path, prog):
+    with open(path, errors="replace") as f:
+        lines = [line.rstrip("\r\n") for line in f]
+    status_path = f"{path}.status"
+    status = None
+    if os.path.exists(status_path):
+        with open(status_path, errors="replace") as f:
+            status = f.read().strip()
+
+    esc = re.escape(prog)
+    re_lm_hdr = re.compile(rf"^{esc}: \d+ sample\(s\) in (.+)$")
+    re_lm_none = re.compile(rf"^{esc}: no samples in (.+)$")
+    re_lm_lu = re.compile(r"^  libunwind: (.+)$")
+    re_lm_miss = re.compile(r"^  libunwind: missing (\d+ sample\(s\))$")
+    re_sc_lu = re.compile(rf"^{esc}(?: (\S+))? libunwind: (.+)$")
+    re_sc_miss = re.compile(r"^  missing (\d+ sample\(s\)) from libunwind output$")
+    re_sip = re.compile(rf"^{esc} sample IPs: (.+)$")
+    re_prog_msg = re.compile(rf"^{esc}: (.+)$")
+    re_tids = re.compile(r"^\d+ worker TID\(s\) sampled$")
+
+    entries = []
+    issues = []
+    cur_leaf = None
+    saw_libdw = False
+    in_traceback = False
+    for line in lines:
+        if in_traceback:
+            # The exception is the first line after the indented stack.
+            if line and not line[0].isspace():
+                issues.append(line)
+                in_traceback = False
+            continue
+        if "libdw:" in line:
+            saw_libdw = True
+        if m := re_lm_hdr.match(line):
+            cur_leaf = m.group(1)
+        elif m := re_lm_none.match(line):
+            leaf = m.group(1)
+            entries.append((leaf, f"no samples in {leaf}"))
+            cur_leaf = None
+        elif m := re_lm_miss.match(line):
+            if entries:
+                leaf, text = entries[-1]
+                entries[-1] = (leaf, f"{text}; missing {m.group(1)}")
+            else:
+                issues.append(f"missing {m.group(1)}")
+        elif m := re_lm_lu.match(line):
+            entries.append((cur_leaf, m.group(1).strip()))
+        elif m := re_sc_lu.match(line):
+            leaf, rest = m.group(1), m.group(2).strip()
+            if leaf is None and (
+                "<unparsed> frame(s)" in rest or "breakpoint samples" in rest
+            ):
+                issues.append(rest)
+            else:
+                entries.append((leaf, rest.replace(" chains matched", "")))
+        elif m := re_sc_miss.match(line):
+            if entries:
+                leaf, text = entries[-1]
+                entries[-1] = (leaf, f"{text}; missing {m.group(1)}")
+            else:
+                issues.append(f"missing {m.group(1)}")
+        elif m := re_sip.match(line):
+            issues.append(f"sample IPs: {m.group(1)}")
+        elif m := re_prog_msg.match(line):
+            msg = m.group(1)
+            if msg.startswith("perf script (libdw) failed:"):
+                issues.append("libdw replay failed")
+            elif not re_tids.match(msg):
+                issues.append(msg)
+        elif line.startswith("Traceback "):
+            in_traceback = True
+        elif line.startswith(("symbol map ", "usage: ")) or ": error: " in line:
+            issues.append(line.strip())
+
+    if status not in (None, "", "0"):
+        if not entries:
+            if issues:
+                entries.append((None, f"error (exit {status}): {issues.pop(0)}"))
+            else:
+                entries.append((None, f"error (exit {status})"))
+        elif not issues and not saw_libdw:
+            issues.append(f"checker exited {status}")
+    elif not entries:
+        entries.append((None, "no result"))
+
+    return entries, issues
+
 print()
 print("Expected callchains (tools/compare.py --scenario):")
 print(f"{'release':8} {'program.scenario':42} reference | reunwind")
 for rel, prog, *_ in rows:
-    found = []
+    parsed = {}
     for name in ("ref", "rust"):
         path = os.path.join(out, rel, "cmp", f"{prog}.{name}.chain")
-        if not os.path.exists(path):
-            continue
-        with open(path, errors="replace") as f:
-            hits = [line.split("libunwind:", 1)[1].strip() for line in f if "libunwind:" in line]
-        found.append(hits[0].replace(" chains matched", "") if hits else "no result")
-    if found:
-        print(f"{rel:8} {prog:42} {' | '.join(found)}")
+        if os.path.exists(path):
+            parsed[name] = parse_chain(path, prog)
+    if not parsed:
+        continue
+    keyed = {}
+    order = []
+    for name, (entries, _) in parsed.items():
+        seen = collections.Counter()
+        kmap = {}
+        for leaf, text in entries:
+            key = (leaf, seen[leaf])
+            seen[leaf] += 1
+            kmap[key] = text
+            if key not in order:
+                order.append(key)
+        keyed[name] = kmap
+    multi = len(order) > 1
+    for idx, key in enumerate(order):
+        leaf, _ = key
+        label = prog
+        if multi:
+            label = f"{prog} [{leaf}]" if leaf else f"{prog} [#{idx + 1}]"
+        cols = [keyed[name].get(key, "no result") for name in ("ref", "rust") if name in parsed]
+        print(f"{rel:8} {label:42} {' | '.join(cols)}")
+    if any(issues for _, issues in parsed.values()):
+        cols = [
+            "; ".join(parsed[name][1]) or "ok"
+            for name in ("ref", "rust")
+            if name in parsed
+        ]
+        print(f"{rel:8} {prog + ' [check]':42} {' | '.join(cols)}")
 
 # libunwind (reference library) vs libdw: the tools/compare.py summary row.
 print()

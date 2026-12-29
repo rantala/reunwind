@@ -57,6 +57,10 @@ jobs:
           ninja -C target/ci-reference src/libunwind-ptrace.so.0.0.0 src/libunwind-coredump.so.0.1.0
       - name: Verify the x86-64 C ABI and companion differentials
         run: |
+          # Ubuntu's defaults make verify-phase0.sh skip the checks that read a
+          # kernel core file or mount over /usr/lib/debug in a user namespace.
+          sudo sysctl kernel.core_pattern=core kernel.apparmor_restrict_unprivileged_userns=0
+          sudo mkdir -p /usr/lib/debug
           for tool in gdb abidw abidiff; do command -v "$tool"; done
           export REF_PTRACE_LIBDIR="$PWD/target/ci-reference/src"
           export REF_COREDUMP_LIBDIR="$REF_PTRACE_LIBDIR"

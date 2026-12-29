@@ -138,6 +138,48 @@ fn saves(row: &NRow) -> usize {
         .count()
 }
 
+/// Maximum distinct body rows retained per `.debug_frame` FDE for EHABI comparison.
+const MAX_EHABI_ROWS_PER_FDE: usize = 64;
+
+/// Collect the maximum-save body rows of one `.debug_frame` FDE with bounded memory.
+///
+/// Resets the retained set whenever a row saves more registers than earlier rows, deduplicates
+/// identical retained rows, and caps storage at `MAX_EHABI_ROWS_PER_FDE`. The boolean reports
+/// whether additional distinct max-save rows were dropped past the cap.
+fn collect_debug_body_rows(
+    debug_img: &Image,
+    fde: &reunwind_dwarf::FdeInfo,
+    bases: &reunwind_dwarf::PointerBases,
+) -> Option<(Vec<NRow>, bool)> {
+    if fde.cie.is_signal_frame {
+        return None;
+    }
+    let mut rows: Vec<NRow> = Vec::new();
+    let mut most = 0usize;
+    let mut truncated = false;
+    let evaluated = evaluate_cfi_ranges(debug_img, fde, bases, |_, _, state| {
+        let row = NRow::from_state(state);
+        let saved = saves(&row);
+        if rows.is_empty() || saved > most {
+            most = saved;
+            rows.clear();
+            truncated = false;
+            rows.push(row);
+        } else if saved == most && !rows.contains(&row) {
+            if rows.len() < MAX_EHABI_ROWS_PER_FDE {
+                rows.push(row);
+            } else {
+                truncated = true;
+            }
+        }
+        0
+    });
+    if evaluated.is_err() {
+        return None;
+    }
+    Some((rows, truncated))
+}
+
 /// Execute `entries`, given as the address of each entry and the start of its function, in
 /// table order. `EXIDX_CANTUNWIND` entries have no instructions.
 pub fn audit_execution(
@@ -148,22 +190,18 @@ pub fn audit_execution(
     sections: &[CfiSection],
 ) {
     // The bodies of functions with .debug_frame CFI, by their start.
-    let mut bodies: BTreeMap<u64, Vec<NRow>> = BTreeMap::new();
+    let mut bodies: BTreeMap<u64, (Vec<NRow>, bool)> = BTreeMap::new();
     for section in sections.iter().filter(|s| s.kind == Kind::Debug) {
         for fde in section.fdes.iter().filter(|f| f.live) {
-            let mut rows: Vec<NRow> = Vec::new();
-            let evaluated =
-                evaluate_cfi_ranges(debug_img, &fde.info, &section.bases, |_, _, state| {
-                    rows.push(NRow::from_state(state));
-                    0
-                });
-            if evaluated.is_err() || fde.info.cie.is_signal_frame {
+            let Some((rows, truncated)) =
+                collect_debug_body_rows(debug_img, &fde.info, &section.bases)
+            else {
                 continue;
+            };
+            if truncated {
+                ctx.count("arm:ehabi-debug-frame-rows-truncated", 1);
             }
-            // EHABI describes the body alone. That is where most registers are saved.
-            let most = rows.iter().map(saves).max().unwrap_or(0);
-            rows.retain(|row| saves(row) == most);
-            bodies.insert(fde.info.start_ip, rows);
+            bodies.insert(fde.info.start_ip, (rows, truncated));
         }
     }
     for (i, &(addr, start)) in entries.iter().enumerate() {
@@ -209,9 +247,13 @@ pub fn audit_execution(
         if end <= start {
             continue;
         }
-        for (function, rows) in bodies.range(start..end) {
+        for (function, (rows, truncated)) in bodies.range(start..end) {
             ctx.count(format!("arm:ehabi-compared-with-debug-frame:{model}"), 1);
             if !rows.iter().any(|row| agrees(row, &cursor)) {
+                if *truncated {
+                    ctx.count("arm:ehabi-comparison-incomplete", 1);
+                    continue;
+                }
                 let row = rows.last().map(NRow::describe).unwrap_or_default();
                 ctx.anom(
                     "arm-ehabi-differs-from-debug-frame",
@@ -278,5 +320,60 @@ mod tests {
         assert!(agrees(&row(16, -8, -4), &cursor));
         assert!(!agrees(&row(24, -8, -4), &cursor));
         assert!(!agrees(&row(16, -4, -8), &cursor));
+    }
+
+    #[test]
+    fn debug_body_row_collection_is_bounded() {
+        use reunwind_dwarf::{CieInfo, FdeInfo, PointerBases};
+
+        // Synthetic FDE with 100 distinct max-save rows (each advancing PC and changing CFA
+        // offset while saving r4) exceeds MAX_EHABI_ROWS_PER_FDE and must truncate cleanly.
+        let mut insns = Vec::new();
+        // DW_CFA_def_cfa r13, 0; DW_CFA_offset r4, 1 (offset = -4).
+        insns.extend_from_slice(&[0x0c, 13, 0, 0x84, 1]);
+        for i in 1u8..=100 {
+            // DW_CFA_advance_loc 1; DW_CFA_def_cfa_offset (i * 4).
+            insns.push(0x41);
+            insns.push(0x0e);
+            let off = u32::from(i) * 4;
+            if off < 128 {
+                insns.push(off as u8);
+            } else {
+                insns.push((off as u8 & 0x7f) | 0x80);
+                insns.push((off >> 7) as u8);
+            }
+        }
+        let mut img = Image::new(ByteOrder::Little);
+        img.add(0x4000, insns.clone());
+        let fde = FdeInfo {
+            fde_addr: 0x4000,
+            start_ip: 0x1000,
+            end_ip: 0x2000,
+            initial_location: 0x1000,
+            expression_bias: 0,
+            lsda: 0,
+            insns_start: 0x4000,
+            insns_end: 0x4000 + insns.len() as u64,
+            cie: CieInfo {
+                version: 1,
+                addr_size: 4,
+                segment_size: 0,
+                code_align_factor: 2,
+                data_align_factor: -4,
+                return_addr_reg: 14,
+                has_z_augmentation: false,
+                is_signal_frame: false,
+                is_b_key_frame: false,
+                fde_encoding: 0,
+                lsda_encoding: 0xff,
+                handler: 0,
+                initial_insns_start: 0x4000,
+                initial_insns_end: 0x4000,
+            },
+        };
+        let (rows, truncated) =
+            collect_debug_body_rows(&img, &fde, &PointerBases::default()).unwrap();
+        assert!(truncated);
+        assert_eq!(rows.len(), MAX_EHABI_ROWS_PER_FDE);
     }
 }

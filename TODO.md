@@ -310,9 +310,6 @@ kernels and retain the existing paths where the interfaces are unavailable.
 
 ## elf-unwind-audit
 
-- [ ] Bound row storage for Arm EHABI comparisons in `ehabi.rs` and for
-      both sides of `compare_fde` in `oracle.rs`. Exercise one large FDE
-      and report any incomplete comparison.
 - [ ] Index CIE offsets once in `audit_cfi_section`. Repeated references
       to a forward or undecodable CIE currently rescan all records.
 - [ ] Clear the Thumb tag on Arm function addresses for symbol matching

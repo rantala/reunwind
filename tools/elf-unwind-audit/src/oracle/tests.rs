@@ -242,3 +242,73 @@ fn readelf_riscv_single_ra_keeps_one_assignment_for_the_fde() {
     resolve_readelf_ra(alt, &points, &x5_rows, &mut rows);
     assert_eq!(rows, x5_rows);
 }
+
+#[test]
+fn large_fdes_bound_collected_rows_on_both_sides() {
+    use reunwind_core::ByteOrder;
+    use reunwind_dwarf::{CieInfo, FdeInfo, PointerBases};
+
+    // Parser caps both readelf and llvm-dwarfdump rows at MAX_ORACLE_ROWS.
+    let mut re = ReadelfParser::new(EM_X86_64);
+    re.line("Contents of the .eh_frame section:");
+    re.line("00000018 00000020 0000001c FDE cie=00000000 pc=00001000..00010000");
+    re.line("   LOC           CFA      ra");
+    for i in 0..=(MAX_ORACLE_ROWS + 10) {
+        let line = format!("{:016x} rsp+8    c-8", 0x1000 + i);
+        re.line(&line);
+    }
+    let fde = re.flush().unwrap();
+    assert!(fde.rows_truncated);
+    assert_eq!(fde.rows.len(), MAX_ORACLE_ROWS);
+
+    let mut ll = LlvmParser::new(EM_X86_64);
+    ll.line(".eh_frame contents:");
+    ll.line("00000018 00000020 0000001c FDE cie=00000000 pc=00001000...00010000");
+    for i in 0..=(MAX_ORACLE_ROWS + 10) {
+        let line = format!("  0x{:x}: CFA=RSP+8: RIP=[CFA-8]", 0x1000 + i);
+        ll.line(&line);
+    }
+    let fde = ll.flush().unwrap();
+    assert!(fde.rows_truncated);
+    assert_eq!(fde.rows.len(), MAX_ORACLE_ROWS);
+
+    // rust_rows stops evaluating past MAX_ORACLE_ROWS and flags truncation.
+    let mut insns = vec![0x0c, 7, 8]; // DW_CFA_def_cfa rsp, 8
+    insns.resize(insns.len() + MAX_ORACLE_ROWS + 11, 0x41); // DW_CFA_advance_loc 1
+    let mut img = Image::new(ByteOrder::Little);
+    img.add(0x8000, insns.clone());
+    let f = FdeRec {
+        kind: Kind::Eh,
+        off: 0x18,
+        info: FdeInfo {
+            fde_addr: 0x8000,
+            start_ip: 0x1000,
+            end_ip: 0x1000 + (MAX_ORACLE_ROWS as u64) + 100,
+            initial_location: 0x1000,
+            expression_bias: 0,
+            lsda: 0,
+            insns_start: 0x8000,
+            insns_end: 0x8000 + insns.len() as u64,
+            cie: CieInfo {
+                version: 1,
+                addr_size: 8,
+                segment_size: 0,
+                code_align_factor: 1,
+                data_align_factor: -8,
+                return_addr_reg: 16,
+                has_z_augmentation: false,
+                is_signal_frame: false,
+                is_b_key_frame: false,
+                fde_encoding: 0,
+                lsda_encoding: 0xff,
+                handler: 0,
+                initial_insns_start: 0x8000,
+                initial_insns_end: 0x8000,
+            },
+        },
+        live: true,
+    };
+    let (rows, truncated) = rust_rows(&f, &img, &PointerBases::default()).unwrap();
+    assert!(truncated);
+    assert_eq!(rows.len(), MAX_ORACLE_ROWS);
+}

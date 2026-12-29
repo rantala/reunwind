@@ -22,6 +22,10 @@ use crate::image::Image;
 use crate::regs::reg_number;
 
 const RISCV_RA: u64 = 1; // RISC-V psABI v1.0 §11.
+/// Maximum CFI rows collected for one FDE on either side of an oracle comparison.
+const MAX_ORACLE_ROWS: usize = 4096;
+/// Maximum unmapped/unparsed diagnostics collected per FDE.
+const MAX_ORACLE_NOTES: usize = 64;
 
 /// One FDE as printed by an oracle.
 #[derive(Debug, Default)]
@@ -32,6 +36,8 @@ pub struct OFde {
     pub start: u64,
     pub end: u64,
     pub rows: Vec<(u64, NRow)>,
+    /// True if the oracle printed more than `MAX_ORACLE_ROWS` rows for this FDE.
+    pub rows_truncated: bool,
     /// Alternate meaning of an ambiguous RISC-V `ra` header, stored provisionally as x1.
     readelf_alt_ra: Option<u64>,
     /// Register names the parser could not map to a DWARF number.
@@ -300,9 +306,15 @@ impl ReadelfParser {
         }
         let row = NRow { cfa, regs };
         if let Some(fde) = &mut self.cur {
-            fde.rows.push((loc, row));
-            fde.unmapped.extend(unmapped);
-            fde.unparsed.extend(unparsed);
+            if fde.rows.len() < MAX_ORACLE_ROWS {
+                fde.rows.push((loc, row));
+            } else {
+                fde.rows_truncated = true;
+            }
+            let room = MAX_ORACLE_NOTES.saturating_sub(fde.unmapped.len());
+            fde.unmapped.extend(unmapped.into_iter().take(room));
+            let room = MAX_ORACLE_NOTES.saturating_sub(fde.unparsed.len());
+            fde.unparsed.extend(unparsed.into_iter().take(room));
         } else if let Some(key) = self.cur_cie
             && let Some(c) = self.cies.get_mut(&key)
             && c.row.is_none()
@@ -370,10 +382,16 @@ impl LlvmParser {
             && let Some((loc, body)) = rest.split_once(": ")
             && let Some(loc) = hex(loc)
         {
+            if fde.rows.len() >= MAX_ORACLE_ROWS {
+                fde.rows_truncated = true;
+                return None;
+            }
             let (row, unmapped, unparsed) = parse_llvm_row(self.machine, body);
             fde.rows.push((loc, row));
-            fde.unmapped.extend(unmapped);
-            fde.unparsed.extend(unparsed);
+            let room = MAX_ORACLE_NOTES.saturating_sub(fde.unmapped.len());
+            fde.unmapped.extend(unmapped.into_iter().take(room));
+            let room = MAX_ORACLE_NOTES.saturating_sub(fde.unparsed.len());
+            fde.unparsed.extend(unparsed.into_iter().take(room));
         }
         None
     }
@@ -492,18 +510,28 @@ fn parse_llvm_row(machine: u16, body: &str) -> (NRow, Vec<String>, Vec<String>) 
     (NRow { cfa, regs }, unmapped, unparsed)
 }
 
-/// Row table reunwind computes for an FDE, limited to the FDE's address range.
-fn rust_rows(f: &FdeRec, img: &Image, bases: &PointerBases) -> Result<Vec<(u64, NRow)>, String> {
+/// Row table reunwind computes for an FDE, limited to the FDE's address range and capped at
+/// `MAX_ORACLE_ROWS`. Returns `(rows, truncated)`.
+fn rust_rows(
+    f: &FdeRec,
+    img: &Image,
+    bases: &PointerBases,
+) -> Result<(Vec<(u64, NRow)>, bool), String> {
     let mut rows: Vec<(u64, NRow)> = Vec::new();
+    let mut truncated = false;
     let (lo, hi) = (f.info.start_ip, f.info.end_ip);
     evaluate_cfi_ranges(img, &f.info, bases, |s, _e, st| {
         if s >= lo && s < hi {
+            if rows.len() >= MAX_ORACLE_ROWS {
+                truncated = true;
+                return 1;
+            }
             rows.push((s, NRow::from_state(st)));
         }
         0
     })
     .map_err(|e| format!("{e:?}"))?;
-    Ok(rows)
+    Ok((rows, truncated))
 }
 
 fn row_at(rows: &[(u64, NRow)], at: u64) -> Option<&NRow> {
@@ -569,13 +597,8 @@ pub fn compare_all(
             kinds_printed.insert(kind);
             seen.insert((kind, o.off));
             last_seen = Some((kind, o.off));
-            compare_fde(
-                ctx,
-                &name,
-                &o,
-                by_off.get(&(kind, o.off)).copied(),
-                is_readelf,
-            );
+            let rust = by_off.get(&(kind, o.off)).copied();
+            compare_fde(ctx, &name, o, rust, is_readelf);
         };
         let status = run_streaming(&bin, &args, opts.oracle_timeout, |line| {
             let done = if is_readelf {
@@ -645,7 +668,7 @@ fn first_words(s: &str) -> String {
 fn compare_fde(
     ctx: &mut Ctx,
     oracle: &str,
-    o: &OFde,
+    mut o: OFde,
     rust: Option<(&FdeRec, &Image, &PointerBases)>,
     readelf: bool,
 ) {
@@ -687,7 +710,12 @@ fn compare_fde(
         );
         return;
     }
-    let rrows = match rust_rows(f, img, bases) {
+    if o.rows_truncated {
+        ctx.count(format!("oracle:{oracle}:fde-rows-truncated"), 1);
+        ctx.count(format!("oracle:{oracle}:incomplete"), 1);
+        return;
+    }
+    let (rrows, rust_truncated) = match rust_rows(f, img, bases) {
         Ok(r) => r,
         Err(e) => {
             ctx.diff(
@@ -701,18 +729,20 @@ fn compare_fde(
             return;
         }
     };
+    if rust_truncated {
+        ctx.count(format!("oracle:{oracle}:fde-rows-truncated"), 1);
+        ctx.count(format!("oracle:{oracle}:incomplete"), 1);
+        return;
+    }
     if o.rows.is_empty() {
         ctx.count(format!("oracle:{oracle}:fde-without-rows"), 1);
         return;
     }
     let (lo, hi) = (f.info.start_ip, f.info.end_ip);
-    let mut orows: Vec<(u64, NRow)> = o
-        .rows
-        .iter()
-        .filter(|(l, _)| *l >= lo && *l < hi)
-        .cloned()
-        .collect();
-    if orows.len() < o.rows.len() {
+    let orig_len = o.rows.len();
+    o.rows.retain(|(l, _)| *l >= lo && *l < hi);
+    let mut orows = o.rows;
+    if orows.len() < orig_len {
         ctx.count(format!("oracle:{oracle}:rows-outside-fde"), 1);
     }
     let mut points: Vec<u64> = rrows

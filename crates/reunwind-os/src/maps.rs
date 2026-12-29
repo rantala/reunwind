@@ -295,6 +295,8 @@ impl MappedElf {
         if len == 0 || !len.is_multiple_of(size_of::<u32>() as u64) || len > limit {
             return None;
         }
+        // `slice::from_raw_parts{,_mut}` requires length <= `isize::MAX`.
+        let size = isize::try_from(len).ok()? as usize;
         let mut magic = [0u8; ELF_MAGIC.len()];
         if !read(addr, &mut magic) || magic != ELF_MAGIC {
             return None;
@@ -309,7 +311,6 @@ impl MappedElf {
                 return None;
             }
         }
-        let size = usize::try_from(len).ok()?;
         // SAFETY: A new private anonymous mapping of `size` bytes; no existing memory is touched.
         let ptr = unsafe {
             libc::mmap(
@@ -1014,5 +1015,18 @@ mod tests {
         assert!(copy(memory_image_limit(b"[vdso]"), len + 8).is_none());
         assert_eq!(memory_image_limit(b"[vdso]"), VDSO_IMAGE_MAX);
         assert_eq!(memory_image_limit(b"/lib/libc.so.6"), MEMORY_IMAGE_MAX);
+    }
+
+    #[test]
+    fn copy_from_memory_limited_rejects_lengths_above_isize_max() {
+        let too_large = (isize::MAX as u64) + 1;
+        let mut called = false;
+        let copy = MappedElf::copy_from_memory_limited(0x1000, too_large, u64::MAX, |_, dst| {
+            called = true;
+            dst.copy_from_slice(&ELF_MAGIC[..dst.len().min(ELF_MAGIC.len())]);
+            true
+        });
+        assert!(copy.is_none());
+        assert!(!called);
     }
 }

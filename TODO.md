@@ -394,9 +394,6 @@ Confirm the runtime effects on glibc and musl. The December 2026 x86-64
 probes ran on Linux `7.0.0-48-generic`. Test newer interfaces on supporting
 kernels and retain the existing paths where the interfaces are unavailable.
 
-- [ ] Reject lengths above `isize::MAX` in `MappedElf::copy_from_memory_limited`
-      before mapping or forming a slice. Test a 32-bit caller supplying
-      a larger explicit limit.
 - [ ] Retry interrupted Linux maps opens and reads in `scan_mapping`.
       Check that failed maps scans, `map_file` and `mmap_pool::alloc_bytes`
       preserve the interrupted thread's `errno`.

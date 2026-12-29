@@ -538,7 +538,7 @@ pub unsafe fn get_proc_name_by_ip<const N: usize, W: CAbiWord, F: Copy>(
     // Why: libunwind-dynamic(3) gives every format a name_ptr, and a
     // registration whose name cannot be read names no procedure, so the
     // address space's own source still applies. Measured on x86-64
-    // against the pin (commit 7980a47f).
+    // against libunwind (commit 7980a47f).
     //
     // SAFETY: The caller supplies a live address space, the `(buf, len)`
     // validated above, and an optional writable offset.
@@ -617,7 +617,7 @@ pub fn register_error(rc: c_int) -> UnwindError {
     // register that is not in the recording. perf record leaves out VG, for example, on an SVE
     // machine without a hardware cycle counter. perf drops every frame of a walk that ends with
     // an error.
-    // Why: The pinned AArch64 unw_step (commit 7980a47f) returns the callback's status.
+    // Why: libunwind's AArch64 unw_step (commit 80cf9885) returns the callback's status.
     if rc == -EINVAL {
         return UnwindError::RegisterNotSampled;
     }
@@ -632,7 +632,7 @@ pub fn lookup_error(rc: c_int) -> UnwindError {
     // drops the frames before it too. perf sees it for the caller of a function with a pending
     // uretprobe: the return address is the first byte of the `[uprobes]` mapping, and the
     // lookup of a return address is for the byte before.
-    // Why: The pinned dwarf_step (commit 7980a47f) returns every lookup error, and unw_step
+    // Why: libunwind's dwarf_step (commit 80cf9885) returns every lookup error, and unw_step
     // only handles -UNW_ENOINFO.
     if rc == -EINVAL {
         return UnwindError::OutsideSample;
@@ -645,7 +645,7 @@ pub fn fp_rule_error(error: UnwindError) -> UnwindError {
     // DEVIATION(step-without-fp-registers, unw_step man page): Return 0 from unw_step when
     // access_fpreg refuses a register that a rule names with -UNW_EINVAL. Linux perf's callback
     // always does. perf drops every frame of a walk that ends with an error.
-    // Why: The pinned AArch64 dwarf_step (commit 7980a47f) fails for a return address in a vector
+    // Why: libunwind's AArch64 dwarf_step (commit 80cf9885) fails for a return address in a vector
     // register, and unw_step passes the error on. On Arm, unw_step goes on to its fallbacks and
     // returns 0 when they fail.
     match error {

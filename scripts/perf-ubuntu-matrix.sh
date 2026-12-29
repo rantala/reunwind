@@ -104,9 +104,9 @@ ionice -c 3 -p $$ >/dev/null 2>&1 || true
 # image would start with the host's loader.
 C_PROGS="c-gcc-O0 c-gcc-O1 c-gcc-O2 c-gcc-O3 c-gcc-Os c-gcc-Og
 c-clang-O0 c-clang-O1 c-clang-O2 c-clang-O3 c-clang-Os c-clang-Oz
-c-gcc-O2-fp c-gcc-O2-nopie c-gcc-O2-debugframe c-gcc-O2-debugframe-split
+c-gcc-O2-fp c-clang-O2-fp c-gcc-O2-nopie c-gcc-O2-debugframe c-gcc-O2-debugframe-split
 c-gcc-O2-debugframe-gz c-gcc-O2-fp-nocfi c-gcc-O2-lto c-clang-O2-lto
-c-gcc-O2-gold c-gcc-O2-lld c-gcc-O2-mold c-gcc-O2-debugframe-mold
+c-gcc-O2-gold c-gcc-O2-lld c-gcc-O2-mold c-gcc-O2-xonly-mold c-gcc-O2-debugframe-mold
 c-gcc-O2-no-eh-frame-hdr c-gcc-O2-stripped c-clang-O2-gas c-clang-O2-lld
 c-clang-O2-bbsections c-gcc-O2-minidebuginfo c-gcc-O2-align8-buildid
 c-gcc-O2-debugframe-zlib-gnu c-gcc-O2-debugframe-zstd c-gcc-O2-debugframe-dwarf4
@@ -130,7 +130,8 @@ ifunc-lazy:ifunc_lazy ifunc-lazy:ifunc_eager second-rx-segment:second_rx second-
 sig-nested:sig_nested sig-nested:swapcontext sig-nested:siglongjmp sig-nested:siglongjmp_same
 libgcc-unwind:unwind_backtrace libgcc-unwind:unwind_search fallback-edge:sa_restorer
 fp-stride-limit:mixed_cfi fp-stride-over:mixed_cfi fp-stride-control:mixed_cfi
-fp-altstack:fp_altstack fp-altstack-control:fp_altstack noreturn-end:noreturn_end"
+fp-altstack:fp_altstack fp-altstack-control:fp_altstack fp-chain:fp_chain
+fp-chain-control:fp_chain noreturn-end:noreturn_end"
 # Hand-written call frame information: encodings, expressions and damaged indexes.
 CFI_PROGS="cfi-edge:signal_entry cfi-edge:reg_ra cfi-edge:val_offset cfi-edge:deref_size
 cfi-edge:def_cfa_after_expr cfi-edge:deep_state cfi-edge:fde_boundary cfi-edge:stack_dump
@@ -147,7 +148,8 @@ cfi-encoding-edge:eh_aug cfi-encoding-edge:zpr_uleb cfi-encoding-edge:sdata2
 cfi-encoding-edge:aligned cfi-encoding-edge:expr_mod cfi-encoding-edge:div_zero
 cfi-encoding-edge:mod_zero cfi-encoding-edge:code_align cfi-encoding-edge:ra_column
 cfi-encoding-edge:data_align cfi-encoding-edge:cie_v3 cfi-encoding-edge:extended
-cfi-encoding-edge:unaligned_cfa
+cfi-encoding-edge:unaligned_cfa cfi-pcrel-sleb:pcrel_sleb cfi-pcrel-sleb:pcrel_sdata4
+cfi-realign:realign_regs cfi-realign-control:realign_regs
 cfi-register-swap:reg_swap cfi-register-stack:reg_swap cfi-setloc-debugframe:setloc_debugframe
 cfi-sized-aug:sized_aug cfi-dwarf64:mixed_cfi
 cfi-bridge-control:mixed_cfi cfi-bridge-fp:mixed_cfi cfi-bridge-frameless:mixed_cfi
@@ -159,13 +161,16 @@ fde-nested-nohdr-inner:fde_nested_tail fde-nested-nohdr-outer:fde_nested
 fde-nested-nohdr-outer:fde_nested_tail fde-overlap:fde_overlap fde-zero-range:mixed_cfi
 eh-hdr-control:mixed_cfi eh-hdr-unsorted:mixed_cfi eh-hdr-short:mixed_cfi eh-hdr-long:mixed_cfi
 eh-hdr-version:mixed_cfi eh-hdr-pcrel:mixed_cfi eh-hdr-datarel:mixed_cfi
+eh-hdr-tombstone:mixed_cfi eh-tombstone-control:mixed_cfi eh-tombstone-far:mixed_cfi
+eh-mold-empty-fde:mixed_cfi
 eh-split-phdr-control:mixed_cfi eh-split-phdr-sstrip:mixed_cfi eh-omit-table:mixed_cfi
-frame-lld-near:frame_lld frame-lld-wide:frame_lld frame-lld-far:frame_lld"
+frame-lld-near:frame_lld frame-lld-id32:frame_lld frame-lld-wide:frame_lld frame-lld-far:frame_lld"
 M32_PROGS="c-gcc-O2-m32 c-clang-O2-m32 c-gcc-O2-fp-m32 c-gcc-O2-debugframe-m32
 c-gcc-O2-debugframe-split-m32 c-gcc-O2-debugframe-gz-m32
 corner-gcc-O2-m32 corner-clang-O2-m32 corner-gcc-O2-fp-m32
 c-gcc-O2-m32:c_signal c-gcc-O2-m32:c_shlib
 edge-m32:ebp_zero_outer edge-m32:pc_thunk edge-m32:pc_thunk_nocfi edge-m32:vdso_syscall
+edge-m32:x86_sa_restorer edge-m32:x86_sa_restorer_adj
 datarel-m32:datarel datarel-m32:pcrel"
 MUSL_PROGS="c-musl-O2 c-musl-O2:c_signal c-musl-O2:c_pthread c-musl-O2:c_shlib"
 export ALL_PROGS

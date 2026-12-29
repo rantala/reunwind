@@ -44,7 +44,7 @@ pub fn register(reg: i32, fp: bool) -> Option<Register> {
         (false, 9) => Slot::general(56),
         // DEVIATION(x86-fp-controls, unw_create_addr_space man page): Expose
         // the x87 environment and MXCSR through the integer accessor.
-        // Why: The pin (commit 7980a47f) lacks mappings for these libunwind-x86.h numbers.
+        // Why: libunwind (commit 80cf9885) lacks mappings for these libunwind-x86.h numbers.
         // Linux user_i387_ia32_struct has a full tag word and selectors.
         (false, 19..=21) => Slot::fp((reg as usize - 19) * 4, 2),
         (false, 23) => Slot::fp(16, 2),

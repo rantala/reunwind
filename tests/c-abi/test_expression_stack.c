@@ -5,11 +5,14 @@
    caller SP for a 70-slot CFA expression and probes both limits at 128 and 129 slots
    (`dwarf-expression-stack`) and at 8,192 and 8,193 instructions
    (`dwarf-expression-steps`). Rust returns -UNW_EBADFRAME when either limit is
-   exceeded. An encoded_frame gives its caller's PC with GNU as
-   `.cfi_val_encoded_addr`, for unw_step() and for a copied register state, which
-   libunwind does not support. scripts/diff-test.sh also runs it with --pinned against the pinned
-   reference, which rejects all three deep stacks with -UNW_EINVAL and completes both
-   long expressions. */
+   exceeded. Three frames evaluate DW_OP_bregx for a register that the target does not
+   have, which gives -UNW_EBADREG (`expression-unknown-register`). One number has bit
+   31 set. Another has bit 32 set and would be RSP if truncated to 32 bits. An
+   encoded_frame gives its caller's PC with GNU as `.cfi_val_encoded_addr`, for
+   unw_step() and for a copied register state, which libunwind does not support.
+   scripts/diff-test.sh also runs it with --pinned against the pinned reference, which
+   rejects all three deep stacks with -UNW_EINVAL, completes both long expressions and
+   reads RAX for the unknown registers. */
 
 #include <assert.h>
 #include <libunwind.h>
@@ -25,6 +28,9 @@ extern int full_stack(void);
 extern int over_stack(void);
 extern int at_limit(void);
 extern int over_limit(void);
+extern int column_99(void);
+extern int column_bit_31(void);
+extern int column_bit_32(void);
 extern int encoded_frame(void);
 extern const char encoded_caller[];
 __asm__(".text\n"
@@ -50,6 +56,24 @@ __asm__(".text\n"
         "expr_frame over_stack,128,0\n"
         "expr_frame at_limit,0,8191\n"
         "expr_frame over_limit,0,8192\n"
+        /* DW_OP_bregx column 0, DW_OP_drop, DW_OP_breg7 +16. The first operand is a
+           ULEB128 (DWARF 5 §7.6): 99, 0x80000000 and 0x100000007. */
+        ".macro bregx_frame name, len, column:vararg\n"
+        ".type \\name,@function\n"
+        "\\name:\n"
+        ".cfi_startproc\n"
+        "sub $8,%rsp\n"
+        ".cfi_escape 0x0f,\\len + 5,0x92,\\column,0,0x13,0x77,16\n"
+        "call inspect_frame\n"
+        "add $8,%rsp\n"
+        ".cfi_def_cfa %rsp,8\n"
+        "ret\n"
+        ".cfi_endproc\n"
+        ".size \\name,.-\\name\n"
+        ".endm\n"
+        "bregx_frame column_99,1,99\n"
+        "bregx_frame column_bit_31,5,0x80,0x80,0x80,0x80,0x08\n"
+        "bregx_frame column_bit_32,5,0x87,0x80,0x80,0x80,0x10\n"
         /* DW_CFA_val_expression RIP, DW_OP_GNU_encoded_addr, pcrel | sdata4. */
         ".type encoded_frame,@function\n"
         "encoded_frame:\n"
@@ -134,6 +158,11 @@ int main(int argc, char **argv)
        Pinned libunwind completes both expressions without a step limit. */
     assert(at_limit() == 1);
     assert(over_limit() == (pinned ? 1 : -UNW_EBADFRAME));
+    /* expression-unknown-register: pinned libunwind reads RAX and drops the value. */
+    int unknown = pinned ? 1 : -UNW_EBADREG;
+    assert(column_99() == unknown);
+    assert(column_bit_31() == unknown);
+    assert(column_bit_32() == unknown);
     if (!pinned)
         assert(encoded_frame() == 0);
     return 0;

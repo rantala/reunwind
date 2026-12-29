@@ -174,7 +174,7 @@ unsafe fn prepare_sigreturn(
             // DEVIATION(aarch64-z-alias, AADWARF64 §4.1): A Z spill
             // also provides the upper half of the restored V register.
             // Keep the interrupted high lane for an ordinary D spill.
-            // Why: libunwind (commit 7980a47f) ignores Z8–Z15
+            // Why: libunwind (commit 80cf9885) ignores Z8–Z15
             // spills and can resume with the callee's vector contents.
             if let Some(bits) = high
                 && !edits.record(slot_hi, bits)

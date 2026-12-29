@@ -376,7 +376,7 @@ impl RemoteCursor {
         };
         // DEVIATION(x86-saved-pc-error, unw_step man page): Only a missing
         // recipe permits EBP recovery. Propagate NoInfo while applying a row.
-        // Why: The pin (commit 7980a47f) retries the EBP chain on a failed
+        // Why: libunwind (commit 80cf9885) retries the EBP chain on a failed
         // saved-PC read, potentially reporting an unrelated caller. Even
         // when returning Invalid it advances ESP. Keep the cursor unchanged.
         match result {
@@ -385,7 +385,7 @@ impl RemoteCursor {
             // DEVIATION(x86-fde-read-error, unw_step man page): Return NoInfo from reading an FDE
             // that lookup found, and keep the cursor unchanged. libunwind follows EBP then.
             // Why: The FDE shows that EBP need not hold a frame pointer. In a test with -O2 code
-            // the EBP chain of the pin (commit 7980a47f) found the right caller for 15 of 303
+            // the EBP chain of libunwind (commit 7980a47f) found the right caller for 15 of 303
             // frames, and reported the end of the stack for 286.
             Err(UnwindError::NoInfo) if !located => {
                 #[cfg(target_arch = "x86")]
@@ -515,7 +515,7 @@ impl RemoteCursor {
         }
         // DEVIATION(x86-readonly-esp, unw_set_reg man page): Reject writes to
         // ESP even when its reported save location is a memory address.
-        // Why: The i386 pin (commit 7980a47f) accepts ESP writes and can
+        // Why: The i386 libunwind (commit 80cf9885) accepts ESP writes and can
         // overwrite the first word of the caller's stack at a computed CFA.
         if reg == CFA || unw_to_dwarf(reg) == Some(ESP) {
             return UnwindError::ReadOnlyReg.to_c_return();

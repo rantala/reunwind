@@ -18,8 +18,8 @@ Executables with `.eh_frame` but no `.eh_frame_hdr` are not included.
 
 ## Scenarios, 32-bit, musl and other toolchain variants
 
-Measured on December 27, 2026 at `f6f82af` against the pinned libunwind
-(`7980a47f`), with perf 7.3 and the `cpu-clock:u` event on Ubuntu 22.04,
+Measured on December 27, 2026 at `f6f82af` against libunwind
+(commit `7980a47f`), with perf 7.3 and the `cpu-clock:u` event on Ubuntu 22.04,
 24.04 and 26.04. "Scenario passes" counts the recordings where every sample
 has the callchain that the workload's author expects.
 

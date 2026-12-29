@@ -363,7 +363,7 @@ fn collect_threads<'a>(
                 // DEVIATION(x86-core-xstate, libunwind-coredump man page): Accept
                 // the thread's XSAVE note, or else its FXSAVE note, for registers
                 // missing from the legacy x87 note.
-                // Why: The pin (commit 7980a47f) loses FP data on GDB's XSTATE-only dumps.
+                // Why: libunwind (commit 80cf9885) loses FP data on GDB's XSTATE-only dumps.
                 #[cfg(target_arch = "x86")]
                 (target::ARCH_OWNER, xsave::NT_X86_XSTATE) => thread.xstate = note.data,
                 #[cfg(target_arch = "x86_64")]
@@ -625,7 +625,7 @@ pub unsafe extern "C" fn _UCD_access_reg(
     // column 7202 from the selected thread's NT_RISCV_VECTOR note or
     // ptrace regset. This lets vector-dependent CFA expressions reach
     // the caller without extending the public libunwind register enum.
-    // Why: The pinned libunwind register set (commit 7980a47f) ends at
+    // Why: libunwind's register set (commit 80cf9885) ends at
     // PC and has no offset for the read-only vector length CSR.
     #[cfg(target_arch = "riscv64")]
     if reg == riscv_vector::VLENB {
@@ -638,7 +638,7 @@ pub unsafe extern "C" fn _UCD_access_reg(
     }
     // DEVIATION(x86-64-companion-extended, AMD64 psABI §3.6.2): Give our cursors the opmask
     // and APX registers of the thread's XSAVE note under private numbers.
-    // Why: The pin (commit 7980a47f) ends its register set at RIP, so a walk stops at a frame
+    // Why: libunwind (commit 80cf9885) ends its register set at RIP, so a walk stops at a frame
     // with its CFA or return address in such a register.
     #[cfg(target_arch = "x86_64")]
     if let Some(register) = ExtendedRegister::from_companion_number(reg) {
@@ -673,7 +673,7 @@ pub unsafe extern "C" fn _UCD_access_reg(
         Some(Register::Slot(slot)) => {
             // DEVIATION(x86-fp-controls, unw_create_addr_space man page): FOP
             // and MXCSR require a separate extended bank even for integer reads.
-            // Why: The pin (commit 7980a47f) does not expose these registers in core files.
+            // Why: libunwind (commit 80cf9885) does not expose these registers in core files.
             let bank = match slot.note {
                 #[cfg(target_arch = "x86")]
                 n if n == native::NT_PRXFPREG as usize => thread.xfp,
@@ -746,7 +746,7 @@ pub unsafe extern "C" fn _UCD_access_fpreg(
     let field = bank.get(slot.offset..slot.offset + slot.size);
     // DEVIATION(aarch64-core-sve, libunwind-coredump man page): Accept V
     // registers and FPSR/FPCR from the active scalable note.
-    // Why: The pin (commit 7980a47f) cannot read the FP state of GDB SVE-only dumps.
+    // Why: libunwind (commit 80cf9885) cannot read the FP state of GDB SVE-only dumps.
     #[cfg(target_arch = "aarch64")]
     let extended = if field.is_none() {
         let thread = &h.threads.selected;

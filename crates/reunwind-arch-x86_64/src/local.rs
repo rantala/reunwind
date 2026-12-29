@@ -480,7 +480,7 @@ unsafe fn find_phdr_proc_info(
     // Callers such as perf that supply only an index lack bounds for a scan.
     // Why: Clang CFI jump tables linked by LLD contain overlapping ranges
     // (Chrome and Edge 159). LLD can drop duplicate starts even when its
-    // index fills the header. The pinned search (commit f020b240) checks
+    // index fills the header. libunwind's search (commit f020b240) checks
     // only the closest preceding entry.
     let result = indexed.and_then(|fde| {
         if first_start.is_some_and(|start| fde.start_ip < start) {
@@ -683,7 +683,7 @@ unsafe extern "C" fn local_resume(
     // i386, return any failed register recovery or installation to the caller
     // without invoking resume or transferring control. Earlier remote writes
     // may already have reached the target.
-    // Why: The pinned implementation (commit 7980a47f) ignores non-IP/SP
+    // Why: libunwind (commit 80cf9885) ignores non-IP/SP
     // read errors and invokes resume even after a rejected IP or SP write.
     // Continuing with a partially restored frame causes silent register
     // corruption.
@@ -870,7 +870,7 @@ pub unsafe fn init_local(
         return UnwindError::Invalid.to_c_return();
     }
     // DEVIATION(direct-signal-resume, unw_resume man page): Restore the live signal context even without walking a trampoline.
-    // Why: Direct resume crashes on x86-64 or loses registers and the mask on s390x at commit 7980a47f.
+    // Why: Direct resume crashes on x86-64 or loses registers and the mask on s390x at commit 80cf9885.
     let capture = if flags == UnwInitLocal2Flags::SignalFrame as c_int {
         remote::Capture::Signal {
             resume_context: if context::live_signal_context(uc as u64) {

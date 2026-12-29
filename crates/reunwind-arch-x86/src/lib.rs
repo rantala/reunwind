@@ -385,7 +385,7 @@ impl Cursor {
         // DEVIATION(x86-simd-cfi, SysV Intel386 psABI v1.2 §2.2.1): Use
         // explicit XMM and MXCSR rules. Only the MXCSR control bits
         // are preserved by default. Status bits are unspecified.
-        // Why: The pin (commit 7980a47f) does not track these DWARF save locations.
+        // Why: libunwind (commit 80cf9885) does not track these DWARF save locations.
         let mut simd = [PackedLocation::Null; 9];
         for (i, column) in SIMD_COLUMNS.into_iter().enumerate() {
             let default = if column == 39 {
@@ -503,7 +503,7 @@ impl Cursor {
         // This assumes the EBP-only frame left them unchanged. The chain
         // does not describe spills. If a PIC callee saved EBX and reused
         // it for its own GOT, resume can install the callee's GOT address.
-        // Why: At commit 7980a47f, resuming across an EBP-only frame after
+        // Why: At commit 80cf9885, resuming across an EBP-only frame after
         // a CFI step lost EBX, ESI and EDI that the caller expects to survive.
         for reg in [EBX, ESI, EDI] {
             locations[reg as usize] = self.location(reg);

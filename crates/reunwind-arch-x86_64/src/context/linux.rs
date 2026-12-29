@@ -109,7 +109,7 @@ pub(crate) fn trampoline_context(mem: &dyn MemoryAccess, ip: u64) -> Option<u64>
     }
     // DEVIATION(x86-64-restorer-syscall, sigreturn man page): Recognize
     // both instruction boundaries of the Linux rt_sigreturn sequence.
-    // Why: At 7980a47f, a sample at syscall loses the interrupted frame
+    // Why: At 80cf9885, a sample at syscall loses the interrupted frame
     // if the restorer has no CFI. Require the complete preceding MOV.
     let start = match mem.read_u8(ip) {
         Ok(0x48) => ip,

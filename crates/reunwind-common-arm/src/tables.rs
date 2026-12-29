@@ -97,7 +97,7 @@ pub fn dwarf_info(fde: FdeInfo, base: UnwWord, need: c_int) -> Result<UnwProcInf
 // DEVIATION(arm-invalid-exidx-fallback, EHABI32 §6): Require a non-null
 // table containing complete index pairs inside the target address space.
 // Otherwise allow the supplied DWARF table to describe the procedure.
-// Why: The pin (commit 7980a47f) can miss valid DWARF with empty,
+// Why: libunwind (commit 80cf9885) can miss valid DWARF with empty,
 // partial or wrapping EXIDX descriptors in the same range request.
 fn valid_exidx(addr: u32, len: u32) -> bool {
     addr != 0 && len != 0 && len.is_multiple_of(8) && addr.checked_add(len - 1).is_some()
@@ -131,7 +131,7 @@ pub fn exidx_info(
         .ok_or(UnwindError::BadFrame)?;
     // DEVIATION(arm-exidx-lsda, unw_get_proc_info man page): Report the handler data after the
     // unwinding instructions, where GNU personality routines look for their LSDA.
-    // Why: The pin (commit 7980a47f) returns the address of the `.ARM.extab` entry itself,
+    // Why: libunwind (commit 80cf9885) returns the address of the `.ARM.extab` entry itself,
     // which holds the offset to the personality routine and the instructions (EHABI32 §7.2).
     let (handler, lsda) = match entry.generic_personality(memory) {
         Ok(found) => found.unwrap_or_default(),
@@ -176,7 +176,7 @@ pub unsafe fn dwarf_table_info(
     // DEVIATION(arm-dwarf-got, LSB 5.0 §10.5.1): Use the descriptor's
     // gp for data-relative FDE fields and retain it for row evaluation.
     // The index remains relative to the header (LSB Core §10.6.2).
-    // Why: The pin (commit 7980a47f) returns zero for gp even with
+    // Why: libunwind (commit 80cf9885) returns zero for gp even with
     // distinct index and GOT addresses on the hosted Arm backend.
     let (format, words) = match di.format {
         x if x == UnwDynInfoFormat::RemoteTable as c_int => (TableFormat::Sdata4Segbase, 2),
@@ -470,7 +470,7 @@ pub unsafe fn dwarf_find_unwind_table(
         if let Some(mut dwarf) = dwarf {
             // DEVIATION(arm-dwarf-got, LSB 5.0 §10.5.1): Relocate
             // the file's DT_PLTGOT (gABI Ch. 8) for subsequent FDE lookup.
-            // Why: The hosted pin (commit 7980a47f) loses the GOT base.
+            // Why: The hosted libunwind (commit 80cf9885) loses the GOT base.
             dwarf.gp = elf.pltgot().map_or(0, |got| offset.wrapping_add(got));
             edi.di_cache = dwarf;
         } else {

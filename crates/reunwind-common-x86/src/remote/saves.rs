@@ -13,7 +13,7 @@ fn column(reg: c_int) -> Option<(u64, usize)> {
     // only the low halfword of an i386 segment slot, including when CFI
     // saves or moves a selector.
     // Why: Linux UAPI asm/sigcontext.h, sigcontext_32 separates the six
-    // selectors from their padding. The pin (commit 7980a47f) exposes and
+    // selectors from their padding. libunwind (commit 80cf9885) exposes and
     // overwrites both halves of the greg even for a single selector.
     // libunwind-x86.h x86_regnum_t and Intel386 psABI v1.2 §2.4.2 Table 2.14. FNSTCW and
     // FNSTSW store two bytes and FSTP a ten-byte register (Intel SDM Vol. 2).

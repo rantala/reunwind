@@ -538,15 +538,19 @@ where
                 }
                 return Ok(result);
             }
-            DW_OP_BREG0..=DW_OP_BREG31 => {
-                let reg = u64::from(op - DW_OP_BREG0);
+            DW_OP_BREG0..=DW_OP_BREG31 | DW_OP_BREGX => {
+                let reg = if op == DW_OP_BREGX {
+                    read_uleb128(expr_mem, &mut cur, Some(end))?
+                } else {
+                    u64::from(op - DW_OP_BREG0)
+                };
                 let off = read_sleb128(expr_mem, &mut cur, Some(end))? as u64;
-                let base = regs.read_dwarf_reg(reg)?;
-                push(&mut stack, &mut sp, base.wrapping_add(off))?;
-            }
-            DW_OP_BREGX => {
-                let reg = read_uleb128(expr_mem, &mut cur, Some(end))?;
-                let off = read_sleb128(expr_mem, &mut cur, Some(end))? as u64;
+                // DEVIATION(expression-unknown-register, DWARF 5 §2.5.1.2): Fail when the
+                // expression reads a register that the target does not track. libunwind reads
+                // register 0 instead and can compute a wrong CFA.
+                // Why: libunwind's register maps turn an unknown number into 0, since commit
+                // 80cf9885 also one with bit 31 set. The object being unwound supplies the
+                // number, so pass on all 64 bits.
                 let base = regs.read_dwarf_reg(reg)?;
                 push(&mut stack, &mut sp, base.wrapping_add(off))?;
             }
@@ -624,6 +628,12 @@ mod tests {
             )
         };
         assert_eq!(eval(&[DW_OP_REGX, 0x80, 1]), Ok(ExprResult::Register(128)));
+        // expression-unknown-register: keep bit 32, and reject a register that DummyRegs lacks.
+        assert_eq!(
+            eval(&[DW_OP_REGX, 0x87, 0x80, 0x80, 0x80, 0x10]),
+            Ok(ExprResult::Register(0x1_0000_0007))
+        );
+        assert_eq!(eval(&[DW_OP_BREG0 + 17, 0]), Err(UnwindError::BadReg));
         for bytes in [
             &[DW_OP_REG0, DW_OP_PIECE, 4, DW_OP_REG0 + 1, DW_OP_PIECE, 4][..],
             &[DW_OP_REG0, DW_OP_NOP],
@@ -631,6 +641,39 @@ mod tests {
             &[DW_OP_LIT0, DW_OP_STACK_VALUE, DW_OP_NOP],
         ] {
             assert_eq!(eval(bytes), Err(UnwindError::BadFrame));
+        }
+    }
+
+    #[test]
+    fn bregx_passes_the_whole_register_number() {
+        // expression-unknown-register: truncation must not turn these into RSP (7).
+        let mut values = [0; 17];
+        values[7] = 0x8000;
+        for (reg, expected) in [
+            (&[7][..], Ok(ExprResult::Address(0x8010))),
+            // 0x107, 0x8000_0007, 0xffff_ffff and 0x1_0000_0007 (DWARF 5 §7.6).
+            (&[0x87, 0x02], Err(UnwindError::BadReg)),
+            (&[0x87, 0x80, 0x80, 0x80, 0x08], Err(UnwindError::BadReg)),
+            (&[0xff, 0xff, 0xff, 0xff, 0x0f], Err(UnwindError::BadReg)),
+            (&[0x87, 0x80, 0x80, 0x80, 0x10], Err(UnwindError::BadReg)),
+        ] {
+            let mut expr = [DW_OP_BREGX, 0, 0, 0, 0, 0, 0];
+            expr[1..=reg.len()].copy_from_slice(reg);
+            expr[1 + reg.len()] = 16;
+            let expr = &expr[..reg.len() + 2];
+            let mem = SliceMemory::new(0x2000, expr);
+            assert_eq!(
+                eval_expression(
+                    &mem,
+                    &mem,
+                    &DummyRegs(values),
+                    8,
+                    0x2000,
+                    expr.len() as u64,
+                    None
+                ),
+                expected
+            );
         }
     }
 

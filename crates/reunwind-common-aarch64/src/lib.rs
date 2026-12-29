@@ -86,7 +86,7 @@ pub extern "C" fn _Uaarch64_strerror(code: c_int) -> *const c_char {
 pub extern "C" fn _Uaarch64_regname(reg: UnwRegnum) -> *const c_char {
     // DEVIATION(regname-negative, unw_regname man page): Return "???" for a
     // negative register number, on every target.
-    // Why: The pin (commit 7980a47f) checks only the upper bound and indexes
+    // Why: libunwind (commit 80cf9885) checks only the upper bound and indexes
     // its name table with the negative number.
     let name = match reg {
         V0..=V31 => VECTOR_NAMES

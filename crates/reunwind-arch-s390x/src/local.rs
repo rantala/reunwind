@@ -52,7 +52,7 @@ impl LocalCursor {
         let mut cursor = Cursor::new(&context)?;
         cursor.set_activation(signal);
         // DEVIATION(direct-signal-resume, unw_resume man page): Restore the live signal context even without walking a trampoline.
-        // Why: Direct resume crashes on x86-64 or loses registers and the mask on s390x at commit 7980a47f.
+        // Why: Direct resume crashes on x86-64 or loses registers and the mask on s390x at commit 80cf9885.
         let signal = if signal {
             live_signal_frame(address, cursor.sp())
         } else {

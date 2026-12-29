@@ -323,7 +323,7 @@ impl LocalCursor {
     // DEVIATION(aarch64-fpreg-width, AADWARF64 §4.1): Linux context slots are
     // independent 128-bit V registers. A DWARF memory save holds only the low
     // 64 bits by default. Accessing it must preserve the neighboring save.
-    // Why: libunwind (commit 7980a47f) indexes the context in
+    // Why: libunwind (commit 80cf9885) indexes the context in
     // 64-bit words and copies a long double for a memory save.
     fn fp_slot(&self, reg: u64) -> Option<(u64, usize)> {
         let (location, width) = self.cursor.fpreg_location(reg).ok()?;

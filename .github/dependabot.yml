@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+
+# Only the actions in .github/workflows. The crates and submodules need review
+# and testing beyond a version bump, so Dependabot leaves them alone.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: '05:36'
+      timezone: Europe/Helsinki
+    # Wait a week before taking a release. Security updates are not delayed.
+    cooldown:
+      default-days: 7

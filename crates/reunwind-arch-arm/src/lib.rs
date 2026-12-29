@@ -272,7 +272,7 @@ impl Cursor {
         } else if !row.is_signal_frame && pc_column == LR {
             locations[LR as usize] = RegisterLocation::Null;
         }
-        let vfp = self.vfp.caller(row, &rules, &self.locations, self.remote);
+        let vfp = self.vfp.caller(row, &rules, &self.locations, self.remote)?;
         let stepped = self.finish_step(locations, pc, sp, row.is_signal_frame)?;
         self.vfp = vfp;
         Ok(stepped)
@@ -353,7 +353,7 @@ impl Cursor {
         } else {
             (pc ^ self.pc) & !THUMB_BIT == 0
         };
-        if (pc != 0 || activation) && same_pc && sp == self.sp {
+        if ((pc & !THUMB_BIT) != 0 || activation) && same_pc && sp == self.sp {
             return Err(UnwindError::BadFrame);
         }
         if !self.remote {

@@ -333,3 +333,63 @@ fn signal_frame_must_fit_the_32_bit_address_space() {
     assert_eq!(cursor.step_signal(&memory), Err(UnwindError::BadFrame));
     assert_eq!(cursor.pc(), CODE);
 }
+
+#[test]
+fn ordinary_instructions_do_not_probe_neighbours_and_thumb_null_does_not_probe_zero() {
+    struct StrictPage {
+        base: u64,
+        bytes: Vec<u8>,
+    }
+    impl StrictPage {
+        fn slice(&self, addr: u64, len: usize) -> Result<&[u8], UnwindError> {
+            let Some(off) = addr.checked_sub(self.base) else {
+                return Err(UnwindError::StopUnwind);
+            };
+            let end = off.checked_add(len as u64).ok_or(UnwindError::StopUnwind)?;
+            self.bytes
+                .get(off as usize..end as usize)
+                .ok_or(UnwindError::StopUnwind)
+        }
+    }
+    impl reunwind_core::MemoryAccess for StrictPage {
+        fn read_u8(&self, addr: u64) -> Result<u8, UnwindError> {
+            Ok(self.slice(addr, 1)?[0])
+        }
+        fn read_u16(&self, addr: u64) -> Result<u16, UnwindError> {
+            Ok(u16::from_le_bytes(self.slice(addr, 2)?.try_into().unwrap()))
+        }
+        fn read_u32(&self, addr: u64) -> Result<u32, UnwindError> {
+            Ok(u32::from_le_bytes(self.slice(addr, 4)?.try_into().unwrap()))
+        }
+        fn read_u64(&self, addr: u64) -> Result<u64, UnwindError> {
+            Ok(u64::from_le_bytes(self.slice(addr, 8)?.try_into().unwrap()))
+        }
+    }
+
+    // Ordinary Arm instructions at page start must not read addr - 4 or addr + 4:
+    // push {r4, lr} (0xe92d4010), mov r7, #4 (0xe3a07004), svc #1 (0xef000001).
+    for (pc, bytes) in [
+        (0x2000u64, arm(&[0xe92d_4010])),
+        (0x2000, arm(&[0xe3a0_7004])),
+        (0x2000, arm(&[0xef00_0001])),
+        // Ordinary Thumb instructions at page start: movs r7, #4 (0x2704), svc #1 (0xdf01), nop (0xbf00).
+        (0x2001, thumb(&[0x2704])),
+        (0x2001, thumb(&[0xdf01])),
+        (0x2001, thumb(&[0xbf00])),
+    ] {
+        let mem = StrictPage {
+            base: 0x2000,
+            bytes,
+        };
+        let cursor = Cursor::new(&captured(pc, FRAME)).unwrap();
+        assert!(matches!(cursor.try_signal_context(&mem), Ok(None)));
+    }
+
+    // Thumb-tagged null PC (0x1) must return Ok(None) without reading address 0.
+    let mem = StrictPage {
+        base: 0x2000,
+        bytes: vec![],
+    };
+    let cursor = Cursor::new(&captured(1, FRAME)).unwrap();
+    assert!(matches!(cursor.try_signal_context(&mem), Ok(None)));
+}

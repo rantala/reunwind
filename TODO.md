@@ -62,17 +62,6 @@ The review found no new work for `reunwind-core`, `reunwind-panic`,
 
 ## Cursor and architecture reviews
 
-### reunwind-arch-arm
-
-- [ ] Propagate `StopUnwind` from VFP expressions in `vfp.rs`. Keep
-      unrelated registers available when optional VFP data is missing.
-      Test the high word of a D-register save at the 32-bit boundary.
-- [ ] Restrict neighbouring instruction reads in Linux `arm_sigreturn`
-      and `thumb_sigreturn` to plausible syscall sequences. Test an
-      ordinary instruction at the start of a readable page.
-- [ ] Treat PC 1 as a tagged null address in `finish_step` and the Linux
-      signal probe. Keep a Thumb fault at zero recoverable as an activation.
-
 ### reunwind-common-arm
 
 - [ ] Reject a Thumb-tagged null PC in native `context::resume` before

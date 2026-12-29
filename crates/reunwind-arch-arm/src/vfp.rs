@@ -199,7 +199,7 @@ impl VfpRegisters {
         rules: &FrameRules<'_>,
         core_regs: &[RegisterLocation; NUM_REGS],
         remote: bool,
-    ) -> Self {
+    ) -> Result<Self, UnwindError> {
         let mut caller = if row.is_signal_frame {
             Self::EMPTY
         } else if remote {
@@ -209,18 +209,21 @@ impl VfpRegisters {
         };
 
         for (reg, _) in row.reg_rules() {
-            // Integer unwinding remains available if a VFP expression depends on unavailable data.
+            // Integer unwinding remains available if a VFP expression depends on unavailable data,
+            // but an explicit StopUnwind from any accessor must always stop the step.
             match reg {
                 D0..=D31 => {
                     let index = (reg - D0) as usize;
-                    caller.0[index] = rules
-                        .register_with(
-                            reg,
-                            caller.0[index],
-                            |reg| self.double(reg),
-                            DLocation::Whole,
-                        )
-                        .unwrap_or(DLocation::UNKNOWN);
+                    caller.0[index] = match rules.register_with(
+                        reg,
+                        caller.0[index],
+                        |reg| self.double(reg),
+                        DLocation::Whole,
+                    ) {
+                        Ok(loc) => loc,
+                        Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+                        Err(_) => DLocation::UNKNOWN,
+                    };
                 }
                 S0..=S31 => {
                     let (index, word) = legacy_word(reg);
@@ -229,20 +232,22 @@ impl VfpRegisters {
                         continue;
                     }
                     let mut words = caller.0[index].words();
-                    words[word] = rules
-                        .register_with(
-                            reg,
-                            words[word],
-                            |reg| self.word(reg, core_regs),
-                            WordLocation::new,
-                        )
-                        .unwrap_or(WordLocation::new(RegisterLocation::Null));
+                    words[word] = match rules.register_with(
+                        reg,
+                        words[word],
+                        |reg| self.word(reg, core_regs),
+                        WordLocation::new,
+                    ) {
+                        Ok(loc) => loc,
+                        Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+                        Err(_) => WordLocation::new(RegisterLocation::Null),
+                    };
                     caller.0[index] = DLocation::Words(words);
                 }
                 _ => {}
             }
         }
-        caller
+        Ok(caller)
     }
 
     fn double(&self, reg: u64) -> DLocation {
@@ -272,9 +277,11 @@ impl VfpRegisters {
             RegisterLocation::Null if required && matches!(reg, S0..=S31 | D0..=D31) => {
                 Err(UnwindError::BadReg)
             }
-            RegisterLocation::Mem(addr) if word.high => {
-                word.memory_address(addr).map(RegisterLocation::Mem)
-            }
+            RegisterLocation::Mem(addr) if word.high => match word.memory_address(addr) {
+                Ok(high_addr) => Ok(RegisterLocation::Mem(high_addr)),
+                Err(_) if !required => Ok(RegisterLocation::Null),
+                Err(_) => Err(UnwindError::BadFrame),
+            },
             RegisterLocation::Reg(r) if r >= D0 as i32 => {
                 // A missing FP accessor gives BadReg. Linux perf's Arm accessor
                 // reports unsupported reads as Invalid. Preserve other errors.

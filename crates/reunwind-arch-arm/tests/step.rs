@@ -474,3 +474,20 @@ fn return_addresses_in_no_instruction_set_are_rejected() {
         }
     }
 }
+
+#[test]
+fn thumb_tagged_null_return_from_null_activation_ends_walk_cleanly() {
+    // An activation at Thumb PC = 1 (fault at 0 with CPSR.T = 1) stepping with SP unchanged
+    // and LR = 1 (Thumb-tagged null return) must end the walk (Ok(false)), not BadFrame.
+    let registers = captured(1, 0x8000, 1);
+    let empty = SliceMemory::new(0, &[]);
+    let mut cursor = Cursor::new(&registers).unwrap();
+    let row = row(SP, 0);
+    assert_eq!(
+        cursor.step_dwarf(&row, &empty, &empty, &registers),
+        Ok(false)
+    );
+    assert_eq!(cursor.pc(), 1);
+    // A second step sees activation == false and pc & !1 == 0, ending immediately.
+    assert_eq!(cursor.step_link_register(&empty, &registers), Ok(false));
+}

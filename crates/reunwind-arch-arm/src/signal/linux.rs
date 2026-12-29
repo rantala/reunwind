@@ -85,10 +85,10 @@ pub(super) fn find_context(cursor: &Cursor, memory: &dyn MemoryAccess) -> Option
 }
 
 fn sigreturn(pc: u64, memory: &dyn MemoryAccess) -> Option<Sigreturn> {
-    if pc == 0 {
+    let address = pc & !THUMB_BIT;
+    if address == 0 {
         return None;
     }
-    let address = pc & !THUMB_BIT;
     let arm = if pc & THUMB_BIT == 0 {
         arm_sigreturn(memory, address)
     } else {
@@ -124,10 +124,23 @@ fn arm_sigreturn(memory: &dyn MemoryAccess, address: u64) -> Option<Sigreturn> {
     }
     let word = |at: u64| memory.read_u32(at).ok();
     let current = word(address)?;
+    let is_sigreturn_svc = |w: u32| {
+        w == ARM_SVC
+            || w == ARM_SVC | NR_SIGRETURN
+            || w == ARM_SVC | NR_RT_SIGRETURN
+            || w == ARM_SVC | OABI_SYSCALL_BASE | NR_SIGRETURN
+            || w == ARM_SVC | OABI_SYSCALL_BASE | NR_RT_SIGRETURN
+    };
+    // Only read a neighbouring instruction when `current` is itself a plausible
+    // half of a sigreturn sequence so ordinary instructions at page boundaries
+    // do not probe unmapped adjacent words.
     let (mov, svc) = if current & !0xff == ARM_MOV_R7 {
+        number(current & 0xff)?;
         (current, word(address.checked_add(4)?)?)
-    } else {
+    } else if is_sigreturn_svc(current) {
         (word(address.checked_sub(4)?)?, current)
+    } else {
+        return None;
     };
     if mov & !0xff != ARM_MOV_R7 {
         return None;
@@ -155,13 +168,29 @@ fn thumb_sigreturn(memory: &dyn MemoryAccess, address: u64) -> Option<Sigreturn>
     };
     let current = half(at(0))?;
     let (nr, svc) = match current {
-        THUMB2_MOV_W => (thumb2_nr(current, half(at(2))?)?, half(at(4))?),
+        THUMB2_MOV_W => {
+            let nr = thumb2_nr(current, half(at(2))?)?;
+            number(nr)?;
+            (nr, half(at(4))?)
+        }
         svc if svc & !0xff == THUMB_SVC_ZERO => {
+            let imm = u32::from(svc & 0xff);
+            if imm != 0 && number(imm).is_none() {
+                return None;
+            }
             let prev = half(at(-2))?;
-            let nr = thumb_nr(prev).or_else(|| thumb2_nr(half(at(-4))?, prev))?;
+            let nr = thumb_nr(prev).or_else(|| {
+                (prev & !0xff == THUMB2_MOV_W_R7)
+                    .then(|| thumb2_nr(half(at(-4))?, prev))
+                    .flatten()
+            })?;
             (nr, svc)
         }
-        mov => (thumb_nr(mov)?, half(at(2))?),
+        mov => {
+            let nr = thumb_nr(mov)?;
+            number(nr)?;
+            (nr, half(at(2))?)
+        }
     };
     (svc == THUMB_SVC_ZERO || svc == THUMB_SVC_ZERO | nr as u16)
         .then(|| number(nr))

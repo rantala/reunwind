@@ -221,3 +221,74 @@ fn undefined_legacy_word_makes_the_whole_d_register_unavailable() {
         Err(UnwindError::BadReg)
     );
 }
+
+#[test]
+fn vfp_expression_stop_unwind_propagates_without_mutating_cursor() {
+    struct StopMemory;
+    impl reunwind_core::MemoryAccess for StopMemory {
+        fn read_u8(&self, _: u64) -> Result<u8, UnwindError> {
+            Err(UnwindError::StopUnwind)
+        }
+        fn read_u16(&self, _: u64) -> Result<u16, UnwindError> {
+            Err(UnwindError::StopUnwind)
+        }
+        fn read_u32(&self, _: u64) -> Result<u32, UnwindError> {
+            Err(UnwindError::StopUnwind)
+        }
+        fn read_u64(&self, _: u64) -> Result<u64, UnwindError> {
+            Err(UnwindError::StopUnwind)
+        }
+    }
+
+    // DW_OP_breg13 0; DW_OP_deref (reads memory through StopMemory).
+    let expr = [0x7du8, 0, 0x06];
+    let unwind = SliceMemory::new(0x5000, &expr);
+    for col in [D8, S16] {
+        let mut cursor = Cursor::new(&Sample).unwrap();
+        let mut r = row(0);
+        r.set_reg_rule(
+            col,
+            RegRule::ValExpression {
+                addr: 0x5000,
+                len: expr.len() as u64,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            cursor.step_dwarf(&r, &unwind, &StopMemory, &Sample),
+            Err(UnwindError::StopUnwind)
+        );
+        assert_eq!(cursor.pc(), 0x1000);
+    }
+}
+
+#[test]
+fn high_word_vfp_slot_at_32bit_boundary_only_fails_required_registers() {
+    // Save D8 at 0xFFFF_FFFC (the top 4 bytes of the 32-bit address space): S17 is at
+    // 0xFFFF_FFFC + 4 = 0x1_0000_0000, which overflows 32-bit memory_address.
+    let stack = 0x3000u32.to_le_bytes();
+    let mem = SliceMemory::new(0x8000, &stack);
+    let mut save = row(0);
+    // CFA = SP + 0 = 0x8000; place D8 at 0xFFFF_FFFC via offset from CFA.
+    save.set_reg_rule(D8, RegRule::Offset(0xffff_fffc_i64 - 0x8000))
+        .unwrap();
+
+    // Non-required destination (r0 <- S17): step succeeds with r0 undefined.
+    let mut cursor = Cursor::new(&Sample).unwrap();
+    assert_eq!(cursor.step_dwarf(&save, &mem, &mem, &Sample), Ok(true));
+    let mut read_r0 = row(4);
+    read_r0.set_reg_rule(0, RegRule::Register(S17)).unwrap();
+    read_r0.set_reg_rule(LR, RegRule::Offset(-4)).unwrap();
+    assert_eq!(cursor.step_dwarf(&read_r0, &mem, &mem, &Sample), Ok(true));
+    assert_eq!(cursor.location(0), reunwind_dwarf::RegisterLocation::Null);
+
+    // Required destination (LR <- S17): fails with BadFrame.
+    let mut cursor = Cursor::new(&Sample).unwrap();
+    assert_eq!(cursor.step_dwarf(&save, &mem, &mem, &Sample), Ok(true));
+    let mut read_lr = row(4);
+    read_lr.set_reg_rule(LR, RegRule::Register(S17)).unwrap();
+    assert_eq!(
+        cursor.step_dwarf(&read_lr, &mem, &mem, &Sample),
+        Err(UnwindError::BadFrame)
+    );
+}

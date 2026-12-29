@@ -60,7 +60,7 @@ pub enum Epilogue {
 fn imm32(mem: &impl CodeMemory, addr: u64) -> Option<u32> {
     let mut bytes = [0u8; 4];
     for (i, b) in bytes.iter_mut().enumerate() {
-        *b = mem.byte(addr.wrapping_add(i as u64))?;
+        *b = mem.byte(addr.checked_add(i as u64)?)?;
     }
     Some(u32::from_le_bytes(bytes))
 }
@@ -80,9 +80,12 @@ const RM_RIP_RELATIVE: u8 = 0b101;
 /// through a register, `[reg]`, `[reg + disp8]`, `[reg + disp32]` and `[rip + disp32]`.
 pub fn follows_call(mem: &impl CodeMemory, ra: u64) -> bool {
     // `b[i]` is the byte at `ra - 7 + i`; the longest form recognised is 6 bytes.
+    let Some(base) = ra.checked_sub(7) else {
+        return false;
+    };
     let mut b = [0u8; 7];
     for (i, slot) in b.iter_mut().enumerate() {
-        match mem.byte(ra.wrapping_sub(7).wrapping_add(i as u64)) {
+        match mem.byte(base + i as u64) {
             Some(v) => *slot = v,
             None => return false,
         }
@@ -108,7 +111,7 @@ pub fn follows_call(mem: &impl CodeMemory, ra: u64) -> bool {
 /// Whether `ip` is at a lazy-binding PLT entry: `jmp *GOT(%rip)` (`FF 25 disp32`), then
 /// `push $index` (`68 id`), then `jmp PLT0` (`E9 cd`) (AMD64 psABI v1.0 §5.3.1, Figure 5.2).
 pub fn is_lazy_plt_entry(mem: &impl CodeMemory, ip: u64) -> bool {
-    let at = |off: u64| mem.byte(ip.wrapping_add(off));
+    let at = |off: u64| ip.checked_add(off).and_then(|addr| mem.byte(addr));
     at(0) == Some(0xff) && at(1) == Some(0x25) && at(6) == Some(0x68) && at(11) == Some(0xe9)
 }
 
@@ -147,26 +150,34 @@ pub fn scan_epilogue(mem: &impl CodeMemory, ip: u64) -> Epilogue {
             0x5c => return other,
             0x58..=0x5f => {
                 frame.pop(op - 0x58);
-                pc = pc.wrapping_add(1);
+                let Some(next) = pc.checked_add(1) else {
+                    return Epilogue::Unfollowable;
+                };
+                pc = next;
                 continue;
             }
             // LEAVE restores %rsp from %rbp, which the frame-pointer walk handles.
             0xc9 => return Epilogue::Unfollowable,
             _ => {}
         }
-        let Some(op2) = mem.byte(pc.wrapping_add(1)) else {
+        let Some(op2) = pc.checked_add(1).and_then(|addr| mem.byte(addr)) else {
             return other;
         };
         match (op, op2) {
             (0xf3, 0xc3) => return Epilogue::Inside(frame),
             (0x41, 0x58..=0x5f) => {
                 frame.pop(8 + (op2 - 0x58));
-                pc = pc.wrapping_add(2);
+                let Some(next) = pc.checked_add(2) else {
+                    return Epilogue::Unfollowable;
+                };
+                pc = next;
                 continue;
             }
             // REX.W ADD with ModR/M C4 (mode 11, /0, r/m %rsp): `add $imm, %rsp`.
-            (0x48, 0x83 | 0x81) if first && mem.byte(pc.wrapping_add(2)) == Some(0xc4) => {
-                let Some(imm_lo) = mem.byte(pc.wrapping_add(3)) else {
+            (0x48, 0x83 | 0x81)
+                if first && pc.checked_add(2).and_then(|addr| mem.byte(addr)) == Some(0xc4) =>
+            {
+                let Some(imm_lo) = pc.checked_add(3).and_then(|addr| mem.byte(addr)) else {
                     return other;
                 };
                 if op2 == 0x83 {
@@ -175,13 +186,19 @@ pub fn scan_epilogue(mem: &impl CodeMemory, ip: u64) -> Epilogue {
                         return other;
                     }
                     frame.ra_offset = u64::from(imm_lo);
-                    pc = pc.wrapping_add(4);
+                    let Some(next) = pc.checked_add(4) else {
+                        return Epilogue::Unfollowable;
+                    };
+                    pc = next;
                 } else {
-                    match imm32(mem, pc.wrapping_add(3)) {
+                    match pc.checked_add(3).and_then(|addr| imm32(mem, addr)) {
                         Some(imm) if imm & 0x8000_0000 == 0 => frame.ra_offset = u64::from(imm),
                         _ => return Epilogue::Unfollowable,
                     }
-                    pc = pc.wrapping_add(7);
+                    let Some(next) = pc.checked_add(7) else {
+                        return Epilogue::Unfollowable;
+                    };
+                    pc = next;
                 }
             }
             _ => return other,
@@ -199,24 +216,25 @@ pub fn decode_prologue(mem: &impl CodeMemory, start: u64, ip: u64) -> Option<Dec
     // Depth of each push below the entry `%rsp`, converted to `%rsp`-relative offsets at the end.
     let mut depth = 0u64;
     let mut pushed_at = [None::<u64>; 16];
-    let mut push = |enc: u8, depth: &mut u64| {
-        *depth += 8;
+    let mut push = |enc: u8, depth: &mut u64| -> Option<()> {
+        *depth = depth.checked_add(8)?;
         pushed_at[ENCODING_TO_DWARF[usize::from(enc & 15)]].get_or_insert(*depth);
+        Some(())
     };
     let mut pc = start;
     while pc < ip {
         let op = mem.byte(pc)?;
         if let 0x50..=0x57 = op {
-            push(op - 0x50, &mut depth);
+            push(op - 0x50, &mut depth)?;
             pc = pc.checked_add(1)?;
             continue;
         }
-        let b1 = mem.byte(pc.wrapping_add(1))?;
-        let b2 = mem.byte(pc.wrapping_add(2))?;
-        let b3 = mem.byte(pc.wrapping_add(3))?;
+        let b1 = mem.byte(pc.checked_add(1)?)?;
+        let b2 = mem.byte(pc.checked_add(2)?)?;
+        let b3 = mem.byte(pc.checked_add(3)?)?;
         match (op, b1, b2, b3) {
             (0x41, 0x50..=0x57, _, _) => {
-                push(8 + (b1 - 0x50), &mut depth);
+                push(8 + (b1 - 0x50), &mut depth)?;
                 pc = pc.checked_add(2)?;
             }
             (0xf3, 0x0f, 0x1e, 0xfa) => pc = pc.checked_add(4)?,
@@ -231,7 +249,7 @@ pub fn decode_prologue(mem: &impl CodeMemory, start: u64, ip: u64) -> Option<Dec
                 pc = pc.checked_add(4)?;
             }
             (0x48, 0x81, 0xec, _) => {
-                let imm = imm32(mem, pc.wrapping_add(3))?;
+                let imm = imm32(mem, pc.checked_add(3)?)?;
                 if imm & 0x8000_0000 != 0 {
                     return None;
                 }
@@ -443,5 +461,54 @@ mod tests {
             },
             0x400
         ));
+    }
+
+    #[test]
+    fn decoders_do_not_wrap_across_address_space_boundaries() {
+        /// Maps every address to a constant byte or wraps around to detect bad wraparound.
+        struct WrapMem;
+        impl CodeMemory for WrapMem {
+            fn byte(&self, addr: u64) -> Option<u8> {
+                match addr {
+                    // Place `call *%rax` at the top of the address space and `ret` at 0.
+                    0xffff_ffff_ffff_fffe => Some(0xff),
+                    0xffff_ffff_ffff_ffff => Some(0xd0),
+                    0 => Some(0xc3),
+                    // Place a lazy PLT tail at low addresses.
+                    4 => Some(0x68),
+                    9 => Some(0xe9),
+                    _ => Some(0x90),
+                }
+            }
+        }
+        // `ra < 7` must not wrap around to `u64::MAX - ...`.
+        assert!(!follows_call(&WrapMem, 0));
+        assert!(!follows_call(&WrapMem, 6));
+        // `pop %rbx` at `u64::MAX` must not wrap to `ret` at 0.
+        struct PopAtMax;
+        impl CodeMemory for PopAtMax {
+            fn byte(&self, addr: u64) -> Option<u8> {
+                match addr {
+                    u64::MAX => Some(0x5b),
+                    0 => Some(0xc3),
+                    _ => None,
+                }
+            }
+        }
+        assert_eq!(scan_epilogue(&PopAtMax, u64::MAX), Epilogue::Unfollowable);
+        // Lazy PLT at `u64::MAX - 1` (`ff 25` at top, `68`/`e9` wrapped to low addresses).
+        struct PltWrap;
+        impl CodeMemory for PltWrap {
+            fn byte(&self, addr: u64) -> Option<u8> {
+                match addr {
+                    0xffff_ffff_ffff_fffe => Some(0xff),
+                    0xffff_ffff_ffff_ffff => Some(0x25),
+                    4 => Some(0x68),
+                    9 => Some(0xe9),
+                    _ => Some(0),
+                }
+            }
+        }
+        assert!(!is_lazy_plt_entry(&PltWrap, u64::MAX - 1));
     }
 }

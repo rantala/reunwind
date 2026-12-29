@@ -133,10 +133,11 @@ pub(crate) fn trampoline_context(mem: &dyn MemoryAccess, ip: u64) -> Option<u64>
     let (_, pushed) = SIGRETURN_BOUNDARIES.into_iter().find(|&(at, _)| {
         SIGRETURN_INSNS[at as usize] == first
             && ip.checked_sub(at).is_some_and(|start| {
-                SIGRETURN_INSNS
-                    .iter()
-                    .zip(start..)
-                    .all(|(&byte, addr)| mem.read_u8(addr) == Ok(byte))
+                SIGRETURN_INSNS.iter().enumerate().all(|(off, &byte)| {
+                    start
+                        .checked_add(off as u64)
+                        .is_some_and(|addr| mem.read_u8(addr) == Ok(byte))
+                })
             })
     })?;
     Some(pushed + SIGFRAME_UC)

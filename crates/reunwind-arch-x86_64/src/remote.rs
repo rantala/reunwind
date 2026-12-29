@@ -1438,20 +1438,27 @@ fn step_decoded_frame(c: &mut RemoteCursor, mem: &StopWatch<'_>) -> Result<bool,
     let Some(ra_addr) = rsp.checked_add(frame.ra_offset) else {
         return Ok(false);
     };
+    let Some(new_cfa) = ra_addr.checked_add(8) else {
+        return Ok(false);
+    };
     let Some(ra) = probe(mem.read_u64(ra_addr))? else {
         return Ok(false);
     };
+    if ra == 0 {
+        return Ok(false);
+    }
     let called = fallback::follows_call(mem, ra);
     mem.result()?;
     if !called {
         return Ok(false);
     }
     for reg in DECODED_CALLEE_SAVED {
-        if let Some(off) = frame.saved[reg as usize] {
-            c.locs[reg as usize] = RegLoc::Mem(rsp.wrapping_add(off));
+        if let Some(off) = frame.saved[reg as usize]
+            && let Some(slot) = rsp.checked_add(off)
+        {
+            c.locs[reg as usize] = RegLoc::Mem(slot);
         }
     }
-    let new_cfa = ra_addr.wrapping_add(8);
     c.locs[X86_64Regnum::Rip as usize] = RegLoc::Mem(ra_addr);
     c.locs[X86_64Regnum::Rsp as usize] = RegLoc::Val(new_cfa);
     c.cfa = new_cfa;
@@ -1515,7 +1522,9 @@ fn step_bad_call_target(c: &mut RemoteCursor, mem: &dyn MemoryAccess) -> Result<
     if probe(mem.read_u8(ra))?.is_none() {
         return Ok(());
     }
-    let new_cfa = rsp.wrapping_add(8);
+    let Some(new_cfa) = rsp.checked_add(8) else {
+        return Ok(());
+    };
     c.locs[X86_64Regnum::Rip as usize] = RegLoc::Mem(rsp);
     c.locs[X86_64Regnum::Rsp as usize] = RegLoc::Val(new_cfa);
     c.cfa = new_cfa;
@@ -1544,8 +1553,12 @@ fn step_frame_pointer(c: &mut RemoteCursor, mem: &dyn MemoryAccess) -> Result<()
         c.ip = 0;
         return Ok(());
     }
-    let ra_addr = rbp.wrapping_add(8);
-    let new_cfa = rbp.wrapping_add(16);
+    let Some(ra_addr) = rbp.checked_add(8) else {
+        return Ok(());
+    };
+    let Some(new_cfa) = rbp.checked_add(16) else {
+        return Ok(());
+    };
     let ip = probe(mem.read_u64(ra_addr))?.unwrap_or(0);
     // unw_get_save_loc(3), unw_set_reg(3): the frame record is the register's
     // save slot, so report it and let the caller write to it.
@@ -1831,5 +1844,55 @@ mod tests {
             assert!(RemoteCursor::cursor_ptr_valid(aligned));
         }
         assert_eq!(buf[0], CURSOR_MAGIC);
+    }
+
+    #[test]
+    fn frame_pointer_and_bad_call_reject_top_of_address_space_wrap() {
+        struct TopMem;
+        impl MemoryAccess for TopMem {
+            fn read_u8(&self, _addr: u64) -> Result<u8, UnwindError> {
+                Ok(0xff)
+            }
+            fn read_u16(&self, _addr: u64) -> Result<u16, UnwindError> {
+                Ok(u16::MAX)
+            }
+            fn read_u32(&self, _addr: u64) -> Result<u32, UnwindError> {
+                Ok(u32::MAX)
+            }
+            fn read_u64(&self, _addr: u64) -> Result<u64, UnwindError> {
+                Ok(u64::MAX)
+            }
+        }
+        let mut space = crate::abi::UnwAddrSpace::new_local(resume_accessors());
+        space.is_local = false;
+        let mut bank = ResumeBank {
+            regs: [0; NUM_REGS],
+            stack: [0; 512],
+            seen_at_resume: [0; NUM_REGS],
+            resume_calls: 0,
+        };
+        bank.regs[X86_64Regnum::Rip as usize] = 0x401000;
+        bank.regs[X86_64Regnum::Rsp as usize] = u64::MAX - 15;
+        bank.regs[X86_64Regnum::Rbp as usize] = u64::MAX - 15;
+
+        let mut cursor = UnwCursor::default();
+        // SAFETY: `cursor`, `space`, and `bank` live through the test.
+        let rc = unsafe {
+            init_remote(
+                &raw mut cursor,
+                &raw mut space,
+                (&raw mut bank).cast::<c_void>(),
+            )
+        };
+        assert_eq!(rc, 0);
+        // SAFETY: `init_remote` wrote a `RemoteCursor`.
+        let remote = unsafe { &mut *(&raw mut cursor).cast::<RemoteCursor>() };
+        step_frame_pointer(remote, &TopMem).unwrap();
+        assert_eq!((remote.ip, remote.cfa), (0x401000, u64::MAX - 15));
+
+        remote.cfa = u64::MAX - 7;
+        remote.locs[X86_64Regnum::Rsp as usize] = RegLoc::Val(u64::MAX - 7);
+        step_bad_call_target(remote, &TopMem).unwrap();
+        assert_eq!((remote.ip, remote.cfa), (0x401000, u64::MAX - 7));
     }
 }

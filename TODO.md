@@ -66,10 +66,6 @@ The review found no new work for `reunwind-core`, `reunwind-panic`,
 
 ### reunwind-arch-x86_64
 
-- [ ] Replace the unbounded address range in FreeBSD `trampoline_context`
-      with checked offsets. A matching byte at `u64::MAX` can overflow the
-      iterator. Check short return addresses and frame-slot arithmetic in
-      `follows_call` and the fallback steppers for wraparound too.
 - [ ] Route unaligned `RegLoc::Mem` reads and writes in `remote.rs` through
       aligned accessor words. Test a save spanning two words and failure
       on the second write.

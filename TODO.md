@@ -193,9 +193,6 @@ The review found no new work for `reunwind-core`, `reunwind-panic`,
 
 ### reunwind-common-x86
 
-- [ ] **Reproduced** with `cargo check -p reunwind-common-x86 --tests
-      --target aarch64-unknown-linux-gnu`. Give the
-      `set_fpreg_reads_only_the_register` test the same gate as `remote`.
 - [ ] Respect explicit `DW_CFA_undefined` for MXCSR in `other_snapshot`
       and `restore_signal` so resume cannot reinstall the signal value.
 - [ ] Check ownership in the direct Rust cursor initializers or document

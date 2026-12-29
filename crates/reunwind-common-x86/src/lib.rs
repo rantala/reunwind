@@ -166,6 +166,11 @@ mod tests {
     }
 
     // Checked by Miri: a C caller may leave the bytes past the register uninitialized.
+    #[cfg(all(
+        target_os = "linux",
+        target_endian = "little",
+        any(target_arch = "x86", target_arch = "x86_64")
+    ))]
     #[test]
     fn set_fpreg_reads_only_the_register() {
         for (reg, width) in [(ST0, 10), (XMM0_LO, 8), (XMM0, 16)] {

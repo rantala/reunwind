@@ -128,15 +128,13 @@ fn fde_header(kind: Kind, f: &[&str], range: &str) -> Option<OFde> {
     })
 }
 
-/// Kind of a call frame section from the heading of its dump. Repeated sections use the same
-/// offsets, and the audit reads only the first one.
-fn section_kind(heading: &str, seen: &mut Vec<Kind>) -> Option<Kind> {
-    let kind = if heading.contains("debug_frame") {
-        Kind::Debug
-    } else if heading.contains("eh_frame") {
-        Kind::Eh
-    } else {
-        return None;
+/// Kind of a call frame section from the section name in a dump heading. Repeated sections
+/// use the same offsets, and the audit reads only the first one.
+fn section_kind(name: &str, seen: &mut Vec<Kind>) -> Option<Kind> {
+    let kind = match name {
+        ".debug_frame" | ".zdebug_frame" => Kind::Debug,
+        ".eh_frame" => Kind::Eh,
+        _ => return None,
     };
     if seen.contains(&kind) {
         return None;
@@ -176,9 +174,12 @@ impl ReadelfParser {
     /// Feed one line; returns a completed FDE when one ends.
     pub fn line(&mut self, line: &str) -> Option<OFde> {
         let t = line.trim_end();
-        if t.starts_with("Contents of the ") {
+        if let Some(rest) = t.strip_prefix("Contents of the ") {
             let done = self.flush();
-            self.kind = section_kind(t, &mut self.seen);
+            self.in_table = false;
+            self.cur_cie = None;
+            let name = rest.split_whitespace().next().unwrap_or("");
+            self.kind = section_kind(name, &mut self.seen);
             return done;
         }
         let f: Vec<&str> = t.split_whitespace().collect();
@@ -349,9 +350,11 @@ impl LlvmParser {
 
     pub fn line(&mut self, line: &str) -> Option<OFde> {
         let t = line.trim_end();
-        if t.ends_with(" contents:") && t.starts_with('.') {
+        if let Some(name) = t.strip_suffix(" contents:")
+            && name.starts_with('.')
+        {
             let done = self.flush();
-            self.kind = section_kind(t, &mut self.seen);
+            self.kind = section_kind(name, &mut self.seen);
             return done;
         }
         let f: Vec<&str> = t.split_whitespace().collect();

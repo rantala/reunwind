@@ -67,6 +67,44 @@ fn only_the_first_section_of_a_kind_is_compared() {
     assert_eq!(out[0].start, 0x1000);
 }
 
+/// GNU readelf 2.46 prints `.eh_frame_hdr` before `.eh_frame`. The header section must not
+/// claim the `Kind::Eh` slot or prevent `.eh_frame` FDEs from being parsed.
+#[test]
+fn eh_frame_hdr_heading_does_not_mask_eh_frame() {
+    let mut re = ReadelfParser::new(EM_X86_64);
+    let mut out = Vec::new();
+    for line in [
+        "Contents of the .eh_frame_hdr section:",
+        "  Version: 1",
+        "Contents of the .eh_frame section:",
+        "00000000 0000000000000014 00000000 CIE \"zR\" cf=1 df=-8 ra=16",
+        "   LOC           CFA      ra    ",
+        "0000000000000000 rsp+8    c-8   ",
+        "00000018 0000000000000014 0000001c FDE cie=00000000 pc=0000000000001000..0000000000001020",
+    ] {
+        out.extend(re.line(line));
+    }
+    out.extend(re.flush());
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].kind, Some(Kind::Eh));
+    assert_eq!(out[0].start, 0x1000);
+
+    let mut ll = LlvmParser::new(EM_X86_64);
+    let mut ll_out = Vec::new();
+    for line in [
+        ".eh_frame_hdr contents:",
+        ".eh_frame contents:",
+        "00000018 00000014 0000001c FDE cie=00000000 pc=00001000...00001020",
+        "  0x1000: CFA=RSP+8: RIP=[CFA-8]",
+    ] {
+        ll_out.extend(ll.line(line));
+    }
+    ll_out.extend(ll.flush());
+    assert_eq!(ll_out.len(), 1);
+    assert_eq!(ll_out[0].kind, Some(Kind::Eh));
+    assert_eq!(ll_out[0].start, 0x1000);
+}
+
 /// DWARF 5 §6.4.1: a row always has a CFA rule, but need not name a register.
 #[test]
 fn readelf_rows_with_only_a_cfa() {

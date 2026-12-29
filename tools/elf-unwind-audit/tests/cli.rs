@@ -555,7 +555,12 @@ fn incomplete_and_skipped_oracles_are_counted() {
     let dir = TempDir::new("incomplete");
     let exe = std::env::current_exe().unwrap();
     // End after a known heading and a few FDEs, then hang.
-    let script = "#!/bin/sh\nreadelf \"$@\" | head -n 200\nexec sleep 60\n";
+    let script = concat!(
+        "#!/bin/sh\n",
+        "readelf \"$@\" | awk '/^Contents of the \\.eh_frame section:/ { on = 1 } ",
+        "on { print; if (++n == 200) exit }'\n",
+        "exec sleep 60\n",
+    );
     let tool = dir.write("readelf", script.as_bytes());
     fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
     let run = |args: &[&str]| {
@@ -572,6 +577,10 @@ fn incomplete_and_skipped_oracles_are_counted() {
     assert!(text.contains("timed out after 2s"), "{text}");
     assert!(text.contains("oracle:readelf:incomplete\t1"));
     assert!(text.contains("oracle:readelf:fdes-compared"));
+    assert!(
+        !text.contains("oracle:readelf:fdes-compared\t0\n"),
+        "{text}"
+    );
     assert!(!text.contains("diff:"), "{text}");
     let text = run(&["--oracle-max-size", "100"]);
     assert!(text.contains("oracle:skipped-large-file\t1"), "{text}");

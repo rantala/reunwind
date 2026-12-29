@@ -434,12 +434,6 @@ kernels and retain the existing paths where the interfaces are unavailable.
 
 ## elf-unwind-audit
 
-- [ ] **Reproduced** with GNU readelf 2.46 in all three x86-64 verifier
-      configurations. [section_kind](tools/elf-unwind-audit/src/oracle.rs)
-      consumes `.eh_frame_hdr` as `.eh_frame`, then skips the real section
-      and compares zero FDEs. Match whole section names and test both
-      headings in order. Run `cargo test -p elf-unwind-audit --test cli
-      oracles_use_the_c_locale_and_must_print_known_headings`.
 - [ ] Grow zlib output as decoding progresses in `elf.rs`. A tiny truncated
       stream can reserve its entire declared size up front. Retain the
       2 GiB limit and exact size and checksum checks.

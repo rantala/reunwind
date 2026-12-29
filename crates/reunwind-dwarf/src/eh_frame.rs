@@ -234,8 +234,8 @@ pub fn search_remote_unwind_table<M: MemoryAccess + ?Sized, T>(
         &mut resolve,
     );
     match found {
-        Err(UnwindError::NoInfo) => {
-            search_undeclared_entries(entry_count, ip, header, read, resolve)
+        Err(UnwindError::NoInfo) if format != TableFormat::Sdata4IpOffset => {
+            search_undeclared_entries(entry_count, base & mask, ip, header, read, resolve)
         }
         result => result,
     }
@@ -290,6 +290,7 @@ fn index_header<M: MemoryAccess + ?Sized>(
 #[inline(never)]
 fn search_undeclared_entries<T>(
     count: u64,
+    base: u64,
     ip: u64,
     header: impl FnOnce() -> Result<Option<(u64, u64)>, UnwindError>,
     read: impl Fn(u64) -> Result<(u64, u64), UnwindError>,
@@ -301,20 +302,43 @@ fn search_undeclared_entries<T>(
     // Why: A caller such as perf passes a short count on unchecked, and the pinned search
     // (commit f020b240) stops there. Unused slots that LLD leaves are zero, so they end the
     // sorted part. The lookup costs one more read otherwise.
-    let known = count.checked_sub(1).map(&read).transpose()?;
+    let known = match count.checked_sub(1) {
+        Some(idx) => match read(idx) {
+            Ok(entry) => Some(entry),
+            Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+            Err(_) => return Err(UnwindError::NoInfo),
+        },
+        None => None,
+    };
     if known.is_some_and(|(start, _)| start > ip) {
         return Err(UnwindError::NoInfo);
     }
     let (eh_frame, capacity) = header()?
         .filter(|&(_, capacity)| capacity > count)
         .ok_or(UnwindError::NoInfo)?;
-    let last = known.map_or_else(|| read(0), Ok)?.0;
+    let is_real_slot = |entry: (u64, u64)| -> bool {
+        // LLD zero-fills unused trailing slots; relative to `base` they decode to `(base, base)`.
+        // Also require the FDE pointer to fall on `.eh_frame`'s side of `base`.
+        if entry == (base, base) || entry.1 < eh_frame {
+            return false;
+        }
+        eh_frame >= base || entry.1 < base
+    };
+    let last = match known {
+        Some((start, _)) => start,
+        None => match read(0) {
+            Ok(entry) if is_real_slot(entry) => entry.0,
+            Ok(_) => return Err(UnwindError::NoInfo),
+            Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+            Err(_) => return Err(UnwindError::NoInfo),
+        },
+    };
     let (mut lo, mut hi) = (count, capacity);
     let mut candidate = None;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         match read(mid) {
-            Ok(entry) if (last..=ip).contains(&entry.0) => {
+            Ok(entry) if is_real_slot(entry) && (last..=ip).contains(&entry.0) => {
                 candidate = Some(entry.1);
                 lo = mid + 1;
             }
@@ -322,7 +346,7 @@ fn search_undeclared_entries<T>(
             _ => hi = mid,
         }
     }
-    match candidate.filter(|&addr| addr >= eh_frame).map(&mut resolve) {
+    match candidate.map(&mut resolve) {
         // These entries are a guess, so a bad record is still a miss.
         None | Some(Err(UnwindError::NoInfo)) => Err(UnwindError::NoInfo),
         Some(Err(error)) if error != UnwindError::StopUnwind => Err(UnwindError::NoInfo),
@@ -2491,5 +2515,83 @@ mod tests {
         };
         assert_eq!(find(&narrow, ip), Ok(fde));
         assert_eq!(find(&bases, load_bias + 0x1200), Err(UnwindError::NoInfo));
+    }
+
+    #[test]
+    fn undeclared_search_ignores_lld_zero_padding_above_base_and_probe_errors() {
+        use crate::pe::{DW_EH_PE_DATAREL, DW_EH_PE_UDATA4};
+        // Build an `.eh_frame_hdr` at HDR = 0x2000 with space for 6 entries (48 bytes) before
+        // `.eh_frame` at 0x203c:
+        // - slot 0 (declared): start = 0x1000 (< HDR), fde = 0x203c
+        // - slot 1 (undeclared): start = 0x2200 (> HDR), fde = 0x2050
+        // - slots 2..6: LLD zero-padded `(0, 0)` which decode to `(HDR, HDR)`.
+        const HDR: u64 = 0x2000;
+        const TABLE: u64 = HDR + 12;
+        const EH_FRAME: u64 = TABLE + 6 * 8;
+        let mut buf = [0u8; 12 + 6 * 8];
+        buf[0] = 1; // version
+        buf[1] = DW_EH_PE_PCREL | DW_EH_PE_SDATA4;
+        buf[2] = DW_EH_PE_UDATA4;
+        buf[3] = DW_EH_PE_DATAREL | DW_EH_PE_SDATA4;
+        let eh_rel = (EH_FRAME - (HDR + 4)) as i32;
+        buf[4..8].copy_from_slice(&eh_rel.to_le_bytes());
+        buf[8..12].copy_from_slice(&1u32.to_le_bytes()); // short declared count = 1
+        // Slot 0: start = 0x1000, fde = EH_FRAME.
+        buf[12..16].copy_from_slice(&((0x1000i64 - HDR as i64) as i32).to_le_bytes());
+        buf[16..20].copy_from_slice(&((EH_FRAME as i64 - HDR as i64) as i32).to_le_bytes());
+        // Slot 1 (undeclared): start = 0x2200 (> HDR), fde = EH_FRAME + 0x14.
+        buf[20..24].copy_from_slice(&((0x2200i64 - HDR as i64) as i32).to_le_bytes());
+        buf[24..28]
+            .copy_from_slice(&(((EH_FRAME + 0x14) as i64 - HDR as i64) as i32).to_le_bytes());
+        // Slots 2..6 remain all-zero LLD padding.
+
+        let mem = SliceMemory::new(HDR, &buf);
+        let found = search_remote_unwind_table(
+            &mem,
+            TABLE,
+            1,
+            HDR,
+            TableFormat::Sdata4Segbase,
+            0x2210,
+            8,
+            |fde| {
+                assert_ne!(fde, HDR, "zero padding must never reach resolve");
+                if fde == EH_FRAME + 0x14 {
+                    Ok(fde)
+                } else {
+                    Err(UnwindError::NoInfo)
+                }
+            },
+        );
+        assert_eq!(found, Ok(EH_FRAME + 0x14));
+
+        // Oversized entry_count (7 > 6 mapped slots): binary search probes slots 3, 1, 0
+        // (all > 0x0800) and misses with NoInfo, then undeclared search probes slot 6
+        // (unmapped) and must preserve NoInfo instead of turning it into Invalid.
+        let oversized = search_remote_unwind_table(
+            &mem,
+            TABLE,
+            7,
+            HDR,
+            TableFormat::Sdata4Segbase,
+            0x0800,
+            8,
+            Ok,
+        );
+        assert_eq!(oversized, Err(UnwindError::NoInfo));
+
+        // Short count 0 with readable 12-byte header and unreadable table entries must yield NoInfo.
+        let header_only = SliceMemory::new(HDR, &buf[..12]);
+        let missing = search_remote_unwind_table(
+            &header_only,
+            TABLE,
+            0,
+            HDR,
+            TableFormat::Sdata4Segbase,
+            0x2210,
+            8,
+            Ok,
+        );
+        assert_eq!(missing, Err(UnwindError::NoInfo));
     }
 }

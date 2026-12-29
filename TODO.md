@@ -356,11 +356,6 @@ access, three recovered frames and a second stop after resume.
 
 ## reunwind-dwarf
 
-- [ ] In [search_undeclared_entries](crates/reunwind-dwarf/src/eh_frame.rs),
-      recognize LLD padding before applying the segment base. A zero pair
-      becomes `(base, base)` and can displace the last real candidate.
-      Test a short count, a PC above the base and unreadable speculative
-      slots. Keep an ordinary miss as `NoInfo`.
 - [ ] Preserve `StopUnwind` through index recovery, zero-padding reads,
       malformed `.debug_frame` record skips and `apply_extra_registers`.
       Test that an earlier index error cannot mask the explicit stop.

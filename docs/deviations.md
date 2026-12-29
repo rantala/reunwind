@@ -132,7 +132,7 @@ Code: `crates/libunwind-cabi/src/native32/dynamic.rs`, `crates/libunwind-cabi/sr
 
 Read the .eh_frame section of an i386 file that has no .eh_frame_hdr. libunwind finds no CFI for it and follows EBP instead.
 
-**Why:** .eh_frame_hdr is only an index, and GNU ld writes it only for --eh-frame-hdr. In a -O2 program without it, libunwind ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) reported one PC in libc over and over. It reads the section on 64-bit targets.
+**Why:** .eh_frame_hdr is only an index, and GNU ld writes it only for --eh-frame-hdr. In a -O2 program without it, libunwind ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) reported one PC in libc over and over. It reads the section on 64-bit targets.
 
 Code: `crates/libunwind-cabi/src/native32/elf.rs`
 
@@ -954,9 +954,9 @@ Code: `crates/reunwind-dwarf/src/expr.rs`
 
 ## `expression-unknown-register` (DWARF 5 §2.5.1.2)
 
-Fail when the expression reads a register that the target does not track. libunwind reads register 0 instead and can compute a wrong CFA.
+Fail when DW_OP_breg0..31 or DW_OP_bregx reads a register that the target does not track. For decoded operands outside its DWARF register map, libunwind reads register 0 instead and can compute a wrong CFA.
 
-**Why:** libunwind's register maps turn an unknown number into 0, since [commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885) also one with bit 31 set. The object being unwound supplies the number, so pass on all 64 bits.
+**Why:** libunwind's dwarf_to_unw_regnum maps out-of-range operands to 0, since [commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885) also those with bit 31 set. 32-bit targets fail ULEB128 decoding above u32::MAX, and AArch64 forwards columns up to 95 to its register accessor. The object being unwound supplies the number, so pass on all 64 bits.
 
 Code: `crates/reunwind-dwarf/src/expr.rs`
 

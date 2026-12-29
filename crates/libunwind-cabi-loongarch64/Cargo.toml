@@ -14,7 +14,6 @@ rust-version.workspace = true
 [lib]
 name = "unwind_loongarch64"
 crate-type = ["cdylib", "staticlib"]
-test = false
 doctest = false
 
 [build-dependencies]

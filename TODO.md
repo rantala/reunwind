@@ -173,13 +173,6 @@ The review found no new work for `reunwind-core`, `reunwind-panic`,
 - [ ] **Verify** a sample at the second instruction of the Linux signal
       restorer. Check recovery at both the load and the syscall.
 
-### libunwind-cabi-loongarch64
-
-- [ ] Compare remote `get_proc_info` with `get_proc_info_by_ip` for
-      metadata-only requests. Check the provider's `need_unwind_info`,
-      dynamic lookup stops and release calls while retaining the
-      documented fallback range on an ordinary miss.
-
 ### reunwind-arch-s390x
 
 - [ ] **Verify** a nonzero return PC with SP zero and successive rows
@@ -267,12 +260,6 @@ access, three recovered frames and a second stop after resume.
 - [ ] **Verify** first use of a foreign base on a small signal stack.
       Measure `initialize_base` with the large RV64 and LoongArch64
       cursor and its temporary context.
-- [ ] **Verify** callback re-entry in `libunwind-cabi-aarch64`,
-      `libunwind-cabi-riscv` and `libunwind-cabi-loongarch64`. In each
-      `remote.rs`, check cursor queries from name, row and resume
-      callbacks for overlapping mutable borrows. In particular,
-      `cursor_name` reads the cursor again after calling the provider.
-      Releasing a debug claim alone does not end a Rust borrow.
 
 ### libunwind-setjmp-cabi
 

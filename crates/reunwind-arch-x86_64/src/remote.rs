@@ -530,7 +530,7 @@ impl RemoteCursor {
 /// `cursor` must be a valid initialized cursor.
 pub unsafe fn resume(cursor: *mut UnwCursor) -> c_int {
     // SAFETY: The caller keeps the initialized cursor readable for this borrow.
-    let mut c = match unsafe { RemoteCursor::from_raw(cursor) } {
+    let c = match unsafe { RemoteCursor::from_raw(cursor) } {
         Ok(c) => c,
         Err(e) => return e.to_c_return(),
     };
@@ -565,10 +565,10 @@ pub unsafe fn resume(cursor: *mut UnwCursor) -> c_int {
     }
 
     let (as_ptr, as_arg) = (c.as_ptr, c.as_arg);
-    // Release the debug claim before the transfer: a successful resume
-    // does not return through this frame, and the resume accessor may
-    // read registers through the public API on this cursor.
-    c.release_claim();
+    // End both the cursor borrow and debug claim before the transfer: a successful
+    // resume does not return through this frame, and the resume accessor may
+    // inspect or modify registers through the public API on this cursor.
+    drop(c);
     // SAFETY: Invokes address-space `resume` accessor with validated cursor pointer.
     unsafe { resume_fn(as_ptr, cursor, as_arg) }
 }

@@ -169,9 +169,32 @@ const _: () = assert!(size_of::<RemoteCursor>() <= size_of::<UnwCursor>());
 const _: () = assert!(align_of::<RemoteCursor>() <= align_of::<UnwCursor>());
 
 impl RemoteCursor {
-    /// SAFETY: The caller grants exclusive access to an initialized cursor
+    /// SAFETY: The caller keeps the initialized cursor live and read-only
     /// for 'a and keeps its target and callback argument live.
     unsafe fn from_raw<'a>(
+        cursor: *mut UnwCursor,
+    ) -> Result<reunwind_cabi_common::cursor_claim::ClaimedShared<'a, Self>, UnwindError> {
+        if cursor.is_null() || !cursor.is_aligned() {
+            return Err(UnwindError::Invalid);
+        }
+        // Claim the storage before reading any of it (debug builds only).
+        let claim = reunwind_cabi_common::cursor_claim::CursorClaim::enter(cursor)?;
+        let raw = cursor.cast::<Self>();
+        // SAFETY: The C API supplies a full cursor buffer, and initialized cursors have this marker.
+        if unsafe { ptr::addr_of!((*raw).magic).read() } != CURSOR_MAGIC {
+            return Err(UnwindError::Invalid);
+        }
+        // SAFETY: The caller grants shared access to this backend's initialized
+        // cursor for the returned lifetime. Its size and alignment are checked above.
+        Ok(reunwind_cabi_common::cursor_claim::ClaimedShared::new(
+            unsafe { &*raw },
+            claim,
+        ))
+    }
+
+    /// SAFETY: The caller grants exclusive access to an initialized cursor
+    /// for 'a and keeps its target and callback argument live.
+    unsafe fn from_raw_mut<'a>(
         cursor: *mut UnwCursor,
     ) -> Result<reunwind_cabi_common::cursor_claim::Claimed<'a, Self>, UnwindError> {
         if cursor.is_null() || !cursor.is_aligned() {
@@ -365,7 +388,7 @@ pub unsafe fn init_remote(
 /// `cursor` must point to initialized `unw_cursor_t` storage owned exclusively by the caller for the call. All remaining pointers must satisfy the corresponding `libunwind` man-page contract for this entry point.
 pub unsafe fn step(cursor: *mut UnwCursor) -> c_int {
     // SAFETY: The C caller supplies exclusive access to its cursor.
-    unsafe { RemoteCursor::from_raw(cursor) }
+    unsafe { RemoteCursor::from_raw_mut(cursor) }
         .and_then(|mut c| {
             reunwind_cabi_common::step_trace::traced(
                 "riscv",
@@ -404,7 +427,7 @@ pub unsafe fn set_reg(cursor: *mut UnwCursor, reg: c_int, value: UnwWord) -> c_i
         return UnwindError::BadReg.to_c_return();
     }
     // SAFETY: The C caller supplies exclusive access to its cursor.
-    unsafe { RemoteCursor::from_raw(cursor) }.map_or_else(UnwindError::to_c_return, |mut c| {
+    unsafe { RemoteCursor::from_raw_mut(cursor) }.map_or_else(UnwindError::to_c_return, |mut c| {
         c.set_reg(reg as u64, value)
     })
 }
@@ -436,7 +459,7 @@ pub unsafe fn set_fpreg(cursor: *mut UnwCursor, reg: c_int, value: UnwFpreg) -> 
         return UnwindError::BadReg.to_c_return();
     }
     // SAFETY: The C caller supplies exclusive access to its cursor.
-    unsafe { RemoteCursor::from_raw(cursor) }.map_or_else(UnwindError::to_c_return, |mut c| {
+    unsafe { RemoteCursor::from_raw_mut(cursor) }.map_or_else(UnwindError::to_c_return, |mut c| {
         c.set_reg(reg as u64, value.to_bits())
     })
 }
@@ -502,23 +525,21 @@ pub unsafe fn get_proc_info(cursor: *mut UnwCursor, pi: *mut UnwProcInfo) -> c_i
     if pi.is_null() {
         return UnwindError::Invalid.to_c_return();
     }
-    // SAFETY: The C caller supplies exclusive access to its cursor.
-    let c = match unsafe { RemoteCursor::from_raw(cursor) } {
-        Ok(c) => c,
+    // SAFETY: The C caller supplies shared access to its cursor.
+    let (target, ip, pc) = match unsafe { RemoteCursor::from_raw(cursor) } {
+        Ok(c) => (c.target, c.frame.lookup_ip(), c.frame.pc()),
         Err(e) => return e.to_c_return(),
     };
     // DEVIATION(remote-dyn-cursor-proc-info, unw_get_proc_info_by_ip man page): Report
     // a remote DYNAMIC registration's metadata for a cursor too.
 
     // SAFETY: The initialized target is live and the output pointer belongs to the caller.
-    let rc = unsafe {
-        addr_space::get_proc_info_by_ip(c.target.as_ptr, c.frame.lookup_ip(), pi, c.target.arg)
-    };
+    let rc = unsafe { addr_space::get_proc_info_by_ip(target.as_ptr, ip, pi, target.arg) };
     if rc == 0 {
         return rc;
     }
     // SAFETY: The C caller supplies writable procedure info storage.
-    unsafe { pi.write(reunwind_common_riscv::fallback_proc_info(c.frame.pc())) };
+    unsafe { pi.write(reunwind_common_riscv::fallback_proc_info(pc)) };
     0
 }
 
@@ -529,24 +550,23 @@ unsafe fn cursor_name(
     offset: *mut UnwWord,
     lookup: impl FnOnce(Target, UnwWord, *mut UnwWord) -> c_int,
 ) -> c_int {
-    // SAFETY: The C caller supplies exclusive access to its cursor.
-    let c = match unsafe { RemoteCursor::from_raw(cursor) } {
-        Ok(c) => c,
+    // SAFETY: The C caller supplies shared access to its cursor.
+    let (target, ip, pc) = match unsafe { RemoteCursor::from_raw(cursor) } {
+        Ok(c) => (c.target, c.frame.lookup_ip(), c.frame.pc()),
         Err(e) => return e.to_c_return(),
     };
     // DWARF 5 §6.4.4: identify an ordinary caller inside the call, but
     // return the offset of its saved PC. Interrupted PCs are already exact.
-    let ip = c.frame.lookup_ip();
     // On truncation an accessor may supply an unadjusted offset or leave
     // it untouched. Pass the caller's storage through for both cases.
     // Intended, as in libunwind: see docs/intended-behaviour.md.
     let mut dummy = 0;
     let out = if offset.is_null() { &mut dummy } else { offset };
-    let rc = lookup(c.target, ip, out);
-    if rc == 0 && !offset.is_null() && ip != c.frame.pc() {
+    let rc = lookup(target, ip, out);
+    if rc == 0 && !offset.is_null() && ip != pc {
         // SAFETY: Per unw_create_addr_space(3), a successful accessor
         // initialized the caller's writable offset word.
-        unsafe { offset.write(offset.read().wrapping_add(c.frame.pc().wrapping_sub(ip))) };
+        unsafe { offset.write(offset.read().wrapping_add(pc.wrapping_sub(ip))) };
     }
     rc
 }
@@ -592,23 +612,15 @@ pub unsafe fn reg_states_iterate(
     cb: UnwRegStatesCallback,
     token: *mut c_void,
 ) -> c_int {
-    // SAFETY: The caller provides an initialized, exclusively accessible cursor.
-    let c = match unsafe { RemoteCursor::from_raw(cursor) } {
-        Ok(c) => c,
+    // SAFETY: The caller provides an initialized cursor. Drop the borrow before invoking
+    // the callback, which may re-enter the public API on the same cursor.
+    let (target, ip) = match unsafe { RemoteCursor::from_raw(cursor) } {
+        Ok(c) => (c.target, c.frame.lookup_ip()),
         Err(e) => return e.to_c_return(),
     };
     // SAFETY: The cursor retains its live target and argument. The callback
     // accepts the token and a temporary row for the reported IP range.
-    unsafe {
-        dwarf::reg_states_iterate(
-            c.target.as_ptr,
-            c.target.arg,
-            c.frame.lookup_ip(),
-            1,
-            cb,
-            token,
-        )
-    }
+    unsafe { dwarf::reg_states_iterate(target.as_ptr, target.arg, ip, 1, cb, token) }
 }
 
 /// # Safety
@@ -618,7 +630,7 @@ pub unsafe fn apply_reg_state(cursor: *mut UnwCursor, state: *mut c_void) -> c_i
         return UnwindError::Invalid.to_c_return();
     }
     // SAFETY: The C caller supplies exclusive access to its cursor.
-    let mut c = match unsafe { RemoteCursor::from_raw(cursor) } {
+    let mut c = match unsafe { RemoteCursor::from_raw_mut(cursor) } {
         Ok(c) => c,
         Err(e) => return e.to_c_return(),
     };
@@ -629,8 +641,8 @@ pub unsafe fn apply_reg_state(cursor: *mut UnwCursor, state: *mut c_void) -> c_i
 /// # Safety
 /// `cursor` must point to initialized `unw_cursor_t` storage owned exclusively by the caller for the call. All remaining pointers must satisfy the corresponding `libunwind` man-page contract for this entry point.
 pub unsafe fn resume(cursor: *mut UnwCursor) -> c_int {
-    // SAFETY: The C caller supplies exclusive access to its cursor.
-    let mut c = match unsafe { RemoteCursor::from_raw(cursor) } {
+    // SAFETY: The C caller supplies shared access to its cursor.
+    let c = match unsafe { RemoteCursor::from_raw(cursor) } {
         Ok(c) => c,
         Err(e) => return e.to_c_return(),
     };
@@ -642,8 +654,9 @@ pub unsafe fn resume(cursor: *mut UnwCursor) -> c_int {
         return e.to_c_return();
     }
 
-    // Release the debug claim before the transfer, which need not return.
-    c.release_claim();
+    // End both the mutable borrow and debug claim before the transfer, which may
+    // re-enter cursor queries or never return.
+    drop(c);
     // SAFETY: The caller's callback receives its address space, cursor and original argument.
     unsafe { resume(target.as_ptr, cursor, target.arg) }
 }
@@ -688,6 +701,92 @@ mod tests {
                 assert_eq!(get_reg(c, SP as c_int, &mut value), 0);
                 assert_eq!(value, 0x8000);
             }
+        }
+    }
+
+    unsafe extern "C" fn rw_reg(
+        _: UnwAddrSpacePtr,
+        reg: c_int,
+        value: *mut UnwWord,
+        write: c_int,
+        _: *mut c_void,
+    ) -> c_int {
+        if write != 0 {
+            return 0;
+        }
+        // SAFETY: Caller supplies one writable register word.
+        unsafe { *value = if reg == UNW_RISCV_PC { 0x1000 } else { 0x8000 } };
+        0
+    }
+
+    unsafe extern "C" fn reentrant_name(
+        _: UnwAddrSpacePtr,
+        _: UnwWord,
+        buf: *mut c_char,
+        len: usize,
+        off: *mut UnwWord,
+        arg: *mut c_void,
+    ) -> c_int {
+        let cursor = arg.cast::<UnwCursor>();
+        let mut pc = 0;
+        // Re-enter get_reg and set_reg on the active cursor from get_proc_name.
+        // SAFETY: No borrow of `cursor` is live across this callback.
+        unsafe {
+            assert_eq!(get_reg(cursor, UNW_RISCV_PC, &mut pc), 0);
+            assert_eq!(pc, 0x1000);
+            assert_eq!(set_reg(cursor, UNW_RISCV_PC, 0x1000), 0);
+            if !buf.is_null() && len >= 2 {
+                buf.write(b'f' as c_char);
+                buf.add(1).write(0);
+            }
+            if !off.is_null() {
+                off.write(0);
+            }
+        }
+        0
+    }
+
+    unsafe extern "C" fn reentrant_resume(
+        _: UnwAddrSpacePtr,
+        cursor: *mut UnwCursor,
+        _: *mut c_void,
+    ) -> c_int {
+        let mut pc = 0;
+        // SAFETY: No borrow of `cursor` is live across this callback.
+        unsafe {
+            assert_eq!(get_reg(cursor, UNW_RISCV_PC, &mut pc), 0);
+            assert_eq!(pc, 0x1000);
+            assert_eq!(set_reg(cursor, UNW_RISCV_PC, 0x2000), 0);
+        }
+        0
+    }
+
+    #[test]
+    fn callbacks_may_reenter_cursor_without_aliasing() {
+        static SPACE: LocalSpace<CURSOR_WORDS, UnwFpreg> = {
+            let mut acc = UnwAccessors::empty();
+            acc.access_reg = Some(rw_reg);
+            acc.get_proc_name = Some(reentrant_name);
+            acc.resume = Some(reentrant_resume);
+            LocalSpace::new(acc)
+        };
+        let mut cursor = UnwCursor::default();
+        let cursor_ptr = &raw mut cursor;
+        let arg = cursor_ptr.cast::<c_void>();
+        // SAFETY: Static address space and live cursor for the test.
+        unsafe {
+            assert_eq!(init_remote(cursor_ptr, SPACE.as_ptr(), arg), 0);
+            let mut name = [0 as c_char; 8];
+            let mut off = 99;
+            assert_eq!(
+                get_proc_name(cursor_ptr, name.as_mut_ptr(), name.len(), &mut off),
+                0
+            );
+            assert_eq!(off, 0);
+            assert_eq!(resume(cursor_ptr), 0);
+            let mut pc = 0;
+            assert_eq!(get_reg(cursor_ptr, UNW_RISCV_PC, &mut pc), 0);
+            assert_eq!(pc, 0x2000);
         }
     }
 }

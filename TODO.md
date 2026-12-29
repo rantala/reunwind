@@ -77,21 +77,6 @@ access, three recovered frames and a second stop after resume.
 | s390x | Big-endian PSW address, stack offsets and saved R6. |
 | LoongArch64 | Kernel R3 and `csr_era` checked directly at the first stop. |
 
-### libunwind-ptrace-cabi
-
-- [ ] In FreeBSD `transfer`, handle RV64 `Register::Zero` as Linux does.
-      Read zero and report `-UNW_EREADONLYREG` on writes.
-- [ ] Distinguish absent SVE state from failed or oversized FreeBSD
-      `PT_GETREGSET` replies. Check the returned length before using
-      register bytes and report failed updates to the caller.
-- [ ] Use the selected `access_mem` callback for indirect reads in
-      [find_in_image](crates/libunwind-ptrace-cabi/src/accessors.rs).
-      The unindexed FDE path calls `_UPT_access_mem` directly. Test a
-      custom callback returning `-UNW_ESTOPUNWIND`.
-- [ ] Keep the pending Linux Arm PC write until `select_instruction_set`
-      succeeds. Retry resume after a failed regset read or write and
-      check both R15 and CPSR.T.
-
 ### libunwind-coredump-cabi
 
 - [ ] Give anonymous ELF images in dumped segments the same unindexed

@@ -351,7 +351,12 @@ unsafe fn with_image(
     space: UnwAddrSpacePtr,
     ip: Word,
     arg: *mut c_void,
-    visit: impl FnOnce(&mut Module, MapMatch, &[u8]) -> (c_int, Option<*const UnwProcInfo>),
+    visit: impl FnOnce(
+        &mut Module,
+        MapMatch,
+        &[u8],
+        Option<unsafe extern "C" fn(UnwAddrSpacePtr, Word, *mut Word, c_int, *mut c_void) -> c_int>,
+    ) -> (c_int, Option<*const UnwProcInfo>),
 ) -> c_int {
     if space.is_null() || arg.is_null() {
         return INVALID;
@@ -407,7 +412,7 @@ unsafe fn with_image(
         Ok(v) => v,
         Err(e) => return e.to_c_return(),
     };
-    let (rc, loan_pi) = visit(&mut module, m, &path);
+    let (rc, loan_pi) = visit(&mut module, m, &path, access);
     let identity = reusable.then_some(m.file);
     if rc == 0
         && let Some(pi) = loan_pi
@@ -452,8 +457,8 @@ pub unsafe extern "C" fn _UPT_find_proc_info(
     }
     // SAFETY: all pointers belong to the same live C cursor for the call.
     unsafe {
-        with_image(space, ip, arg, |module, m, path| {
-            find_in_image(space, ip, pi, need, arg, module, &m, path)
+        with_image(space, ip, arg, |module, m, path, access| {
+            find_in_image(space, ip, pi, need, arg, module, &m, path, access)
         })
     }
 }
@@ -469,6 +474,9 @@ unsafe fn find_in_image(
     module: &mut Module,
     m: &MapMatch,
     path: &[u8],
+    access_mem: Option<
+        unsafe extern "C" fn(UnwAddrSpacePtr, Word, *mut Word, c_int, *mut c_void) -> c_int,
+    >,
 ) -> (c_int, Option<*const UnwProcInfo>) {
     let Some((base, offset)) = mapping_words(m) else {
         return (NO_INFO, None);
@@ -528,15 +536,50 @@ unsafe fn find_in_image(
     #[cfg(target_pointer_width = "32")]
     let main = module.file.elf32();
     if let Some(main) = main {
-        let read_word = |addr| {
+        let stopped = Cell::new(false);
+        let read_aligned = |aligned: Word| -> Option<Word> {
+            let read = access_mem?;
+            if stopped.get() {
+                return None;
+            }
             let mut word = 0;
-            // SAFETY: arg is the live handle and word is writable.
-            (unsafe { _UPT_access_mem(space, addr, &mut word, 0, arg) } == 0).then_some(word)
+            // SAFETY: `arg` is the live handle, `aligned` is word-aligned, and `word` is writable.
+            let rc = unsafe { read(space, aligned, &mut word, 0, arg) };
+            if rc == 0 {
+                Some(word)
+            } else {
+                if rc == UnwindError::StopUnwind.to_c_return() {
+                    stopped.set(true);
+                }
+                None
+            }
         };
-        match module
+        // libunwind-common.h requires word-aligned `access_mem` requests; reconstruct
+        // unaligned indirect pointer targets from two aligned reads.
+        let read_word = |addr: Word| -> Option<Word> {
+            const WORD_BYTES: usize = size_of::<Word>();
+            const MASK: Word = (WORD_BYTES - 1) as Word;
+            let shift = (addr & MASK) as usize;
+            if shift == 0 {
+                return read_aligned(addr);
+            }
+            let low_addr = addr & !MASK;
+            let high_addr = low_addr.checked_add(WORD_BYTES as Word)?;
+            let low = read_aligned(low_addr)?.to_ne_bytes();
+            let high = read_aligned(high_addr)?.to_ne_bytes();
+            let mut out = [0u8; WORD_BYTES];
+            let first = WORD_BYTES - shift;
+            out[..first].copy_from_slice(&low[shift..]);
+            out[first..].copy_from_slice(&high[..shift]);
+            Some(Word::from_ne_bytes(out))
+        };
+        let found = module
             .index
-            .find_unindexed(&main, base, offset, ip, need != 0, &read_word)
-        {
+            .find_unindexed(&main, base, offset, ip, need != 0, &read_word);
+        if stopped.get() {
+            return (UnwindError::StopUnwind.to_c_return(), None);
+        }
+        match found {
             Ok(info) => {
                 // SAFETY: The callback's output is writable.
                 unsafe { pi.write(info) };
@@ -636,7 +679,7 @@ pub unsafe extern "C" fn _UPT_get_proc_name(
 ) -> c_int {
     // SAFETY: the handle and name outputs are live for this callback.
     unsafe {
-        with_image(space, ip, arg, |file, m, path| {
+        with_image(space, ip, arg, |file, m, path, _| {
             (
                 name_in_image(
                     (*arg.cast::<Handle>()).pid,

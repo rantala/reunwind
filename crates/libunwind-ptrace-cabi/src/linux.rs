@@ -423,7 +423,7 @@ pub(crate) fn read_extended(pid: c_int, register: ExtendedRegister) -> Option<u6
 // (commit 7980a47f).
 #[cfg(target_arch = "arm")]
 pub(crate) fn select_instruction_set(handle: &mut Handle) -> bool {
-    let Some(write) = handle.pc_write.take() else {
+    let Some(write) = handle.pc_write else {
         return true;
     };
     let mut registers = [0u32; native::GREG_SIZE / 4];
@@ -437,9 +437,13 @@ pub(crate) fn select_instruction_set(handle: &mut Handle) -> bool {
     if rc != 0 || io.iov_len != native::GREG_SIZE {
         return false;
     }
-    if !write.select_instruction_set(&mut registers) {
-        return true;
+    if write.select_instruction_set(&mut registers) {
+        // SAFETY: io describes the initialized registers.
+        if unsafe { libc::ptrace(libc::PTRACE_SETREGSET as _, handle.pid, note, &raw mut io) } != 0
+        {
+            return false;
+        }
     }
-    // SAFETY: io describes the initialized registers.
-    unsafe { libc::ptrace(libc::PTRACE_SETREGSET as _, handle.pid, note, &raw mut io) == 0 }
+    handle.pc_write = None;
+    true
 }

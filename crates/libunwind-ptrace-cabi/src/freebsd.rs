@@ -151,6 +151,8 @@ pub(crate) unsafe fn transfer(
         let pid = unsafe { (*arg.cast::<Handle>()).pid };
         let mut state = [0; sve::CAPACITY];
         let granules = read_sve(pid, &mut state)
+            .ok()
+            .flatten()
             .and_then(|state| sve::vector_granules(reunwind_core::ByteOrder::NATIVE, state, &[]));
         let Some(granules) = granules else {
             return bad;
@@ -159,8 +161,18 @@ pub(crate) unsafe fn transfer(
         unsafe { value.cast::<u64>().write_unaligned(granules) };
         return 0;
     }
-    let Some(Register::Slot(slot)) = native::register(reg, fp) else {
-        return bad;
+    let slot = match native::register(reg, fp) {
+        Some(Register::Slot(slot)) => slot,
+        #[cfg(target_arch = "riscv64")]
+        Some(Register::Zero) => {
+            if write != 0 {
+                return UnwindError::ReadOnlyReg.to_c_return();
+            }
+            // SAFETY: value has capacity writable bytes for the architectural zero.
+            unsafe { ptr::write_bytes(value, 0, capacity) };
+            return 0;
+        }
+        None => return bad,
     };
     if slot.size > capacity {
         return bad;
@@ -274,19 +286,30 @@ pub(crate) fn read_instruction_mask(pid: c_int) -> Option<u64> {
     let mut masks = [0u8; native::ADDR_MASK_SIZE];
     let (note, base, len) = (native::NT_ARM_ADDR_MASK, masks.as_mut_ptr(), masks.len());
     // SAFETY: base holds len writable bytes.
-    unsafe { regset(libc::PT_GETREGSET, pid, note as usize, base, len) }?;
+    if unsafe { regset(libc::PT_GETREGSET, pid, note as usize, base, len) } != Some(len) {
+        return None;
+    }
     native::code_mask(reunwind_core::ByteOrder::NATIVE, &masks)
 }
 
-/// Read the SVE regset, or none on a CPU without SVE. Its size varies with the state of
-/// the thread.
+/// Read the SVE regset, or `Ok(None)` when the kernel reports the note absent (`ENOENT`/`EINVAL`).
+/// Oversized, failed or short replies return `Err(UnwindError::BadReg)`.
 #[cfg(target_arch = "aarch64")]
-fn read_sve(pid: c_int, state: &mut [u8]) -> Option<&mut [u8]> {
+fn read_sve(pid: c_int, state: &mut [u8]) -> Result<Option<&mut [u8]>, UnwindError> {
     // SAFETY: Without a buffer, the kernel only reports the size.
-    let size = unsafe { regset(libc::PT_GETREGSET, pid, NT_ARM_SVE, ptr::null_mut(), 0) }?;
-    let state = state.get_mut(..size)?;
+    let Some(size) = (unsafe { regset(libc::PT_GETREGSET, pid, NT_ARM_SVE, ptr::null_mut(), 0) })
+    else {
+        // SAFETY: Inspect thread-local errno immediately after the failed ptrace call.
+        let err = unsafe { *libc::__error() };
+        return if matches!(err, libc::ENOENT | libc::EINVAL) {
+            Ok(None)
+        } else {
+            Err(UnwindError::BadReg)
+        };
+    };
+    let state = state.get_mut(..size).ok_or(UnwindError::BadReg)?;
     // SAFETY: state holds size writable bytes.
-    unsafe {
+    if unsafe {
         regset(
             libc::PT_GETREGSET,
             pid,
@@ -294,8 +317,11 @@ fn read_sve(pid: c_int, state: &mut [u8]) -> Option<&mut [u8]> {
             state.as_mut_ptr(),
             size,
         )
-    }?;
-    Some(state)
+    } != Some(size)
+    {
+        return Err(UnwindError::BadReg);
+    }
+    Ok(Some(state))
 }
 
 /// Update the scalable registers behind an FPSIMD slot.
@@ -306,18 +332,18 @@ fn write_sve(
     value: &[u8],
 ) -> Result<(), UnwindError> {
     let mut state = [0; sve::CAPACITY];
-    let Some(state) = read_sve(pid, &mut state) else {
+    let Some(state) = read_sve(pid, &mut state)? else {
         return Ok(());
     };
     // DEVIATION(aarch64-ptrace-sve-writes, unw_create_addr_space man page): Update the active
     // SVE state too. There is none if the regset holds only the FPSIMD registers.
     // Why: `set_fpregs` in sys/arm64/arm64/exec_machdep.c changes only the FPSIMD copy, and
     // the kernel restores a thread with SVE state from the other one.
-    if sve::update(state, false, slot, value)?.is_none() {
+    let Some(len) = sve::update(state, false, slot, value)? else {
         return Ok(());
-    }
-    let (base, len) = (state.as_mut_ptr(), state.len());
-    // SAFETY: base holds the len bytes that the kernel supplied.
+    };
+    let base = state.as_mut_ptr();
+    // SAFETY: base holds the len validated bytes that the kernel supplied.
     unsafe { regset(libc::PT_SETREGSET, pid, NT_ARM_SVE, base, len) }.ok_or(UnwindError::BadReg)?;
     Ok(())
 }
@@ -338,7 +364,9 @@ pub(crate) fn read_extended(pid: c_int, register: ExtendedRegister) -> Option<u6
     let mut state = [0u8; 4096];
     let state = state.get_mut(..size)?;
     // SAFETY: state holds size writable bytes.
-    unsafe { regset(libc::PT_GETREGSET, pid, note, state.as_mut_ptr(), size) }?;
+    if unsafe { regset(libc::PT_GETREGSET, pid, note, state.as_mut_ptr(), size) } != Some(size) {
+        return None;
+    }
     let (number, index) = register.xsave_slot();
     xsave::Component::from_cpu(number)?.read(reunwind_core::ByteOrder::NATIVE, state, index)
 }

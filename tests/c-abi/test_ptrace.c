@@ -410,6 +410,11 @@ static void check_native_registers(unw_addr_space_t as, void *ui)
     assert(_UPT_access_reg(as, SAVED_REG, &actual, 0, ui) == 0 && actual == written);
     assert(_UPT_access_reg(as, SAVED_REG, &original, 1, ui) == 0);
     assert(_UPT_access_reg(as, -1, &actual, 0, ui) == -UNW_EBADREG);
+#if defined(__riscv) && __riscv_xlen == 64
+    actual = 0xdeadbeef;
+    assert(_UPT_access_reg(as, UNW_RISCV_X0, &actual, 0, ui) == 0 && actual == 0);
+    assert(_UPT_access_reg(as, UNW_RISCV_X0, &written, 1, ui) == -UNW_EREADONLYREG);
+#endif
 #if defined(__aarch64__)
     const int fp = UNW_AARCH64_V0;
 #elif defined(__arm__)

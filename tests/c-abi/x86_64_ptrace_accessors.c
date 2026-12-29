@@ -13,6 +13,20 @@
 #include "vdso.h"
 
 extern const char ptrace_first_stop[], ptrace_middle_return[], ptrace_leaf[];
+#ifndef PTRACE_DEBUG_FRAME
+extern const char ptrace_indirect_personality[];
+#endif
+
+#if !defined(PTRACE_DEBUG_FRAME) && defined(PTRACE_NATIVE_COMPANION)
+static int aligned_only_reads;
+static int aligned_only_mem(unw_addr_space_t as, unw_word_t addr, unw_word_t *value, int write,
+                            void *arg)
+{
+    assert((addr & (sizeof(unw_word_t) - 1)) == 0);
+    ++aligned_only_reads;
+    return _UPT_access_mem(as, addr, value, write, arg);
+}
+#endif
 
 static int memory_status;
 static int memory_reads;
@@ -131,4 +145,34 @@ void check_ptrace_accessors(unw_addr_space_t as, void *ui, pid_t child)
     _UPT_put_unwind_info(as, &leaf, ui);
     _UPT_put_unwind_info(as, &middle, ui);
     check_image_stop(ui);
+#if !defined(PTRACE_DEBUG_FRAME) && defined(PTRACE_NATIVE_COMPANION)
+    /* Both indexed (.eh_frame_hdr) and unindexed (.eh_frame scan under damaged
+       headers) lookups must route DW_EH_PE_indirect personality reads through
+       the address space's selected access_mem callback using word-aligned
+       addresses (libunwind-common.h) and propagate stops. */
+    {
+        unw_accessors_t custom = _UPT_accessors;
+        custom.access_mem = aligned_only_mem;
+        unw_addr_space_t aligned_as = unw_create_addr_space(&custom, 0);
+        assert(aligned_as);
+        unw_proc_info_t pi = {0};
+        aligned_only_reads = 0;
+        assert(_UPT_find_proc_info(aligned_as, (uintptr_t)ptrace_indirect_personality, &pi, 1, ui)
+               == 0);
+        assert(aligned_only_reads >= 2);
+        assert(pi.handler == 0x12345678u);
+        _UPT_put_unwind_info(aligned_as, &pi, ui);
+        unw_destroy_addr_space(aligned_as);
+
+        custom.access_mem = refuse_memory;
+        unw_addr_space_t custom_as = unw_create_addr_space(&custom, 0);
+        assert(custom_as);
+        memory_status = -UNW_ESTOPUNWIND;
+        memory_reads = 0;
+        assert(_UPT_find_proc_info(custom_as, (uintptr_t)ptrace_indirect_personality, &pi, 1, ui)
+               == -UNW_ESTOPUNWIND);
+        assert(memory_reads > 0);
+        unw_destroy_addr_space(custom_as);
+    }
+#endif
 }

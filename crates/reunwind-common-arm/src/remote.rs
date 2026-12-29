@@ -543,10 +543,13 @@ impl RemoteCursor {
 
         // Look before the provider does. An entry that it finds and this
         // check misses is linked in between, which moves the list head.
-        let context = context.filter(|_| {
+        let covered = if skip_registered {
             // SAFETY: The cursor keeps the address space and argument live.
-            !(skip_registered && unsafe { dwarf::local_list_covers(target.as_ptr, target.arg, ip) })
-        });
+            unsafe { dwarf::local_list_covers(target.as_ptr, target.arg, ip) }?
+        } else {
+            false
+        };
+        let context = context.filter(|_| !covered);
         // The outer result describes lookup and row selection. Keep the
         // actual step in an inner result, just like the cache-hit path:
         // NoInfo reading a saved register is not a missing unwind recipe.

@@ -671,4 +671,157 @@ mod remote_dyn_name_stop {
         assert_eq!(buf[0], 0);
         assert_eq!(off, 99);
     }
+
+    #[test]
+    fn local_dyn_guard_distinguishes_absent_list_from_stop_unwind() {
+        const IP: u64 = 0x2000;
+        // Minimal `.eh_frame`: CIE (20 bytes) + FDE (28 bytes) covering [IP, IP + 0x10).
+        let mut frame = [0u8; 48];
+        frame[0..4].copy_from_slice(&16u32.to_le_bytes());
+        frame[8..15].copy_from_slice(&[1, 0, 1, 0x78, 16, 0x0c, 7]);
+        frame[15] = 8;
+        frame[20..24].copy_from_slice(&24u32.to_le_bytes());
+        frame[24..28].copy_from_slice(&24u32.to_le_bytes());
+        frame[28..36].copy_from_slice(&IP.to_le_bytes());
+        frame[36..44].copy_from_slice(&0x10u64.to_le_bytes());
+
+        struct LocalState {
+            list_rc: c_int,
+            fde_addr: u64,
+            rows: usize,
+        }
+        unsafe extern "C" fn local_list_addr(
+            _as: UnwAddrSpacePtr<1, u64>,
+            dilap: *mut u64,
+            arg: *mut c_void,
+        ) -> c_int {
+            // SAFETY: Test keeps `LocalState` live.
+            let state = unsafe { &*arg.cast::<LocalState>() };
+            // SAFETY: `dilap` is writable.
+            unsafe { dilap.write(0) };
+            state.list_rc
+        }
+        unsafe extern "C" fn local_find_pi(
+            _as: UnwAddrSpacePtr<1, u64>,
+            _ip: u64,
+            pi: *mut UnwProcInfo<u64>,
+            _need: c_int,
+            arg: *mut c_void,
+        ) -> c_int {
+            // SAFETY: Test keeps `LocalState` live.
+            let state = unsafe { &*arg.cast::<LocalState>() };
+            // SAFETY: `pi` is writable.
+            unsafe {
+                pi.write(UnwProcInfo {
+                    start_ip: IP,
+                    end_ip: IP + 0x10,
+                    format: UnwDynInfoFormat::Table as c_int,
+                    unwind_info_size: 28,
+                    unwind_info: state.fde_addr as *mut c_void,
+                    ..UnwProcInfo::default()
+                });
+            }
+            0
+        }
+        unsafe extern "C" fn local_mem(
+            _as: UnwAddrSpacePtr<1, u64>,
+            addr: u64,
+            out: *mut u64,
+            write: c_int,
+            _arg: *mut c_void,
+        ) -> c_int {
+            if write != 0 {
+                return UnwindError::Invalid.to_c_return();
+            }
+            // SAFETY: `addr` points inside the test's `frame` array on the stack.
+            let word = unsafe { (addr as *const u64).read_unaligned() };
+            // SAFETY: `out` is writable.
+            unsafe { out.write(word) };
+            0
+        }
+        unsafe extern "C" fn on_row(
+            token: *mut c_void,
+            _data: *mut c_void,
+            _size: usize,
+            _start: u64,
+            _end: u64,
+        ) -> c_int {
+            // SAFETY: Test passes `&mut state`.
+            unsafe { (*token.cast::<LocalState>()).rows += 1 };
+            0
+        }
+
+        let mut space = UnwAddrSpace::<1>::new_local(UnwAccessors {
+            get_dyn_info_list_addr: Some(local_list_addr),
+            find_proc_info: Some(local_find_pi),
+            access_mem: Some(local_mem),
+            ..UnwAccessors::empty()
+        });
+        let fde_addr = frame.as_ptr() as u64 + 20;
+
+        // 1. Both `*dilap = 0` with rc = 0 and rc = -UNW_ENOINFO mean "no dynamic list":
+        //    ordinary procedure lookup succeeds and `local_list_covers` returns false.
+        for list_rc in [0, UnwindError::NoInfo.to_c_return()] {
+            let mut state = LocalState {
+                list_rc,
+                fde_addr,
+                rows: 0,
+            };
+            // SAFETY: Space, state and frame stay live through the call.
+            let covered =
+                unsafe { registration::local_list_covers(&mut space, (&raw mut state).cast(), IP) };
+            assert_eq!(covered, Ok(false), "list_rc={list_rc}");
+            // SAFETY: Space, state and frame stay live through the call.
+            let rc = unsafe {
+                reg_states_iterate(
+                    &mut space,
+                    (&raw mut state).cast(),
+                    IP,
+                    1,
+                    Some(on_row),
+                    (&raw mut state).cast(),
+                )
+            };
+            assert_eq!(rc, 0, "list_rc={list_rc}");
+            assert_eq!(state.rows, 1);
+        }
+
+        // 2. `-UNW_ESTOPUNWIND` from `get_dyn_info_list_addr` propagates instead of NoInfo.
+        let mut state = LocalState {
+            list_rc: UnwindError::StopUnwind.to_c_return(),
+            fde_addr,
+            rows: 0,
+        };
+        // SAFETY: Space, state and frame stay live through the call.
+        let rc = unsafe {
+            reg_states_iterate(
+                &mut space,
+                (&raw mut state).cast(),
+                IP,
+                1,
+                Some(on_row),
+                (&raw mut state).cast(),
+            )
+        };
+        assert_eq!(rc, UnwindError::StopUnwind.to_c_return());
+        assert_eq!(state.rows, 0);
+
+        // `local_list_covers` and `with_frame_cfi` (step path with `skip_registered = true`)
+        // must also propagate `-UNW_ESTOPUNWIND` rather than swallowing it.
+        // SAFETY: Space and state stay live through the call.
+        let stop_covered =
+            unsafe { registration::local_list_covers(&mut space, (&raw mut state).cast(), IP) };
+        assert_eq!(stop_covered, Err(UnwindError::StopUnwind));
+        // SAFETY: Space and state stay live through the call.
+        let step_result: Result<Result<(), UnwindError>, UnwindError> = unsafe {
+            with_frame_cfi(
+                &mut space,
+                (&raw mut state).cast(),
+                IP,
+                true,
+                |_info, _row, _expr| Ok(()),
+            )
+        };
+        assert_eq!(step_result, Err(UnwindError::StopUnwind));
+    }
 }

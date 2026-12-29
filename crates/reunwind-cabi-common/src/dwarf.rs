@@ -1046,7 +1046,7 @@ pub unsafe fn with_located_cfi<const N: usize, W: CAbiWord, F: Copy, R>(
         // check misses is linked in between, which moves the list head.
         //
         // SAFETY: The caller supplies a live address space and accessor argument.
-        let keep = !skip_registered || !unsafe { local_list_covers(as_ptr, arg, ip) };
+        let keep = !skip_registered || !unsafe { local_list_covers(as_ptr, arg, ip) }?;
         if let Some(info) = registered {
             pi = info;
         } else {

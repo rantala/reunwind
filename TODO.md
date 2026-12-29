@@ -309,9 +309,6 @@ access, three recovered frames and a second stop after resume.
 
 ### reunwind-cabi-common
 
-- [ ] Distinguish an absent dynamic list from a stop in `local_dyn_guard`.
-      A successful null list address should allow ordinary procedure
-      lookup. Propagate `-UNW_ESTOPUNWIND` instead of returning `NoInfo`.
 - [ ] **Verify** the validation boundary in `apply_saved_state`. The API
       requires an intact payload. If extending the existing invalid-byte
       checks to corrupted full copies, validate `CfaRule` and `RuleKind`

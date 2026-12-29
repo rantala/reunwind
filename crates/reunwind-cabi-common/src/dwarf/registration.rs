@@ -279,7 +279,14 @@ pub(crate) unsafe fn local_dyn_guard<const N: usize, W: CAbiWord, F: Copy>(
     };
     let mut addr = W::default();
     // SAFETY: The callback receives writable target-word storage and its original argument.
-    if unsafe { get(as_ptr, &mut addr, arg) } != 0 || addr.into() == 0 {
+    let rc = unsafe { get(as_ptr, &mut addr, arg) };
+    if rc == UnwindError::StopUnwind.to_c_return() {
+        return Err(UnwindError::StopUnwind);
+    }
+    if rc == UnwindError::NoInfo.to_c_return() || (rc == 0 && addr.into() == 0) {
+        return Ok(None);
+    }
+    if rc != 0 {
         return Err(UnwindError::NoInfo);
     }
     let head: u64 = addr.into();
@@ -310,7 +317,8 @@ pub(crate) unsafe fn local_dyn_guard<const N: usize, W: CAbiWord, F: Copy>(
 }
 
 /// Whether a registration in the local space's list covers `ip`. Report
-/// coverage for a list that cannot be walked to its end.
+/// coverage for a list that cannot be walked to its end, while propagating
+/// an explicit [`UnwindError::StopUnwind`] from the dynamic-list accessor.
 ///
 /// # Safety
 /// `as_ptr` and `arg` must satisfy [`remote_proc_info`].
@@ -318,10 +326,18 @@ pub unsafe fn local_list_covers<const N: usize, W: CAbiWord, F: Copy>(
     as_ptr: UnwAddrSpacePtr<N, W, F>,
     arg: *mut c_void,
     ip: W,
-) -> bool {
+) -> Result<bool, UnwindError> {
+    // SAFETY: The caller keeps this address space live for the call.
+    if !unsafe { crate::abi::UnwAddrSpace::is_own(as_ptr) } {
+        return Ok(true);
+    }
     // SAFETY: Forward the caller's live address space and argument.
-    let guard = unsafe { local_dyn_guard(as_ptr, arg, ip) };
-    !matches!(guard, Ok(Some(guard)) if matches!(guard.coverage, Coverage::Miss))
+    match unsafe { local_dyn_guard(as_ptr, arg, ip) } {
+        Ok(None) => Ok(false),
+        Ok(Some(guard)) => Ok(!matches!(guard.coverage, Coverage::Miss)),
+        Err(UnwindError::StopUnwind) => Err(UnwindError::StopUnwind),
+        Err(_) => Ok(true),
+    }
 }
 
 /// Attempts at a lookup while the registrant keeps changing the list.

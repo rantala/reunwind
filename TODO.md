@@ -356,9 +356,6 @@ access, three recovered frames and a second stop after resume.
 
 ## reunwind-dwarf
 
-- [ ] **Verify** segmented CIEs with `DW_CFA_set_loc`. FDE parsing skips
-      a selector but the interpreter reads the address immediately.
-      Reject unsupported encodings before misreading the next opcode.
 - [ ] **Verify** CIE to FDE state continuity in `run_cfi_program` with
       `remember_state` in the CIE and `restore_state` in the FDE. Also
       check the saved CFA offset when the CIE ends in a CFA expression.

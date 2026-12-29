@@ -583,6 +583,16 @@ where
             _ => match op {
                 DW_CFA_NOP => {}
                 DW_CFA_SET_LOC => {
+                    // DWARF 4/5 §6.4.2.1: skip optional segment selector before the address,
+                    // matching `parse_fde_within` (§6.4.1).
+                    if fde.cie.segment_size != 0 {
+                        cur = cur
+                            .checked_add(u64::from(fde.cie.segment_size))
+                            .ok_or(UnwindError::BadFrame)?;
+                        if cur > end {
+                            return Err(UnwindError::BadFrame);
+                        }
+                    }
                     let new_loc = read_encoded_pointer(
                         mem,
                         &mut cur,
@@ -1622,5 +1632,35 @@ mod tests {
         });
         assert_eq!(rc, Ok(0));
         assert_eq!(rows, 9);
+    }
+
+    #[test]
+    fn set_loc_skips_segment_selector_when_segment_size_is_nonzero() {
+        // DWARF 4/5 §6.4.2.1: DW_CFA_set_loc operand is preceded by `segment_size` bytes.
+        let mut fde_insns = [0u8; 1 + 2 + 8 + 2];
+        fde_insns[0] = DW_CFA_SET_LOC;
+        fde_insns[1..3].copy_from_slice(&0x0010u16.to_le_bytes()); // 2-byte segment selector
+        fde_insns[3..11].copy_from_slice(&0x1008u64.to_le_bytes()); // target address
+        fde_insns[11..13].copy_from_slice(&[DW_CFA_DEF_CFA_OFFSET, 24]);
+
+        let mut buf = [0u8; 64];
+        let mut fde = fde_in(&mut buf, &[DW_CFA_DEF_CFA, 7, 8], &fde_insns, -8, 16);
+        fde.cie.fde_encoding = crate::pe::DW_EH_PE_ABSPTR;
+        fde.cie.segment_size = 2;
+        let mem = SliceMemory::new(0x7000, &buf);
+        let bases = PointerBases::new_64(None);
+
+        let before = evaluate_cfi(&mem, &fde, 0x1007, &bases).unwrap();
+        assert_eq!(before.cfa, CfaRule::RegisterOffset { reg: 7, offset: 8 });
+        let after = evaluate_cfi(&mem, &fde, 0x1008, &bases).unwrap();
+        assert_eq!(after.cfa, CfaRule::RegisterOffset { reg: 7, offset: 24 });
+
+        // Truncated segment selector fails with BadFrame.
+        let mut trunc = fde;
+        trunc.insns_end = trunc.insns_start + 2;
+        assert_eq!(
+            evaluate_cfi(&mem, &trunc, 0x1008, &bases),
+            Err(UnwindError::BadFrame)
+        );
     }
 }

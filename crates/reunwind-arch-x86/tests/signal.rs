@@ -356,3 +356,42 @@ fn interrupted_frame_reestablishes_the_simd_bank() {
         assert_eq!(cursor.simd_location(col), RegisterLocation::Reg(col as i32));
     }
 }
+
+#[test]
+fn signal_restoring_null_call_stays_unexhausted_and_exhausted_cursor_stops() {
+    let mut bytes = signal_memory();
+    // Place a valid `call *%eax` (ff d0) ending at 0x1320 and push 0x1320 at interrupted SP 0x1380.
+    put(&mut bytes, 0x131e, &[0xff, 0xd0]);
+    put(&mut bytes, 0x1380, &0x1320_u32.to_le_bytes());
+    // Interrupted frame faulted at EIP = 0, ESP = 0x1380.
+    put(&mut bytes, RT_FRAME + 164 + 56, &0_u32.to_le_bytes());
+    put(&mut bytes, RT_FRAME + 164 + 28, &0x1380_u32.to_le_bytes());
+    let memory = SliceMemory::new(CODE, &bytes);
+    let regs = captured(RT_CODE, RT_FRAME + 4);
+    let mut cursor = Cursor::new(&regs).unwrap();
+
+    assert_eq!(cursor.step_linux_signal(&memory), Ok(true));
+    assert_eq!(cursor.pc(), 0);
+    assert!(cursor.is_activation());
+    assert!(!cursor.is_exhausted());
+    assert_eq!(cursor.step_null_call(&memory, &regs), Ok(true));
+    assert_eq!(cursor.pc(), 0x1320);
+    assert_eq!(cursor.sp(), 0x1384);
+
+    // An already-exhausted cursor stops immediately on signal step helpers.
+    let mut exhausted = Cursor::from_capture(&regs, false).unwrap();
+    exhausted.set_pc(0);
+    assert!(exhausted.is_exhausted());
+    assert_eq!(exhausted.step_linux_signal(&memory), Ok(false));
+    let signal = Cursor::new(&regs).unwrap().signal_frame(&memory).unwrap();
+    assert_eq!(exhausted.step_signal_frame(&memory, signal), Ok(false));
+}
+
+#[test]
+fn signal_frame_rejects_trampoline_straddling_32_bit_boundary() {
+    // Place RT_SIGRETURN starting at 0xffff_fffc (ends at 0x1_0000_0003 on a 64-bit host).
+    let memory = SliceMemory::new(0xffff_fffc, &RT_SIGRETURN);
+    let regs = captured(0xffff_fffc, 0x8000);
+    let cursor = Cursor::new(&regs).unwrap();
+    assert!(cursor.signal_frame(&memory).is_none());
+}

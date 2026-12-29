@@ -132,6 +132,9 @@ impl Cursor {
     /// on its stack. The interrupted PC is an activation address and is used as-is for the
     /// next CFI lookup. Keeps the current frame on errors.
     pub fn step_linux_signal(&mut self, memory: &dyn MemoryAccess) -> Result<bool, UnwindError> {
+        if self.exhausted {
+            return Ok(false);
+        }
         let signal = self.try_signal_frame(memory)?.ok_or(UnwindError::NoInfo)?;
         self.step_signal_frame(memory, signal)
     }
@@ -142,6 +145,9 @@ impl Cursor {
         memory: &dyn MemoryAccess,
         signal: SignalFrame,
     ) -> Result<bool, UnwindError> {
+        if self.exhausted {
+            return Ok(false);
+        }
         reunwind_core::FrameSource::Signal.note();
         let sc = signal.sigcontext;
         add32(sc, SIGCONTEXT_REGS_END as u64).ok_or(UnwindError::BadFrame)?;
@@ -198,6 +204,7 @@ impl Cursor {
                 };
                 self.pc
                     .checked_sub(offset)
+                    .filter(|&start| add32(start, code.len() as u64 - 1).is_some())
                     .is_some_and(|start| memory.read_bytes(start, bytes).is_ok())
                     && *bytes == *code
             })

@@ -675,3 +675,363 @@ fn simd_register_rules_compose_before_volatile_defaults() {
     }
     assert_eq!(cursor.simd_location(39), RegisterLocation::Mem(0x8000));
 }
+
+#[test]
+fn undefined_return_column_keeps_sp_and_pc_locations_consistent() {
+    let regs = captured(0x1000, 0x8000, 0x9000);
+    let stack = words(&[0x2005, 0x3005]);
+    let memory = SliceMemory::new(0x8000, &stack);
+
+    // Outermost frame: EIP undefined, CFA advances SP by 16.
+    let mut cursor = Cursor::new(&regs).unwrap();
+    let mut outermost = row(ESP, 16);
+    outermost.set_reg_rule(EIP, RegRule::Undefined).unwrap();
+    assert_eq!(
+        cursor.step_dwarf(&outermost, &memory, &memory, &regs),
+        Ok(false)
+    );
+    assert_eq!(cursor.pc(), 0);
+    assert_eq!(cursor.pc_location(), RegisterLocation::Null);
+    assert_eq!(cursor.sp(), 0x8000);
+    assert_eq!(cursor.sp_location(), RegisterLocation::Reg(ESP as i32));
+    assert!(cursor.is_exhausted());
+
+    // Custom return_addr_reg != EIP that is undefined while EIP has an explicit rule.
+    let mut cursor = Cursor::new(&regs).unwrap();
+    let mut custom = CfiRegState::new(ECX, 4, false);
+    custom.cfa = CfaRule::RegisterOffset {
+        reg: ESP,
+        offset: 8,
+    };
+    custom.set_reg_rule(ECX, RegRule::Undefined).unwrap();
+    custom.set_reg_rule(EIP, RegRule::Offset(-4)).unwrap();
+    assert_eq!(
+        cursor.step_dwarf(&custom, &memory, &memory, &regs),
+        Ok(false)
+    );
+    assert_eq!(cursor.pc(), 0);
+    assert_eq!(cursor.pc_location(), RegisterLocation::Null);
+    assert_eq!(cursor.sp(), 0x8000);
+    assert_eq!(cursor.sp_location(), RegisterLocation::Reg(ESP as i32));
+}
+
+#[test]
+fn auxiliary_expression_errors_degrade_except_stop_unwind_and_read_tracked_words() {
+    use reunwind_core::MemoryAccess;
+
+    struct StopAt {
+        base: u64,
+        bytes: Vec<u8>,
+        stop_addr: u64,
+    }
+    impl StopAt {
+        fn hits(&self, addr: u64, len: u64) -> bool {
+            addr <= self.stop_addr && self.stop_addr < addr.saturating_add(len)
+        }
+    }
+    impl MemoryAccess for StopAt {
+        fn read_u8(&self, addr: u64) -> Result<u8, UnwindError> {
+            if self.hits(addr, 1) {
+                return Err(UnwindError::StopUnwind);
+            }
+            SliceMemory::new(self.base, &self.bytes).read_u8(addr)
+        }
+        fn read_u16(&self, addr: u64) -> Result<u16, UnwindError> {
+            if self.hits(addr, 2) {
+                return Err(UnwindError::StopUnwind);
+            }
+            SliceMemory::new(self.base, &self.bytes).read_u16(addr)
+        }
+        fn read_u32(&self, addr: u64) -> Result<u32, UnwindError> {
+            if self.hits(addr, 4) {
+                return Err(UnwindError::StopUnwind);
+            }
+            SliceMemory::new(self.base, &self.bytes).read_u32(addr)
+        }
+        fn read_u64(&self, addr: u64) -> Result<u64, UnwindError> {
+            if self.hits(addr, 8) {
+                return Err(UnwindError::StopUnwind);
+            }
+            SliceMemory::new(self.base, &self.bytes).read_u64(addr)
+        }
+    }
+
+    // DWARF expressions:
+    // - DW_OP_deref (0x06): dereferences CFA; fails when CFA points outside memory or at stop_addr.
+    // - DW_OP_breg9 0 (0x79, 0x00): reads EFLAGS (column 9).
+    // - DW_OP_bregx 39 0 (0x92, 39, 0): reads MXCSR (column 39).
+    // - DW_OP_bregx 37 0 (0x92, 37, 0): reads FCW (column 37, 2 bytes in memory).
+    // - DW_OP_breg0 0 (0x70, 0x00): reads EAX (unavailable after first local step).
+    let mut exprs = Vec::new();
+    let deref_off = exprs.len() as u64;
+    exprs.extend_from_slice(&[0x06]); // DW_OP_deref
+    let deref_len = 1;
+    let breg0_off = exprs.len() as u64;
+    exprs.extend_from_slice(&[0x70, 0x00]); // DW_OP_breg0 0
+    let breg0_len = 2;
+    let breg9_off = exprs.len() as u64;
+    exprs.extend_from_slice(&[0x79, 0x00]); // DW_OP_breg9 0
+    let breg9_len = 2;
+    let breg39_off = exprs.len() as u64;
+    exprs.extend_from_slice(&[0x92, 39, 0]); // DW_OP_bregx 39 0
+    let breg39_len = 3;
+    let breg37_off = exprs.len() as u64;
+    exprs.extend_from_slice(&[0x92, 37, 0]); // DW_OP_bregx 37 0
+    let breg37_len = 3;
+    let unwind_mem = SliceMemory::new(0x1_0000, &exprs);
+
+    // Stack layout at 0x8000:
+    //   0x8000: EFLAGS = 0x0246
+    //   0x8004: MXCSR  = 0x1f80
+    //   0x8008: FCW    = 0x037f (low 16 bits, upper 16 bits = 0xdead)
+    //   0x800c: RA1    = 0x2005
+    //   0x8010: RA2    = 0x3005
+    let stack = words(&[0x0246, 0x1f80, 0xdead_037f, 0x2005, 0x3005]);
+    let regs = captured(0x1000, 0x8000, 0x9000);
+    let mem = SliceMemory::new(0x8000, &stack);
+
+    // Step 1: spill EFLAGS, MXCSR, FCW and drop EAX (volatile).
+    let mut cursor = Cursor::new(&regs).unwrap();
+    let mut first = row(ESP, 16);
+    first.set_reg_rule(9, RegRule::Offset(-16)).unwrap();
+    first.set_reg_rule(39, RegRule::Offset(-12)).unwrap();
+    first.set_reg_rule(37, RegRule::Offset(-8)).unwrap();
+    assert_eq!(
+        cursor.step_dwarf(&first, &unwind_mem, &mem, &regs),
+        Ok(true)
+    );
+    assert_eq!(cursor.pc(), 0x2005);
+
+    // Step 2: XMM0 expression reads unavailable EAX (degrades to Null),
+    // while EFLAGS/MXCSR/FCW val_expressions read the previously spilled word columns.
+    let mut second = row(ESP, 4);
+    second
+        .set_reg_rule(
+            21,
+            RegRule::Expression {
+                addr: 0x1_0000 + breg0_off,
+                len: breg0_len,
+            },
+        )
+        .unwrap();
+    second
+        .set_reg_rule(
+            9,
+            RegRule::ValExpression {
+                addr: 0x1_0000 + breg9_off,
+                len: breg9_len,
+            },
+        )
+        .unwrap();
+    second
+        .set_reg_rule(
+            39,
+            RegRule::ValExpression {
+                addr: 0x1_0000 + breg39_off,
+                len: breg39_len,
+            },
+        )
+        .unwrap();
+    second
+        .set_reg_rule(
+            37,
+            RegRule::ValExpression {
+                addr: 0x1_0000 + breg37_off,
+                len: breg37_len,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        cursor.step_dwarf(&second, &unwind_mem, &mem, &regs),
+        Ok(true)
+    );
+    assert_eq!(cursor.pc(), 0x3005);
+    assert_eq!(cursor.simd_location(21), RegisterLocation::Null);
+    assert_eq!(cursor.other_location(9), RegisterLocation::Val(0x0246));
+    assert_eq!(cursor.simd_location(39), RegisterLocation::Val(0x1f80));
+    assert_eq!(cursor.other_location(37), RegisterLocation::Val(0x037f));
+
+    // Explicit StopUnwind during an auxiliary XMM0 expression must propagate.
+    let stop_mem = StopAt {
+        base: 0x8000,
+        bytes: words(&[0x2005, 0x9999]),
+        stop_addr: 0x8004,
+    };
+    let mut stop_cursor = Cursor::new(&regs).unwrap();
+    let mut stop_row = row(ESP, 4);
+    stop_row
+        .set_reg_rule(
+            21,
+            RegRule::Expression {
+                addr: 0x1_0000 + deref_off,
+                len: deref_len,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        stop_cursor.step_dwarf(&stop_row, &unwind_mem, &stop_mem, &regs),
+        Err(UnwindError::StopUnwind)
+    );
+    assert_eq!(stop_cursor.pc(), 0x1000);
+}
+
+#[test]
+fn set_pc_zero_keeps_activation_unexhausted_and_marks_non_activation_exhausted() {
+    let regs = captured(0x1000, 0x8000, 0x9000);
+    let mut active = Cursor::new(&regs).unwrap();
+    active.set_pc(0);
+    assert!(!active.is_exhausted());
+    active.set_pc_preserving_location(0);
+    assert!(!active.is_exhausted());
+
+    let mut non_active = Cursor::from_capture(&regs, false).unwrap();
+    non_active.set_pc(0);
+    assert!(non_active.is_exhausted());
+    non_active.set_pc(0x2000);
+    assert!(!non_active.is_exhausted());
+    non_active.set_pc_preserving_location(0);
+    assert!(non_active.is_exhausted());
+}
+
+#[test]
+fn follows_call_rejects_two_byte_sib_without_reading_return_pc() {
+    use reunwind_core::MemoryAccess;
+
+    struct StopAtReturn {
+        base: u64,
+        bytes: Vec<u8>,
+        stop_addr: u64,
+    }
+    impl StopAtReturn {
+        fn hits(&self, addr: u64, len: u64) -> bool {
+            addr <= self.stop_addr && self.stop_addr < addr.saturating_add(len)
+        }
+    }
+    impl MemoryAccess for StopAtReturn {
+        fn read_u8(&self, addr: u64) -> Result<u8, UnwindError> {
+            if self.hits(addr, 1) {
+                return Err(UnwindError::StopUnwind);
+            }
+            SliceMemory::new(self.base, &self.bytes).read_u8(addr)
+        }
+        fn read_u16(&self, addr: u64) -> Result<u16, UnwindError> {
+            if self.hits(addr, 2) {
+                return Err(UnwindError::StopUnwind);
+            }
+            SliceMemory::new(self.base, &self.bytes).read_u16(addr)
+        }
+        fn read_u32(&self, addr: u64) -> Result<u32, UnwindError> {
+            if self.hits(addr, 4) {
+                return Err(UnwindError::StopUnwind);
+            }
+            SliceMemory::new(self.base, &self.bytes).read_u32(addr)
+        }
+        fn read_u64(&self, addr: u64) -> Result<u64, UnwindError> {
+            if self.hits(addr, 8) {
+                return Err(UnwindError::StopUnwind);
+            }
+            SliceMemory::new(self.base, &self.bytes).read_u64(addr)
+        }
+    }
+
+    // 7-byte indirect call `call *0x14ff0000(,%eax,4)`: last two bytes are `ff 14`
+    // (modrm = 0x14 -> mode 0, reg 2, rm 4 -> requires SIB), ending right at 0x8010.
+    let mut image = vec![0u8; 0x30];
+    image[0x09..0x10].copy_from_slice(&[0xff, 0x14, 0x85, 0x00, 0x00, 0xff, 0x14]);
+    image[0x20..0x24].copy_from_slice(&words(&[0x8010]));
+    let mem = StopAtReturn {
+        base: 0x8000,
+        bytes: image,
+        stop_addr: 0x8010,
+    };
+    let regs = captured(0, 0x8020, 0);
+    let mut cursor = Cursor::new(&regs).unwrap();
+    assert_eq!(cursor.step_null_call(&mem, &regs), Ok(true));
+    assert_eq!(cursor.pc(), 0x8010);
+    assert_eq!(cursor.sp(), 0x8024);
+}
+
+#[test]
+fn memory_reads_enforce_32_bit_bounds_on_64_bit_hosts() {
+    // 64-bit backing slice spanning across the 4 GiB boundary.
+    let bytes = [0x11u8; 16];
+    let mem = SliceMemory::new(0xffff_fff8, &bytes);
+
+    // step_null_call must not read across 4 GiB when sp = 0xffff_fffe (caller_sp overflows 32 bits).
+    let regs = captured(0, 0xffff_fffe, 0);
+    let mut cursor = Cursor::new(&regs).unwrap();
+    assert_eq!(cursor.step_null_call(&mem, &regs), Ok(false));
+
+    // DWARF read_location must reject a 4-byte slot straddling 4 GiB.
+    let regs = captured(0x1000, 0xffff_fffe, 0x9000);
+    let mut cursor = Cursor::new(&regs).unwrap();
+    let mut wrapping = CfiRegState::new(EIP, 4, false);
+    wrapping.cfa = CfaRule::RegisterOffset {
+        reg: ESP,
+        offset: 0,
+    };
+    wrapping.set_reg_rule(EIP, RegRule::Offset(0)).unwrap();
+    assert_eq!(
+        cursor.step_dwarf(&wrapping, &mem, &mem, &regs),
+        Err(UnwindError::Invalid)
+    );
+}
+
+#[test]
+fn read_location_half_masks_register_and_value_upper_bits() {
+    let mut regs = captured(0x1000, 0x8000, 0x9000);
+    regs.0[0] = 0xdead_037f; // EAX with nonzero upper 16 bits
+
+    let stack_bytes = words(&[0x2005, 0x3005]);
+    let mem = SliceMemory::new(0x8000, &stack_bytes);
+    // Expressions:
+    // - DW_OP_bregx 45 0 (GS, register-backed in EAX after step 1)
+    // - DW_OP_const4u 0xbeef0123 (value-backed FCW after step 1)
+    // - DW_OP_bregx 37 0 (FCW, value-backed after step 1)
+    let exprs: &[u8] = &[
+        0x92, 45, 0, // [0..3] DW_OP_bregx 45, 0
+        0x0c, 0x23, 0x01, 0xef, 0xbe, // [3..8] DW_OP_const4u 0xbeef0123
+        0x92, 37, 0, // [8..11] DW_OP_bregx 37, 0
+    ];
+    let expr_mem = SliceMemory::new(0x1_0000, exprs);
+
+    // Frame 1: move GS (col 45) to EAX (col 0) and set FCW (col 37) to Val(0xbeef0123).
+    let mut first = row(ESP, 4);
+    first.set_reg_rule(45, RegRule::Register(0)).unwrap();
+    first
+        .set_reg_rule(
+            37,
+            RegRule::ValExpression {
+                addr: 0x1_0000 + 3,
+                len: 5,
+            },
+        )
+        .unwrap();
+
+    let mut cursor = Cursor::new(&regs).unwrap();
+    assert_eq!(cursor.step_dwarf(&first, &expr_mem, &mem, &regs), Ok(true));
+
+    // Frame 2: read GS (col 45) into EBX (col 3) and FCW (col 37) into ECX (col 1).
+    let mut second = row(ESP, 4);
+    second
+        .set_reg_rule(
+            3,
+            RegRule::ValExpression {
+                addr: 0x1_0000,
+                len: 3,
+            },
+        )
+        .unwrap();
+    second
+        .set_reg_rule(
+            1,
+            RegRule::ValExpression {
+                addr: 0x1_0000 + 8,
+                len: 3,
+            },
+        )
+        .unwrap();
+    assert_eq!(cursor.step_dwarf(&second, &expr_mem, &mem, &regs), Ok(true));
+    assert_eq!(cursor.read_reg(3, &mem, &regs), Ok(0x037f));
+    assert_eq!(cursor.read_reg(1, &mem, &regs), Ok(0x0123));
+}

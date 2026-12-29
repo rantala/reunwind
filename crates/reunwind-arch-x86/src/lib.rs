@@ -254,7 +254,7 @@ impl Cursor {
         // The written value is now where the current IP lives, matching
         // `locations[EIP]` so save-location reporting stays consistent.
         self.pc_location = RegisterLocation::Val(self.pc);
-        self.exhausted = pc == 0;
+        self.exhausted = !self.activation && pc == 0;
     }
 
     /// Update the cursor's cached IP while preserving [`Cursor::pc_location`]
@@ -266,7 +266,7 @@ impl Cursor {
     pub fn set_pc_preserving_location(&mut self, pc: u32) {
         self.pc = u64::from(pc);
         self.locations[EIP as usize] = RegisterLocation::Val(self.pc);
-        self.exhausted = pc == 0;
+        self.exhausted = !self.activation && pc == 0;
     }
 
     /// Whether this cursor has already terminated at a zero return address or broken chain.
@@ -375,6 +375,8 @@ impl Cursor {
 
         let ra = locations[row.return_addr_reg as usize];
         if ra == RegisterLocation::Null {
+            locations[EIP as usize] = RegisterLocation::Null;
+            locations[ESP as usize] = self.sp_location;
             return self.finish_step(locations, 0, self.sp, false);
         }
         let pc = read_location(ra, memory, registers)?;
@@ -391,7 +393,7 @@ impl Cursor {
             } else {
                 RegisterLocation::Null
             };
-            let location = rules.register_with(
+            let location = match rules.register_with(
                 column,
                 default,
                 |source| match (column, source) {
@@ -400,14 +402,18 @@ impl Cursor {
                     _ => RegisterLocation::Null,
                 },
                 core::convert::identity,
-            )?;
+            ) {
+                Ok(location) => location,
+                Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+                Err(_) => RegisterLocation::Null,
+            };
             simd[i] = PackedLocation::new(location);
         }
         // DWARF 5 §6.4.1: rules for the remaining registers. Compilers emit none for the
         // selectors, so without one the location stays.
         let mut others = self.others;
         for (saved, column) in others.iter_mut().zip(OTHER_COLUMNS) {
-            let location = rules.register_with(
+            let location = match rules.register_with(
                 column,
                 saved.get(),
                 |source| match (column, source) {
@@ -416,7 +422,11 @@ impl Cursor {
                     _ => self.word_location(source),
                 },
                 core::convert::identity,
-            )?;
+            ) {
+                Ok(location) => location,
+                Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+                Err(_) => RegisterLocation::Null,
+            };
             *saved = PackedLocation::new(location);
         }
         let stepped = self.finish_step(locations, pc, sp, row.is_signal_frame)?;
@@ -521,15 +531,17 @@ impl Cursor {
         }
         // DEVIATION(null-call-recovery, unw_step man page): Take the caller from the top of the
         // stack. libunwind follows EBP.
+        let Some(caller_sp) = add32(self.sp, 4) else {
+            return self.step_frame_pointer(memory, registers);
+        };
         let ra = match memory.read_u32(self.sp) {
             Ok(ra) => u64::from(ra),
             Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
             Err(_) => return self.step_frame_pointer(memory, registers),
         };
-        let caller_sp = match add32(self.sp, 4) {
-            Some(caller_sp) if follows_call(memory, ra)? => caller_sp,
-            _ => return self.step_frame_pointer(memory, registers),
-        };
+        if !follows_call(memory, ra)? {
+            return self.step_frame_pointer(memory, registers);
+        }
         reunwind_core::FrameSource::StackTop.note();
         let mut locations = self.locations;
         locations[EIP as usize] = RegisterLocation::Mem(self.sp);
@@ -578,7 +590,14 @@ struct FrameRegisters<'a> {
 
 impl RegisterReader for FrameRegisters<'_> {
     fn read_dwarf_reg(&self, reg: u64) -> Result<u64, UnwindError> {
-        self.cursor.read_reg(reg, self.memory, self.registers)
+        match reg {
+            0..=EIP => self.cursor.read_reg(reg, self.memory, self.registers),
+            9 | 39 => read_location(self.cursor.word_location(reg), self.memory, self.registers),
+            37 | 38 | 40..=45 => {
+                read_location_half(self.cursor.word_location(reg), self.memory, self.registers)
+            }
+            _ => Err(UnwindError::BadReg),
+        }
     }
 }
 
@@ -611,6 +630,9 @@ fn follows_call(memory: &dyn MemoryAccess, address: u64) -> Result<bool, UnwindE
         // Intel SDM Vol. 2A §2.1.5, Tables 2-2 and 2-3: the SIB byte and displacement.
         let (mode, rm) = (modrm >> 6, modrm & 7);
         let sib = mode != 3 && rm == 4;
+        if sib && length < 3 {
+            continue;
+        }
         let displacement = match mode {
             0 if rm == 5 => 4,
             0 if sib && byte(length - 2)?.is_some_and(|sib| sib & 7 == 5) => 4,
@@ -648,7 +670,24 @@ fn read_location(
             let reg = u64::try_from(reg).map_err(|_| UnwindError::BadReg)?;
             Ok(registers.read_dwarf_reg(reg)? & ADDR_MASK)
         }
-        RegisterLocation::Mem(addr) => memory.read_u32(addr).map(u64::from),
+        RegisterLocation::Mem(addr) => {
+            add32(addr, 3).ok_or(UnwindError::Invalid)?;
+            memory.read_u32(addr).map(u64::from)
+        }
         RegisterLocation::Val(value) => Ok(value & ADDR_MASK),
+    }
+}
+
+fn read_location_half(
+    location: RegisterLocation,
+    memory: &dyn MemoryAccess,
+    registers: &dyn RegisterReader,
+) -> Result<u64, UnwindError> {
+    match location {
+        RegisterLocation::Mem(addr) => {
+            add32(addr, 1).ok_or(UnwindError::Invalid)?;
+            memory.read_u16(addr).map(u64::from)
+        }
+        other => read_location(other, memory, registers).map(|value| value & 0xffff),
     }
 }

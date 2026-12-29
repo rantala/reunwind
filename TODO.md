@@ -62,18 +62,6 @@ The review found no new work for `reunwind-core`, `reunwind-panic`,
 
 ## Cursor and architecture reviews
 
-### reunwind-arch-x86
-
-- [ ] Keep PC and SP save locations consistent with their values when
-      the return column is undefined. Test `exhausted` after setting EIP
-      to zero and after restoring a null-call activation from a signal.
-- [ ] **Verify** which auxiliary register expression errors should stop
-      `step_with_defaults`. Exercise an unavailable XMM source, a tracked
-      word source and an explicit accessor stop separately.
-- [ ] Bound stack and signal reads to 32-bit addresses even on a 64-bit
-      host. In `follows_call`, reject a two-byte candidate requiring a SIB
-      byte before reading at the return PC.
-
 ### reunwind-common-x86
 
 - [ ] Respect explicit `DW_CFA_undefined` for MXCSR in `other_snapshot`

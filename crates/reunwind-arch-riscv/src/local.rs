@@ -168,11 +168,19 @@ impl LocalCursor {
     }
 
     pub fn apply_dwarf_row(&mut self, row: &CfiRegState) -> Result<bool, UnwindError> {
+        self.apply_dwarf_row_with_expr(row, &LocalMemory)
+    }
+
+    pub fn apply_dwarf_row_with_expr(
+        &mut self,
+        row: &CfiRegState,
+        expr_memory: &dyn reunwind_core::MemoryAccess,
+    ) -> Result<bool, UnwindError> {
         // Local and generic ABI cursors both retain the location of untouched
         // registers and keep UNW_RISCV_PC's save location until a signal frame.
         let stepped =
             self.cursor
-                .step_dwarf_remote(row, &LocalMemory, &LocalMemory, &self.context)?;
+                .step_dwarf_remote(row, expr_memory, &LocalMemory, &self.context)?;
         // Native RV64 resumes through the signal frame only at the interrupted
         // frame (libunwind's Ltest-sig-first-insn). Its callers are ordinary
         // psABI continuations, even when their registers reside on a signal stack.

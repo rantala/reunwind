@@ -425,13 +425,19 @@ impl LocalCursor {
 
     /// Apply a saved DWARF row with the same register and PAC rules as an ordinary step.
     pub fn apply_dwarf_row(&mut self, row: &CfiRegState) -> Result<bool, UnwindError> {
-        let stepped = self.cursor.step_dwarf_with(
-            row,
-            &LocalMemory,
-            &LocalMemory,
-            &self.registers,
-            |pc| Ok(strip_pac(pc)),
-        )?;
+        self.apply_dwarf_row_with_expr(row, &LocalMemory)
+    }
+
+    pub fn apply_dwarf_row_with_expr(
+        &mut self,
+        row: &CfiRegState,
+        expr_memory: &dyn reunwind_core::MemoryAccess,
+    ) -> Result<bool, UnwindError> {
+        let stepped =
+            self.cursor
+                .step_dwarf_with(row, expr_memory, &LocalMemory, &self.registers, |pc| {
+                    Ok(strip_pac(pc))
+                })?;
         self.stepped = true;
         Ok(stepped)
     }

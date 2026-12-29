@@ -129,9 +129,17 @@ impl LocalCursor {
     }
 
     pub fn apply_dwarf_row(&mut self, row: &CfiRegState) -> Result<bool, UnwindError> {
+        self.apply_dwarf_row_with_expr(row, &LocalMemory)
+    }
+
+    pub fn apply_dwarf_row_with_expr(
+        &mut self,
+        row: &CfiRegState,
+        expr_memory: &dyn reunwind_core::MemoryAccess,
+    ) -> Result<bool, UnwindError> {
         let stepped =
             self.cursor
-                .step_dwarf_remote(row, &LocalMemory, &LocalMemory, &self.context)?;
+                .step_dwarf_remote(row, expr_memory, &LocalMemory, &self.context)?;
         // Upstream Ltest-sig-first-insn (RESUME_THROUGH_TRAMPOLINE == 0 outside
         // x86/x86-64): only the immediately interrupted frame resumes via
         // sigreturn; stepping into a caller clears the signal frame.

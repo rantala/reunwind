@@ -128,9 +128,17 @@ impl LocalCursor {
     }
 
     pub fn apply_dwarf_row(&mut self, row: &CfiRegState) -> Result<bool, UnwindError> {
+        self.apply_dwarf_row_with_expr(row, &LocalMemory)
+    }
+
+    pub fn apply_dwarf_row_with_expr(
+        &mut self,
+        row: &CfiRegState,
+        expr_memory: &dyn reunwind_core::MemoryAccess,
+    ) -> Result<bool, UnwindError> {
         let stepped =
             self.frame
-                .apply_row::<true>(row, &LocalMemory, &LocalMemory, &self.context, true)?;
+                .apply_row::<true>(row, expr_memory, &LocalMemory, &self.context, true)?;
         // The LoongArch64 unw_resume ABI uses rt_sigreturn only for the
         // interrupted frame. Older callers resume with the current signal mask.
         self.signal_frame = None;

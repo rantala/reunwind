@@ -75,6 +75,11 @@ pub unsafe extern "C" fn apply_reg_state(cursor: *mut UnwCursor, state: *mut c_v
         Err(e) => return e.to_c_return(),
     };
     // SAFETY: The caller keeps a complete copy of the payload live through
-    // application. Its rebased expression bytes are in native local memory.
-    unsafe { dwarf::apply_saved_state(state, |_, row, _| c.frame.apply_dwarf_row(row)) }
+    // application, and `memory` reads its copied expression bytes without
+    // touching the original unwind table.
+    unsafe {
+        dwarf::apply_saved_state(state, |_, row, memory| {
+            c.frame.apply_dwarf_row_with_expr(row, memory)
+        })
+    }
 }

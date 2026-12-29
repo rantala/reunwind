@@ -283,11 +283,6 @@ access, three recovered frames and a second stop after resume.
 
 ### libunwind-cabi
 
-- [ ] Use the copied expression reader in
-      [native64 apply_reg_state](crates/libunwind-cabi/src/native64/reg_state.rs).
-      It currently discards the reader and evaluates the original addresses
-      through local memory. Retain a row with a CFA expression, release the
-      original table, then apply the complete copy on each native64 backend.
 - [ ] Distinguish remote FDE addresses from host pointers in native64
       `dwarf_search_unwind_table`. It returns `Table` for both. Test a
       remote-only address and a foreign space with a host table.

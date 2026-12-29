@@ -55,7 +55,7 @@ impl Target {
         // unw_step(3), like the same signal from find_proc_info. Interop impact: an accessor that
         // ends the walk this way stops unw_step with -UNW_ESTOPUNWIND without advancing the cursor.
         // Why: libunwind drops these stops in fallback and dynamic-list paths (commits 85558977,
-        // c5f1d12c, and 7980a47f); only find_proc_info's stop is documented. unw_create_addr_space(3):
+        // c5f1d12c, and 80cf9885); only find_proc_info's stop is documented. unw_create_addr_space(3):
         // the optional get_proc_name accessor reports the distance from the procedure start on success.
         // unw_create_addr_space(3): on success offp gives the distance
         // from the procedure start. A missing or truncated name is optional.
@@ -288,7 +288,7 @@ impl RemoteCursor {
     fn restore(&self) -> Result<(), UnwindError> {
         // DEVIATION(resume-zero-ip, unw_resume man page): Report an instruction pointer of zero
         // as -UNW_EINVALIDIP.
-        // Why: The AArch64, Arm and LoongArch64 pins (commit 7980a47f) refuse to resume there
+        // Why: The AArch64, Arm and LoongArch64 pins (commit 80cf9885) refuse to resume there
         // too, but return -UNW_EINVAL, which the man page does not list.
         if self.frame.pc() == 0 {
             return Err(UnwindError::InvalidIp);
@@ -320,7 +320,7 @@ impl RemoteCursor {
         }
         // DEVIATION(aarch64-resume-write-error, unw_resume man page): Reject
         // failed register installations before invoking the resume callback.
-        // Why: The pin (commit 7980a47f) can continue after a failed write.
+        // Why: The pin (commit 80cf9885) can continue after a failed write.
         // unw_create_addr_space(3) allows the callback to resume immediately.
         // Previous writes may already have reached the stopped thread.
         self.restore_vectors()?;

@@ -109,7 +109,7 @@ converts the PC index to byte offset 264 for `NT_PRSTATUS`.
 The table is zero after R15 on [Arm](../crates/reunwind-ptrace/src/native/arm.rs)
 and after PSTATE on [AArch64](../crates/reunwind-ptrace/src/native/aarch64.rs).
 Both ports locate floating-point registers separately. All three exported
-tables match libunwind `7980a47f` byte for byte.
+tables match libunwind `80cf9885` byte for byte.
 
 ## Arm register names shift from number 120
 

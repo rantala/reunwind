@@ -47,7 +47,7 @@ impl Target {
 impl RemoteCursor {
     // DEVIATION(aarch64-fpreg-width, AADWARF64 §4.1): Use the selected
     // frame's D spill or full Linux FPSIMD slot instead of the live bank.
-    // Why: libunwind (commit 7980a47f) transfers more than the
+    // Why: libunwind (commit 80cf9885) transfers more than the
     // saved D width and can overwrite an adjacent spill.
     pub(super) fn read_vector(&self, reg: c_int) -> Result<UnwFpreg, UnwindError> {
         let (location, width) = self.frame.fpreg_location(reg as u64)?;

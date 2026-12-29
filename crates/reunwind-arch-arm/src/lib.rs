@@ -280,7 +280,7 @@ impl Cursor {
 
     // DEVIATION(arm-consumed-lr, EHABI32 §10.3): An implicit Finish or
     // DWARF return cannot reuse the previous frame's LR as SP advances.
-    // Why: The pin (commit 7980a47f) can repeat a frame. Distinct slots
+    // Why: The pin (commit 80cf9885) can repeat a frame. Distinct slots
     // containing the same address still describe valid recursion.
     fn reuses_lr(&self, source: RegisterLocation) -> bool {
         self.lr_consumed && source == self.locations[LR as usize]
@@ -307,7 +307,7 @@ impl Cursor {
         // Why: An indirect call to zero faults before the callee runs, leaving
         // the return address in the link register or on the stack; pinned
         // libunwind already recovers callers on AArch64, and on x86-64 when the
-        // cursor starts at the zero PC (commit 7980a47f). On i386 it follows
+        // cursor starts at the zero PC (commit 80cf9885). On i386 it follows
         // EBP, which omits the function that made the call, and finds no caller
         // if that function keeps no frame pointer.
         if (self.pc & !THUMB_BIT) == 0 && !self.activation {

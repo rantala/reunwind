@@ -90,7 +90,7 @@ pub const ADDR_SPACE_MAGIC: u64 = u64::from_le_bytes(*b"RUASPC02");
 /// increments a counter shortly after the accessor table, clears the word or
 /// two behind that, then frees and clears a list whose head follows its cache.
 /// The head is at most 118,488 bytes in, on AArch64
-/// ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)).
+/// ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)).
 /// `scripts/verify-mixed-flush.sh` tests this against real libraries.
 pub const FOREIGN_FLUSH_BYTES: usize = 128 * 1024;
 
@@ -345,7 +345,7 @@ impl TargetHandle {
         // flushing at each switch. Each handle fills its own rows, so threads
         // traced through separate handles look up more procedures.
         // Why: The argument selects the entity to unwind, but at commit
-        // 7980a47f the cache of an address space is shared by all arguments.
+        // 80cf9885 the cache of an address space is shared by all arguments.
         // Other callback tables keep that behaviour, because perf passes a new
         // argument for every sample of the same process.
         let space = as_ptr.cast::<()>();

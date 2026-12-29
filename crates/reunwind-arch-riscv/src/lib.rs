@@ -234,7 +234,7 @@ impl Cursor {
         // Why: An indirect call to zero faults before the callee runs, leaving
         // the return address in the link register; pinned libunwind already
         // recovers callers on x86-64, AArch64, and frame-pointer i386 (commit
-        // 7980a47f).
+        // 80cf9885).
         if self.pc == 0 && !self.activation {
             return Ok(false);
         }
@@ -259,7 +259,7 @@ impl Cursor {
         // inherits the link register that already supplied its own PC. A call sets ra to the
         // address after it (RISC-V psABI v1.0 §1.1), so ra holds no other caller here.
         // libunwind reports the same frame a second time and then ends the walk.
-        // Why: The pin (commit 7980a47f) keeps the RA location after a CFI step. A save
+        // Why: The pin (commit 80cf9885) keeps the RA location after a CFI step. A save
         // found in this frame's own prologue still allows recursion from one call site.
         let pc = if inherited && !self.activation && pc == self.pc {
             0
@@ -465,7 +465,7 @@ impl FrameRegisters<'_> {
     fn source(&self, reg: u64) -> RegisterLocation {
         // DEVIATION(riscv-fp-register-source, DWARF 5 §6.4.1): Use
         // captured f0–f31 for explicit rules in the initial frame.
-        // Why: The pin (commit 7980a47f) loses a return address saved
+        // Why: The pin (commit 80cf9885) loses a return address saved
         // in ft0. RISC-V psABI §11 defines these source columns.
         if self.cursor.initial && (F0..NUM_REGS as u64).contains(&reg) {
             RegisterLocation::Reg(reg as UnwRegnum)

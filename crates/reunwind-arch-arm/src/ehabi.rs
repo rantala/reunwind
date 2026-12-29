@@ -229,7 +229,7 @@ fn decode_compact(
 ) -> Result<UnwindEntry, UnwindError> {
     // DEVIATION(arm-exidx-reserved-bits, EHABI32 §§6 and 7.3): Reject a
     // compact header with nonzero reserved bits 30:28 instead of stepping.
-    // Why: The pin (commit 7980a47f) decodes 0x90a8b0b0 as a valid pop.
+    // Why: The pin (commit 80cf9885) decodes 0x90a8b0b0 as a valid pop.
     if word & 0x7000_0000 != 0 {
         return Err(UnwindError::BadFrame);
     }
@@ -323,7 +323,7 @@ fn function_start(unwind_data: &dyn MemoryAccess, place: u64) -> Result<u64, Unw
     let word = unwind_data.read_u32(place)?;
     // DEVIATION(arm-exidx-reserved-bits, EHABI32 §§6 and 7.3): Reject an
     // index start word with bit 31 set before decoding its PREL31 offset.
-    // Why: The pin (commit 7980a47f) ignores this invalid bit and steps.
+    // Why: The pin (commit 80cf9885) ignores this invalid bit and steps.
     if word & COMPACT != 0 {
         return Err(UnwindError::BadFrame);
     }
@@ -651,7 +651,7 @@ impl Cursor {
         if from_lr {
             // DEVIATION(arm-consumed-lr, EHABI32 §10.3): A second Finish
             // requires a fresh LR source, even if the VSP changed.
-            // Why: The pin (commit 7980a47f) can repeatedly reuse the same
+            // Why: The pin (commit 80cf9885) can repeatedly reuse the same
             // saved address. Distinct slots still allow recursion.
             let lr = locations[LR as usize];
             if lr == RegisterLocation::Null || self.reuses_lr(lr) {

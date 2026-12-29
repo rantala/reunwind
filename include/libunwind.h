@@ -19,7 +19,7 @@
    LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
    OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
    WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
-/* Derived from libunwind include/api/libunwind.h.in (commit 7980a47fd0846aab8987d2750dba88e19e4e0b0c).
+/* Derived from libunwind include/api/libunwind.h.in (commit 80cf98857fbff55f3335be7b304b450b3ce805c3).
  * The staged libunwind-riscv.h supports RV64 only. */
 
 #ifndef UNW_REMOTE_ONLY

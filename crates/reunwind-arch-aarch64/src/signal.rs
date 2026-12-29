@@ -64,7 +64,7 @@ impl Cursor {
         }
         // DEVIATION(aarch64-signal-read, unw_is_signal_frame man page): Return
         // ENOINFO for unavailable instructions. Preserve accessor stop requests.
-        // Why: The pin (commit 7980a47f) reports EINVAL for unreadable code.
+        // Why: The pin (commit 80cf9885) reports EINVAL for unreadable code.
         // The documented ENOINFO distinguishes failed classification from
         // invalid arguments without requiring code bytes for ordinary stepping.
         let read = |addr| {

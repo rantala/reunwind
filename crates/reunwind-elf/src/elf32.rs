@@ -538,7 +538,7 @@ impl<'a> Elf32File<'a> {
             // DEVIATION(arm-thumb-name-bounds, AAELF32 §5.5.3): Bound a Thumb function
             // by its instruction addresses. Interop impact: the first byte of a Thumb function
             // names that function, where pinned libunwind names an adjacent preceding one.
-            // Why: libunwind compares the PC with the tagged symbol value (commit 7980a47f).
+            // Why: libunwind compares the PC with the tagged symbol value (commit 80cf9885).
             let address =
                 if lookup.machine == EM_ARM && matches!(sym.sym_type(), STT_FUNC | STT_GNU_IFUNC) {
                     sym.st_value & !1

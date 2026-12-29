@@ -237,7 +237,7 @@ impl RemoteCursor {
     fn restore(&self) -> Result<(), UnwindError> {
         // DEVIATION(misaligned-ip, unw_step man page): Report an ordinary caller at a
         // misaligned address as -UNW_EINVALIDIP, and refuse to resume at one.
-        // Why: The pin (commit 7980a47f) steps to and resumes at odd return addresses on
+        // Why: The pin (commit 80cf9885) steps to and resumes at odd return addresses on
         // RISC-V, LoongArch64 and Arm, and resumes at them on s390x.
         // Vol. 1 §1.2: instructions are word aligned.
         // DEVIATION(resume-zero-ip, unw_resume man page): Refuse a zero IP likewise.
@@ -265,7 +265,7 @@ impl RemoteCursor {
         // read or write error without invoking the resume callback, which can run a
         // thread that has a caller's PC and another frame's registers. Earlier writes
         // may already have reached the stopped thread.
-        // Why: The pin (commit 7980a47f) skips unreadable registers and ignores failed
+        // Why: The pin (commit 80cf9885) skips unreadable registers and ignores failed
         // writes on RISC-V, LoongArch64 and s390x.
         for (index, value) in values.into_iter().enumerate() {
             if let Some(mut value) = value {

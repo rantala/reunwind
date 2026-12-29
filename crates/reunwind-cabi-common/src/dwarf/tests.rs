@@ -824,4 +824,281 @@ mod remote_dyn_name_stop {
         };
         assert_eq!(step_result, Err(UnwindError::StopUnwind));
     }
+
+    #[test]
+    fn get_proc_info_in_range_preserves_datarel_base_and_checks_widths() {
+        use reunwind_dwarf::pe::{
+            DW_EH_PE_DATAREL, DW_EH_PE_INDIRECT, DW_EH_PE_PCREL, DW_EH_PE_SDATA4, DW_EH_PE_UDATA4,
+        };
+
+        // Memory image at BASE = 0x4000:
+        //   0x4000..0x4014: .eh_frame_hdr (version 1, eh_frame_ptr at +0x18, 1 entry)
+        //   0x4018..0x404c: .eh_frame: CIE ("zPR" with datarel|indirect personality at +0x50)
+        //                   + FDE for [0x9000, 0x9020)
+        //   0x4050..0x4058: indirect personality target word 0x1234_5678
+        const BASE: u64 = 0x4000;
+        const EH_FRAME: u64 = BASE + 0x18;
+        const FDE_ADDR: u64 = EH_FRAME + 24;
+        const PERS_SLOT: u64 = BASE + 0x50;
+        const PERS_TARGET: u64 = 0x1234_5678;
+
+        let mut mem_bytes = [0u8; 0x60];
+        // .eh_frame_hdr
+        mem_bytes[0] = 1;
+        mem_bytes[1] = DW_EH_PE_PCREL | DW_EH_PE_SDATA4;
+        mem_bytes[2] = DW_EH_PE_UDATA4;
+        mem_bytes[3] = DW_EH_PE_DATAREL | DW_EH_PE_SDATA4;
+        mem_bytes[4..8].copy_from_slice(&((EH_FRAME - (BASE + 4)) as i32).to_le_bytes());
+        mem_bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+        mem_bytes[12..16].copy_from_slice(&((0x9000i64 - BASE as i64) as i32).to_le_bytes());
+        mem_bytes[16..20].copy_from_slice(&((FDE_ADDR as i64 - BASE as i64) as i32).to_le_bytes());
+        // CIE at +0x18 (length = 20 -> total 24 bytes: 0x18..0x30)
+        let cie = &mut mem_bytes[0x18..0x30];
+        cie[0..4].copy_from_slice(&20u32.to_le_bytes());
+        cie[4..8].copy_from_slice(&0u32.to_le_bytes()); // CIE_id = 0
+        cie[8] = 1; // version
+        cie[9..13].copy_from_slice(b"zPR\0");
+        cie[13] = 1; // caf
+        cie[14] = 0x78; // daf = -8
+        cie[15] = 16; // ra
+        cie[16] = 6; // aug_len: P(1+4) + R(1)
+        cie[17] = DW_EH_PE_DATAREL | DW_EH_PE_SDATA4 | DW_EH_PE_INDIRECT;
+        cie[18..22].copy_from_slice(&((PERS_SLOT - BASE) as i32).to_le_bytes());
+        cie[22] = DW_EH_PE_DATAREL | DW_EH_PE_SDATA4;
+        cie[23] = 0; // DW_CFA_nop
+        // FDE at +0x30 (length = 20 -> total 24 bytes: 0x30..0x48)
+        let fde = &mut mem_bytes[0x30..0x48];
+        fde[0..4].copy_from_slice(&20u32.to_le_bytes());
+        fde[4..8].copy_from_slice(&((FDE_ADDR + 4 - EH_FRAME) as u32).to_le_bytes());
+        fde[8..12].copy_from_slice(&((0x9000i64 - BASE as i64) as i32).to_le_bytes());
+        fde[12..16].copy_from_slice(&0x20u32.to_le_bytes());
+        fde[16] = 0; // aug_len = 0
+        fde[17..20].copy_from_slice(&[0x0c, 7, 8]); // DW_CFA_def_cfa r7, 8
+        // Indirect personality pointer at +0x50
+        mem_bytes[0x50..0x58].copy_from_slice(&PERS_TARGET.to_le_bytes());
+
+        unsafe extern "C" fn read_image(
+            _as: UnwAddrSpacePtr<1, u64>,
+            addr: u64,
+            out: *mut u64,
+            write: c_int,
+            arg: *mut c_void,
+        ) -> c_int {
+            if write != 0 {
+                return UnwindError::Invalid.to_c_return();
+            }
+            // SAFETY: Test passes `&mem_bytes`.
+            let bytes = unsafe { &*arg.cast::<[u8; 0x60]>() };
+            let Some(off) = addr.checked_sub(BASE).and_then(|o| usize::try_from(o).ok()) else {
+                return UnwindError::Invalid.to_c_return();
+            };
+            let Some(slice) = bytes.get(off..off + 8) else {
+                return UnwindError::Invalid.to_c_return();
+            };
+            // SAFETY: `out` is writable.
+            unsafe { out.write(u64::from_le_bytes(slice.try_into().unwrap())) };
+            0
+        }
+
+        let mut space = UnwAddrSpace::<1>::new_remote(
+            UnwAccessors {
+                access_mem: Some(read_image),
+                ..UnwAccessors::empty()
+            },
+            ByteOrder::Little,
+        );
+        let mut pi = UnwProcInfo::default();
+        // SAFETY: `space`, `pi`, and `mem_bytes` live through the call.
+        let rc = unsafe {
+            get_proc_info_in_range(
+                0x9000,
+                0x9020,
+                BASE,
+                20,
+                0,
+                0,
+                &mut space,
+                0x9004,
+                &mut pi,
+                1,
+                (&raw const mem_bytes).cast_mut().cast(),
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(pi.gp, BASE);
+        assert_eq!(pi.handler, PERS_TARGET);
+
+        // Subsequent evaluation through `eval_proc_info_fde` must succeed using `pi.gp`.
+        // SAFETY: `space`, `pi`, and `mem_bytes` remain live.
+        let evaluated = unsafe {
+            eval_proc_info_fde(
+                &mut space,
+                (&raw const mem_bytes).cast_mut().cast(),
+                &pi,
+                |mem, fde, bases| {
+                    reunwind_dwarf::evaluate_cfi(mem, fde, 0x9004, bases).map(|r| r.cfa)
+                },
+            )
+        };
+        assert_eq!(
+            evaluated,
+            Ok(reunwind_dwarf::CfaRule::RegisterOffset { reg: 7, offset: 8 })
+        );
+    }
+
+    #[test]
+    fn get_proc_info_in_range_propagates_stop_unwind_without_retry() {
+        use core::cell::Cell;
+        use reunwind_dwarf::pe::{
+            DW_EH_PE_DATAREL, DW_EH_PE_PCREL, DW_EH_PE_SDATA4, DW_EH_PE_UDATA4,
+        };
+
+        const BASE: u64 = 0x5000;
+        const EH_FRAME: u64 = BASE + 0x18;
+        const FDE_ADDR: u64 = EH_FRAME + 20;
+
+        struct StopState {
+            bytes: [u8; 0x50],
+            stop_on_call: usize,
+            reads: Cell<usize>,
+        }
+
+        unsafe extern "C" fn read_stop(
+            _as: UnwAddrSpacePtr<1, u64>,
+            addr: u64,
+            out: *mut u64,
+            write: c_int,
+            arg: *mut c_void,
+        ) -> c_int {
+            if write != 0 {
+                return UnwindError::Invalid.to_c_return();
+            }
+            // SAFETY: Test keeps `StopState` live through the call.
+            let state = unsafe { &*arg.cast::<StopState>() };
+            let n = state.reads.get() + 1;
+            state.reads.set(n);
+            if n == state.stop_on_call {
+                return UnwindError::StopUnwind.to_c_return();
+            }
+            let Some(off) = addr.checked_sub(BASE).and_then(|o| usize::try_from(o).ok()) else {
+                return UnwindError::Invalid.to_c_return();
+            };
+            let Some(slice) = state.bytes.get(off..off + 8) else {
+                return UnwindError::Invalid.to_c_return();
+            };
+            // SAFETY: `out` is writable.
+            unsafe { out.write(u64::from_le_bytes(slice.try_into().unwrap())) };
+            0
+        }
+
+        let mut space = UnwAddrSpace::<1>::new_remote(
+            UnwAccessors {
+                access_mem: Some(read_stop),
+                ..UnwAccessors::empty()
+            },
+            ByteOrder::Little,
+        );
+
+        // 1. Stop on first header read: must return -UNW_ESTOPUNWIND immediately without raw retry.
+        let mut raw_fde = [0u8; 0x50];
+        raw_fde[0..4].copy_from_slice(&16u32.to_le_bytes());
+        raw_fde[8..15].copy_from_slice(&[1, 0, 1, 0x78, 16, 0x0c, 7]);
+        raw_fde[15] = 8;
+        raw_fde[20..24].copy_from_slice(&24u32.to_le_bytes());
+        raw_fde[24..28].copy_from_slice(&24u32.to_le_bytes());
+        raw_fde[28..36].copy_from_slice(&0x9000u64.to_le_bytes());
+        raw_fde[36..44].copy_from_slice(&0x20u64.to_le_bytes());
+
+        let state = StopState {
+            bytes: raw_fde,
+            stop_on_call: 1,
+            reads: Cell::new(0),
+        };
+        let mut pi = UnwProcInfo::default();
+        // SAFETY: `space`, `pi`, and `state` live through the call.
+        let rc = unsafe {
+            get_proc_info_in_range(
+                0x9000,
+                0x9020,
+                BASE,
+                48,
+                0,
+                0,
+                &mut space,
+                0x9004,
+                &mut pi,
+                1,
+                (&raw const state).cast_mut().cast(),
+            )
+        };
+        assert_eq!(rc, UnwindError::StopUnwind.to_c_return());
+        assert_eq!(state.reads.get(), 1);
+
+        // 2. Stop during indexed lookup (valid .eh_frame_hdr, stop when reading FDE table/record).
+        let mut hdr_bytes = [0u8; 0x50];
+        hdr_bytes[0] = 1;
+        hdr_bytes[1] = DW_EH_PE_PCREL | DW_EH_PE_SDATA4;
+        hdr_bytes[2] = DW_EH_PE_UDATA4;
+        hdr_bytes[3] = DW_EH_PE_DATAREL | DW_EH_PE_SDATA4;
+        hdr_bytes[4..8].copy_from_slice(&((EH_FRAME - (BASE + 4)) as i32).to_le_bytes());
+        hdr_bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+        hdr_bytes[12..16].copy_from_slice(&((0x9000i64 - BASE as i64) as i32).to_le_bytes());
+        hdr_bytes[16..20].copy_from_slice(&((FDE_ADDR as i64 - BASE as i64) as i32).to_le_bytes());
+        // Stop on the 3rd word read (table/FDE phase after the 2-word header).
+        let state = StopState {
+            bytes: hdr_bytes,
+            stop_on_call: 3,
+            reads: Cell::new(0),
+        };
+        // SAFETY: `space`, `pi`, and `state` live through the call.
+        let rc = unsafe {
+            get_proc_info_in_range(
+                0x9000,
+                0x9020,
+                BASE,
+                20,
+                0,
+                0,
+                &mut space,
+                0x9004,
+                &mut pi,
+                1,
+                (&raw const state).cast_mut().cast(),
+            )
+        };
+        assert_eq!(rc, UnwindError::StopUnwind.to_c_return());
+        assert_eq!(state.reads.get(), 3);
+
+        // 3. Stop during raw fallback after header interpretation yields an error
+        // (valid version 1 header with eh_frame_ptr == 0, then stop on the raw scan).
+        let mut zero_ptr = [0u8; 0x50];
+        zero_ptr[0] = 1;
+        zero_ptr[1] = DW_EH_PE_UDATA4; // absolute 0 -> eh_frame_ptr == 0 -> NoInfo
+        zero_ptr[2] = DW_EH_PE_UDATA4;
+        zero_ptr[3] = DW_EH_PE_DATAREL | DW_EH_PE_SDATA4;
+        // Header reads 2 words (0..8 and 8..16); raw_scan starts at read #3.
+        let state = StopState {
+            bytes: zero_ptr,
+            stop_on_call: 3,
+            reads: Cell::new(0),
+        };
+        // SAFETY: `space`, `pi`, and `state` live through the call.
+        let rc = unsafe {
+            get_proc_info_in_range(
+                0x9000,
+                0x9020,
+                BASE,
+                20,
+                0,
+                0,
+                &mut space,
+                0x9004,
+                &mut pi,
+                1,
+                (&raw const state).cast_mut().cast(),
+            )
+        };
+        assert_eq!(rc, UnwindError::StopUnwind.to_c_return());
+        assert_eq!(state.reads.get(), 3);
+    }
 }

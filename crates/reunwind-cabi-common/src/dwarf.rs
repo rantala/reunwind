@@ -565,6 +565,8 @@ pub unsafe fn dwarf_find_unwind_table<const N: usize, F: Copy>(
                 prev: core::ptr::null_mut(),
                 start_ip,
                 end_ip,
+                // Intended: libunwind leaves `di_cache.gp` as the link-time `DT_PLTGOT`
+                // without adding `load_off`. See docs/intended-behaviour.md.
                 gp: elf.pltgot().unwrap_or(0),
                 format,
                 pad: 0,
@@ -908,54 +910,49 @@ pub unsafe fn get_proc_info_in_range<const N: usize, W: CAbiWord, F: Copy>(
         };
         let parsed = match parse_eh_frame_hdr(&mem, eh_frame_table, hdr_end, &hdr_bases) {
             Ok(parsed) => parsed,
-            Err(UnwindError::BadVersion) => return raw_scan(),
-            Err(error) => return raw_scan().or(Err(error)),
+            Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+            Err(UnwindError::BadVersion) => return raw_scan().map(|fde| (fde, 0)),
+            Err(error) => {
+                return match raw_scan() {
+                    Ok(fde) => Ok((fde, 0)),
+                    Err(UnwindError::StopUnwind) => Err(UnwindError::StopUnwind),
+                    Err(_) => Err(error),
+                };
+            }
         };
         let indexed = if parsed.eh_frame_ptr == 0 {
             Err(UnwindError::NoInfo)
         } else {
-            let record_bases = if size_of::<W>() == 4 {
-                &bases
+            let (record_bases, gp) = if size_of::<W>() == 4 {
+                (&bases, 0)
             } else {
-                &hdr_bases
+                (&hdr_bases, eh_frame_table)
             };
-            parsed.find_fde(&mem, None, record_bases, ip)
+            parsed
+                .find_fde(&mem, None, record_bases, ip)
+                .map(|fde| (fde, gp))
         };
-        indexed.or_else(|error| raw_scan().or(Err(error)))
+        match indexed {
+            Ok(found) => Ok(found),
+            Err(UnwindError::StopUnwind) => Err(UnwindError::StopUnwind),
+            Err(error) => match raw_scan() {
+                Ok(fde) => Ok((fde, 0)),
+                Err(UnwindError::StopUnwind) => Err(UnwindError::StopUnwind),
+                Err(_) => Err(error),
+            },
+        }
     };
-    let fde = match find_fde() {
-        Ok(f) => f,
-        Err(e) => return e.to_c_return(),
-    };
-
-    if fde.end_ip > W::MAX_ADDRESS {
-        return UnwindError::NoInfo.to_c_return();
-    }
-    let mut flags = 0u64;
-    if fde.cie.is_signal_frame {
-        flags |= UNW_PI_FLAG_SIGNAL_FRAME;
-    }
-    let unwind_info = if need_unwind_info != 0 {
-        fde.fde_addr as usize as *mut c_void
-    } else {
-        core::ptr::null_mut()
-    };
-    // SAFETY: `pi` validated non-null above.
+    let result = find_fde().map(|(fde, gp)| (fde, gp, 0));
+    // SAFETY: `pi` was validated non-null above, and `write_table_proc_info` checks every
+    // target-width field before writing `*pi`.
     unsafe {
-        *pi = UnwProcInfo {
-            start_ip: W::from_u64(fde.start_ip),
-            end_ip: W::from_u64(fde.end_ip),
-            lsda: W::from_u64(fde.lsda),
-            handler: W::from_u64(fde.cie.handler),
-            gp: W::default(),
-            flags: W::from_u64(flags),
-            format: UnwDynInfoFormat::RemoteTable as c_int,
-            unwind_info_size: 0,
-            unwind_info,
-            extra: UnwTdepProcInfo::default(),
-        };
+        write_table_proc_info(
+            pi,
+            UnwDynInfoFormat::RemoteTable as c_int,
+            need_unwind_info,
+            result,
+        )
     }
-    UnwindError::Success.to_c_return()
 }
 
 /// Use a DWARF row while the provider still owns its backing storage.

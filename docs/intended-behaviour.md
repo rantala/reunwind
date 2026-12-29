@@ -325,3 +325,11 @@ offset 152 of the register save area instead of the start. Following a stack
 word on either guess could report callers that do not exist.
 
 Code: [`step_without_info_remote`](../crates/reunwind-arch-s390x/src/lib.rs)
+
+## `dwarf_find_unwind_table` leaves `di_cache.gp` unrelocated on ELF64
+
+On ELF64 images, `dwarf_find_unwind_table` copies `DT_PLTGOT` from the file's
+dynamic segment into `edi->di_cache.gp` without adding the runtime load offset.
+libunwind does the same on PIE binaries and shared objects (verified on x86-64).
+
+Code: [`dwarf_find_unwind_table`](../crates/reunwind-cabi-common/src/dwarf.rs)

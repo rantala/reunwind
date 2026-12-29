@@ -309,10 +309,6 @@ access, three recovered frames and a second stop after resume.
 
 ### reunwind-cabi-common
 
-- [ ] **Verify** data-relative FDEs through `get_proc_info_in_range` and
-      subsequent evaluation. Check the lost data base in `pi.gp`, field
-      widths on 32-bit targets and relocation of `DT_PLTGOT` in
-      `dwarf_find_unwind_table` for a relocated ELF64 image.
 - [ ] **Verify** first use of a foreign base on a small signal stack.
       Measure `initialize_base` with the large RV64 and LoongArch64
       cursor and its temporary context.

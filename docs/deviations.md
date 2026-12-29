@@ -46,7 +46,7 @@ Interpret only the public accessor table of another implementation's address spa
 
 **Why:** unw_create_addr_space(3) publishes only unw_accessors_t; every later field is private, so a mixed install pairing libunwind's local and generic libraries with this library's would otherwise read cache pointers from unrelated bytes.
 
-Code: `crates/libunwind-cabi-aarch64/src/remote.rs`, `crates/libunwind-cabi-loongarch64/src/remote.rs`, `crates/libunwind-cabi-riscv/src/remote.rs`, `crates/libunwind-cabi-s390x/src/remote.rs`, `crates/libunwind-cabi-x86/src/lib.rs`, `crates/libunwind-cabi/src/arm/metadata.rs`, `crates/libunwind-cabi/src/x86/metadata.rs`, `crates/reunwind-arch-x86_64/src/remote.rs`, `crates/reunwind-cabi-common/src/abi.rs`, `crates/reunwind-cabi-common/src/addr_space.rs`, `crates/reunwind-cabi-common/src/dwarf.rs`, `crates/reunwind-cabi-common/src/dwarf/registration.rs`, `crates/reunwind-cabi-common/src/native_generic.rs`, `crates/reunwind-common-arm/src/remote.rs`
+Code: `crates/libunwind-cabi-aarch64/src/remote.rs`, `crates/libunwind-cabi-loongarch64/src/remote.rs`, `crates/libunwind-cabi-riscv/src/remote.rs`, `crates/libunwind-cabi-s390x/src/remote.rs`, `crates/libunwind-cabi-x86/src/lib.rs`, `crates/libunwind-cabi/src/arm/metadata.rs`, `crates/libunwind-cabi/src/native64/metadata.rs`, `crates/libunwind-cabi/src/x86/metadata.rs`, `crates/reunwind-arch-x86_64/src/remote.rs`, `crates/reunwind-cabi-common/src/abi.rs`, `crates/reunwind-cabi-common/src/addr_space.rs`, `crates/reunwind-cabi-common/src/dwarf.rs`, `crates/reunwind-cabi-common/src/dwarf/registration.rs`, `crates/reunwind-cabi-common/src/native_generic.rs`, `crates/reunwind-common-arm/src/remote.rs`
 
 ## `remote-dyn-cursor-proc-info` (unw_get_proc_info_by_ip man page)
 

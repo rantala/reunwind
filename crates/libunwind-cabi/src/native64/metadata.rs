@@ -426,7 +426,13 @@ pub unsafe extern "C" fn dwarf_search_unwind_table(
     need_unwind_info: c_int,
     arg: *mut c_void,
 ) -> c_int {
-    if as_ptr.is_null() || di.is_null() || pi.is_null() {
+    // DEVIATION(foreign-addr-space, unw_create_addr_space man page): Search no
+    // table through a foreign space.
+    // SAFETY: The caller keeps a non-null address space live for the call.
+    let Some(is_local) = (unsafe { super::abi::UnwAddrSpace::locality(as_ptr) }) else {
+        return UnwindError::Invalid.to_c_return();
+    };
+    if di.is_null() || pi.is_null() {
         return UnwindError::Invalid.to_c_return();
     }
     // SAFETY: The caller keeps the table and any accessor argument live through the search.
@@ -467,7 +473,11 @@ pub unsafe extern "C" fn dwarf_search_unwind_table(
             if debug_len != 0 {
                 (*pi).gp = base;
             }
-            (*pi).format = UnwDynInfoFormat::Table as c_int;
+            (*pi).format = if is_local || di.format == UnwDynInfoFormat::Table as c_int {
+                UnwDynInfoFormat::Table as c_int
+            } else {
+                di.format
+            };
             (*pi).unwind_info = fde.fde_addr as usize as *mut c_void;
             (*pi).unwind_info_size = size;
         }

@@ -283,9 +283,6 @@ access, three recovered frames and a second stop after resume.
 
 ### libunwind-cabi
 
-- [ ] Distinguish remote FDE addresses from host pointers in native64
-      `dwarf_search_unwind_table`. It returns `Table` for both. Test a
-      remote-only address and a foreign space with a host table.
 - [ ] Reserve stack space before staging registers in i386 `_Ux86_setcontext`.
       Test signal delivery while restoring a context captured in the same
       frame. A signal can overwrite words below the current ESP.

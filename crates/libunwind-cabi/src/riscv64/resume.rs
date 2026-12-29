@@ -61,12 +61,17 @@ pub(super) unsafe fn resume(cursor: &LocalCursor) -> Result<c_int, UnwindError> 
         let address = context
             .checked_add(const { slot(PC) as u64 })
             .ok_or(UnwindError::BadFrame)?;
+        #[cfg(target_os = "freebsd")]
+        // SAFETY: The resuming thread owns the live frame and may update PC and FP flags,
+        // rolling back on any partial write failure.
+        unsafe {
+            stage_freebsd_sigreturn(context, address, pc)?;
+        }
+        #[cfg(not(target_os = "freebsd"))]
         // SAFETY: The resuming thread owns the live frame and may replace its PC.
         if !unsafe { mem_validate::write(address, &pc.to_ne_bytes()) } {
             return Err(UnwindError::BadFrame);
         }
-        #[cfg(target_os = "freebsd")]
-        enable_saved_fp(context)?;
         // SAFETY: The live kernel frame belongs to the calling thread.
         unsafe { sigreturn(frame) }
     }
@@ -106,19 +111,46 @@ pub(super) unsafe fn resume(cursor: &LocalCursor) -> Result<c_int, UnwindError> 
     unsafe { restore_registers((&raw const context).cast()) }
 }
 
-/// Mark the floating-point registers of a signal context as saved.
+/// Update the signal context's PC and mark its floating-point registers as saved.
 ///
 /// The kernel leaves them zero, their initial value, if the thread had not used them. By now it
-/// has, and they can have been changed through the cursor.
+/// has, and they can have been changed through the cursor. Read all slots before writing any
+/// byte, and roll back earlier writes if a later write fails.
+///
+/// # Safety
+/// The resuming thread must exclusively own the live signal context at `context`.
 #[cfg(target_os = "freebsd")]
-fn enable_saved_fp(context: u64) -> Result<(), UnwindError> {
+unsafe fn stage_freebsd_sigreturn(
+    context: u64,
+    pc_address: u64,
+    pc: u64,
+) -> Result<(), UnwindError> {
     /// `_MC_FP_VALID` in `<machine/ucontext.h>` and `PCB_FP_STARTED` in `<machine/pcb.h>`.
     const FLAG: u32 = 1;
-    for offset in reunwind_arch_riscv::CONTEXT_FP_FLAGS {
+    let old_pc = mem_validate::read_u64(pc_address).ok_or(UnwindError::BadFrame)?;
+    let mut flag_slots = [(0u64, 0u32); reunwind_arch_riscv::CONTEXT_FP_FLAGS.len()];
+    for (dst, offset) in flag_slots
+        .iter_mut()
+        .zip(reunwind_arch_riscv::CONTEXT_FP_FLAGS)
+    {
         let address = context.checked_add(offset).ok_or(UnwindError::BadFrame)?;
-        let flags = LocalMemory.read_u32(address)? | FLAG;
-        // SAFETY: The resuming thread owns the live frame.
-        if !unsafe { mem_validate::write(address, &flags.to_ne_bytes()) } {
+        let old = LocalMemory.read_u32(address)?;
+        *dst = (address, old);
+    }
+    // SAFETY: Caller owns the live context.
+    if !unsafe { mem_validate::write(pc_address, &pc.to_ne_bytes()) } {
+        return Err(UnwindError::BadFrame);
+    }
+    for (written, &(address, old)) in flag_slots.iter().enumerate() {
+        let updated = old | FLAG;
+        // SAFETY: Caller owns the live context.
+        if !unsafe { mem_validate::write(address, &updated.to_ne_bytes()) } {
+            for &(prev_addr, prev_val) in flag_slots[..written].iter().rev() {
+                // SAFETY: Roll back previously updated flag word.
+                let _ = unsafe { mem_validate::write(prev_addr, &prev_val.to_ne_bytes()) };
+            }
+            // SAFETY: Roll back previously updated PC word.
+            let _ = unsafe { mem_validate::write(pc_address, &old_pc.to_ne_bytes()) };
             return Err(UnwindError::BadFrame);
         }
     }

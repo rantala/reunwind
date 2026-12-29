@@ -116,9 +116,15 @@ unsafe fn prepare_sigreturn(
     sp: u64,
     pc: u64,
 ) -> bool {
-    if !frame.is_multiple_of(STACK_ALIGNMENT)
-        || !mem_validate::is_readable(frame, SIGNAL_FRAME_BYTES)
-    {
+    // FreeBSD `sigreturn(2)` takes `ucontext_t *` (`frame + SIGNAL_CONTEXT`) and never reads
+    // the preceding `siginfo_t`; a copied `ucontext_t` may sit at the start of a page.
+    #[cfg(target_os = "freebsd")]
+    let restorable = frame.checked_add(SIGNAL_CONTEXT).is_some_and(|uc| {
+        mem_validate::is_readable(uc, SIGNAL_FRAME_BYTES - SIGNAL_CONTEXT as usize)
+    });
+    #[cfg(not(target_os = "freebsd"))]
+    let restorable = mem_validate::is_readable(frame, SIGNAL_FRAME_BYTES);
+    if !frame.is_multiple_of(STACK_ALIGNMENT) || !restorable {
         return false;
     }
 

@@ -289,9 +289,6 @@ access, three recovered frames and a second stop after resume.
 - [ ] Check asynchronous walks through the naked i386 and Arm backtrace
       entry points and capture routines. Supply missing unwind directives
       for the intervals where they change the stack.
-- [ ] On FreeBSD arm64, validate only the context required for direct
-      `sigreturn`. Test a context at page start. On FreeBSD RV64, roll
-      back saved PC and FP changes if `enable_saved_fp` fails.
 
 ### reunwind-cabi-common
 

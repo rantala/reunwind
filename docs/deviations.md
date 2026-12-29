@@ -952,6 +952,14 @@ Read the operand's exact byte count and zero-extend it to the target address wid
 
 Code: `crates/reunwind-dwarf/src/expr.rs`
 
+## `expression-unknown-register` (DWARF 5 §2.5.1.2)
+
+Fail when the expression reads a register that the target does not track. libunwind reads register 0 instead and can compute a wrong CFA.
+
+**Why:** libunwind's register maps turn an unknown number into 0, since [commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885) also one with bit 31 set. The object being unwound supplies the number, so pass on all 64 bits.
+
+Code: `crates/reunwind-dwarf/src/expr.rs`
+
 ## `missing-cfa-rule` (DWARF 5 §6.4.1)
 
 Return UNW_EBADFRAME when CFI never defines a CFA. The pinned libunwind asserts in builds with assertions enabled and tries to evaluate a missing rule otherwise.

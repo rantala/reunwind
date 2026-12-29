@@ -246,11 +246,8 @@ pub fn audit_exidx(
     for s in syms
         .list
         .iter()
-        .filter(|s| s.st_type == elf::STT_FUNC && s.size > 0 && s.shndx != elf::SHN_UNDEF)
+        .filter(|s| s.st_type == elf::STT_FUNC && s.size > 0 && s.section_index.is_some())
     {
-        if s.shndx >= elf::SHN_LORESERVE {
-            continue;
-        }
         let a = s.value & !1;
         if !exec.iter().any(|&(x, y)| a >= x && a < y) {
             continue;

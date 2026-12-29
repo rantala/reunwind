@@ -42,6 +42,8 @@ pub const SHT_SYMTAB: u32 = 2;
 pub const SHT_NOTE: u32 = 7;
 pub const SHT_NOBITS: u32 = 8;
 pub const SHT_DYNSYM: u32 = 11;
+/// `SHT_SYMTAB_SHNDX` (gABI §4, Figure 4-9).
+pub const SHT_SYMTAB_SHNDX: u32 = 18;
 /// `SHT_ARM_EXIDX` (AAELF32 §5.3.3).
 pub const SHT_ARM_EXIDX: u32 = 0x7000_0001;
 
@@ -65,6 +67,8 @@ pub const STT_GNU_IFUNC: u8 = 10;
 pub const SHN_UNDEF: u16 = 0;
 /// First reserved section index (`SHN_LORESERVE`, gABI §4, Figure 4-7).
 pub const SHN_LORESERVE: u16 = 0xff00;
+/// Escape index indicating the real section index is in `SHT_SYMTAB_SHNDX` (gABI §4, Figure 4-7).
+pub const SHN_XINDEX: u16 = 0xffff;
 
 /// `NT_GNU_BUILD_ID` note type in the "GNU" namespace (LSB Core 5.0 §10.2 / GNU ld docs).
 pub const NT_GNU_BUILD_ID: u32 = 3;
@@ -138,7 +142,9 @@ pub struct Sym {
     pub value: u64,
     pub size: u64,
     pub st_type: u8,
-    pub shndx: u16,
+    /// Resolved defining section index (`None` for `SHN_UNDEF`, reserved special
+    /// indexes such as `SHN_ABS`/`SHN_COMMON`, or an unresolvable `SHN_XINDEX`).
+    pub section_index: Option<usize>,
 }
 
 /// Parsed headers of one ELF file, reading section contents lazily from the file.
@@ -342,16 +348,21 @@ impl Elf {
             let name_off = e.u32(b, 0).unwrap_or(0);
             sections.push((s, name_off));
         }
-        let strtab = usize::try_from(strndx)
-            .ok()
-            .and_then(|i| sections.get(i))
-            // Section names cannot be compressed.
-            .filter(|(s, _)| s.flags & SHF_COMPRESSED == 0)
-            .and_then(|(s, _)| self.read(s.offset, s.size));
-        if strtab.is_none() && count > 0 {
-            self.header_problems
-                .push("section name string table unreadable".into());
-        }
+        let strtab = if strndx == u64::from(SHN_UNDEF) {
+            None
+        } else {
+            let tab = usize::try_from(strndx)
+                .ok()
+                .and_then(|i| sections.get(i))
+                // Section names cannot be compressed and must come from a file-backed section.
+                .filter(|(s, _)| s.flags & SHF_COMPRESSED == 0)
+                .and_then(|(s, _)| self.section_data(s));
+            if tab.is_none() && count > 0 {
+                self.header_problems
+                    .push("section name string table unreadable".into());
+            }
+            tab
+        };
         if let Some(tab) = &strtab {
             let bad = sections
                 .iter()
@@ -491,11 +502,21 @@ impl Elf {
             problems.push(format!("{}: string table unreadable", s.name));
         }
         let strtab = strtab.unwrap_or_default();
+        let shndx_data = self
+            .sections
+            .iter()
+            .find(|sec| sec.sh_type == SHT_SYMTAB_SHNDX && sec.link as usize == s.index)
+            .and_then(|sec| self.section_data(sec));
         let mut bad_names = 0u64;
+        let mut bad_xindex = 0u64;
         let e = self.endian;
-        for b in data.chunks_exact(ent).take(MAX_ENTRIES as usize) {
+        for (sym_idx, b) in data
+            .chunks_exact(ent)
+            .take(MAX_ENTRIES as usize)
+            .enumerate()
+        {
             let name_off = e.u32(b, 0).unwrap_or(0) as usize;
-            let (value, size, info, shndx) = if self.is64 {
+            let (value, size, info, raw_shndx) = if self.is64 {
                 (
                     e.u64(b, 8).unwrap_or(0),
                     e.u64(b, 16).unwrap_or(0),
@@ -510,18 +531,41 @@ impl Elf {
                     e.u16(b, 14).unwrap_or(0),
                 )
             };
+            let section_index = if raw_shndx == SHN_XINDEX {
+                let resolved = shndx_data
+                    .as_deref()
+                    .and_then(|tbl| sym_idx.checked_mul(4).and_then(|off| e.u32(tbl, off)));
+                match resolved {
+                    Some(0) => None,
+                    Some(idx) => usize::try_from(idx).ok(),
+                    None => {
+                        bad_xindex += 1;
+                        None
+                    }
+                }
+            } else if raw_shndx == SHN_UNDEF || raw_shndx >= SHN_LORESERVE {
+                None
+            } else {
+                Some(usize::from(raw_shndx))
+            };
             bad_names += u64::from(!strtab.is_empty() && name_off >= strtab.len());
             out.push(Sym {
                 name: cstr_at(&strtab, name_off),
                 value,
                 size,
                 st_type: info & 0xf,
-                shndx,
+                section_index,
             });
         }
         if bad_names > 0 {
             problems.push(format!(
                 "{}: {bad_names} names outside the string table",
+                s.name
+            ));
+        }
+        if bad_xindex > 0 {
+            problems.push(format!(
+                "{}: {bad_xindex} SHN_XINDEX entries without SHT_SYMTAB_SHNDX data",
                 s.name
             ));
         }
@@ -710,35 +754,50 @@ pub fn decompress_section(
     Ok((out, encoding))
 }
 
-fn zlib_decompress(payload: &[u8], expected: u64) -> Result<Vec<u8>, String> {
+fn zlib_decompress(mut payload: &[u8], expected: u64) -> Result<Vec<u8>, String> {
     use miniz_oxide::inflate::TINFLStatus;
     use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};
 
     if expected > MAX_READ || expected >= isize::MAX as u64 {
         return Err("zlib: section too large".into());
     }
-    let mut out = vec![0; expected as usize];
+    let limit = expected as usize;
+    // Grow output lazily so a small corrupt payload with a huge declared size cannot force an
+    // upfront allocation. Retain TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF so the full decoded
+    // prefix remains the LZ77 history buffer across resizes.
+    let initial = if limit == 0 {
+        0
+    } else {
+        payload.len().saturating_mul(2).clamp(64, 65_536).min(limit)
+    };
+    let mut out = vec![0; initial];
+    let mut out_pos = 0usize;
     // The decoder validates the stream header and Adler-32 (RFC 1950 §§2.2–2.3).
     let flags = inflate_flags::TINFL_FLAG_PARSE_ZLIB_HEADER
         | inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
     let mut state = Box::<DecompressorOxide>::default();
-    let (status, consumed, written) = decompress(&mut state, payload, &mut out, 0, flags);
-    match status {
-        TINFLStatus::Done => {}
-        TINFLStatus::HasMoreOutput => {
-            return Err("zlib: output exceeds declared section size".into());
+    loop {
+        let (status, consumed, written) = decompress(&mut state, payload, &mut out, out_pos, flags);
+        payload = &payload[consumed..];
+        out_pos += written;
+        match status {
+            TINFLStatus::Done => break,
+            TINFLStatus::HasMoreOutput => {
+                if out.len() == limit {
+                    return Err("zlib: output exceeds declared section size".into());
+                }
+                let next = out.len().saturating_mul(2).max(4096).min(limit);
+                out.resize(next, 0);
+            }
+            other => return Err(format!("zlib: {other:?}")),
         }
-        other => return Err(format!("zlib: {other:?}")),
     }
     // RFC 1950 §2.2: Adler-32 ends the stream, and the section holds nothing else (ELF gABI
     // 4.3 draft §3.7).
-    if consumed != payload.len() {
-        return Err(format!(
-            "zlib: {} bytes after the stream",
-            payload.len() - consumed
-        ));
+    if !payload.is_empty() {
+        return Err(format!("zlib: {} bytes after the stream", payload.len()));
     }
-    out.truncate(written);
+    out.truncate(out_pos);
     Ok(out)
 }
 
@@ -847,6 +906,27 @@ mod tests {
             let longer = [stream, b"\0"].concat();
             assert!(zlib_decompress(&longer, size).is_err());
         }
+    }
+
+    #[test]
+    fn zlib_grows_lazily_without_allocating_declared_max_upfront() {
+        // Tiny truncated payload declaring the 2 GiB cap must fail immediately without reserving
+        // 2 GiB of memory.
+        assert!(zlib_decompress(b"", MAX_READ).is_err());
+        assert!(zlib_decompress(&ZLIB_ABC[..4], MAX_READ).is_err());
+
+        // Multi-chunk inflation: 40-byte RFC 1950 zlib stream for 12 KiB of "abcd" repeats
+        // (> initial 80-byte buffer), exercising multiple HasMoreOutput resizes and Adler-32.
+        const ZLIB_ABCD_12K: &[u8] = &[
+            120, 218, 237, 195, 49, 13, 0, 0, 8, 3, 48, 173, 131, 249, 215, 128, 13, 142, 54, 105,
+            102, 27, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 245, 245, 3, 42, 205, 121, 15,
+        ];
+        let plain = b"abcd".repeat(3072);
+        assert_eq!(
+            zlib_decompress(ZLIB_ABCD_12K, plain.len() as u64).unwrap(),
+            plain
+        );
+        assert!(zlib_decompress(ZLIB_ABCD_12K, (plain.len() - 1) as u64).is_err());
     }
 
     #[test]

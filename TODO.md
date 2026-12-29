@@ -310,17 +310,11 @@ kernels and retain the existing paths where the interfaces are unavailable.
 
 ## elf-unwind-audit
 
-- [ ] Grow zlib output as decoding progresses in `elf.rs`. A tiny truncated
-      stream can reserve its entire declared size up front. Retain the
-      2 GiB limit and exact size and checksum checks.
 - [ ] Bound row storage for Arm EHABI comparisons in `ehabi.rs` and for
       both sides of `compare_fde` in `oracle.rs`. Exercise one large FDE
       and report any incomplete comparison.
 - [ ] Index CIE offsets once in `audit_cfi_section`. Repeated references
       to a forward or undecodable CIE currently rescan all records.
-- [ ] In `elf.rs`, resolve symbol `SHN_XINDEX` through `SHT_SYMTAB_SHNDX`.
-      Skip absent and non-file-backed section name tables. Test extended
-      section numbering with and without a name table.
 - [ ] Clear the Thumb tag on Arm function addresses for symbol matching
       and coverage. Test adjacent Thumb and Arm functions.
 - [ ] Recognize LoongArch `$sp`, floating-point ABI names and LLVM

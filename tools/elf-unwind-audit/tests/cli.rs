@@ -610,3 +610,131 @@ fn eh_frame_hdr_bounds_do_not_overflow() {
         assert!(text.contains("anom:eh-frame-hdr-"), "{name}: {text}");
     }
 }
+
+/// Extended section numbering without a `.shstrtab`, a `SHT_NOBITS` `.shstrtab`,
+/// and symbols resolving `SHN_XINDEX` through `SHT_SYMTAB_SHNDX`.
+#[test]
+fn extended_section_numbering_and_shstrtab_handling() {
+    let dir = TempDir::new("xindex");
+
+    // Helper: build an ELF64 with .text (idx 1, SHF_ALLOC|SHF_EXECINSTR at vaddr 0x1000),
+    // .symtab (idx 2, linked to .strtab idx 3), .strtab (idx 3), optional SHT_SYMTAB_SHNDX (idx 4),
+    // and optional .shstrtab (last).
+    let build = |with_xindex_table: bool, with_shstrtab: bool, nobits_shstrtab: bool| -> Vec<u8> {
+        let mut out = elf64(|_| Vec::new(), 0, &[]);
+        let text_data = [0xc3u8; 16];
+        let strtab = b"\0xfunc\0xinner\0";
+        // Three 24-byte ELF64 symbols: null sym 0, and two overlapping STT_FUNC symbols in
+        // section 1 (.text) via SHN_XINDEX so coverage_checks exercises them without needing CFI.
+        let mut symtab = vec![0u8; 72];
+        for (idx, (name_off, value, size)) in [(1u32, 0x1000u64, 16u64), (7, 0x1004, 4)]
+            .into_iter()
+            .enumerate()
+        {
+            let base = (idx + 1) * 24;
+            symtab[base..base + 4].copy_from_slice(&name_off.to_le_bytes());
+            symtab[base + 4] = 0x12; // STB_GLOBAL | STT_FUNC
+            symtab[base + 6..base + 8].copy_from_slice(&0xffffu16.to_le_bytes()); // SHN_XINDEX
+            symtab[base + 8..base + 16].copy_from_slice(&value.to_le_bytes());
+            symtab[base + 16..base + 24].copy_from_slice(&size.to_le_bytes());
+        }
+        // SHT_SYMTAB_SHNDX: [0, 1, 1] -> syms 1 and 2 live in section 1 (.text).
+        let mut shndx = Vec::new();
+        for idx in [0u32, 1, 1] {
+            shndx.extend_from_slice(&idx.to_le_bytes());
+        }
+        let shstrtab = b"\0.text\0.symtab\0.strtab\0.symtab_shndx\0.shstrtab\0";
+
+        let mut headers = vec![0u8; 64]; // section 0 (SHT_NULL)
+        let mut add = |out: &mut Vec<u8>,
+                       name: u32,
+                       sh_type: u32,
+                       flags: u64,
+                       addr: u64,
+                       link: u32,
+                       entsize: u64,
+                       data: &[u8]| {
+            let off = out.len() as u64;
+            out.extend_from_slice(data);
+            headers.extend_from_slice(&name.to_le_bytes());
+            headers.extend_from_slice(&sh_type.to_le_bytes());
+            headers.extend_from_slice(&flags.to_le_bytes());
+            headers.extend_from_slice(&addr.to_le_bytes());
+            headers.extend_from_slice(&off.to_le_bytes());
+            headers.extend_from_slice(&(data.len() as u64).to_le_bytes());
+            headers.extend_from_slice(&link.to_le_bytes());
+            headers.extend_from_slice(&0u32.to_le_bytes()); // sh_info
+            headers.extend_from_slice(&1u64.to_le_bytes()); // sh_addralign
+            headers.extend_from_slice(&entsize.to_le_bytes());
+        };
+        // 1: .text (SHF_ALLOC | SHF_EXECINSTR = 6)
+        add(&mut out, 1, 1, 6, 0x1000, 0, 0, &text_data);
+        // 2: .symtab (SHT_SYMTAB = 2, link = 3)
+        add(&mut out, 7, 2, 0, 0, 3, 24, &symtab);
+        // 3: .strtab (SHT_STRTAB = 3)
+        add(&mut out, 15, 3, 0, 0, 0, 0, strtab);
+        let mut count = 4u64;
+        if with_xindex_table {
+            // 4: .symtab_shndx (SHT_SYMTAB_SHNDX = 18, link = 2)
+            add(&mut out, 23, 18, 0, 0, 2, 4, &shndx);
+            count += 1;
+        }
+        let shstrndx = if with_shstrtab {
+            let idx = count as u16;
+            let ty = if nobits_shstrtab { 8 } else { 3 };
+            add(&mut out, 37, ty, 0, 0, 0, 0, shstrtab);
+            count += 1;
+            idx
+        } else {
+            0
+        };
+        // Use extended section numbering (e_shnum == 0 -> shdr[0].sh_size = count).
+        headers[32..40].copy_from_slice(&count.to_le_bytes());
+        let shoff = out.len() as u64;
+        out.extend_from_slice(&headers);
+        out[40..48].copy_from_slice(&shoff.to_le_bytes());
+        out[58..60].copy_from_slice(&64u16.to_le_bytes());
+        out[60..62].copy_from_slice(&0u16.to_le_bytes()); // e_shnum = 0 (extended)
+        out[62..64].copy_from_slice(&shstrndx.to_le_bytes());
+        out
+    };
+
+    // Valid SHN_XINDEX + no .shstrtab: no header problem and both xfunc symbols are resolved.
+    let no_shstr = records(&dir.write("xindex_no_shstr", &build(true, false, false)));
+    assert!(
+        !no_shstr.contains("section name string table unreadable"),
+        "{no_shstr}"
+    );
+    assert!(
+        !no_shstr.contains("SHN_XINDEX entries without"),
+        "{no_shstr}"
+    );
+    assert!(
+        no_shstr.contains("sym-func-overlap")
+            && no_shstr.contains("xinner")
+            && no_shstr.contains("xfunc"),
+        "{no_shstr}"
+    );
+
+    // Valid SHN_XINDEX + valid .shstrtab: symbols are resolved.
+    let with_shstr = records(&dir.write("xindex_with_shstr", &build(true, true, false)));
+    assert!(
+        with_shstr.contains("sym-func-overlap") && with_shstr.contains("xfunc"),
+        "{with_shstr}"
+    );
+
+    // SHT_NOBITS .shstrtab must be rejected as unreadable.
+    let nobits = records(&dir.write("nobits_shstr", &build(true, true, true)));
+    assert!(
+        nobits.contains("section name string table unreadable"),
+        "{nobits}"
+    );
+
+    // Missing SHT_SYMTAB_SHNDX must report a symbol-table problem and drop both symbols.
+    let missing = records(&dir.write("xindex_missing", &build(false, true, false)));
+    assert!(
+        missing.contains("2 SHN_XINDEX entries without SHT_SYMTAB_SHNDX data"),
+        "{missing}"
+    );
+    assert!(!missing.contains("sym-func-overlap"), "{missing}");
+}

@@ -630,7 +630,7 @@ fn symbols(ctx: &mut Ctx, elf: &Elf) -> Syms {
     }
     let mut by_addr: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
     for (i, s) in list.iter().enumerate() {
-        if s.shndx != elf::SHN_UNDEF && s.shndx < elf::SHN_LORESERVE && !s.name.is_empty() {
+        if s.section_index.is_some() && !s.name.is_empty() {
             by_addr.entry(s.value).or_default().push(i);
         }
     }
@@ -1598,7 +1598,7 @@ fn coverage_checks(ctx: &mut Ctx, elf: &Elf, syms: &Syms, sections: &[CfiSection
         .filter(|s| s.is_exec())
         .map(|s| s.index)
         .collect();
-    let in_exec_sec = |s: &elf::Sym| exec_secs.contains(&usize::from(s.shndx));
+    let in_exec_sec = |s: &elf::Sym| s.section_index.is_some_and(|i| exec_secs.contains(&i));
     let mut cov: Vec<(u64, u64)> = sections
         .iter()
         .flat_map(|s| s.fdes.iter())
@@ -1646,7 +1646,7 @@ fn coverage_checks(ctx: &mut Ctx, elf: &Elf, syms: &Syms, sections: &[CfiSection
 
     let mut funcs: Vec<&elf::Sym> = Vec::new();
     for s in &syms.list {
-        if s.shndx == elf::SHN_UNDEF || s.shndx >= elf::SHN_LORESERVE {
+        if s.section_index.is_none() {
             continue;
         }
         match s.st_type {

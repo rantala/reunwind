@@ -309,11 +309,6 @@ access, three recovered frames and a second stop after resume.
 
 ### reunwind-cabi-common
 
-- [ ] **Verify** the validation boundary in `apply_saved_state`. The API
-      requires an intact payload. If extending the existing invalid-byte
-      checks to corrupted full copies, validate `CfaRule` and `RuleKind`
-      tags before reading a typed `Header`. Keep the complete-copy
-      requirement since the caller supplies no length.
 - [ ] **Verify** data-relative FDEs through `get_proc_info_in_range` and
       subsequent evaluation. Check the lost data base in `pi.gp`, field
       widths on 32-bit targets and relocation of `DT_PLTGOT` in

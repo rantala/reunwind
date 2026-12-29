@@ -69,14 +69,19 @@ const MAX_STATE_STACK: usize = 8;
 const STACK_HALF: usize = MAX_STATE_STACK / 2;
 
 /// Rule computing the Canonical Frame Address (DWARF 5 §6.4.1).
+#[repr(C, u8)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum CfaRule {
     /// No CFA rule has been defined yet.
-    Undefined,
+    Undefined = 0,
     /// `CFA = reg + offset` (`DW_CFA_def_cfa*`).
-    RegisterOffset { reg: u64, offset: i64 },
+    RegisterOffset { reg: u64, offset: i64 } = 1,
     /// `CFA = eval(expression)` (`DW_CFA_def_cfa_expression`).
-    Expression { addr: u64, len: u64 },
+    Expression { addr: u64, len: u64 } = 2,
+}
+
+impl CfaRule {
+    const MAX_TAG: u8 = 2;
 }
 
 /// Rule computing a caller's saved register value (DWARF 5 §6.4.1).
@@ -101,16 +106,21 @@ pub enum RegRule {
     ValExpression { addr: u64, len: u64 },
 }
 
+#[repr(u8)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum RuleKind {
-    Vacant,
-    Undefined,
-    SameValue,
-    Offset,
-    ValOffset,
-    Register,
-    Expression,
-    ValExpression,
+    Vacant = 0,
+    Undefined = 1,
+    SameValue = 2,
+    Offset = 3,
+    ValOffset = 4,
+    Register = 5,
+    Expression = 6,
+    ValExpression = 7,
+}
+
+impl RuleKind {
+    const MAX_TAG: u8 = Self::ValExpression as u8;
 }
 
 /// A rule in 16 bytes, since the interpreter keeps several rows on the stack.
@@ -313,6 +323,41 @@ impl CfiRegState {
             ra_sign_state: RaSignState::NotSigned,
             gnu_args_size: 0,
             expression_bias: 0,
+        }
+    }
+
+    /// Check that every `bool`, enum discriminant, and `addr_size` byte in a raw byte copy of
+    /// `Self` holds a valid representation before performing a typed `read_unaligned`.
+    ///
+    /// # Safety
+    /// `base` must point to `size_of::<Self>()` readable initialized bytes (need not be aligned).
+    pub unsafe fn has_valid_raw_fields(base: *const u8) -> bool {
+        use core::mem::{offset_of, size_of};
+
+        // SAFETY: The caller guarantees `size_of::<Self>()` readable bytes at `base`.
+        // `CfaRule` is `#[repr(C, u8)]` so its discriminant byte sits at offset 0 of `cfa`.
+        unsafe {
+            let cfa_tag = base.add(offset_of!(Self, cfa)).read();
+            let signal = base.add(offset_of!(Self, is_signal_frame)).read();
+            let signed = base.add(offset_of!(Self, ra_sign_state)).read();
+            let width = base.add(offset_of!(Self, addr_size)).read();
+            if cfa_tag > CfaRule::MAX_TAG
+                || signal > 1
+                || signed > RaSignState::MAX
+                || !matches!(width, 4 | 8)
+            {
+                return false;
+            }
+            let entries_base = offset_of!(Self, regs) + offset_of!(RegisterRules, entries);
+            let kind_off = offset_of!(RuleEntry, kind);
+            let stride = size_of::<RuleEntry>();
+            for i in 0..MAX_CFI_RULES {
+                let kind_tag = base.add(entries_base + i * stride + kind_off).read();
+                if kind_tag > RuleKind::MAX_TAG {
+                    return false;
+                }
+            }
+            true
         }
     }
 
@@ -1697,5 +1742,40 @@ mod tests {
         });
         assert_eq!(rc, Ok(0));
         assert_eq!(&ranges[..count], &[(0x1000, 0x1001), (0x1001, 0x1010)]);
+    }
+
+    #[test]
+    fn raw_field_validation_rejects_invalid_cfa_and_rule_kind_discriminants() {
+        use core::mem::{MaybeUninit, offset_of, size_of};
+
+        let entries_base = offset_of!(CfiRegState, regs) + offset_of!(RegisterRules, entries);
+        let first_kind = entries_base + offset_of!(RuleEntry, kind);
+        let last_kind = entries_base
+            + (MAX_CFI_RULES - 1) * size_of::<RuleEntry>()
+            + offset_of!(RuleEntry, kind);
+
+        let valid = MaybeUninit::new(CfiRegState::new(16, 8, false));
+        // SAFETY: `valid` holds a complete initialized `CfiRegState`.
+        let valid_ok = unsafe { CfiRegState::has_valid_raw_fields(valid.as_ptr().cast()) };
+        assert!(valid_ok);
+
+        for (offset, bad) in [
+            (offset_of!(CfiRegState, cfa), CfaRule::MAX_TAG + 1),
+            (first_kind, RuleKind::MAX_TAG + 1),
+            (last_kind, RuleKind::MAX_TAG + 1),
+            (offset_of!(CfiRegState, is_signal_frame), 2),
+            (offset_of!(CfiRegState, ra_sign_state), RaSignState::MAX + 1),
+            (offset_of!(CfiRegState, addr_size), 0),
+        ] {
+            let mut slot = MaybeUninit::new(CfiRegState::new(16, 8, false));
+            let ptr = slot.as_mut_ptr().cast::<u8>();
+            // SAFETY: `slot` holds a complete `CfiRegState`; mutating one discriminant byte
+            // inside `MaybeUninit` does not read it as a typed enum.
+            let ok = unsafe {
+                ptr.add(offset).write(bad);
+                CfiRegState::has_valid_raw_fields(ptr)
+            };
+            assert!(!ok, "offset={offset} bad={bad}");
+        }
     }
 }

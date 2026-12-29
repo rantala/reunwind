@@ -6,10 +6,9 @@
 //! apply them after put_unwind_info has released the original CIE and FDE.
 
 use core::ffi::{c_int, c_void};
-use core::mem::offset_of;
 
 use reunwind_core::{ByteOrder, MemoryAccess, UnwindError};
-use reunwind_dwarf::{CfiRegState, RaSignState};
+use reunwind_dwarf::CfiRegState;
 use reunwind_os::mmap_pool;
 
 #[repr(C)]
@@ -166,17 +165,10 @@ pub unsafe fn apply_saved_state(
     if data.is_null() {
         return UnwindError::Invalid.to_c_return();
     }
-    // SAFETY: The row is the first field of the complete header. Check flag
-    // and enum representations and DWARF address size before forming a typed copy.
-    let (signal, signed, width) = unsafe {
-        let base = data.cast::<u8>();
-        (
-            base.add(offset_of!(CfiRegState, is_signal_frame)).read(),
-            base.add(offset_of!(CfiRegState, ra_sign_state)).read(),
-            base.add(offset_of!(CfiRegState, addr_size)).read(),
-        )
-    };
-    if signal > 1 || signed > RaSignState::MAX || !matches!(width, 4 | 8) {
+    // SAFETY: The row is the first field of the complete header. Check every bool,
+    // enum discriminant (`CfaRule`, `RuleKind`, `RaSignState`), and `addr_size` before
+    // forming a typed copy.
+    if !unsafe { CfiRegState::has_valid_raw_fields(data.cast::<u8>()) } {
         return UnwindError::Invalid.to_c_return();
     }
     // SAFETY: The caller supplies a byte copy of the complete header. It may be unaligned.
@@ -208,9 +200,9 @@ pub unsafe fn apply_saved_state(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::mem::MaybeUninit;
+    use core::mem::{MaybeUninit, offset_of};
     use reunwind_core::{SliceMemory, UnwDynInfoFormat};
-    use reunwind_dwarf::{CfaRule, RegRule};
+    use reunwind_dwarf::{CfaRule, RaSignState, RegRule};
 
     #[test]
     fn copied_rows_keep_all_expression_kinds_and_target_byte_order() {
@@ -284,6 +276,7 @@ mod tests {
     #[test]
     fn rejects_invalid_bytes_before_reading_typed_row() {
         for (offset, value) in [
+            (offset_of!(CfiRegState, cfa), 3),
             (offset_of!(CfiRegState, addr_size), 0),
             (offset_of!(CfiRegState, is_signal_frame), 2),
             (offset_of!(CfiRegState, ra_sign_state), RaSignState::MAX + 1),
@@ -301,7 +294,7 @@ mod tests {
                 ptr.add(offset).write(value);
                 apply_saved_state(ptr.cast(), |_, _, _| unreachable!())
             };
-            assert_eq!(rc, UnwindError::Invalid.to_c_return());
+            assert_eq!(rc, UnwindError::Invalid.to_c_return(), "offset={offset}");
         }
     }
 }

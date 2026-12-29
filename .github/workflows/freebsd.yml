@@ -3,10 +3,11 @@
 
 name: FreeBSD
 
-# packages.yml lints for FreeBSD on every push. The VMs here are slow, so start
-# them only when the tested packages change.
+# packages.yml lints for FreeBSD on every PR and push to master. The VMs here
+# are slow, so start them only when the tested packages change.
 on:
   push:
+    branches: [master]
     paths: &paths
       - '.github/workflows/freebsd.yml'
       - 'Cargo.lock'

@@ -60,7 +60,6 @@ The review found no new work for `reunwind-core`, `reunwind-panic`,
 | [Ptrace and coredump](#reunwind-ptrace) | Register transfers and unindexed images |
 | [Shared C ABI](#shared-c-abi) | Saved expressions and foreign address spaces |
 | [DWARF](#reunwind-dwarf) | Padded indexes and explicit accessor stops |
-| [OS](#reunwind-os) and [ELF](#reunwind-elf) | Mapping lengths and repeated string scans |
 
 ## Cursor and architecture reviews
 
@@ -393,13 +392,6 @@ access, three recovered frames and a second stop after resume.
 Confirm the runtime effects on glibc and musl. The December 2026 x86-64
 probes ran on Linux `7.0.0-48-generic`. Test newer interfaces on supporting
 kernels and retain the existing paths where the interfaces are unavailable.
-
-## reunwind-elf
-
-- [ ] Bound repeated string-table scans in ELF32 and ELF64 lookups.
-      Test many improving symbol candidates sharing one long name and
-      many section names sharing a long suffix. Compare named sections
-      only through the requested name and its terminator.
 
 ## elf-unwind-audit
 

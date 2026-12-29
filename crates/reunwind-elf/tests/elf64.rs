@@ -1419,3 +1419,164 @@ fn plt_lookup_needs_an_allocated_section() {
     let elf = Elf64File::parse(&img).unwrap();
     assert!(!elf.is_in_plt(0x1100, 0) && elf.is_in_plt(0x1500, 0));
 }
+
+#[test]
+fn lookup_and_section_scans_stay_linear_on_long_shared_string_tables() {
+    // 2000 sections whose names all point to offset 1 of a 256 KiB .shstrtab tail,
+    // plus one real .debug_frame section and 2000 improving symbol candidates pointing
+    // to the same long string-table tail (and one better-ranked unterminated candidate).
+    const N: usize = 2000;
+    const LONG_LEN: usize = 256 * 1024;
+    let mut shstrtab = vec![0u8; 1 + LONG_LEN + 1];
+    shstrtab[1..1 + LONG_LEN].fill(b's');
+    let debug_name_off = shstrtab.len() as u32;
+    shstrtab.extend_from_slice(b".debug_frame\0");
+
+    // strtab: \0 + 'a'*LONG_LEN + \0 + "unterminated" (no trailing NUL!)
+    let mut strtab = vec![0u8; 1 + LONG_LEN + 1];
+    strtab[1..1 + LONG_LEN].fill(b'a');
+    let unterminated_off = strtab.len() as u32;
+    strtab.extend_from_slice(b"unterminated");
+
+    let mut symtab = vec![0u8; (N + 2) * ELF64_SYM_SIZE];
+    for i in 0..N {
+        let s = (i + 1) * ELF64_SYM_SIZE;
+        let addr = 0x1000u64 + i as u64;
+        let size = (N as u64 + 16) - i as u64;
+        // Every successive symbol has a smaller offset to the query IP and beats the previous best.
+        symtab[s..s + 4].copy_from_slice(&1u32.to_le_bytes());
+        symtab[s + 4] = (STB_GLOBAL << 4) | STT_FUNC;
+        symtab[s + 6..s + 8].copy_from_slice(&1u16.to_le_bytes());
+        symtab[s + 8..s + 16].copy_from_slice(&addr.to_le_bytes());
+        symtab[s + 16..s + 24].copy_from_slice(&size.to_le_bytes());
+    }
+    // Final candidate at exact query IP, but pointing into the unterminated tail: must be ignored.
+    let bad = (N + 1) * ELF64_SYM_SIZE;
+    let query_ip = 0x1000u64 + (N as u64 - 1);
+    symtab[bad..bad + 4].copy_from_slice(&unterminated_off.to_le_bytes());
+    symtab[bad + 4] = (STB_GLOBAL << 4) | STT_FUNC;
+    symtab[bad + 6..bad + 8].copy_from_slice(&1u16.to_le_bytes());
+    symtab[bad + 8..bad + 16].copy_from_slice(&query_ip.to_le_bytes());
+    symtab[bad + 16..bad + 24].copy_from_slice(&8u64.to_le_bytes());
+
+    let debug_payload = [0x42u8; 16];
+    let shstr_idx = N + 4;
+    let strtab_idx = N + 3;
+    let symtab_idx = N + 2;
+    let debug_idx = N + 1;
+    let shnum = N + 5;
+
+    let mut img = vec![0u8; ELF64_EHDR_SIZE];
+    img[0..4].copy_from_slice(&ELF_MAGIC);
+    img[4] = ELFCLASS64;
+    img[5] = ELFDATA2LSB;
+    img[6] = EV_CURRENT;
+    put_u16(&mut img, 16, ET_DYN);
+    put_u16(&mut img, 18, 62);
+    put_u32(&mut img, 20, 1);
+    put_u16(&mut img, 52, ELF64_EHDR_SIZE as u16);
+    put_u16(&mut img, 58, ELF64_SHDR_SIZE as u16);
+    put_u16(&mut img, 60, shnum as u16);
+    put_u16(&mut img, 62, shstr_idx as u16);
+
+    let debug_off = img.len() as u64;
+    img.extend_from_slice(&debug_payload);
+    let symtab_off = img.len() as u64;
+    img.extend_from_slice(&symtab);
+    let strtab_off = img.len() as u64;
+    img.extend_from_slice(&strtab);
+    let shstr_off = img.len() as u64;
+    img.extend_from_slice(&shstrtab);
+
+    let shoff = img.len() as u64;
+    put_u64(&mut img, 40, shoff);
+    img.resize(img.len() + shnum * ELF64_SHDR_SIZE, 0);
+    let mut write_shdr = |idx: usize,
+                          name: u32,
+                          kind: u32,
+                          flags: u64,
+                          addr: u64,
+                          off: u64,
+                          size: u64,
+                          link: u32,
+                          entsize: u64| {
+        let base = shoff as usize + idx * ELF64_SHDR_SIZE;
+        put_u32(&mut img, base, name);
+        put_u32(&mut img, base + 4, kind);
+        put_u64(&mut img, base + 8, flags);
+        put_u64(&mut img, base + 16, addr);
+        put_u64(&mut img, base + 24, off);
+        put_u64(&mut img, base + 32, size);
+        put_u32(&mut img, base + 40, link);
+        put_u64(&mut img, base + 56, entsize);
+    };
+    // Section 1..=N: allocated code/data with long shared sh_name offset 1.
+    write_shdr(
+        1,
+        1,
+        SHT_PROGBITS,
+        SHF_ALLOC | SHF_EXECINSTR,
+        0x1000,
+        debug_off,
+        0x2000,
+        0,
+        0,
+    );
+    for idx in 2..=N {
+        write_shdr(idx, 1, SHT_PROGBITS, 0, 0, debug_off, 16, 0, 0);
+    }
+    write_shdr(
+        debug_idx,
+        debug_name_off,
+        SHT_PROGBITS,
+        0,
+        0,
+        debug_off,
+        debug_payload.len() as u64,
+        0,
+        0,
+    );
+    write_shdr(
+        symtab_idx,
+        1,
+        SHT_SYMTAB,
+        0,
+        0,
+        symtab_off,
+        symtab.len() as u64,
+        strtab_idx as u32,
+        ELF64_SYM_SIZE as u64,
+    );
+    write_shdr(
+        strtab_idx,
+        1,
+        SHT_STRTAB,
+        0,
+        0,
+        strtab_off,
+        strtab.len() as u64,
+        0,
+        0,
+    );
+    write_shdr(
+        shstr_idx,
+        1,
+        SHT_STRTAB,
+        0,
+        0,
+        shstr_off,
+        shstrtab.len() as u64,
+        0,
+        0,
+    );
+
+    let elf = Elf64File::parse(&img).unwrap();
+    let range = elf.debug_frame_range().expect(".debug_frame found");
+    assert_eq!(range.file_offset, debug_off);
+    assert_eq!(range.size, debug_payload.len() as u64);
+
+    let sym = elf.lookup_symbol(query_ip, 0).expect("winner resolved");
+    assert_eq!(sym.st_value, query_ip);
+    assert_eq!(sym.offset, 0);
+    assert_eq!(sym.name.len(), LONG_LEN);
+}

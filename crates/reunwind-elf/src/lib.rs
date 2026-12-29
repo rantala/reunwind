@@ -491,12 +491,55 @@ fn read_cstr(strtab: &[u8], offset: usize) -> Option<&[u8]> {
     Some(&tail[..nul])
 }
 
-/// Read a non-empty NUL-terminated symbol name from `strtab`.
-fn read_nonempty_name(st_name: u32, strtab: &[u8]) -> Option<&[u8]> {
-    usize::try_from(st_name)
-        .ok()
-        .and_then(|offset| read_cstr(strtab, offset))
-        .filter(|name| !name.is_empty())
+/// Whether the NUL-terminated string at `offset` in `strtab` equals `expected`.
+/// Inspects only `expected.len() + 1` bytes so a long string-table suffix does not cause
+/// repeated linear scans.
+fn cstr_eq(strtab: &[u8], offset: usize, expected: &[u8]) -> bool {
+    if expected.contains(&0) {
+        return false;
+    }
+    let Some(tail) = strtab.get(offset..) else {
+        return false;
+    };
+    tail.get(..expected.len()) == Some(expected) && tail.get(expected.len()) == Some(&0)
+}
+
+/// String table paired with its last NUL byte offset so non-empty NUL-terminated name checks
+/// run in O(1) per symbol without rescanning a shared tail on every improving candidate.
+#[derive(Clone, Copy)]
+struct StringTable<'a> {
+    bytes: &'a [u8],
+    last_nul: Option<usize>,
+}
+
+impl<'a> StringTable<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            last_nul: bytes.iter().rposition(|&b| b == 0),
+        }
+    }
+
+    fn len(self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Return the table offset and up to 4 bytes of a non-empty, NUL-terminated name at
+    /// `st_name` (enough to classify mapping symbols in O(1)).
+    fn nonempty_prefix(self, st_name: u32) -> Option<(usize, &'a [u8])> {
+        let last_nul = self.last_nul?;
+        let offset = usize::try_from(st_name).ok()?;
+        if offset >= last_nul {
+            return None;
+        }
+        let tail = &self.bytes[offset..];
+        if tail.first() == Some(&0) {
+            return None;
+        }
+        let head = &tail[..tail.len().min(4)];
+        let len = head.iter().position(|&b| b == 0).unwrap_or(head.len());
+        Some((offset, &head[..len]))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -596,7 +639,11 @@ impl CandidateRank {
 
 #[derive(Clone, Copy)]
 struct SymbolCandidate<'a> {
-    matched: SymbolMatch<'a>,
+    strtab: &'a [u8],
+    name_offset: usize,
+    offset: u64,
+    st_value: u64,
+    st_size: u64,
     address: u64,
     rank: CandidateRank,
 }
@@ -659,7 +706,13 @@ impl<'a> SymbolLookup<'a> {
         }
     }
 
-    fn consider(&mut self, sym: Elf64Sym, section: SymbolSection, address: u64, strtab: &'a [u8]) {
+    fn consider(
+        &mut self,
+        sym: Elf64Sym,
+        section: SymbolSection,
+        address: u64,
+        strtab: StringTable<'a>,
+    ) {
         // System V gABI Ch. 4. Zero is an ordinary link-time address when the
         // symbol's own section starts there and holds the PC. Without that
         // evidence an unsized or reserved zero value is a placeholder.
@@ -749,24 +802,23 @@ impl<'a> SymbolLookup<'a> {
         if best.is_some_and(|current| !rank.beats(&current.rank)) {
             return;
         }
-        let Some(name) = read_nonempty_name(sym.st_name, strtab) else {
+        let Some((name_offset, prefix)) = strtab.nonempty_prefix(sym.st_name) else {
             return;
         };
-        if is_mapping_symbol(self.machine, &sym, name) {
+        if is_mapping_symbol(self.machine, &sym, prefix) {
             return;
         }
         *best = Some(SymbolCandidate {
-            matched: SymbolMatch {
-                name,
-                offset: if self.tagged_offsets {
-                    // The first instruction precedes a Thumb symbol's value.
-                    offset.saturating_sub(sym.st_value.saturating_sub(address))
-                } else {
-                    offset
-                },
-                st_value: sym.st_value,
-                st_size: sym.st_size,
+            strtab: strtab.bytes,
+            name_offset,
+            offset: if self.tagged_offsets {
+                // The first instruction precedes a Thumb symbol's value.
+                offset.saturating_sub(sym.st_value.saturating_sub(address))
+            } else {
+                offset
             },
+            st_value: sym.st_value,
+            st_size: sym.st_size,
             address,
             rank,
         });
@@ -778,7 +830,15 @@ impl<'a> SymbolLookup<'a> {
                 self.best_unsized
                     .filter(|best| best.rank.offset == 0 || best.address >= self.min_label)
             })
-            .map(|candidate| candidate.matched)
+            .and_then(|candidate| {
+                let name = read_cstr(candidate.strtab, candidate.name_offset)?;
+                Some(SymbolMatch {
+                    name,
+                    offset: candidate.offset,
+                    st_value: candidate.st_value,
+                    st_size: candidate.st_size,
+                })
+            })
     }
 }
 
@@ -1106,8 +1166,7 @@ impl<'a> Elf64File<'a> {
         let strtab = self.shstrtab().unwrap_or(&[]);
         self.section_headers().filter(move |shdr| {
             shdr.sh_type != SHT_NULL
-                && usize::try_from(shdr.sh_name)
-                    .is_ok_and(|off| read_cstr(strtab, off) == Some(name))
+                && usize::try_from(shdr.sh_name).is_ok_and(|off| cstr_eq(strtab, off, name))
         })
     }
 
@@ -1440,6 +1499,7 @@ impl<'a> Elf64File<'a> {
         shndx_table: Option<&[u8]>,
         lookup: &mut SymbolLookup<'a>,
     ) {
+        let strtab = StringTable::new(strtab);
         for (sym_idx, bytes) in sym_bytes.chunks_exact(entsize).enumerate() {
             let Some(sym) = parse_sym(self.byte_order, bytes) else {
                 continue;

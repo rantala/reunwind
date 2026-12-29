@@ -9,9 +9,9 @@ use crate::{
     CompressedSection, ELF_MAGIC, ELFCLASS32, ELFDATA2LSB, EM_ARM, EV_CURRENT, Elf64Sym, ElfRange,
     GnuDebugLink, LoadSegment, PN_XNUM, PT_ARM_EXIDX, PT_DYNAMIC, PT_GNU_EH_FRAME, PT_LOAD,
     PT_NOTE, SHF_ALLOC, SHN_XINDEX, SHT_DYNSYM, SHT_NOBITS, SHT_NOTE, SHT_NULL, SHT_STRTAB,
-    SHT_SYMTAB, SHT_SYMTAB_SHNDX, STT_FUNC, STT_GNU_IFUNC, SectionScope, SymbolLookup, SymbolMatch,
-    find_gnu_build_id, load_offset_for_segment, parse_gnu_debuglink, read_cstr,
-    readable_header_count, resolve_symbol_section,
+    SHT_SYMTAB, SHT_SYMTAB_SHNDX, STT_FUNC, STT_GNU_IFUNC, SectionScope, StringTable, SymbolLookup,
+    SymbolMatch, cstr_eq, find_gnu_build_id, load_offset_for_segment, parse_gnu_debuglink,
+    read_cstr, readable_header_count, resolve_symbol_section,
 };
 
 fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
@@ -273,9 +273,7 @@ impl<'a> Elf32File<'a> {
             section.kind != SHT_NULL
                 && section.kind != SHT_NOBITS
                 && usize::try_from(section.name)
-                    .ok()
-                    .and_then(|offset| read_cstr(names, offset))
-                    == Some(expected)
+                    .is_ok_and(|offset| cstr_eq(names, offset, expected))
         }))
     }
 
@@ -524,6 +522,7 @@ impl<'a> Elf32File<'a> {
         shndx_table: Option<&[u8]>,
         lookup: &mut SymbolLookup<'a>,
     ) {
+        let names = StringTable::new(names);
         for (sym_idx, entry) in symbols.chunks_exact(stride).enumerate() {
             let Some(sym) = parse_sym32(entry) else {
                 continue;

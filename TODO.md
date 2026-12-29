@@ -281,12 +281,6 @@ access, three recovered frames and a second stop after resume.
       require a fresh lookup in both link orders and remove the limit from
       [Mixing with libunwind](docs/native-targets.md#mixing-with-libunwind).
 
-### libunwind-cabi
-
-- [ ] Check asynchronous walks through the naked i386 and Arm backtrace
-      entry points and capture routines. Supply missing unwind directives
-      for the intervals where they change the stack.
-
 ### reunwind-cabi-common
 
 - [ ] **Verify** first use of a foreign base on a small signal stack.

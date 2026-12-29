@@ -17,8 +17,17 @@ use super::{address_space, context::Registers, remote};
 /// # Safety
 /// All remaining pointers must satisfy the corresponding `libunwind` man-page contract for this entry point.
 pub unsafe extern "C" fn unw_backtrace(_: *mut *mut c_void, _: c_int) -> c_int {
-    naked_asm!(".subsection 1", "mov r2, #0", "b {capture}", ".subsection 2",
-        capture = sym capture);
+    naked_asm!(
+        ".subsection 1",
+        ".fnstart",
+        ".cfi_startproc",
+        "mov r2, #0",
+        "b {capture}",
+        ".cfi_endproc",
+        ".fnend",
+        ".subsection 2",
+        capture = sym capture,
+    );
 }
 
 // SAFETY: This weak alias accepts the same buffer as unw_backtrace.
@@ -42,21 +51,40 @@ pub unsafe extern "C" fn unw_backtrace2(
     _: *mut c_void,
     _: c_int,
 ) -> c_int {
-    naked_asm!("cmp r2, #0", "bne {walk}", "adr r2, 2f", "2: b {capture}",
-        walk = sym walk, capture = sym capture);
+    naked_asm!(
+        ".fnstart",
+        ".cfi_startproc",
+        "cmp r2, #0",
+        "bne {walk}",
+        "adr r2, 2f",
+        "2: b {capture}",
+        ".cfi_endproc",
+        ".fnend",
+        walk = sym walk,
+        capture = sym capture,
+    );
 }
 
 // SAFETY: A public entry point tail-calls with the original caller's SP and LR.
 // r2 is the optional entry to prepend in unw_backtrace2's self-capture case.
 #[unsafe(naked)]
 unsafe extern "C" fn capture(_: *mut *mut c_void, _: c_int, _: usize) -> c_int {
+    const _: () = assert!(size_of::<Registers>() == 192);
     naked_asm!(
         ".arm",
+        ".fnstart",
+        ".cfi_startproc",
+        // EHABI unwinds in reverse order: vsp += 56, pop lr from [sp + 56], vsp += 132.
+        ".pad #132",
+        ".save {{lr}}",
+        ".pad #56",
         "sub sp, sp, #{size}",
+        ".cfi_def_cfa_offset {size}",
         "stmia sp, {{r0-r12}}",
         "add r3, sp, #{size}",
         "str r3, [sp, #52]",
         "str lr, [sp, #56]",
+        ".cfi_offset lr, -136",
         "str lr, [sp, #60]",
         "add r3, sp, #64",
         "vstmia r3, {{d0-d15}}",
@@ -64,8 +92,12 @@ unsafe extern "C" fn capture(_: *mut *mut c_void, _: c_int, _: usize) -> c_int {
         "mov r2, sp",
         "bl {walk}",
         "ldr lr, [sp, #56]",
+        ".cfi_restore lr",
         "add sp, sp, #{size}",
+        ".cfi_def_cfa_offset 0",
         "bx lr",
+        ".cfi_endproc",
+        ".fnend",
         size = const size_of::<Registers>(),
         walk = sym walk_capture,
     );

@@ -18,7 +18,15 @@ use super::{address_space, machine, remote};
 /// # Safety
 /// All remaining pointers must satisfy the corresponding `libunwind` man-page contract for this entry point.
 pub unsafe extern "C" fn unw_backtrace(_: *mut *mut c_void, _: c_int) -> c_int {
-    naked_asm!(".subsection 1", "xor eax, eax", "jmp {capture}", ".subsection 2", capture = sym capture);
+    naked_asm!(
+        ".subsection 1",
+        ".cfi_startproc",
+        "xor eax, eax",
+        "jmp {capture}",
+        ".cfi_endproc",
+        ".subsection 2",
+        capture = sym capture,
+    );
 }
 
 // SAFETY: This weak alias accepts the same buffer as unw_backtrace.
@@ -43,8 +51,20 @@ pub unsafe extern "C" fn unw_backtrace2(
     _: c_int,
 ) -> c_int {
     // libunwind's null-context unw_backtrace2 includes its own frame.
-    naked_asm!("cmp dword ptr [esp + 12], 0", "jne {walk}", "call 2f", "2: pop eax",
-        "jmp {capture}", walk = sym walk, capture = sym capture);
+    naked_asm!(
+        ".cfi_startproc",
+        "cmp dword ptr [esp + 12], 0",
+        "jne {walk}",
+        "call 2f",
+        ".cfi_adjust_cfa_offset 4",
+        "2:",
+        "pop eax",
+        ".cfi_adjust_cfa_offset -4",
+        "jmp {capture}",
+        ".cfi_endproc",
+        walk = sym walk,
+        capture = sym capture,
+    );
 }
 
 // SAFETY: Entered with the public arguments on the stack, and EAX holds the
@@ -54,15 +74,39 @@ unsafe extern "C" fn capture() -> c_int {
     // i386 psABI §2.2.2, GNU/Linux sys/ucontext.h. Reserve 368 bytes of
     // context and 32 bytes for outgoing aligned calls and the optional PC.
     naked_asm!(
-        "push ebp", "mov ebp, esp", "and esp, -16", "sub esp, 400",
-        "mov [esp + 16], eax", "lea edx, [esp + 32]", "mov [esp], edx",
-        "call {getcontext}", "lea edx, [esp + 32]",
-        "mov eax, [ebp]", "mov [edx + 44], eax", "lea eax, [ebp + 8]", "mov [edx + 48], eax",
-        "mov eax, [ebp + 4]", "mov [edx + 76], eax",
-        "mov eax, [ebp + 8]", "mov [esp], eax", "mov eax, [ebp + 12]", "mov [esp + 4], eax",
-        "mov [esp + 8], edx", "mov dword ptr [esp + 12], 0",
-        "call {collect}", "leave", "ret",
-        getcontext = sym machine::capture, collect = sym collect,
+        ".cfi_startproc",
+        "push ebp",
+        ".cfi_def_cfa_offset 8",
+        ".cfi_offset ebp, -8",
+        "mov ebp, esp",
+        ".cfi_def_cfa_register ebp",
+        "and esp, -16",
+        "sub esp, 400",
+        "mov [esp + 16], eax",
+        "lea edx, [esp + 32]",
+        "mov [esp], edx",
+        "call {getcontext}",
+        "lea edx, [esp + 32]",
+        "mov eax, [ebp]",
+        "mov [edx + 44], eax",
+        "lea eax, [ebp + 8]",
+        "mov [edx + 48], eax",
+        "mov eax, [ebp + 4]",
+        "mov [edx + 76], eax",
+        "mov eax, [ebp + 8]",
+        "mov [esp], eax",
+        "mov eax, [ebp + 12]",
+        "mov [esp + 4], eax",
+        "mov [esp + 8], edx",
+        "mov dword ptr [esp + 12], 0",
+        "call {collect}",
+        "leave",
+        ".cfi_restore ebp",
+        ".cfi_def_cfa esp, 4",
+        "ret",
+        ".cfi_endproc",
+        getcontext = sym machine::capture,
+        collect = sym collect,
     );
 }
 

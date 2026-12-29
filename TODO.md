@@ -66,9 +66,6 @@ The review found no new work for `reunwind-core`, `reunwind-panic`,
 
 ### reunwind-arch-x86_64
 
-- [ ] Route unaligned `RegLoc::Mem` reads and writes in `remote.rs` through
-      aligned accessor words. Test a save spanning two words and failure
-      on the second write.
 - [ ] Update `after_sigframe` only when the cursor advances. Test both a
       signal-interrupted null call and a failed fallback without CFI.
 

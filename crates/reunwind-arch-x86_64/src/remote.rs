@@ -229,19 +229,9 @@ impl RemoteCursor {
                 }
             }
             RegLoc::Mem(addr) => {
-                let f = acc.access_mem.ok_or(UnwindError::Invalid)?;
-                let mut val = UnwWord::MAX;
-                // SAFETY: Valid writable pointer passed to `access_mem`.
-                let rc = unsafe { f(self.as_ptr, addr, &mut val, 0, self.as_arg) };
-                if rc != 0 {
-                    Err(reunwind_cabi_common::addr_space::read_error(
-                        rc,
-                        val,
-                        UnwindError::Invalid,
-                    ))
-                } else {
-                    Ok(val)
-                }
+                // SAFETY: The initialized cursor keeps its address space and argument live.
+                let mem = unsafe { AccessorMemory::from_addr_space(self.as_ptr, self.as_arg) }?;
+                mem.read_u64(addr)
             }
         }
     }
@@ -265,9 +255,9 @@ impl RemoteCursor {
                 }
             }
             RegLoc::Mem(addr) => {
-                let f = acc.access_mem.ok_or(UnwindError::Invalid)?;
-                // SAFETY: Valid readable pointer passed to `access_mem` with `write = 1`.
-                let rc = unsafe { f(self.as_ptr, addr, &mut val, 1, self.as_arg) };
+                // SAFETY: The initialized cursor keeps its address space and argument live.
+                let mem = unsafe { AccessorMemory::from_addr_space(self.as_ptr, self.as_arg) }?;
+                let rc = mem.write_word(addr, val);
                 if rc != 0 {
                     Err(UnwindError::from_c_code(rc).unwrap_or(UnwindError::Invalid))
                 } else {
@@ -1894,5 +1884,121 @@ mod tests {
         remote.locs[X86_64Regnum::Rsp as usize] = RegLoc::Val(u64::MAX - 7);
         step_bad_call_target(remote, &TopMem).unwrap();
         assert_eq!((remote.ip, remote.cfa), (0x401000, u64::MAX - 7));
+    }
+
+    #[test]
+    fn unaligned_mem_loc_uses_aligned_words_and_rolls_back_second_write_failure() {
+        const BASE: u64 = 0x1_0000;
+        struct AlignedMem {
+            bytes: [u8; 24],
+            fail_write_addr: Option<u64>,
+            unaligned_seen: bool,
+        }
+        unsafe extern "C" fn access_mem(
+            _as_ptr: UnwAddrSpacePtr,
+            addr: UnwWord,
+            valp: *mut UnwWord,
+            write: c_int,
+            arg: *mut c_void,
+        ) -> c_int {
+            // SAFETY: Test keeps `AlignedMem` live for the call.
+            let state = unsafe { &mut *arg.cast::<AlignedMem>() };
+            if !addr.is_multiple_of(8) {
+                state.unaligned_seen = true;
+                return UnwindError::Invalid.to_c_return();
+            }
+            if write != 0 && state.fail_write_addr == Some(addr) {
+                return UnwindError::StopUnwind.to_c_return();
+            }
+            let Some(off) = addr.checked_sub(BASE).and_then(|o| usize::try_from(o).ok()) else {
+                return UnwindError::Invalid.to_c_return();
+            };
+            let Some(slice) = state.bytes.get_mut(off..off + 8) else {
+                return UnwindError::Invalid.to_c_return();
+            };
+            if write != 0 {
+                // SAFETY: Caller provides readable word.
+                slice.copy_from_slice(&unsafe { *valp }.to_le_bytes());
+            } else {
+                let mut buf = [0u8; 8];
+                buf.copy_from_slice(slice);
+                // SAFETY: Caller provides writable word.
+                unsafe { *valp = u64::from_le_bytes(buf) };
+            }
+            0
+        }
+        unsafe extern "C" fn access_reg(
+            _as_ptr: UnwAddrSpacePtr,
+            _reg: UnwRegnum,
+            valp: *mut UnwWord,
+            write: c_int,
+            _arg: *mut c_void,
+        ) -> c_int {
+            if write == 0 {
+                // SAFETY: Caller provides writable word.
+                unsafe { *valp = 0x401000 };
+            }
+            0
+        }
+
+        let mut acc = UnwAccessors::empty();
+        acc.access_mem = Some(access_mem);
+        acc.access_reg = Some(access_reg);
+        let mut space = crate::abi::UnwAddrSpace::new_local(acc);
+        space.is_local = false;
+        let mut mem = AlignedMem {
+            bytes: core::array::from_fn(|i| 0xa0 + i as u8),
+            fail_write_addr: None,
+            unaligned_seen: false,
+        };
+        let initial_word: u64 = 0x1122_3344_5566_7788;
+        mem.bytes[3..11].copy_from_slice(&initial_word.to_le_bytes());
+        let expected_before = mem.bytes;
+
+        let mut cursor = UnwCursor::default();
+        // SAFETY: `cursor`, `space`, and `mem` live through the test.
+        let rc = unsafe {
+            init_remote(
+                &raw mut cursor,
+                &raw mut space,
+                (&raw mut mem).cast::<c_void>(),
+            )
+        };
+        assert_eq!(rc, 0);
+        // SAFETY: `init_remote` initialized `RemoteCursor`.
+        let remote = unsafe { &mut *(&raw mut cursor).cast::<RemoteCursor>() };
+        remote.locs[X86_64Regnum::Rbx as usize] = RegLoc::Mem(BASE + 3);
+
+        let mut got = 0;
+        // SAFETY: `cursor` and `&mut got` are valid.
+        let rc = unsafe { get_reg(&raw mut cursor, X86_64Regnum::Rbx as c_int, &mut got) };
+        assert_eq!(rc, 0);
+        assert_eq!(got, initial_word);
+        assert!(!mem.unaligned_seen);
+
+        // Unaligned write spanning [BASE, BASE+8) and [BASE+8, BASE+16).
+        let updated: u64 = 0x0102_0304_0506_0708;
+        // SAFETY: `cursor` is valid.
+        let rc = unsafe { set_reg(&raw mut cursor, X86_64Regnum::Rbx as c_int, updated) };
+        assert_eq!(rc, 0);
+        assert!(!mem.unaligned_seen);
+        assert_eq!(&mem.bytes[0..3], &expected_before[0..3]);
+        assert_eq!(&mem.bytes[3..11], &updated.to_le_bytes());
+        assert_eq!(&mem.bytes[11..], &expected_before[11..]);
+
+        // Fail the second aligned write: error propagates and first word rolls back.
+        let snapshot_before_fail = mem.bytes;
+        mem.fail_write_addr = Some(BASE + 8);
+        // SAFETY: `cursor` is valid.
+        let rc = unsafe {
+            set_reg(
+                &raw mut cursor,
+                X86_64Regnum::Rbx as c_int,
+                0xfedc_ba98_7654_3210,
+            )
+        };
+        assert_eq!(rc, UnwindError::StopUnwind.to_c_return());
+        assert!(!mem.unaligned_seen);
+        assert_eq!(mem.bytes, snapshot_before_fail);
     }
 }

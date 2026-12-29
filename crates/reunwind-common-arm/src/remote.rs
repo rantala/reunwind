@@ -1311,13 +1311,13 @@ mod regression_tests {
             LocalSpace::new(acc)
         };
         let method = AtomicI32::new(METHOD_DWARF | METHOD_EXIDX);
-        let mut target = MockTarget {
+        let target = core::cell::UnsafeCell::new(MockTarget {
             mem: [0x1122_3344, 0x5566_7788, 0, 0],
             unaligned_seen: false,
             read_zero: false,
             find_format: UnwDynInfoFormat::Dynamic as c_int,
-        };
-        let arg = (&raw mut target).cast::<c_void>();
+        });
+        let arg = target.get().cast::<c_void>();
         let mut cursor = UnwCursor::default();
         // SAFETY: Static address space, live target and cursor for this test.
         unsafe {
@@ -1344,12 +1344,12 @@ mod regression_tests {
                 arg,
             );
             assert_eq!(rc, UnwindError::NoInfo.to_c_return());
-            assert!(!target.read_zero);
+            assert!(!(*target.get()).read_zero);
 
             // EXIDX with null unwind_info does not read target address 0.
-            target.find_format = EXIDX_FORMAT;
+            (*target.get()).find_format = EXIDX_FORMAT;
             assert_eq!(step(&mut cursor, &method), 0);
-            assert!(!target.read_zero);
+            assert!(!(*target.get()).read_zero);
 
             // Apply a DWARF row saving R4 at unaligned address 0x1002 (CFA = SP + 0 = 0x1002)
             // and saving D8 (reg 264) at 0xFFFF_FFFC (wraps 8-byte 32-bit slot).
@@ -1374,7 +1374,7 @@ mod regression_tests {
             assert_eq!(loc.assume_init().kind, UnwSaveLocType::None);
 
             assert_eq!(set_reg(&mut cursor, 4, 0xdead_beef), 0);
-            assert!(!target.unaligned_seen);
+            assert!(!(*target.get()).unaligned_seen);
             let mut got = 0;
             assert_eq!(get_reg(&mut cursor, 4, &mut got), 0);
             assert_eq!(got, 0xdead_beef);

@@ -1021,6 +1021,7 @@ mod tests {
     use crate::abi::UnwAddrSpace;
 
     #[test]
+    #[cfg_attr(miri, ignore = "calls inline assembly getcontext")]
     fn local_resume_rejects_zero_rip_and_rsp_without_modifying_context() {
         let mut space = UnwAddrSpace::new_local(local_accessors());
         let rip_off = REG_OFFSETS[X86_64Regnum::Rip as usize] as usize;

@@ -1425,8 +1425,8 @@ fn lookup_and_section_scans_stay_linear_on_long_shared_string_tables() {
     // 2000 sections whose names all point to offset 1 of a 256 KiB .shstrtab tail,
     // plus one real .debug_frame section and 2000 improving symbol candidates pointing
     // to the same long string-table tail (and one better-ranked unterminated candidate).
-    const N: usize = 2000;
-    const LONG_LEN: usize = 256 * 1024;
+    const N: usize = if cfg!(miri) { 16 } else { 2000 };
+    const LONG_LEN: usize = if cfg!(miri) { 1024 } else { 256 * 1024 };
     let mut shstrtab = vec![0u8; 1 + LONG_LEN + 1];
     shstrtab[1..1 + LONG_LEN].fill(b's');
     let debug_name_off = shstrtab.len() as u32;

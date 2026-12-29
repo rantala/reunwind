@@ -28,7 +28,9 @@ cargo +nightly miri test --locked -p reunwind-os --lib "$@" \
     maps::procfs::tests::scanner_ maps::procfs::tests::parses_proc_maps_line \
     maps::tests::vdso_limit vmmap:: sigtramp:: \
     mmap_pool::tests:: local_dwarf::negative_load_bias \
-    phdr::tests::empty_reads phdr::tests::hdr_reader phdr::tests::search_cb
+    phdr::tests::empty_reads phdr::tests::hdr_reader phdr::tests::search_cb \
+    foreign_dso::tests::hash_functions_ foreign_dso::tests::maps_line_parser_ \
+    foreign_dso::tests::dynamic_pointers_
 
 cargo +nightly miri test --locked --lib --tests \
     -p 'reunwind-arch-*' -p 'reunwind-common-*' -p reunwind-ptrace "$@"

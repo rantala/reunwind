@@ -673,6 +673,7 @@ mod remote_dyn_name_stop {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "calls process_vm_readv via HostMemory")]
     fn local_dyn_guard_distinguishes_absent_list_from_stop_unwind() {
         const IP: u64 = 0x2000;
         // Minimal `.eh_frame`: CIE (20 bytes) + FDE (28 bytes) covering [IP, IP + 0x10).

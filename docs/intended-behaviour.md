@@ -119,6 +119,16 @@ the name of the register eight higher: `wR8` is `"spsr"`, `D0` is `"d8"` and
 
 Code: [`_Uarm_regname`](../crates/reunwind-common-arm/src/lib.rs)
 
+## s390x `unw_get_save_loc` reports only callee-saved registers
+
+On Linux s390x, `unw_get_save_loc` reports a location only for `R6`–`R13`,
+`R15` (`SP`) and `F8`–`F15`, returning `UNW_SLT_NONE` for volatile registers,
+`R14` (even when spilled on the stack by `stmg`), `IP` and `CFA`. The pinned
+libunwind returns the same `UNW_SLT_NONE` for `R0`–`R5`, `R14`, `F0`–`F7`,
+`IP` and `CFA`.
+
+Code: [`Cursor::save_location`](../crates/reunwind-arch-s390x/src/lib.rs)
+
 ## `unw_apply_reg_state` returns 1
 
 On success it advances the cursor and returns 1, or 0 at the end of the stack,

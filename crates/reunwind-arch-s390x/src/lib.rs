@@ -132,7 +132,10 @@ impl Cursor {
             .unwrap_or(RegisterLocation::Null)
     }
     pub fn save_location(&self, reg: u64) -> RegisterLocation {
-        // unw_get_save_loc(3) reports preserved registers on Linux s390x.
+        // Intended: unw_get_save_loc(3) reports only callee-saved registers
+        // (r6–r13, r15/SP, f8–f15) on Linux s390x, returning UNW_SLT_NONE for
+        // volatile registers, r14 (even when spilled) and IP, matching pinned
+        // libunwind. See docs/intended-behaviour.md.
         match reg {
             6..=13 | SP | 24..=31 => self.location(reg),
             _ => RegisterLocation::Null,
@@ -202,7 +205,14 @@ impl Cursor {
                 core::convert::identity,
             )?;
         }
-        let ra = next[return_reg as usize];
+        // When the return column is the PSW address (DWARF column 65) and the row
+        // has no rule for it, read the current frame's PC rather than the capture's
+        // writable PSW slot retained in `next[PC]` for `unw_set_reg(UNW_REG_IP)`.
+        let ra = if return_reg == PC && row.reg_rule(DWARF_PC) == RegRule::Default {
+            RegisterLocation::Val(self.pc)
+        } else {
+            next[return_reg as usize]
+        };
         let pc = if ra == RegisterLocation::Null {
             0
         } else {
@@ -287,7 +297,7 @@ impl Cursor {
         if !pc.is_multiple_of(2) {
             return Err(UnwindError::InvalidIp);
         }
-        if pc != 0 && !activation && !sp.is_multiple_of(8) {
+        if pc != 0 && !activation && (sp == 0 || !sp.is_multiple_of(8)) {
             return Err(UnwindError::BadFrame);
         }
         if (pc != 0 || activation) && (pc, sp) == (self.pc, self.sp) {

@@ -60,21 +60,6 @@ The review found no new work for `reunwind-core`, `reunwind-panic`,
 | [Shared C ABI](#shared-c-abi) | Saved expressions and foreign address spaces |
 | [DWARF](#reunwind-dwarf) | Padded indexes and explicit accessor stops |
 
-## Cursor and architecture reviews
-
-### reunwind-arch-s390x
-
-- [ ] **Verify** a nonzero return PC with SP zero and successive rows
-      using PSW address column 65. Check that the second row reads the
-      current PC instead of the original capture.
-- [ ] **Verify** `unw_get_save_loc` for a spilled r14 and volatile
-      registers against libunwind before changing the preserved-only list.
-
-### reunwind-common-s390x
-
-- [ ] Check negative `_Us390x_regname` inputs against the pin and include
-      the site in `regname-negative` if it has the same divergence.
-
 ## Linux ptrace and coredump backends
 
 ### Verified native ports

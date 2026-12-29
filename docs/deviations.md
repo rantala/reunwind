@@ -718,7 +718,7 @@ Return "???" for a negative register number, on every target.
 
 **Why:** The pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) checks only the upper bound and indexes its name table with the negative number.
 
-Code: `crates/reunwind-common-aarch64/src/lib.rs`, `crates/reunwind-common-loongarch64/src/lib.rs`, `crates/reunwind-common-riscv/src/lib.rs`, `crates/reunwind-common-x86/src/lib.rs`
+Code: `crates/reunwind-common-aarch64/src/lib.rs`, `crates/reunwind-common-loongarch64/src/lib.rs`, `crates/reunwind-common-riscv/src/lib.rs`, `crates/reunwind-common-s390x/src/lib.rs`, `crates/reunwind-common-x86/src/lib.rs`
 
 ## `arm-method-before-init` (unw_get_proc_info_by_ip man page)
 

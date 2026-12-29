@@ -249,4 +249,40 @@ fn rejects_misaligned_callers_before_installing_locations() {
         assert_eq!((frame.pc(), frame.sp()), (0x1234, 0x2000));
         assert_eq!(frame.location(column), RegisterLocation::Reg(column as i32));
     }
+
+    // A nonzero return PC with a null SP is also an impossible ordinary caller.
+    let mut null_sp = ordinary_row(RA);
+    null_sp.cfa = CfaRule::RegisterOffset { reg: SP, offset: 0 };
+    null_sp
+        .set_reg_rule(SP, RegRule::ValOffset(-0x2000))
+        .unwrap();
+    assert_eq!(
+        frame.step_dwarf_remote(&null_sp, &mem, &mem, &Registers),
+        Err(UnwindError::BadFrame)
+    );
+    assert_eq!((frame.pc(), frame.sp()), (0x1234, 0x2000));
+}
+
+#[test]
+fn return_column_psw_without_rule_reads_current_pc_not_original_capture() {
+    let mut frame = Cursor::new(&Registers).unwrap();
+    let mem = SliceMemory::new(0, &[]);
+    // Step 1: advance from capture PC 0x1234 to 0x3456 via r14.
+    let mut first = ordinary_row(RA);
+    first.set_reg_rule(SP, RegRule::ValOffset(0)).unwrap();
+    assert_eq!(
+        frame.step_dwarf_remote(&first, &mem, &mem, &Registers),
+        Ok(true)
+    );
+    assert_eq!((frame.pc(), frame.sp()), (0x3456, 0x20a0));
+
+    // Step 2: CIE return column 65 (PSW address) with no explicit rule for column 65
+    // and an advancing SP must read the current PC (0x3456), not the original capture (0x1234).
+    let mut second = ordinary_row(65);
+    second.set_reg_rule(SP, RegRule::ValOffset(0)).unwrap();
+    assert_eq!(
+        frame.step_dwarf_remote(&second, &mem, &mem, &Registers),
+        Ok(true)
+    );
+    assert_eq!((frame.pc(), frame.sp()), (0x3456, 0x2140));
 }

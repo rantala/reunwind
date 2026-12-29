@@ -91,6 +91,10 @@ pub extern "C" fn _Us390x_regname(reg: UnwRegnum) -> *const c_char {
     if reg == 32 {
         return c"IP".as_ptr();
     }
+    // DEVIATION(regname-negative, unw_regname man page): Return "???" for negative
+    // register numbers on every target.
+    // Why: Pinned s390x libunwind indexes its table with the signed register number
+    // without a lower-bound check, returning NULL for -1 and faulting on INT_MIN.
     GPR_NAMES
         .get(reg as usize)
         .copied()
@@ -146,4 +150,30 @@ pub unsafe extern "C" fn _Us390x_get_elf_image(
 ) -> c_int {
     // SAFETY: Forwards the C caller's output buffers and accessor argument.
     unsafe { elf::get_elf_image(as_ptr, ei, pid, ip, segbase, mapoff, path, pathlen, arg) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name(reg: UnwRegnum) -> &'static str {
+        // SAFETY: `_Us390x_regname` always returns a static NUL-terminated string.
+        unsafe { CStr::from_ptr(_Us390x_regname(reg)) }
+            .to_str()
+            .unwrap()
+    }
+
+    #[test]
+    fn regname_boundaries_and_negative_registers() {
+        // regname-negative, s390x-fpreg-names
+        assert_eq!(name(i32::MIN), "???");
+        assert_eq!(name(-1), "???");
+        assert_eq!(name(0), "R0");
+        assert_eq!(name(15), "R15");
+        assert_eq!(name(16), "F0");
+        assert_eq!(name(31), "F15");
+        assert_eq!(name(32), "IP");
+        assert_eq!(name(33), "???");
+        assert_eq!(name(i32::MAX), "???");
+    }
 }

@@ -538,14 +538,12 @@ where
                 }
                 return Ok(result);
             }
-            DW_OP_BREG0..=DW_OP_BREG31 => {
-                let reg = u64::from(op - DW_OP_BREG0);
-                let off = read_sleb128(expr_mem, &mut cur, Some(end))? as u64;
-                let base = regs.read_dwarf_reg(reg)?;
-                push(&mut stack, &mut sp, base.wrapping_add(off))?;
-            }
-            DW_OP_BREGX => {
-                let reg = read_uleb128(expr_mem, &mut cur, Some(end))?;
+            DW_OP_BREG0..=DW_OP_BREG31 | DW_OP_BREGX => {
+                let reg = if op == DW_OP_BREGX {
+                    read_uleb128(expr_mem, &mut cur, Some(end))?
+                } else {
+                    u64::from(op - DW_OP_BREG0)
+                };
                 let off = read_sleb128(expr_mem, &mut cur, Some(end))? as u64;
                 // DEVIATION(expression-unknown-register, DWARF 5 §2.5.1.2): Fail when the
                 // expression reads a register that the target does not track. libunwind reads
@@ -630,6 +628,12 @@ mod tests {
             )
         };
         assert_eq!(eval(&[DW_OP_REGX, 0x80, 1]), Ok(ExprResult::Register(128)));
+        // expression-unknown-register: keep bit 32, and reject a register that DummyRegs lacks.
+        assert_eq!(
+            eval(&[DW_OP_REGX, 0x87, 0x80, 0x80, 0x80, 0x10]),
+            Ok(ExprResult::Register(0x1_0000_0007))
+        );
+        assert_eq!(eval(&[DW_OP_BREG0 + 17, 0]), Err(UnwindError::BadReg));
         for bytes in [
             &[DW_OP_REG0, DW_OP_PIECE, 4, DW_OP_REG0 + 1, DW_OP_PIECE, 4][..],
             &[DW_OP_REG0, DW_OP_NOP],

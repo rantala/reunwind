@@ -6,12 +6,13 @@
    (`dwarf-expression-stack`) and at 8,192 and 8,193 instructions
    (`dwarf-expression-steps`). Rust returns -UNW_EBADFRAME when either limit is
    exceeded. Three frames evaluate DW_OP_bregx for a register that the target does not
-   have, one with bit 31 of the number set, which gives -UNW_EBADREG
-   (`expression-unknown-register`). An encoded_frame gives its caller's PC with GNU as
-   `.cfi_val_encoded_addr`, for unw_step() and for a copied register state, which
-   libunwind does not support. scripts/diff-test.sh also runs it with --pinned against the pinned
-   reference, which rejects all three deep stacks with -UNW_EINVAL, completes both
-   long expressions and reads RAX for the unknown registers. */
+   have, which gives -UNW_EBADREG (`expression-unknown-register`). One number has bit
+   31 set. Another has bit 32 set and would be RSP if truncated to 32 bits. An
+   encoded_frame gives its caller's PC with GNU as `.cfi_val_encoded_addr`, for
+   unw_step() and for a copied register state, which libunwind does not support.
+   scripts/diff-test.sh also runs it with --pinned against the pinned reference, which
+   rejects all three deep stacks with -UNW_EINVAL, completes both long expressions and
+   reads RAX for the unknown registers. */
 
 #include <assert.h>
 #include <libunwind.h>

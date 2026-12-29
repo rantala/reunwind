@@ -5,10 +5,39 @@
 
 #[cfg(any(target_arch = "arm", target_arch = "x86"))]
 use crate::abi::{CAbiWord, UnwAddrSpacePtr, UnwProcInfo};
-#[cfg(any(target_arch = "arm", target_arch = "x86"))]
 use core::ffi::{c_int, c_void};
 #[cfg(any(target_arch = "arm", target_arch = "x86"))]
 use reunwind_core::{UnwDynInfoFormat, UnwindError};
+
+/// Scratch storage for initializing a foreign base library without placing a
+/// large cursor (up to 32 KiB on RV64/LoongArch64) and 8 KiB context on a signal stack.
+#[repr(C)]
+struct InitScratch<C> {
+    cursor: core::mem::MaybeUninit<C>,
+    context: [u128; 512],
+}
+
+/// Allocate zeroed cursor and context scratch via `mmap(2)`, invoke `init`, and release it.
+///
+/// # Safety
+/// `init` must only read/write within the provided cursor and 8 KiB context pointers
+/// and must not retain either pointer after returning.
+#[cold]
+pub unsafe fn with_init_scratch<C>(
+    init: unsafe extern "C" fn(*mut C, *mut c_void, c_int) -> c_int,
+) -> bool {
+    let Some(scratch) = reunwind_os::mmap_pool::alloc_zeroed::<InitScratch<C>>() else {
+        return false;
+    };
+    // SAFETY: `scratch` is freshly zero-mapped, page-aligned, and sized for `InitScratch<C>`.
+    unsafe {
+        let cursor = core::ptr::addr_of_mut!((*scratch).cursor).cast::<C>();
+        let context = core::ptr::addr_of_mut!((*scratch).context).cast::<c_void>();
+        let ok = init(cursor, context, 0) == 0;
+        reunwind_os::mmap_pool::free_mapped(scratch);
+        ok
+    }
+}
 
 /// Look up a registered procedure (libunwind-dynamic(3)). The Arm and i386 `find_proc_info`
 /// accessors of libunwind's local library do not consult the list.
@@ -255,18 +284,17 @@ macro_rules! native_generic_space {
             /// Make a foreign base fill in its local accessor table.
             ///
             /// libunwind does so on first use. unw_init_local(3) is a use that has no other
-            /// lasting effect and is async-signal-safe. Return whether to read the table again.
+            /// lasting effect and is async-signal-safe. Allocate the dummy cursor and zeroed
+            /// context via `mmap_pool` so large cursors (32 KiB on RV64/LoongArch64) cannot
+            /// overflow a small signal alternate stack. Return whether to read the table again.
             #[cold]
             fn initialize_base() -> bool {
                 if base_is_own_space() {
                     return false;
                 }
-                let mut cursor = core::mem::MaybeUninit::<UnwCursor>::uninit();
-                // Room for every supported target's zeroed ucontext_t, which getcontext(3)
-                // could have written. Its registers are zero, so there is no frame to look up.
-                let mut context = [0u128; 512];
-                // SAFETY: Both buffers are writable and large enough for the C types.
-                unsafe { base_init_local2(cursor.as_mut_ptr(), context.as_mut_ptr().cast(), 0) == 0 }
+                // SAFETY: `base_init_local2` initializes the cursor from the zeroed 8 KiB
+                // context buffer and does not retain either pointer after returning.
+                unsafe { $crate::native_generic::with_init_scratch::<UnwCursor>(base_init_local2) }
             }
 
             /// The local space to hand the base library in place of this
@@ -464,4 +492,40 @@ macro_rules! native_generic {
             }
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type LargeCursor = [u64; 4096];
+
+    unsafe extern "C" fn fake_init_ok(
+        cursor: *mut LargeCursor,
+        context: *mut c_void,
+        flag: c_int,
+    ) -> c_int {
+        assert_eq!(flag, 0);
+        // SAFETY: `with_init_scratch` provides writable 32 KiB cursor and zeroed 8 KiB context.
+        unsafe {
+            let ctx = core::slice::from_raw_parts(context.cast::<u8>(), 512 * 16);
+            assert!(ctx.iter().all(|&b| b == 0));
+            (*cursor)[0] = 0x55aa;
+            (*cursor)[4095] = 0xaa55;
+        }
+        0
+    }
+
+    unsafe extern "C" fn fake_init_err(_: *mut LargeCursor, _: *mut c_void, _: c_int) -> c_int {
+        -1
+    }
+
+    #[test]
+    fn with_init_scratch_maps_large_cursor_and_zeroed_context() {
+        // SAFETY: Both fake initializers respect the scratch buffer bounds.
+        unsafe {
+            assert!(with_init_scratch::<LargeCursor>(fake_init_ok));
+            assert!(!with_init_scratch::<LargeCursor>(fake_init_err));
+        }
+    }
 }

@@ -255,12 +255,6 @@ access, three recovered frames and a second stop after resume.
       require a fresh lookup in both link orders and remove the limit from
       [Mixing with libunwind](docs/native-targets.md#mixing-with-libunwind).
 
-### reunwind-cabi-common
-
-- [ ] **Verify** first use of a foreign base on a small signal stack.
-      Measure `initialize_base` with the large RV64 and LoongArch64
-      cursor and its temporary context.
-
 ### libunwind-setjmp-cabi
 
 - [ ] Test `frame_is_active` with a returned frame and a handler on a

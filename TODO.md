@@ -283,9 +283,6 @@ access, three recovered frames and a second stop after resume.
 
 ### libunwind-cabi
 
-- [ ] Reserve stack space before staging registers in i386 `_Ux86_setcontext`.
-      Test signal delivery while restoring a context captured in the same
-      frame. A signal can overwrite words below the current ESP.
 - [ ] Check asynchronous walks through the naked i386 and Arm backtrace
       entry points and capture routines. Supply missing unwind directives
       for the intervals where they change the stack.

@@ -93,6 +93,20 @@ access, three recovered frames and a second stop after resume.
   epilogue analysis must not treat an intra-function `jmp` (`0xeb`/`0xe9`)
   after a `0x58`–`0x5f` byte as a tail call.
 
+## libunwind-cabi
+
+- [ ] **Define `backtrace` as weak without a build warning.** Each native
+      target builds with `backtrace changed binding to STB_WEAK`. rustc marks
+      every `#[no_mangle]` function `.globl`, and the `.weak backtrace` line in
+      [x86_64.rs](crates/libunwind-cabi/src/x86_64.rs) and the other
+      `backtrace.rs` files then changes the binding. The symbol comes out right:
+      weak, exported, and at the address of `unw_backtrace`. LLVM's
+      [ELF streamer](https://github.com/llvm/llvm-project/blob/main/llvm/lib/MC/MCELFStreamer.cpp)
+      says that the warning may become an error. Use `#[linkage = "weak"]` once
+      [the `linkage` feature](https://github.com/rust-lang/rust/issues/29603)
+      is stable. Defining the symbol only in assembly avoids the warning, but
+      rustc then leaves it out of the cdylib's export list.
+
 ## reunwind-os
 
 Confirm the runtime effects on glibc and musl. The December 2026 x86-64

@@ -417,6 +417,9 @@ It also runs `verify-setjmp.sh` for both C libraries and
 `verify-step-trace.sh`.
 See the [Cargo packages workflow](../.github/workflows/packages.yml).
 
+[Dependabot](../.github/dependabot.yml) opens weekly pull requests for the
+pinned actions in the workflows, once a release is a week old.
+
 ### x86-64 musl signal cleanup
 
 Run `./scripts/verify-musl-signal.sh` with musl-gcc and the Rust

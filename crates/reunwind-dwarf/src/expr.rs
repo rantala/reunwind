@@ -6,7 +6,10 @@
 use reunwind_core::{MemoryAccess, UnwindError};
 
 use crate::leb128::{read_sleb128, read_uleb128};
-use crate::pe::{DW_EH_PE_INDIRECT, DW_EH_PE_PCREL, PointerBases, read_encoded_pointer};
+use crate::pe::{
+    DW_EH_PE_ABSPTR, DW_EH_PE_ALIGNED, DW_EH_PE_APPL_MASK, DW_EH_PE_INDIRECT, DW_EH_PE_OMIT,
+    DW_EH_PE_PCREL, PointerBases, read_encoded_pointer,
+};
 
 // DWARF expression opcodes (DWARF 5 §7.7.1, Table 7.9).
 const DW_OP_ADDR: u8 = 0x03;
@@ -551,9 +554,13 @@ where
                 check_avail(cur, 1)?;
                 let encoding = expr_mem.read_u8(cur)?;
                 cur += 1;
+                if encoding == DW_EH_PE_OMIT {
+                    return Err(UnwindError::BadFrame);
+                }
+                let appl = encoding & DW_EH_PE_APPL_MASK;
                 // A relocated expression is from .debug_frame, which is not loaded, so
                 // the operand has no run-time address.
-                if bias != 0 && encoding & 0x70 == DW_EH_PE_PCREL {
+                if bias != 0 && appl == DW_EH_PE_PCREL {
                     return Err(UnwindError::BadFrame);
                 }
                 let bases = PointerBases {
@@ -563,12 +570,13 @@ where
                 let direct = encoding & !DW_EH_PE_INDIRECT;
                 let v = read_encoded_pointer(expr_mem, &mut cur, Some(end), direct, &bases)?
                     .ok_or(UnwindError::BadFrame)?;
-                let v = if encoding & 0x70 == 0 {
+                let is_abs = matches!(appl, DW_EH_PE_ABSPTR | DW_EH_PE_ALIGNED);
+                let v = if is_abs {
                     v.wrapping_add(bias) & mask
                 } else {
                     v
                 };
-                let v = if encoding & DW_EH_PE_INDIRECT != 0 {
+                let v = if encoding & DW_EH_PE_INDIRECT != 0 && (is_abs || v != 0) {
                     read_target_word(v)?
                 } else {
                     v
@@ -920,5 +928,45 @@ mod tests {
             eval_err(&[DW_OP_LIT0 + 1, DW_OP_CONST1U, 64, DW_OP_SHL]),
             Ok(ExprResult::Address(0))
         );
+    }
+
+    #[test]
+    fn gnu_encoded_addr_handles_omit_indirect_relative_null_and_aligned_relocation() {
+        use crate::pe::{DW_EH_PE_SDATA4, DW_EH_PE_UDATA4};
+
+        // DW_EH_PE_OMIT is rejected explicitly.
+        assert_eq!(
+            eval_err(&[DW_OP_GNU_ENCODED_ADDR, DW_EH_PE_OMIT]),
+            Err(UnwindError::BadFrame)
+        );
+
+        // Indirect PC-relative zero displacement resolves to null without dereferencing address 0.
+        let indirect_null = [
+            DW_OP_GNU_ENCODED_ADDR,
+            DW_EH_PE_PCREL | DW_EH_PE_SDATA4 | DW_EH_PE_INDIRECT,
+            0,
+            0,
+            0,
+            0,
+        ];
+        assert_eq!(eval_err(&indirect_null), Ok(ExprResult::Address(0)));
+
+        // DW_EH_PE_ALIGNED | DW_EH_PE_UDATA4 at 0x6000: opcode(1) + enc(1) + pad(6) + udata4(4).
+        let mut aligned = [0u8; 12];
+        aligned[0] = DW_OP_GNU_ENCODED_ADDR;
+        aligned[1] = DW_EH_PE_ALIGNED | DW_EH_PE_UDATA4;
+        aligned[8..12].copy_from_slice(&0x0200u32.to_le_bytes());
+        let mem = SliceMemory::new(0x6000, &aligned);
+        let got = eval_relocated(
+            &mem,
+            &mem,
+            &DummyRegs([0; 17]),
+            8,
+            0x6000,
+            aligned.len() as u64,
+            None,
+            0x1000,
+        );
+        assert_eq!(got, Ok(ExprResult::Address(0x1200)));
     }
 }

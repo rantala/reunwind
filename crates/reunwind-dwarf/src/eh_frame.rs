@@ -618,12 +618,16 @@ pub struct EhFrameHdr {
 /// variable-size formats, which cannot be index-searched.
 fn table_entry_size(encoding: u8, addr_size: u8) -> Option<u64> {
     use crate::pe::{
-        DW_EH_PE_ALIGNED, DW_EH_PE_APPL_MASK, DW_EH_PE_SDATA2, DW_EH_PE_SDATA4, DW_EH_PE_SDATA8,
-        DW_EH_PE_UDATA2, DW_EH_PE_UDATA4, DW_EH_PE_UDATA8,
+        DW_EH_PE_APPL_MASK, DW_EH_PE_DATAREL, DW_EH_PE_FUNCREL, DW_EH_PE_PCREL, DW_EH_PE_SDATA2,
+        DW_EH_PE_SDATA4, DW_EH_PE_SDATA8, DW_EH_PE_TEXTREL, DW_EH_PE_UDATA2, DW_EH_PE_UDATA4,
+        DW_EH_PE_UDATA8,
     };
-    // An aligned value may start after padding, so entries do not have a
-    // fixed stride even when the value format itself is fixed-size.
-    if encoding & DW_EH_PE_APPL_MASK == DW_EH_PE_ALIGNED {
+    // Aligned values have variable padding and reserved application nibbles (0x60/0x70)
+    // are undefined (LSB Core 5.0 §10.5.1 Table 10-6).
+    if !matches!(
+        encoding & DW_EH_PE_APPL_MASK,
+        DW_EH_PE_ABSPTR | DW_EH_PE_PCREL | DW_EH_PE_TEXTREL | DW_EH_PE_DATAREL | DW_EH_PE_FUNCREL
+    ) {
         return None;
     }
     let value_size = match encoding & DW_EH_PE_FORMAT_MASK {

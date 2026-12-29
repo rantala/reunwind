@@ -356,9 +356,6 @@ access, three recovered frames and a second stop after resume.
 
 ## reunwind-dwarf
 
-- [ ] Validate pointer application bits before the zero shortcut in
-      `pe.rs`. Test reserved encodings, indirect relative nulls and
-      relocation of aligned operands in `DW_OP_GNU_encoded_addr`.
 - [ ] **Verify** segmented CIEs with `DW_CFA_set_loc`. FDE parsing skips
       a selector but the interpreter reads the address immediately.
       Reject unsupported encodings before misreading the next opcode.

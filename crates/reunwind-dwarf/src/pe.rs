@@ -210,16 +210,35 @@ pub fn read_encoded_pointer<M: MemoryAccess + ?Sized>(
     let appl = encoding & DW_EH_PE_APPL_MASK;
     let format = encoding & DW_EH_PE_FORMAT_MASK;
 
+    if !matches!(
+        appl,
+        DW_EH_PE_ABSPTR
+            | DW_EH_PE_PCREL
+            | DW_EH_PE_TEXTREL
+            | DW_EH_PE_DATAREL
+            | DW_EH_PE_FUNCREL
+            | DW_EH_PE_ALIGNED
+    ) {
+        return Err(UnwindError::BadVersion);
+    }
+
+    let mut cur = *addr;
     if appl == DW_EH_PE_ALIGNED {
-        let rem = *addr % addr_size;
+        let rem = cur % addr_size;
         if rem != 0 {
             let pad = addr_size - rem;
-            *addr = addr.checked_add(pad).ok_or(UnwindError::BadFrame)?;
+            cur = cur.checked_add(pad).ok_or(UnwindError::BadFrame)?;
+            if let Some(limit) = end
+                && cur > limit
+            {
+                return Err(UnwindError::BadFrame);
+            }
         }
     }
 
-    let pcrel_base = *addr;
-    let raw = read_format(mem, addr, end, format, addr_size)?;
+    let pcrel_base = cur;
+    let raw = read_format(mem, &mut cur, end, format, addr_size)?;
+    *addr = cur;
 
     // An encoded zero offset in a non-absolute encoding represents a null/absent pointer.
     if raw == 0 && appl != DW_EH_PE_ABSPTR && appl != DW_EH_PE_ALIGNED {
@@ -356,5 +375,36 @@ mod tests {
             ),
             Ok(Some(0xffff_fff4))
         );
+    }
+
+    #[test]
+    fn reserved_application_nibbles_and_truncated_aligned_padding_fail() {
+        let buf = [0u8; 8];
+        let mem = SliceMemory::new(0x1001, &buf);
+        let bases = PointerBases::new_64(Some(0x1000));
+
+        // Reserved application nibbles 0x60 and 0x70 must fail even when the encoded value is 0.
+        for enc in [0x60 | DW_EH_PE_UDATA4, 0x70 | DW_EH_PE_SDATA4] {
+            let mut addr = 0x1001;
+            assert_eq!(
+                read_encoded_pointer(&mem, &mut addr, Some(0x1009), enc, &bases),
+                Err(UnwindError::BadVersion)
+            );
+            assert_eq!(addr, 0x1001);
+        }
+
+        // Aligned padding past `end` fails without advancing `addr` past `end`.
+        let mut addr = 0x1001;
+        assert_eq!(
+            read_encoded_pointer(
+                &mem,
+                &mut addr,
+                Some(0x1004),
+                DW_EH_PE_ALIGNED | DW_EH_PE_ABSPTR,
+                &bases
+            ),
+            Err(UnwindError::BadFrame)
+        );
+        assert_eq!(addr, 0x1001);
     }
 }

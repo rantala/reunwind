@@ -32,6 +32,14 @@ Report an instruction pointer of zero as -UNW_EINVALIDIP.
 
 Code: `crates/libunwind-cabi-aarch64/src/remote.rs`, `crates/libunwind-cabi-loongarch64/src/remote.rs`, `crates/reunwind-common-arm/src/remote.rs`
 
+## `misaligned-ip` (unw_step man page)
+
+Arm ARM A64 requires 4-byte PC alignment; reject misaligned remote resume targets before writing any registers.
+
+**Why:** Executing at a misaligned PC raises an immediate PC alignment fault, matching local AArch64 resume and the RV64/LoongArch64/s390x remote resume checks.
+
+Code: `crates/libunwind-cabi-aarch64/src/remote.rs`, `crates/libunwind-cabi-loongarch64/src/remote.rs`, `crates/libunwind-cabi-riscv/src/remote.rs`, `crates/libunwind-cabi-s390x/src/remote.rs`, `crates/reunwind-arch-arm/src/lib.rs`, `crates/reunwind-arch-loongarch64/src/lib.rs`, `crates/reunwind-arch-riscv/src/lib.rs`
+
 ## `aarch64-resume-write-error` (unw_resume man page)
 
 Reject failed register installations before invoking the resume callback.
@@ -63,14 +71,6 @@ Use the selected frame's D spill or full Linux FPSIMD slot instead of the live b
 **Why:** libunwind ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) transfers more than the saved D width and can overwrite an adjacent spill.
 
 Code: `crates/libunwind-cabi-aarch64/src/remote/vector.rs`, `crates/reunwind-arch-aarch64/src/lib.rs`, `crates/reunwind-arch-aarch64/src/local.rs`
-
-## `misaligned-ip` (unw_step man page)
-
-Report an ordinary caller at a misaligned address as -UNW_EINVALIDIP, and refuse to resume at one.
-
-**Why:** The pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) steps to and resumes at odd return addresses on RISC-V, LoongArch64 and Arm, and resumes at them on s390x. Vol. 1 §1.2: instructions are word aligned.
-
-Code: `crates/libunwind-cabi-loongarch64/src/remote.rs`, `crates/libunwind-cabi-riscv/src/remote.rs`, `crates/libunwind-cabi-s390x/src/remote.rs`, `crates/reunwind-arch-arm/src/lib.rs`, `crates/reunwind-arch-loongarch64/src/lib.rs`, `crates/reunwind-arch-riscv/src/lib.rs`
 
 ## `remote-resume-errors` (unw_resume man page)
 

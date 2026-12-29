@@ -405,6 +405,17 @@ static void check_resume(unw_addr_space_t as)
         assert(unw_resume(&cursor) == (reject[i] ? -UNW_EREADONLYREG : 0));
         assert(f.resumed == !reject[i]);
     }
+
+    /* misaligned-ip: remote resume rejects a misaligned PC before writing registers. */
+    struct fixture bad = {
+        .regs = {[UNW_AARCH64_PC] = STOPPED_PC, [UNW_AARCH64_SP] = STACK_ADDR,
+                 [UNW_AARCH64_X29] = STACK_ADDR, [UNW_AARCH64_X30] = INCOMING_LR},
+    };
+    unw_cursor_t cursor;
+    assert(unw_init_remote(&cursor, as, &bad) == 0);
+    assert(unw_set_reg(&cursor, UNW_REG_IP, CODE_START + 2) == 0);
+    assert(unw_resume(&cursor) == -UNW_EINVALIDIP);
+    assert(!bad.resumed);
 }
 
 static int get_metadata(unw_addr_space_t as, unw_word_t ip, char *buf, size_t len,
@@ -887,6 +898,12 @@ static void check_missing_registers(unw_addr_space_t as, bool pinned)
         assert(unw_init_remote(&c, as, &f) == 0);
         assert(unw_step(&c) == (pinned ? sources[i].pinned_result : 0));
         assert(reg_value(&c, UNW_REG_IP) == STOPPED_PC);
+        if (!pinned) {
+            /* A non-advancing step leaves SP as the initial sampled register. */
+            unw_save_loc_t loc;
+            assert(unw_get_save_loc(&c, UNW_REG_SP, &loc) == 0);
+            assert(loc.type == UNW_SLT_REG && loc.u.regnum == UNW_AARCH64_SP);
+        }
     }
     unw_flush_cache(as, 0, 0);
 }
@@ -1107,6 +1124,12 @@ static void check_null_call(unw_addr_space_t as)
     assert(unw_step(&cursor) == 1);
     assert(reg_value(&cursor, UNW_REG_IP) == CALLER_PC);
     assert(reg_value(&cursor, UNW_REG_SP) == STACK_ADDR);
+    {
+        /* After stepping out of PC == 0, SP is a recovered caller SP, not initial SP. */
+        unw_save_loc_t loc;
+        assert(unw_get_save_loc(&cursor, UNW_REG_SP, &loc) == 0);
+        assert(loc.type == UNW_SLT_NONE);
+    }
     assert(unw_step(&cursor) == 0);
 
     /* Terminal zero LR stops cleanly without looping. */

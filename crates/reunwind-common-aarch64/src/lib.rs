@@ -67,8 +67,8 @@ const INTEGER_NAMES: [&CStr; 33] = [
 /// Vector register bounds and FPSR/FPCR names come from libunwind-aarch64.h.
 pub const V0: c_int = 64;
 pub const V31: c_int = 95;
-const FPSR: c_int = 96;
-const FPCR: c_int = 97;
+pub const FPSR: c_int = 96;
+pub const FPCR: c_int = 97;
 const VECTOR_NAMES: [&CStr; 32] = [
     c"v0", c"v1", c"v2", c"v3", c"v4", c"v5", c"v6", c"v7", c"v8", c"v9", c"v10", c"v11", c"v12",
     c"v13", c"v14", c"v15", c"v16", c"v17", c"v18", c"v19", c"v20", c"v21", c"v22", c"v23", c"v24",

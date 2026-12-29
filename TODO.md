@@ -62,18 +62,6 @@ The review found no new work for `reunwind-core`, `reunwind-panic`,
 
 ## Cursor and architecture reviews
 
-### libunwind-cabi-aarch64
-
-- [ ] **Verify** native remote `TABLE` searches with a prefilled
-      `unw_proc_info_t`. Compare the fields written by the base library
-      with the generic search for both values of `need_unwind_info`.
-- [ ] Base `RemoteCursor::stepped` on actual advancement. Check the SP
-      save location after a truncated sample and a successful null-call
-      recovery, where the old PC alone gives the wrong answer.
-- [ ] **Verify** remote resume at an unaligned PC and access to FPSR/FPCR
-      through a cursor backed by the ptrace and core accessors. Compare
-      the return codes and any register writes with libunwind.
-
 ### reunwind-arch-riscv
 
 - [ ] Stage prologue recovery until the caller PC is read and validated.

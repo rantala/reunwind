@@ -38,9 +38,7 @@ use reunwind_common_aarch64::{
     UnwAccessors, UnwAddrSpacePtr, UnwCursor, UnwDynInfo, UnwElfDynInfo, UnwFpreg,
     UnwIteratePhdrFunc, UnwProcInfo, UnwRegStatesCallback, UnwSaveLoc, UnwWord,
 };
-use reunwind_core::UnwDynInfoFormat;
-#[cfg(target_arch = "x86_64")]
-use reunwind_core::UnwindError;
+use reunwind_core::{UnwDynInfoFormat, UnwindError};
 
 /// The x86-64-hosted library has no local AArch64 address space.
 #[cfg(target_arch = "x86_64")]
@@ -329,13 +327,46 @@ pub unsafe extern "C" fn _Uaarch64_dwarf_search_unwind_table(
         let host_table = !di.is_null()
             && unsafe { di.as_ref() }
                 .is_some_and(|di| di.format == UnwDynInfoFormat::Table as c_int);
-        if (generic::is_local_space(as_ptr) || host_table)
+        if generic::is_local_space(as_ptr)
             && let Some(space) = generic::space_for_base(as_ptr)
         {
             // SAFETY: The base owns the retained debug descriptors and local FDEs.
             return unsafe {
                 generic::base_dwarf_search_unwind_table(space, ip, di, pi, need_unwind_info, arg)
             };
+        }
+        if host_table && let Some(space) = generic::space_for_base(as_ptr) {
+            if pi.is_null() {
+                return UnwindError::Invalid.to_c_return();
+            }
+            // Stage into a zeroed descriptor so remote callers with uninitialized `pi`
+            // receive fully initialized fields on success and untouched `*pi` on miss.
+            // SAFETY: `di` was validated non-null with Table format above.
+            let segbase = unsafe { (*di).u.ti.segbase };
+            let mut staged = UnwProcInfo {
+                gp: segbase,
+                format: UnwDynInfoFormat::Table as c_int,
+                ..UnwProcInfo::default()
+            };
+            // SAFETY: The base owns retained debug descriptors and `staged` is writable.
+            let rc = unsafe {
+                generic::base_dwarf_search_unwind_table(
+                    space,
+                    ip,
+                    di,
+                    &mut staged,
+                    need_unwind_info,
+                    arg,
+                )
+            };
+            if rc == 0 {
+                if need_unwind_info == 0 {
+                    staged.format = UnwDynInfoFormat::Table as c_int;
+                }
+                // SAFETY: Caller supplies writable procedure info storage.
+                unsafe { pi.write(staged) };
+            }
+            return rc;
         }
     }
     // SAFETY: Forwards C ABI pointers to the shared table search routine.

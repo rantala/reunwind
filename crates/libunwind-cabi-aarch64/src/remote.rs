@@ -12,7 +12,7 @@ use reunwind_arch_aarch64::{Cursor, LR, PC, PSTATE, SP, VG};
 use reunwind_cabi_common::addr_space::{self, AccessorMemory, fp_rule_error, register_error};
 use reunwind_cabi_common::dwarf;
 use reunwind_common_aarch64::{
-    CURSOR_WORDS, UnwAccessors, UnwAddrSpacePtr, UnwCursor, UnwFpreg, UnwProcInfo,
+    CURSOR_WORDS, FPCR, FPSR, UnwAccessors, UnwAddrSpacePtr, UnwCursor, UnwFpreg, UnwProcInfo,
     UnwRegStatesCallback, UnwSaveLoc, UnwSaveLocUnion, UnwTdepSaveLoc, UnwWord, V0, V31,
 };
 use reunwind_core::{MemoryAccess, UnwSaveLocType, UnwindError};
@@ -266,6 +266,13 @@ impl RemoteCursor {
         if reg == LR {
             return Ok(self.frame.pc());
         }
+        // libunwind-aarch64.h exposes FPSR (96) and FPCR (97) as integer registers
+        // distinct from AADWARF64 columns 96..=97 (Z0..=Z1). Route them directly to access_reg.
+        if reg == FPSR as u64 || reg == FPCR as u64 {
+            let mut value = 0;
+            accessor_result(self.target.register(reg as c_int, &mut value, 0))?;
+            return Ok(value);
+        }
         self.read_location(self.location(reg))
     }
 
@@ -284,6 +291,14 @@ impl RemoteCursor {
         // Why: The AArch64, Arm and LoongArch64 pins (commit 7980a47f) refuse to resume there
         // too, but return -UNW_EINVAL, which the man page does not list.
         if self.frame.pc() == 0 {
+            return Err(UnwindError::InvalidIp);
+        }
+        // DEVIATION(misaligned-ip, unw_step man page): Arm ARM A64 requires
+        // 4-byte PC alignment; reject misaligned remote resume targets before
+        // writing any registers.
+        // Why: Executing at a misaligned PC raises an immediate PC alignment fault,
+        // matching local AArch64 resume and the RV64/LoongArch64/s390x remote resume checks.
+        if !self.frame.pc().is_multiple_of(4) {
             return Err(UnwindError::InvalidIp);
         }
         // Snapshot all changed sources before installing any of them. A CFI
@@ -324,6 +339,9 @@ impl RemoteCursor {
         }
         if reg == VG {
             return UnwindError::BadReg.to_c_return();
+        }
+        if reg == FPSR as u64 || reg == FPCR as u64 {
+            return self.target.register(reg as c_int, &mut value, 1);
         }
         let target = self.target;
         let requested = value;
@@ -419,15 +437,15 @@ pub unsafe fn step(cursor: *mut UnwCursor) -> c_int {
     // SAFETY: The C caller supplies exclusive access to its cursor.
     unsafe { RemoteCursor::from_raw_mut(cursor) }
         .and_then(|mut c| {
-            // The final row can install a CFA and return false (PC zero).
-            let had_frame = c.frame.pc() != 0;
             let advanced = reunwind_cabi_common::step_trace::traced(
                 "aarch64",
                 &mut *c,
                 |c| c.frame.pc(),
                 RemoteCursor::try_step,
             )?;
-            c.stepped |= had_frame;
+            // Mark stepped on actual advancement or when a terminal row installs a
+            // caller CFA and clears `activation` (PC zero), not on sample-truncated stops.
+            c.stepped |= advanced || (c.frame.pc() == 0 && !c.frame.is_activation());
             Ok(advanced)
         })
         .map_or_else(UnwindError::to_c_return, c_int::from)
@@ -506,7 +524,11 @@ pub unsafe fn get_save_loc(cursor: *mut UnwCursor, reg: c_int, loc: *mut UnwSave
     };
     // The pinned AArch64 ABI exposes the sampled SP as register 31.
     // A computed CFA has no backing slot. A Linux signal save has one.
-    let location = if reg == SP as c_int && !cursor.stepped {
+    // FPSR (96) and FPCR (97) have no DWARF save-location slot (matching the
+    // pinned AArch64 library, which returns UNW_SLT_NONE).
+    let location = if reg == FPSR || reg == FPCR {
+        RegisterLocation::Null
+    } else if reg == SP as c_int && !cursor.stepped {
         RegisterLocation::Reg(reg)
     } else {
         cursor
@@ -665,9 +687,8 @@ pub unsafe fn apply_reg_state(cursor: *mut UnwCursor, state: *mut c_void) -> c_i
     // SAFETY: The caller supplies an intact, live copy of the callback payload.
     unsafe {
         dwarf::apply_saved_state(state, |_, row, memory| {
-            let had_frame = c.frame.pc() != 0;
             let advanced = c.apply(row, Some(memory))?;
-            c.stepped |= had_frame;
+            c.stepped |= advanced || (c.frame.pc() == 0 && !c.frame.is_activation());
             Ok(advanced)
         })
     }

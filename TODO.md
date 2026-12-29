@@ -64,11 +64,6 @@ The review found no new work for `reunwind-core`, `reunwind-panic`,
 
 ## Cursor and architecture reviews
 
-### reunwind-arch-x86_64
-
-- [ ] Update `after_sigframe` only when the cursor advances. Test both a
-      signal-interrupted null call and a failed fallback without CFI.
-
 ### reunwind-common-x86_64
 
 - [ ] Correct the two image helper contracts in `src/lib.rs`. FreeBSD

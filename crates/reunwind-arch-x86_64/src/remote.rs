@@ -1334,9 +1334,6 @@ fn step_without_unwind_info(c: &mut RemoteCursor) -> Result<bool, UnwindError> {
     // DEVIATION(fallback-stop-unwind, unw_create_addr_space man page): Return
     // -UNW_ESTOPUNWIND from the accessors these heuristics probe with.
     let mem = StopWatch::new(&mem);
-    // The frame reached by this step was not interrupted by a signal unless the trampoline
-    // step below says so.
-    c.after_sigframe = 0;
     if VSYSCALL_PAGE.contains(&c.ip) {
         return step_stack_return(c, &mem);
     }
@@ -1401,6 +1398,7 @@ fn step_stack_return(c: &mut RemoteCursor, mem: &dyn MemoryAccess) -> Result<boo
     // `x86_64_os_step`, which returns before that tail, so the IP has not moved since.
     c.ip = ip;
     c.use_prev_instr = 1;
+    c.after_sigframe = 0;
     Ok(true)
 }
 
@@ -1454,6 +1452,7 @@ fn step_decoded_frame(c: &mut RemoteCursor, mem: &StopWatch<'_>) -> Result<bool,
     c.cfa = new_cfa;
     c.ip = ra;
     c.use_prev_instr = 1;
+    c.after_sigframe = 0;
     Ok(true)
 }
 
@@ -1520,6 +1519,7 @@ fn step_bad_call_target(c: &mut RemoteCursor, mem: &dyn MemoryAccess) -> Result<
     c.cfa = new_cfa;
     c.ip = ra;
     c.use_prev_instr = 1;
+    c.after_sigframe = 0;
     Ok(())
 }
 
@@ -1558,6 +1558,9 @@ fn step_frame_pointer(c: &mut RemoteCursor, mem: &dyn MemoryAccess) -> Result<()
     c.cfa = new_cfa;
     c.ip = ip;
     c.use_prev_instr = 1;
+    if ip != 0 {
+        c.after_sigframe = 0;
+    }
     Ok(())
 }
 
@@ -2000,5 +2003,85 @@ mod tests {
         assert_eq!(rc, UnwindError::StopUnwind.to_c_return());
         assert!(!mem.unaligned_seen);
         assert_eq!(mem.bytes, snapshot_before_fail);
+    }
+
+    #[test]
+    fn after_sigframe_updates_only_when_cursor_advances() {
+        const CODE_ADDR: u64 = 0x8020;
+        let mut acc = resume_accessors();
+        unsafe extern "C" fn no_info(
+            _as_ptr: UnwAddrSpacePtr,
+            _ip: UnwWord,
+            _pi: *mut UnwProcInfo,
+            _need: c_int,
+            _arg: *mut c_void,
+        ) -> c_int {
+            UnwindError::NoInfo.to_c_return()
+        }
+        acc.find_proc_info = Some(no_info);
+        let mut space = crate::abi::UnwAddrSpace::new_local(acc);
+        space.is_local = false;
+
+        // Case 1: signal-interrupted null call advances to caller and clears after_sigframe.
+        let mut bank = ResumeBank {
+            regs: [0; NUM_REGS],
+            stack: [0x90; 512], // readable nop bytes at CODE_ADDR
+            seen_at_resume: [0; NUM_REGS],
+            resume_calls: 0,
+        };
+        bank.regs[X86_64Regnum::Rip as usize] = 0;
+        bank.regs[X86_64Regnum::Rsp as usize] = RESUME_STACK_BASE;
+        bank.put_stack(RESUME_STACK_BASE, CODE_ADDR);
+
+        let mut cursor = UnwCursor::default();
+        // SAFETY: `cursor`, `space`, and `bank` live through the test.
+        let rc = unsafe {
+            init_remote(
+                &raw mut cursor,
+                &raw mut space,
+                (&raw mut bank).cast::<c_void>(),
+            )
+        };
+        assert_eq!(rc, 0);
+        // SAFETY: `init_remote` wrote `RemoteCursor`.
+        let remote = unsafe { &mut *(&raw mut cursor).cast::<RemoteCursor>() };
+        remote.after_sigframe = 1;
+        remote.null_call = true;
+
+        // SAFETY: `cursor` is initialized.
+        let stepped = unsafe { step(&raw mut cursor) };
+        assert_eq!(stepped, 1);
+        // SAFETY: `cursor` is initialized.
+        let sig = unsafe { is_signal_frame(&raw mut cursor) };
+        assert_eq!(sig, 0);
+        let mut ip = 0;
+        // SAFETY: `cursor` and `&mut ip` are valid.
+        let rc = unsafe { get_reg(&raw mut cursor, X86_64Regnum::Rip as c_int, &mut ip) };
+        assert_eq!(rc, 0);
+        assert_eq!(ip, CODE_ADDR);
+
+        // Case 2: failed fallback without CFI preserves after_sigframe on non-advancing step.
+        bank.regs[X86_64Regnum::Rip as usize] = CODE_ADDR;
+        bank.regs[X86_64Regnum::Rsp as usize] = RESUME_STACK_BASE + 0x100;
+        bank.regs[X86_64Regnum::Rbp as usize] = RESUME_STACK_BASE; // rbp < cfa -> cannot advance
+        // SAFETY: `cursor`, `space`, and `bank` live through the test.
+        let rc = unsafe {
+            init_remote(
+                &raw mut cursor,
+                &raw mut space,
+                (&raw mut bank).cast::<c_void>(),
+            )
+        };
+        assert_eq!(rc, 0);
+        // SAFETY: `init_remote` wrote `RemoteCursor`.
+        let remote = unsafe { &mut *(&raw mut cursor).cast::<RemoteCursor>() };
+        remote.after_sigframe = 1;
+
+        // SAFETY: `cursor` is initialized.
+        let stepped = unsafe { step(&raw mut cursor) };
+        assert_eq!(stepped, 0);
+        // SAFETY: `cursor` is initialized.
+        let sig = unsafe { is_signal_frame(&raw mut cursor) };
+        assert_eq!(sig, 1);
     }
 }

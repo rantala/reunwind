@@ -694,6 +694,13 @@ unsafe extern "C" fn local_resume(
         Err(e) => return e.to_c_return(),
     };
 
+    if snapshot[X86_64Regnum::Rip as usize].unwrap_or(0) == 0 {
+        return UnwindError::InvalidIp.to_c_return();
+    }
+    if snapshot[X86_64Regnum::Rsp as usize].unwrap_or(0) == 0 {
+        return UnwindError::BadFrame.to_c_return();
+    }
+
     // After stepping through a signal frame, resume through that frame like the signal
     // trampoline does (`sigreturn(2)`): the kernel restores the registers and the signal mask
     // the signal interrupted together. Restoring the mask first and then jumping would let a
@@ -1006,4 +1013,58 @@ pub unsafe fn backtrace2_local(
         count += 1;
     }
     count
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+    use crate::abi::UnwAddrSpace;
+
+    #[test]
+    fn local_resume_rejects_zero_rip_and_rsp_without_modifying_context() {
+        let mut space = UnwAddrSpace::new_local(local_accessors());
+        let rip_off = REG_OFFSETS[X86_64Regnum::Rip as usize] as usize;
+        let rsp_off = REG_OFFSETS[X86_64Regnum::Rsp as usize] as usize;
+        let rbx_off = REG_OFFSETS[X86_64Regnum::Rbx as usize] as usize;
+
+        for is_signal in [false, true] {
+            for (zero_rip, expected) in [
+                (true, UnwindError::InvalidIp),
+                (false, UnwindError::BadFrame),
+            ] {
+                let mut uc = LocalUcontextBuf::zeroed();
+                // SAFETY: `uc` is aligned storage for a Linux/FreeBSD x86-64 `ucontext_t`.
+                assert_eq!(unsafe { getcontext_x86_64(uc.as_mut_ptr()) }, 0);
+                if zero_rip {
+                    uc.0[rip_off..rip_off + 8].copy_from_slice(&0u64.to_ne_bytes());
+                } else {
+                    uc.0[rsp_off..rsp_off + 8].copy_from_slice(&0u64.to_ne_bytes());
+                }
+                let sentinel = 0x1234_5678_9abc_def0u64;
+                uc.0[rbx_off..rbx_off + 8].copy_from_slice(&sentinel.to_ne_bytes());
+                let before = uc.0;
+
+                let capture = if is_signal {
+                    remote::Capture::Signal {
+                        resume_context: uc.as_mut_ptr() as u64,
+                    }
+                } else {
+                    remote::Capture::Local
+                };
+                let mut cursor = UnwCursor::default();
+                let rc =
+                    // SAFETY: `cursor`, `space`, and `uc` live through the calls.
+                    unsafe { remote::init_cursor(&mut cursor, &mut space, uc.as_mut_ptr(), capture) };
+                assert_eq!(rc, 0);
+                // SAFETY: `cursor` is initialized and points to live `space` and `uc`.
+                let rc = unsafe { remote::resume(&mut cursor) };
+                assert_eq!(
+                    rc,
+                    expected.to_c_return(),
+                    "signal={is_signal} zero_rip={zero_rip}"
+                );
+                assert_eq!(uc.0, before, "context mutated on rejected local_resume");
+            }
+        }
+    }
 }

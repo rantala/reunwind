@@ -66,9 +66,6 @@ The review found no new work for `reunwind-core`, `reunwind-panic`,
 
 ### reunwind-arch-x86_64
 
-- [ ] Reject a zero RIP or RSP in [local_resume](crates/reunwind-arch-x86_64/src/local.rs)
-      before preparing either context transfer. Exercise both ordinary and
-      signal contexts. Keep the remote callback's zero-IP behaviour.
 - [ ] Replace the unbounded address range in FreeBSD `trampoline_context`
       with checked offsets. A matching byte at `u64::MAX` can overflow the
       iterator. Check short return addresses and frame-slot arithmetic in

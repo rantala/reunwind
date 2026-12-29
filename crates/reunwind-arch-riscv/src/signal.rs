@@ -12,8 +12,8 @@ use crate::{Cursor, NUM_REGS, PC, SP, context_offset};
 // Instructions start on any 2-byte boundary when the C extension is present (RISC-V
 // Unprivileged ISA §1.5), so the trampoline need not be 4-byte aligned.
 const INSN_ALIGN: u64 = 2;
-// Bytes to read at an instruction. No trampoline ends with a compressed one.
-const MAX_INSN_SIZE: usize = 4;
+// RISC-V Unprivileged ISA §1.5: instructions consist of one or two 16-bit parcels.
+const PARCEL_SIZE: usize = 2;
 
 impl Cursor {
     /// Recognize the kernel's signal trampoline at any of its instructions.
@@ -40,19 +40,30 @@ impl Cursor {
         // Why: libunwind's RISC-V check has read the instruction pair at the PC since the port
         // added it (commit abd15da8); commit 3705baed dropped its 8-byte alignment test so that
         // any even PC is checked, but kept the single position.
-        let first = read_parcels(memory, self.pc)?;
+        let Some(first) = read_parcels(memory, self.pc)? else {
+            return Ok(false);
+        };
         let Some(index) = TRAMPOLINE.iter().position(|&insn| matches(first, insn)) else {
             return Ok(false);
         };
         let before: u64 = TRAMPOLINE[..index].iter().copied().map(size).sum();
-        let mut address = self.pc.checked_sub(before).ok_or(UnwindError::BadFrame)?;
+        let Some(start) = self.pc.checked_sub(before) else {
+            return Ok(false);
+        };
+        let mut offset = 0u64;
         for (i, &insn) in TRAMPOLINE.iter().enumerate() {
-            if i != index && !matches(read_parcels(memory, address)?, insn) {
+            let Some(address) = start.checked_add(offset) else {
                 return Ok(false);
+            };
+            if i != index {
+                let Some(word) = read_parcels(memory, address)? else {
+                    return Ok(false);
+                };
+                if !matches(word, insn) {
+                    return Ok(false);
+                }
             }
-            address = address
-                .checked_add(size(insn))
-                .ok_or(UnwindError::BadFrame)?;
+            offset += size(insn);
         }
         Ok(true)
     }
@@ -99,10 +110,22 @@ fn matches(parcels: u32, insn: u32) -> bool {
     parcels & mask == insn
 }
 
-fn read_parcels(memory: &dyn MemoryAccess, address: u64) -> Result<u32, UnwindError> {
+fn read_parcels(memory: &dyn MemoryAccess, address: u64) -> Result<Option<u32>, UnwindError> {
     // RISC-V Unprivileged ISA §1.5: instructions are stored as 16-bit little-endian parcels,
-    // lowest parcel first, whatever the data endianness.
-    let mut bytes = [0; MAX_INSN_SIZE];
-    memory.read_bytes(address, &mut bytes)?;
-    Ok(u32::from_le_bytes(bytes))
+    // lowest parcel first, whatever the data endianness. Read the second parcel only when
+    // the low two bits indicate a 32-bit instruction so a compressed instruction at page end
+    // does not fault on unmapped bytes past it.
+    let mut low = [0; PARCEL_SIZE];
+    memory.read_bytes(address, &mut low)?;
+    let lo = u16::from_le_bytes(low);
+    if lo & 3 != 3 {
+        return Ok(Some(u32::from(lo)));
+    }
+    let Some(high_addr) = address.checked_add(PARCEL_SIZE as u64) else {
+        return Ok(None);
+    };
+    let mut high = [0; PARCEL_SIZE];
+    memory.read_bytes(high_addr, &mut high)?;
+    let hi = u16::from_le_bytes(high);
+    Ok(Some(u32::from(lo) | (u32::from(hi) << 16)))
 }

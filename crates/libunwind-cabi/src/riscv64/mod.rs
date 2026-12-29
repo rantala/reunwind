@@ -310,9 +310,9 @@ pub unsafe extern "C" fn _ULriscv_get_save_loc(
 /// `cursor` must point to initialized `unw_cursor_t` storage owned exclusively by the caller for the call. All remaining pointers must satisfy the corresponding `libunwind` man-page contract for this entry point.
 pub unsafe extern "C" fn _ULriscv_is_signal_frame(cursor: *mut UnwCursor) -> c_int {
     // SAFETY: The caller supplies exclusive access.
-    unsafe { CCursor::from_raw(cursor) }.map_or_else(UnwindError::to_c_return, |c| {
-        c_int::from(c.frame.is_signal_frame())
-    })
+    unsafe { CCursor::from_raw(cursor) }
+        .and_then(|c| c.frame.try_is_signal_frame())
+        .map_or_else(UnwindError::to_c_return, c_int::from)
 }
 
 // SAFETY: The cursor must be initialized and exclusively accessible.

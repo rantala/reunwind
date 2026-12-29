@@ -195,3 +195,27 @@ fn truncated_signal_frame_does_not_change_cursor() {
     assert_eq!(cursor.step_signal(&memory), Err(UnwindError::BadFrame));
     assert_eq!(cursor.pc(), 0x1000);
 }
+
+#[test]
+fn signal_probe_handles_compressed_page_end_and_address_boundaries() {
+    // A 16-bit compressed instruction (c.ret = 0x8082) at the end of mapped memory must not
+    // fault trying to read a second parcel.
+    let c_ret = 0x8082u16.to_le_bytes();
+    let page_end = SliceMemory::new(0x1ffe, &c_ret);
+    let cursor = Cursor::new(&captured(0x1ffe, 0x8000)).unwrap();
+    assert_eq!(cursor.try_is_signal_trampoline(&page_end), Ok(false));
+
+    // `ecall` at PC = 2 cannot have a 4-byte predecessor at PC - 4 -> Ok(false), not BadFrame.
+    let low_ecall = SliceMemory::new(2, &ECALL);
+    let cursor = Cursor::new(&captured(2, 0x8000)).unwrap();
+    assert_eq!(cursor.try_is_signal_trampoline(&low_ecall), Ok(false));
+
+    // A complete trampoline ending at u64::MAX must recognize cleanly without overflow.
+    let tramp = code(&[&LI_A7_RT_SIGRETURN, &ECALL]);
+    let top_start = u64::MAX - 7;
+    let top_mem = SliceMemory::new(top_start, &tramp);
+    for pc in [top_start, top_start + 4] {
+        let cursor = Cursor::new(&captured(pc, 0x8000)).unwrap();
+        assert_eq!(cursor.try_is_signal_trampoline(&top_mem), Ok(true));
+    }
+}

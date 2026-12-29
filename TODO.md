@@ -62,19 +62,6 @@ The review found no new work for `reunwind-core`, `reunwind-panic`,
 
 ## Cursor and architecture reviews
 
-### reunwind-arch-riscv
-
-- [ ] Stage prologue recovery until the caller PC is read and validated.
-      A failed RA read currently consumes the RA location and can leave
-      SP and saved registers advanced. Test retry after an accessor error.
-- [ ] In `prologue.rs`, discard unsaved locations clobbered according to
-      `Frame::written`. Cancel the scan when frame depth or displacement
-      cannot be represented, before treating a store as unrelated to SP.
-- [ ] Read the first instruction parcel before fetching a second one
-      in the signal probe. Test a compressed instruction at page end.
-      Propagate unreadable instruction errors from local
-      `unw_is_signal_frame` as the remote query does.
-
 ### libunwind-cabi-riscv
 
 - [ ] Distinguish `OutsideSample` during CFI lookup from a missing recipe

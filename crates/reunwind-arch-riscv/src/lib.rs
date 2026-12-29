@@ -214,7 +214,7 @@ impl Cursor {
         registers: &dyn RegisterReader,
         read_saved_pc: impl FnOnce(u64) -> Result<u64, UnwindError>,
     ) -> Result<bool, UnwindError> {
-        self.step_link_register(memory, registers, true, read_saved_pc)
+        self.step_link_register(memory, registers, true, true, read_saved_pc)
     }
 
     /// Consume the link register's location. `inherited` tells that the callee left it there,
@@ -224,6 +224,7 @@ impl Cursor {
         memory: &dyn MemoryAccess,
         registers: &dyn RegisterReader,
         inherited: bool,
+        consume_on_error: bool,
         read_saved_pc: impl FnOnce(u64) -> Result<u64, UnwindError>,
     ) -> Result<bool, UnwindError> {
         reunwind_core::FrameSource::LinkRegister.note();
@@ -237,9 +238,7 @@ impl Cursor {
         if self.pc == 0 && !self.activation {
             return Ok(false);
         }
-        let prev_pc_location = self.pc_location;
-        let location = core::mem::replace(&mut self.locations[RA as usize], RegisterLocation::Null);
-        self.pc_location = location;
+        let location = self.locations[RA as usize];
         let result = match location {
             RegisterLocation::Null => Ok(0),
             RegisterLocation::Mem(address) => read_saved_pc(address),
@@ -247,13 +246,14 @@ impl Cursor {
         };
         let pc = match result {
             Ok(pc) => pc,
-            Err(UnwindError::StopUnwind) => {
-                // Keep the cursor retryable when the accessor explicitly stops.
-                self.locations[RA as usize] = location;
-                self.pc_location = prev_pc_location;
-                return Err(UnwindError::StopUnwind);
+            Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+            Err(error) => {
+                if consume_on_error {
+                    self.locations[RA as usize] = RegisterLocation::Null;
+                    self.pc_location = location;
+                }
+                return Err(error);
             }
-            Err(error) => return Err(error),
         };
         // DEVIATION(riscv-consumed-ra, unw_step man page): End the walk when a frame without CFI
         // inherits the link register that already supplied its own PC. A call sets ra to the
@@ -267,6 +267,8 @@ impl Cursor {
             pc
         };
         check_return_address(pc)?;
+        self.locations[RA as usize] = RegisterLocation::Null;
+        self.pc_location = location;
         self.pc = pc;
         self.initial = false;
         self.activation = false;

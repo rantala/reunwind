@@ -10,8 +10,8 @@
      CFI, checking SP, s0, the return address and its save location. Two consecutive
      frames test a return address at the end of the symbol.
    - With a valid DWARF row or a scanned prologue and a truncated stack, negative accessor
-     errors propagate even when the link register is readable. Prologue errors follow
-     the one-shot RA consumption contract.
+     errors propagate even when the link register is readable; a failed scanned prologue
+     leaves SP, RA and saved registers unchanged so retrying after the error recovers.
    - A short read that returns positive 1 and clears the saved PC ends the walk as in
      Linux perf. Nonzero or untouched words (-UNW_EUNSPEC) and status 2 (-UNW_ENOMEM)
      are rejected. A short instruction fetch aborts the prologue scan.
@@ -487,6 +487,19 @@ static void check_unwind(unw_addr_space_t as, int pinned)
     }
 }
 
+/* A step that failed in a scanned prologue leaves PC, SP and RA of the frame alone.
+   libunwind has advanced SP and consumed RA by then. */
+static void check_unmoved(unw_cursor_t *cursor, const struct fixture *f)
+{
+    unw_save_loc_t loc;
+    assert(reg_value(cursor, UNW_REG_IP) == f->regs[UNW_REG_IP]);
+    assert(reg_value(cursor, UNW_REG_SP) == f->regs[UNW_REG_SP]);
+    assert(unw_get_save_loc(cursor, UNW_REG_IP, &loc) == 0);
+    assert(loc.type == UNW_SLT_REG && loc.u.regnum == UNW_RISCV_PC);
+    assert(unw_get_save_loc(cursor, UNW_RISCV_X1, &loc) == 0);
+    assert(loc.type == UNW_SLT_REG && loc.u.regnum == UNW_RISCV_X1);
+}
+
 static void check_prologue(unw_addr_space_t as, int pinned)
 {
     /* RISC-V Unprivileged ISA §§2.4, 2.5.1, 4.3, 28.3.1, 28.4, 28.5.2,
@@ -592,8 +605,8 @@ static void check_prologue(unw_addr_space_t as, int pinned)
     }
 
     /* A short perf stack sample ending at a prologue-saved RA slot must match
-       the DWARF saved-PC behavior: negative errors propagate (consuming RA
-       and advancing SP per the one-shot fallback contract), while status 1
+       the DWARF saved-PC behavior: negative errors propagate without advancing SP
+       or consuming RA (so retrying after a transient error succeeds), while status 1
        with a cleared word ends the walk cleanly. */
     f = normal_frame();
     f.refuse_lookup = 1;
@@ -605,20 +618,20 @@ static void check_prologue(unw_addr_space_t as, int pinned)
     f.stack_error = -UNW_EINVAL;
     assert(unw_init_remote(&cursor, as, &f) == 0);
     assert(unw_step(&cursor) == -UNW_EINVAL);
-    assert(reg_value(&cursor, UNW_REG_SP) == f.regs[UNW_REG_SP] + 32);
-    assert(unw_get_save_loc(&cursor, UNW_REG_IP, &loc) == 0);
-    assert(loc.type == UNW_SLT_MEMORY && loc.u.addr == STACK_ADDR + sizeof(f.stack));
-    assert(unw_get_save_loc(&cursor, UNW_RISCV_X1, &loc) == 0 && loc.type == UNW_SLT_NONE);
+    if (!pinned) check_unmoved(&cursor, &f);
 
     f.stack_error = -UNW_EUNSPEC;
     assert(unw_init_remote(&cursor, as, &f) == 0);
     assert(unw_step(&cursor) == -UNW_EUNSPEC);
-    assert(reg_value(&cursor, UNW_REG_SP) == f.regs[UNW_REG_SP] + 32);
-    assert(unw_get_save_loc(&cursor, UNW_REG_IP, &loc) == 0);
-    assert(loc.type == UNW_SLT_MEMORY && loc.u.addr == STACK_ADDR + sizeof(f.stack));
-    assert(unw_get_save_loc(&cursor, UNW_RISCV_X1, &loc) == 0 && loc.type == UNW_SLT_NONE);
-
+    if (!pinned) check_unmoved(&cursor, &f);
+    /* Retrying on the same cursor after the error switches to a clean stop does not double-advance SP. */
     f.stack_error = 1;
+    if (!pinned) {
+        assert(unw_step(&cursor) == 0);
+        assert(reg_value(&cursor, UNW_REG_IP) == 0);
+        assert(reg_value(&cursor, UNW_REG_SP) == f.regs[UNW_REG_SP] + 32);
+    }
+
     assert(unw_init_remote(&cursor, as, &f) == 0);
     assert(unw_step(&cursor) == 0);
     assert(reg_value(&cursor, UNW_REG_IP) == 0);

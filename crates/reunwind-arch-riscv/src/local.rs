@@ -94,6 +94,11 @@ impl LocalCursor {
         self.cursor.is_signal_trampoline(&LocalMemory)
     }
 
+    /// Like `is_signal_frame`, propagating unreadable-instruction errors for `unw_is_signal_frame(3)`.
+    pub fn try_is_signal_frame(&self) -> Result<bool, UnwindError> {
+        self.cursor.try_is_signal_trampoline(&LocalMemory)
+    }
+
     /// Address of a captured integer register slot. Register 0 (x0, hardwired
     /// to zero) has no slot in the capture and returns `BadReg`, like
     /// out-of-range registers and PC.

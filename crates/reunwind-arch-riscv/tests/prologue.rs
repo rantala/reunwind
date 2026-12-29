@@ -225,7 +225,8 @@ fn step_without_info_with_uses_custom_saved_pc_reader() {
     assert_eq!(cursor.pc_location(), RegisterLocation::Mem(STACK + 8));
     assert_eq!(cursor.location(RA), RegisterLocation::Null);
 
-    // An error from the saved-PC reader propagates and consumes RA.
+    // An error from the saved-PC reader propagates without mutating the cursor,
+    // so retrying after a transient accessor failure recovers cleanly.
     let mut cursor = Cursor::new(&regs).unwrap();
     let err = cursor
         .step_without_info_with(Some(START), &memory, &regs, |_| {
@@ -233,8 +234,18 @@ fn step_without_info_with_uses_custom_saved_pc_reader() {
         })
         .unwrap_err();
     assert_eq!(err, UnwindError::Unspecified);
-    assert_eq!(cursor.pc_location(), RegisterLocation::Mem(STACK + 8));
-    assert_eq!(cursor.location(RA), RegisterLocation::Null);
+    assert_eq!((cursor.pc(), cursor.sp()), (START + 4, STACK));
+    assert_eq!(cursor.pc_location(), RegisterLocation::Reg(PC as i32));
+    assert_eq!(cursor.location(RA), RegisterLocation::Reg(RA as i32));
+    // Retry succeeds without double-advancing SP.
+    assert_eq!(
+        cursor.step_without_info_with(Some(START), &memory, &regs, |addr| {
+            assert_eq!(addr, STACK + 8);
+            Ok(0x4004)
+        }),
+        Ok(true)
+    );
+    assert_eq!((cursor.pc(), cursor.sp()), (0x4004, STACK + 16));
 
     // An explicit stop leaves RA and pc_location intact so retrying succeeds.
     let mut cursor = Cursor::new(&regs).unwrap();
@@ -987,4 +998,28 @@ fn save_routines_share_constants_with_the_caller() {
     // t1 with C.LI t1,-16 before C.JR t0.
     let code = [0x02ef, 0x0080, 0x911a, 0xe406, 0x5341, 0x8282];
     assert_saved(&walk(&code, START, START + 8).unwrap(), STACK + 16, &[]);
+}
+
+#[test]
+fn clobbered_unsaved_registers_are_discarded_and_huge_depth_cancels() {
+    // C.ADDI16SP sp, -16 (0x1141); C.SDSP ra, 8(sp) (0xe406); C.ADDI s0, 4 (0x0411)
+    // s0 is modified without being saved, so its caller location must become Null.
+    let code = [0x1141, 0xe406, 0x0411];
+    let frame = walk(&code, START, START + 6).unwrap();
+    assert_eq!(frame.sp(), STACK + 16);
+    assert_eq!(frame.location(FP), RegisterLocation::Null);
+
+    // C.ADDI16SP sp, -16 (0x1141); JAL ra, +8 (0x0080_00ef); C.NOP (0x0001)
+    // RA is clobbered without being saved -> step ends cleanly (pc = 0) instead of reading
+    // the overwritten link register.
+    let clobber_ra = [0x1141, 0x00ef, 0x0080, 0x0001];
+    let frame = scan(&clobber_ra).unwrap();
+    assert_eq!(frame.pc(), 0);
+    assert_eq!(frame.location(RA), RegisterLocation::Null);
+
+    // Unrepresentable frame depth (>= 2^63): c.li a0, 1 (0x4505); c.slli a0, 62 (0x157a);
+    // sub sp, sp, a0 (0x40a1_0133); sub sp, sp, a0 (0x40a1_0133) -> scan cancels cleanly.
+    let huge = [0x4505, 0x157a, 0x0133, 0x40a1, 0x0133, 0x40a1];
+    let frame = walk_large(&huge, 0x2400, 2 * huge.len() as u64).unwrap();
+    assert_eq!((frame.pc(), frame.sp()), (LINK, 0x100));
 }

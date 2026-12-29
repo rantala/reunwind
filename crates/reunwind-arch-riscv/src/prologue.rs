@@ -174,7 +174,13 @@ impl Frame {
     }
 
     fn adjust(&mut self, delta: i64) -> Option<()> {
-        self.depth = self.depth.checked_add_signed(delta.checked_neg()?)?;
+        let depth = self.depth.checked_add_signed(delta.checked_neg()?)?;
+        // Keep depth representable as a signed frame offset so `base(SP)` never overflows
+        // and silently turns a stack pointer into a non-frame base.
+        if i64::try_from(depth).is_err() {
+            return None;
+        }
+        self.depth = depth;
         // A live save must not refer to storage the procedure released.
         if delta > 0 && self.saved.iter().flatten().any(|&slot| slot > self.depth) {
             return None;
@@ -241,7 +247,7 @@ impl Frame {
     /// `base + imm`, where `base` may point into the frame.
     fn offset(&self, base: u64, imm: i64) -> Option<Base> {
         match self.base(base)? {
-            Base::Frame(offset) => offset.checked_add(imm).map(Base::Frame),
+            Base::Frame(offset) => Some(offset.checked_add(imm).map_or(Base::Maybe, Base::Frame)),
             Base::Maybe => Some(Base::Maybe),
         }
     }
@@ -934,30 +940,44 @@ impl Cursor {
             Some(addr) => Frame::scan(memory, addr, end)?,
             None => None,
         };
-        let saved = self.clone();
+        let mut next = self.clone();
         let scanned = frame.is_some();
         if let Some(frame) = frame
-            && let Some(cfa) = self.sp.checked_add(frame.depth)
+            && let Some(cfa) = next.sp.checked_add(frame.depth)
         {
-            for (location, slot) in self.locations.iter_mut().zip(frame.saved) {
+            for (reg, (location, slot)) in next.locations.iter_mut().zip(frame.saved).enumerate() {
                 if let Some(distance) = slot {
                     // Every save lies between the sampled SP and the CFA.
                     *location = RegisterLocation::Mem(cfa - distance);
+                } else if reg < 32 && frame.written & (1u32 << reg) != 0 {
+                    // Clobbered without being saved: caller's value is unavailable.
+                    *location = RegisterLocation::Null;
                 }
             }
             // RISC-V psABI §1.2: subsequent rules referring to SP
             // use the caller's entry SP, not the sampled register.
-            self.locations[SP as usize] = RegisterLocation::Val(cfa);
-            self.sp = cfa;
+            next.locations[SP as usize] = RegisterLocation::Val(cfa);
+            next.sp = cfa;
         }
-        let inherited = self.locations[RA as usize] == saved.locations[RA as usize];
-        let result = self.step_link_register(memory, registers, inherited, read_saved_pc);
+        let inherited = next.locations[RA as usize] == self.locations[RA as usize];
+        let result = next.step_link_register(memory, registers, inherited, false, read_saved_pc);
         if scanned {
             reunwind_core::FrameSource::PrologueScan.note();
         }
-        if matches!(result, Err(UnwindError::StopUnwind)) {
-            *self = saved;
+        match result {
+            Ok(stepped) => {
+                *self = next;
+                Ok(stepped)
+            }
+            Err(error) => {
+                // Keep live-RA one-shot consumption when no prologue was scanned;
+                // a scanned prologue stages all mutations until RA is read and validated.
+                if !scanned && !matches!(error, UnwindError::StopUnwind | UnwindError::InvalidIp) {
+                    self.pc_location = self.locations[RA as usize];
+                    self.locations[RA as usize] = RegisterLocation::Null;
+                }
+                Err(error)
+            }
         }
-        result
     }
 }

@@ -381,37 +381,21 @@ pub fn evaluate_cfi<M: MemoryAccess + ?Sized>(
 
     state.expression_bias = fde.expression_bias;
     let mut loc = fde.start_ip;
-
-    // 1. Execute CIE initial instructions (no location limit).
+    let mut initial_regs = RegisterRules::EMPTY;
     let mut noop = |_: u64, _: u64, _: &CfiRegState| 0i32;
+
+    // DWARF 5 §6.4.2: execute CIE initial instructions and FDE instructions as one program so
+    // the saved-state stack and last CFA offset carry across the CIE/FDE boundary.
     let _ = run_cfi_program(
         mem,
         fde,
         fde.cie.initial_insns_start,
         fde.cie.initial_insns_end,
-        None,
-        &mut loc,
-        &mut state,
-        &RegisterRules::EMPTY,
-        bases,
-        &mut noop,
-        None,
-    )?;
-
-    // Snapshot initial register rules for `DW_CFA_restore` / `DW_CFA_restore_extended`.
-    let initial_regs = state.regs;
-
-    // 2. Reset location to FDE start_ip and execute FDE instructions while loc <= target_ip.
-    loc = fde.start_ip;
-    let _ = run_cfi_program(
-        mem,
-        fde,
-        fde.insns_start,
-        fde.insns_end,
+        true,
         Some(target_ip),
         &mut loc,
         &mut state,
-        &initial_regs,
+        &mut initial_regs,
         bases,
         &mut noop,
         None,
@@ -443,34 +427,18 @@ where
 
     state.expression_bias = fde.expression_bias;
     let mut loc = fde.start_ip;
-    let mut noop = |_: u64, _: u64, _: &CfiRegState| 0i32;
-
-    let _ = run_cfi_program(
-        mem,
-        fde,
-        fde.cie.initial_insns_start,
-        fde.cie.initial_insns_end,
-        None,
-        &mut loc,
-        &mut state,
-        &RegisterRules::EMPTY,
-        bases,
-        &mut noop,
-        None,
-    )?;
-
-    let initial_regs = state.regs;
-    loc = fde.start_ip;
+    let mut initial_regs = RegisterRules::EMPTY;
 
     let stop = run_cfi_program(
         mem,
         fde,
-        fde.insns_start,
-        fde.insns_end,
+        fde.cie.initial_insns_start,
+        fde.cie.initial_insns_end,
+        true,
         None,
         &mut loc,
         &mut state,
-        &initial_regs,
+        &mut initial_regs,
         bases,
         &mut on_range,
         None,
@@ -496,10 +464,11 @@ fn run_cfi_program<M, F>(
     fde: &FdeInfo,
     start: u64,
     end: u64,
+    mut is_cie: bool,
     target_ip: Option<u64>,
     loc: &mut u64,
     state: &mut CfiRegState,
-    initial_regs: &RegisterRules,
+    initial_regs: &mut RegisterRules,
     bases: &PointerBases,
     on_advance: &mut F,
     prefix: Option<(&mut [SavedFrameState; STACK_HALF], i64)>,
@@ -509,6 +478,7 @@ where
     F: FnMut(u64, u64, &CfiRegState) -> i32,
 {
     let mut cur = start;
+    let mut end = end;
     let mut local = [SavedFrameState {
         cfa: CfaRule::Undefined,
         cfa_offset: 0,
@@ -549,296 +519,313 @@ where
     fde_bases.addr_size = fde.cie.addr_size;
     fde_bases.func_base = Some(fde.initial_location);
 
-    while cur < end {
-        if let Some(limit_ip) = target_ip
-            && *loc > limit_ip
-        {
-            break;
-        }
+    loop {
+        while cur < end {
+            if !is_cie
+                && let Some(limit_ip) = target_ip
+                && *loc > limit_ip
+            {
+                break;
+            }
 
-        let prev_loc = *loc;
-        let op = mem.read_u8(cur)?;
-        cur += 1;
+            let prev_loc = *loc;
+            let op = mem.read_u8(cur)?;
+            cur += 1;
 
-        let advance = |delta: u64| {
-            delta
-                .checked_mul(fde.cie.code_align_factor)
-                .and_then(|step| prev_loc.checked_add(step))
-                .ok_or(UnwindError::BadFrame)
-        };
-        match op & DW_CFA_HIGH_MASK {
-            DW_CFA_ADVANCE_LOC => {
-                *loc = advance(u64::from(op & DW_CFA_LOW_MASK))?;
-            }
-            DW_CFA_OFFSET => {
-                let reg = u64::from(op & DW_CFA_LOW_MASK);
-                let fact = read_uleb128(mem, &mut cur, Some(end))?;
-                let off = scale_unsigned_offset(fact, fde.cie.data_align_factor)?;
-                state.set_reg_rule(reg, RegRule::Offset(off))?;
-            }
-            DW_CFA_RESTORE => {
-                let reg = u64::from(op & DW_CFA_LOW_MASK);
-                state.set_reg_rule(reg, initial_regs.get(reg))?;
-            }
-            _ => match op {
-                DW_CFA_NOP => {}
-                DW_CFA_SET_LOC => {
-                    // DWARF 4/5 §6.4.2.1: skip optional segment selector before the address,
-                    // matching `parse_fde_within` (§6.4.1).
-                    if fde.cie.segment_size != 0 {
-                        cur = cur
-                            .checked_add(u64::from(fde.cie.segment_size))
-                            .ok_or(UnwindError::BadFrame)?;
-                        if cur > end {
-                            return Err(UnwindError::BadFrame);
-                        }
-                    }
-                    let new_loc = read_encoded_pointer(
-                        mem,
-                        &mut cur,
-                        Some(end),
-                        fde.cie.fde_encoding,
-                        &fde_bases,
-                    )?
-                    .ok_or(UnwindError::BadFrame)?
-                    .wrapping_add(set_loc_bias)
-                        & crate::address_mask(fde.cie.addr_size);
-                    // DWARF 5 §6.4.2.1 requires a strictly greater address.
-                    if new_loc <= prev_loc {
-                        return Err(UnwindError::BadFrame);
-                    }
-                    *loc = new_loc;
+            let advance = |delta: u64| {
+                delta
+                    .checked_mul(fde.cie.code_align_factor)
+                    .and_then(|step| prev_loc.checked_add(step))
+                    .ok_or(UnwindError::BadFrame)
+            };
+            match op & DW_CFA_HIGH_MASK {
+                DW_CFA_ADVANCE_LOC => {
+                    *loc = advance(u64::from(op & DW_CFA_LOW_MASK))?;
                 }
-                DW_CFA_ADVANCE_LOC1 => {
-                    if cur >= end {
-                        return Err(UnwindError::BadFrame);
-                    }
-                    let delta = u64::from(mem.read_u8(cur)?);
-                    cur += 1;
-                    *loc = advance(delta)?;
-                }
-                DW_CFA_ADVANCE_LOC2 => {
-                    if cur.checked_add(2).ok_or(UnwindError::BadFrame)? > end {
-                        return Err(UnwindError::BadFrame);
-                    }
-                    let delta = u64::from(mem.read_u16(cur)?);
-                    cur += 2;
-                    *loc = advance(delta)?;
-                }
-                DW_CFA_ADVANCE_LOC4 => {
-                    if cur.checked_add(4).ok_or(UnwindError::BadFrame)? > end {
-                        return Err(UnwindError::BadFrame);
-                    }
-                    let delta = u64::from(mem.read_u32(cur)?);
-                    cur += 4;
-                    *loc = advance(delta)?;
-                }
-                DW_CFA_OFFSET_EXTENDED => {
-                    let reg = read_uleb128(mem, &mut cur, Some(end))?;
+                DW_CFA_OFFSET => {
+                    let reg = u64::from(op & DW_CFA_LOW_MASK);
                     let fact = read_uleb128(mem, &mut cur, Some(end))?;
                     let off = scale_unsigned_offset(fact, fde.cie.data_align_factor)?;
                     state.set_reg_rule(reg, RegRule::Offset(off))?;
                 }
-                DW_CFA_RESTORE_EXTENDED => {
-                    let reg = read_uleb128(mem, &mut cur, Some(end))?;
+                DW_CFA_RESTORE => {
+                    let reg = u64::from(op & DW_CFA_LOW_MASK);
                     state.set_reg_rule(reg, initial_regs.get(reg))?;
                 }
-                DW_CFA_UNDEFINED => {
-                    let reg = read_uleb128(mem, &mut cur, Some(end))?;
-                    state.set_reg_rule(reg, RegRule::Undefined)?;
-                }
-                DW_CFA_SAME_VALUE => {
-                    let reg = read_uleb128(mem, &mut cur, Some(end))?;
-                    state.set_reg_rule(reg, RegRule::SameValue)?;
-                }
-                DW_CFA_REGISTER => {
-                    let reg = read_uleb128(mem, &mut cur, Some(end))?;
-                    let src_reg = read_uleb128(mem, &mut cur, Some(end))?;
-                    state.set_reg_rule(reg, RegRule::Register(src_reg))?;
-                }
-                DW_CFA_REMEMBER_STATE => {
-                    if sp >= MAX_STATE_STACK {
-                        return Err(UnwindError::NoMem);
-                    }
-                    let half = stack[sp / STACK_HALF]
-                        .as_deref_mut()
-                        .ok_or(UnwindError::NoMem)?;
-                    half[sp % STACK_HALF] = SavedFrameState {
-                        cfa: state.cfa,
-                        cfa_offset,
-                        regs: state.regs,
-                        ra_sign_state: state.ra_sign_state,
-                        gnu_args_size: state.gnu_args_size,
-                    };
-                    sp += 1;
-                    if sp == STACK_HALF && first_half_only {
-                        // At most one continuation. No instruction or callback is replayed.
-                        return run_cfi_program(
+                _ => match op {
+                    DW_CFA_NOP => {}
+                    DW_CFA_SET_LOC => {
+                        // DWARF 4/5 §6.4.2.1: skip optional segment selector before the address,
+                        // matching `parse_fde_within` (§6.4.1).
+                        if fde.cie.segment_size != 0 {
+                            cur = cur
+                                .checked_add(u64::from(fde.cie.segment_size))
+                                .ok_or(UnwindError::BadFrame)?;
+                            if cur > end {
+                                return Err(UnwindError::BadFrame);
+                            }
+                        }
+                        let new_loc = read_encoded_pointer(
                             mem,
-                            fde,
-                            cur,
-                            end,
-                            target_ip,
-                            loc,
-                            state,
-                            initial_regs,
-                            bases,
-                            on_advance,
-                            Some((half, cfa_offset)),
-                        );
+                            &mut cur,
+                            Some(end),
+                            fde.cie.fde_encoding,
+                            &fde_bases,
+                        )?
+                        .ok_or(UnwindError::BadFrame)?
+                        .wrapping_add(set_loc_bias)
+                            & crate::address_mask(fde.cie.addr_size);
+                        // DWARF 5 §6.4.2.1 requires a strictly greater address.
+                        if new_loc <= prev_loc {
+                            return Err(UnwindError::BadFrame);
+                        }
+                        *loc = new_loc;
                     }
-                }
-                DW_CFA_RESTORE_STATE => {
-                    sp = sp.checked_sub(1).ok_or(UnwindError::BadFrame)?;
-                    let half = stack[sp / STACK_HALF]
-                        .as_deref()
-                        .ok_or(UnwindError::BadFrame)?;
-                    let saved = &half[sp % STACK_HALF];
-                    state.cfa = saved.cfa;
-                    cfa_offset = saved.cfa_offset;
-                    state.regs = saved.regs;
-                    state.ra_sign_state = saved.ra_sign_state;
-                    state.gnu_args_size = saved.gnu_args_size;
-                }
-                DW_CFA_DEF_CFA => {
-                    let reg = read_uleb128(mem, &mut cur, Some(end))?;
-                    let off = read_uleb128(mem, &mut cur, Some(end))?;
-                    let off_i64 = i64::try_from(off).map_err(|_| UnwindError::BadFrame)?;
-                    cfa_offset = off_i64;
-                    state.cfa = CfaRule::RegisterOffset {
-                        reg,
-                        offset: off_i64,
-                    };
-                }
-                DW_CFA_DEF_CFA_REGISTER => {
-                    let reg = read_uleb128(mem, &mut cur, Some(end))?;
-                    state.cfa = with_cfa_register(reg, cfa_offset);
-                }
-                DW_CFA_DEF_CFA_OFFSET => {
-                    let off = read_uleb128(mem, &mut cur, Some(end))?;
-                    let off_i64 = i64::try_from(off).map_err(|_| UnwindError::BadFrame)?;
-                    cfa_offset = off_i64;
-                    state.cfa = with_cfa_offset(state.cfa, off_i64);
-                }
-                DW_CFA_DEF_CFA_EXPRESSION => {
-                    let len = read_uleb128(mem, &mut cur, Some(end))?;
-                    let expr_end = cur.checked_add(len).ok_or(UnwindError::BadFrame)?;
-                    if expr_end > end {
-                        return Err(UnwindError::BadFrame);
+                    DW_CFA_ADVANCE_LOC1 => {
+                        if cur >= end {
+                            return Err(UnwindError::BadFrame);
+                        }
+                        let delta = u64::from(mem.read_u8(cur)?);
+                        cur += 1;
+                        *loc = advance(delta)?;
                     }
-                    state.cfa = CfaRule::Expression { addr: cur, len };
-                    cur = expr_end;
-                }
-                DW_CFA_EXPRESSION => {
-                    let reg = read_uleb128(mem, &mut cur, Some(end))?;
-                    let len = read_uleb128(mem, &mut cur, Some(end))?;
-                    let expr_end = cur.checked_add(len).ok_or(UnwindError::BadFrame)?;
-                    if expr_end > end {
-                        return Err(UnwindError::BadFrame);
+                    DW_CFA_ADVANCE_LOC2 => {
+                        if cur.checked_add(2).ok_or(UnwindError::BadFrame)? > end {
+                            return Err(UnwindError::BadFrame);
+                        }
+                        let delta = u64::from(mem.read_u16(cur)?);
+                        cur += 2;
+                        *loc = advance(delta)?;
                     }
-                    state.set_reg_rule(reg, RegRule::Expression { addr: cur, len })?;
-                    cur = expr_end;
-                }
-                DW_CFA_OFFSET_EXTENDED_SF => {
-                    let reg = read_uleb128(mem, &mut cur, Some(end))?;
-                    let fact = read_sleb128(mem, &mut cur, Some(end))?;
-                    let off = fact
-                        .checked_mul(fde.cie.data_align_factor)
-                        .ok_or(UnwindError::BadFrame)?;
-                    state.set_reg_rule(reg, RegRule::Offset(off))?;
-                }
-                DW_CFA_DEF_CFA_SF => {
-                    let reg = read_uleb128(mem, &mut cur, Some(end))?;
-                    let fact = read_sleb128(mem, &mut cur, Some(end))?;
-                    let off = fact
-                        .checked_mul(fde.cie.data_align_factor)
-                        .ok_or(UnwindError::BadFrame)?;
-                    cfa_offset = off;
-                    state.cfa = CfaRule::RegisterOffset { reg, offset: off };
-                }
-                DW_CFA_DEF_CFA_OFFSET_SF => {
-                    let fact = read_sleb128(mem, &mut cur, Some(end))?;
-                    let off = fact
-                        .checked_mul(fde.cie.data_align_factor)
-                        .ok_or(UnwindError::BadFrame)?;
-                    cfa_offset = off;
-                    state.cfa = with_cfa_offset(state.cfa, off);
-                }
-                // DEVIATION(dw-cfa-val-offset, DWARF 5 §6.4.2.3): Both value-offset
-                // instructions restore a register to CFA plus the factored offset.
-                // The pinned libunwind has no cases for these opcodes, leaving the old
-                // rule in place and interpreting the operands as further instructions.
-                // Why: libunwind added DW_CFA_val_expression in commit 4eb880e1 without
-                // adding either value-offset instruction to its CFI dispatcher.
-                DW_CFA_VAL_OFFSET => {
-                    let reg = read_uleb128(mem, &mut cur, Some(end))?;
-                    let fact = read_uleb128(mem, &mut cur, Some(end))?;
-                    let off = scale_unsigned_offset(fact, fde.cie.data_align_factor)?;
-                    state.set_reg_rule(reg, RegRule::ValOffset(off))?;
-                }
-                DW_CFA_VAL_OFFSET_SF => {
-                    // DEVIATION(dw-cfa-val-offset, DWARF 5 §6.4.2.3): Read the factored
-                    // offset as a signed operand for DW_CFA_val_offset_sf.
-                    let reg = read_uleb128(mem, &mut cur, Some(end))?;
-                    let fact = read_sleb128(mem, &mut cur, Some(end))?;
-                    let off = fact
-                        .checked_mul(fde.cie.data_align_factor)
-                        .ok_or(UnwindError::BadFrame)?;
-                    state.set_reg_rule(reg, RegRule::ValOffset(off))?;
-                }
-                DW_CFA_VAL_EXPRESSION => {
-                    let reg = read_uleb128(mem, &mut cur, Some(end))?;
-                    let len = read_uleb128(mem, &mut cur, Some(end))?;
-                    let expr_end = cur.checked_add(len).ok_or(UnwindError::BadFrame)?;
-                    if expr_end > end {
-                        return Err(UnwindError::BadFrame);
+                    DW_CFA_ADVANCE_LOC4 => {
+                        if cur.checked_add(4).ok_or(UnwindError::BadFrame)? > end {
+                            return Err(UnwindError::BadFrame);
+                        }
+                        let delta = u64::from(mem.read_u32(cur)?);
+                        cur += 4;
+                        *loc = advance(delta)?;
                     }
-                    state.set_reg_rule(reg, RegRule::ValExpression { addr: cur, len })?;
-                    cur = expr_end;
-                }
-                DW_CFA_AARCH64_NEGATE_RA_STATE => {
-                    state.ra_sign_state = state.ra_sign_state.toggle(RaSignState::SignedSp);
-                }
-                // DEVIATION(aarch64-pac-ret-pc, AADWARF64 §4.4): Accept the opcodes that
-                // describe signing with SP and PC. Interop impact: frames compiled with
-                // `-mbranch-protection=pac-ret+pc` unwind, where pinned libunwind rejects
-                // the FDE.
-                // Why: libunwind added the SP-only toggle (commit f67ef286) before
-                // AADWARF64 defined these opcodes in 2024Q3 and 2025Q4.
-                DW_CFA_AARCH64_NEGATE_RA_STATE_WITH_PC => {
-                    state.ra_sign_state = state.ra_sign_state.toggle(RaSignState::SignedSpPc);
-                }
-                DW_CFA_AARCH64_SET_RA_STATE => {
-                    let value = read_uleb128(mem, &mut cur, Some(end))?;
-                    // The factored offset locates the signing instruction, which
-                    // only authentication needs.
-                    read_sleb128(mem, &mut cur, Some(end))?;
-                    state.ra_sign_state = RaSignState::from_operand(value)?;
-                }
-                DW_CFA_GNU_ARGS_SIZE => {
-                    state.gnu_args_size = read_uleb128(mem, &mut cur, Some(end))?;
-                }
-                DW_CFA_GNU_NEGATIVE_OFFSET_EXTENDED => {
-                    let reg = read_uleb128(mem, &mut cur, Some(end))?;
-                    let fact = read_uleb128(mem, &mut cur, Some(end))?;
-                    let off = scale_unsigned_offset(fact, fde.cie.data_align_factor)?
-                        .checked_neg()
-                        .ok_or(UnwindError::BadFrame)?;
-                    state.set_reg_rule(reg, RegRule::Offset(off))?;
-                }
-                _ => return Err(UnwindError::BadVersion),
-            },
-        }
-        // DWARF 5 §§6.4.1–2. The exclusive end closes the final row.
-        // Validate the transition before either evaluator exposes it.
-        if *loc > fde.end_ip {
-            return Err(UnwindError::BadFrame);
-        }
-        if *loc > prev_loc {
-            let rc = on_advance(prev_loc, *loc, state);
-            if rc != 0 {
-                return Ok(rc);
+                    DW_CFA_OFFSET_EXTENDED => {
+                        let reg = read_uleb128(mem, &mut cur, Some(end))?;
+                        let fact = read_uleb128(mem, &mut cur, Some(end))?;
+                        let off = scale_unsigned_offset(fact, fde.cie.data_align_factor)?;
+                        state.set_reg_rule(reg, RegRule::Offset(off))?;
+                    }
+                    DW_CFA_RESTORE_EXTENDED => {
+                        let reg = read_uleb128(mem, &mut cur, Some(end))?;
+                        state.set_reg_rule(reg, initial_regs.get(reg))?;
+                    }
+                    DW_CFA_UNDEFINED => {
+                        let reg = read_uleb128(mem, &mut cur, Some(end))?;
+                        state.set_reg_rule(reg, RegRule::Undefined)?;
+                    }
+                    DW_CFA_SAME_VALUE => {
+                        let reg = read_uleb128(mem, &mut cur, Some(end))?;
+                        state.set_reg_rule(reg, RegRule::SameValue)?;
+                    }
+                    DW_CFA_REGISTER => {
+                        let reg = read_uleb128(mem, &mut cur, Some(end))?;
+                        let src_reg = read_uleb128(mem, &mut cur, Some(end))?;
+                        state.set_reg_rule(reg, RegRule::Register(src_reg))?;
+                    }
+                    DW_CFA_REMEMBER_STATE => {
+                        if sp >= MAX_STATE_STACK {
+                            return Err(UnwindError::NoMem);
+                        }
+                        let half = stack[sp / STACK_HALF]
+                            .as_deref_mut()
+                            .ok_or(UnwindError::NoMem)?;
+                        half[sp % STACK_HALF] = SavedFrameState {
+                            cfa: state.cfa,
+                            cfa_offset,
+                            regs: state.regs,
+                            ra_sign_state: state.ra_sign_state,
+                            gnu_args_size: state.gnu_args_size,
+                        };
+                        sp += 1;
+                        if sp == STACK_HALF && first_half_only {
+                            // At most one continuation. No instruction or callback is replayed.
+                            return run_cfi_program(
+                                mem,
+                                fde,
+                                cur,
+                                end,
+                                is_cie,
+                                target_ip,
+                                loc,
+                                state,
+                                initial_regs,
+                                bases,
+                                on_advance,
+                                Some((half, cfa_offset)),
+                            );
+                        }
+                    }
+                    DW_CFA_RESTORE_STATE => {
+                        sp = sp.checked_sub(1).ok_or(UnwindError::BadFrame)?;
+                        let half = stack[sp / STACK_HALF]
+                            .as_deref()
+                            .ok_or(UnwindError::BadFrame)?;
+                        let saved = &half[sp % STACK_HALF];
+                        state.cfa = saved.cfa;
+                        cfa_offset = saved.cfa_offset;
+                        state.regs = saved.regs;
+                        state.ra_sign_state = saved.ra_sign_state;
+                        state.gnu_args_size = saved.gnu_args_size;
+                    }
+                    DW_CFA_DEF_CFA => {
+                        let reg = read_uleb128(mem, &mut cur, Some(end))?;
+                        let off = read_uleb128(mem, &mut cur, Some(end))?;
+                        let off_i64 = i64::try_from(off).map_err(|_| UnwindError::BadFrame)?;
+                        cfa_offset = off_i64;
+                        state.cfa = CfaRule::RegisterOffset {
+                            reg,
+                            offset: off_i64,
+                        };
+                    }
+                    DW_CFA_DEF_CFA_REGISTER => {
+                        let reg = read_uleb128(mem, &mut cur, Some(end))?;
+                        state.cfa = with_cfa_register(reg, cfa_offset);
+                    }
+                    DW_CFA_DEF_CFA_OFFSET => {
+                        let off = read_uleb128(mem, &mut cur, Some(end))?;
+                        let off_i64 = i64::try_from(off).map_err(|_| UnwindError::BadFrame)?;
+                        cfa_offset = off_i64;
+                        state.cfa = with_cfa_offset(state.cfa, off_i64);
+                    }
+                    DW_CFA_DEF_CFA_EXPRESSION => {
+                        let len = read_uleb128(mem, &mut cur, Some(end))?;
+                        let expr_end = cur.checked_add(len).ok_or(UnwindError::BadFrame)?;
+                        if expr_end > end {
+                            return Err(UnwindError::BadFrame);
+                        }
+                        state.cfa = CfaRule::Expression { addr: cur, len };
+                        cur = expr_end;
+                    }
+                    DW_CFA_EXPRESSION => {
+                        let reg = read_uleb128(mem, &mut cur, Some(end))?;
+                        let len = read_uleb128(mem, &mut cur, Some(end))?;
+                        let expr_end = cur.checked_add(len).ok_or(UnwindError::BadFrame)?;
+                        if expr_end > end {
+                            return Err(UnwindError::BadFrame);
+                        }
+                        state.set_reg_rule(reg, RegRule::Expression { addr: cur, len })?;
+                        cur = expr_end;
+                    }
+                    DW_CFA_OFFSET_EXTENDED_SF => {
+                        let reg = read_uleb128(mem, &mut cur, Some(end))?;
+                        let fact = read_sleb128(mem, &mut cur, Some(end))?;
+                        let off = fact
+                            .checked_mul(fde.cie.data_align_factor)
+                            .ok_or(UnwindError::BadFrame)?;
+                        state.set_reg_rule(reg, RegRule::Offset(off))?;
+                    }
+                    DW_CFA_DEF_CFA_SF => {
+                        let reg = read_uleb128(mem, &mut cur, Some(end))?;
+                        let fact = read_sleb128(mem, &mut cur, Some(end))?;
+                        let off = fact
+                            .checked_mul(fde.cie.data_align_factor)
+                            .ok_or(UnwindError::BadFrame)?;
+                        cfa_offset = off;
+                        state.cfa = CfaRule::RegisterOffset { reg, offset: off };
+                    }
+                    DW_CFA_DEF_CFA_OFFSET_SF => {
+                        let fact = read_sleb128(mem, &mut cur, Some(end))?;
+                        let off = fact
+                            .checked_mul(fde.cie.data_align_factor)
+                            .ok_or(UnwindError::BadFrame)?;
+                        cfa_offset = off;
+                        state.cfa = with_cfa_offset(state.cfa, off);
+                    }
+                    // DEVIATION(dw-cfa-val-offset, DWARF 5 §6.4.2.3): Both value-offset
+                    // instructions restore a register to CFA plus the factored offset.
+                    // The pinned libunwind has no cases for these opcodes, leaving the old
+                    // rule in place and interpreting the operands as further instructions.
+                    // Why: libunwind added DW_CFA_val_expression in commit 4eb880e1 without
+                    // adding either value-offset instruction to its CFI dispatcher.
+                    DW_CFA_VAL_OFFSET => {
+                        let reg = read_uleb128(mem, &mut cur, Some(end))?;
+                        let fact = read_uleb128(mem, &mut cur, Some(end))?;
+                        let off = scale_unsigned_offset(fact, fde.cie.data_align_factor)?;
+                        state.set_reg_rule(reg, RegRule::ValOffset(off))?;
+                    }
+                    DW_CFA_VAL_OFFSET_SF => {
+                        // DEVIATION(dw-cfa-val-offset, DWARF 5 §6.4.2.3): Read the factored
+                        // offset as a signed operand for DW_CFA_val_offset_sf.
+                        let reg = read_uleb128(mem, &mut cur, Some(end))?;
+                        let fact = read_sleb128(mem, &mut cur, Some(end))?;
+                        let off = fact
+                            .checked_mul(fde.cie.data_align_factor)
+                            .ok_or(UnwindError::BadFrame)?;
+                        state.set_reg_rule(reg, RegRule::ValOffset(off))?;
+                    }
+                    DW_CFA_VAL_EXPRESSION => {
+                        let reg = read_uleb128(mem, &mut cur, Some(end))?;
+                        let len = read_uleb128(mem, &mut cur, Some(end))?;
+                        let expr_end = cur.checked_add(len).ok_or(UnwindError::BadFrame)?;
+                        if expr_end > end {
+                            return Err(UnwindError::BadFrame);
+                        }
+                        state.set_reg_rule(reg, RegRule::ValExpression { addr: cur, len })?;
+                        cur = expr_end;
+                    }
+                    DW_CFA_AARCH64_NEGATE_RA_STATE => {
+                        state.ra_sign_state = state.ra_sign_state.toggle(RaSignState::SignedSp);
+                    }
+                    // DEVIATION(aarch64-pac-ret-pc, AADWARF64 §4.4): Accept the opcodes that
+                    // describe signing with SP and PC. Interop impact: frames compiled with
+                    // `-mbranch-protection=pac-ret+pc` unwind, where pinned libunwind rejects
+                    // the FDE.
+                    // Why: libunwind added the SP-only toggle (commit f67ef286) before
+                    // AADWARF64 defined these opcodes in 2024Q3 and 2025Q4.
+                    DW_CFA_AARCH64_NEGATE_RA_STATE_WITH_PC => {
+                        state.ra_sign_state = state.ra_sign_state.toggle(RaSignState::SignedSpPc);
+                    }
+                    DW_CFA_AARCH64_SET_RA_STATE => {
+                        let value = read_uleb128(mem, &mut cur, Some(end))?;
+                        // The factored offset locates the signing instruction, which
+                        // only authentication needs.
+                        read_sleb128(mem, &mut cur, Some(end))?;
+                        state.ra_sign_state = RaSignState::from_operand(value)?;
+                    }
+                    DW_CFA_GNU_ARGS_SIZE => {
+                        state.gnu_args_size = read_uleb128(mem, &mut cur, Some(end))?;
+                    }
+                    DW_CFA_GNU_NEGATIVE_OFFSET_EXTENDED => {
+                        let reg = read_uleb128(mem, &mut cur, Some(end))?;
+                        let fact = read_uleb128(mem, &mut cur, Some(end))?;
+                        let off = scale_unsigned_offset(fact, fde.cie.data_align_factor)?
+                            .checked_neg()
+                            .ok_or(UnwindError::BadFrame)?;
+                        state.set_reg_rule(reg, RegRule::Offset(off))?;
+                    }
+                    _ => return Err(UnwindError::BadVersion),
+                },
             }
+            // DWARF 5 §§6.4.1–2. The exclusive end closes the final row.
+            // Validate the transition before either evaluator exposes it.
+            if !is_cie {
+                if *loc > fde.end_ip {
+                    return Err(UnwindError::BadFrame);
+                }
+                if *loc > prev_loc {
+                    let rc = on_advance(prev_loc, *loc, state);
+                    if rc != 0 {
+                        return Ok(rc);
+                    }
+                }
+            }
+        }
+        if is_cie {
+            // Snapshot initial register rules for `DW_CFA_restore` / `DW_CFA_restore_extended`
+            // and reset location to `fde.start_ip` for the FDE instructions.
+            *initial_regs = state.regs;
+            *loc = fde.start_ip;
+            is_cie = false;
+            cur = fde.insns_start;
+            end = fde.insns_end;
+        } else {
+            break;
         }
     }
 
@@ -1662,5 +1649,53 @@ mod tests {
             evaluate_cfi(&mem, &trunc, 0x1008, &bases),
             Err(UnwindError::BadFrame)
         );
+    }
+
+    #[test]
+    fn cie_to_fde_preserves_saved_state_stack_and_cfa_offset() {
+        // CIE: def_cfa_expression(breg7 0); def_cfa_offset 56; offset r16, 1;
+        //      remember_state; advance_loc 63 (past FDE end, ignored because CIE resets loc).
+        // FDE: def_cfa_register rsp; advance_loc 1; restore_state.
+        let cie_insns = [
+            DW_CFA_DEF_CFA_EXPRESSION,
+            2,
+            0x77,
+            0x00,
+            DW_CFA_DEF_CFA_OFFSET,
+            56,
+            DW_CFA_OFFSET | 16,
+            1,
+            DW_CFA_REMEMBER_STATE,
+            DW_CFA_ADVANCE_LOC | 63,
+        ];
+        let fde_insns = [
+            DW_CFA_DEF_CFA_REGISTER,
+            7,
+            DW_CFA_ADVANCE_LOC | 1,
+            DW_CFA_RESTORE_STATE,
+        ];
+        let mut buf = [0u8; 64];
+        let mut fde = fde_in(&mut buf, &cie_insns, &fde_insns, -8, 16);
+        fde.end_ip = 0x1010;
+        let mem = SliceMemory::new(0x7000, &buf);
+        let bases = PointerBases::new_64(None);
+
+        let at_start = evaluate_cfi(&mem, &fde, 0x1000, &bases).unwrap();
+        assert_eq!(at_start.cfa, CfaRule::RegisterOffset { reg: 7, offset: 56 });
+        assert_eq!(at_start.reg_rule(16), RegRule::Offset(-8));
+
+        let restored = evaluate_cfi(&mem, &fde, 0x1001, &bases).unwrap();
+        assert!(matches!(restored.cfa, CfaRule::Expression { len: 2, .. }));
+        assert_eq!(restored.reg_rule(16), RegRule::Offset(-8));
+
+        let mut ranges = [(0u64, 0u64); 4];
+        let mut count = 0;
+        let rc = evaluate_cfi_ranges(&mem, &fde, &bases, |s, e, _| {
+            ranges[count] = (s, e);
+            count += 1;
+            0
+        });
+        assert_eq!(rc, Ok(0));
+        assert_eq!(&ranges[..count], &[(0x1000, 0x1001), (0x1001, 0x1010)]);
     }
 }

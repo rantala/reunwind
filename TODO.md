@@ -356,9 +356,6 @@ access, three recovered frames and a second stop after resume.
 
 ## reunwind-dwarf
 
-- [ ] **Verify** CIE to FDE state continuity in `run_cfi_program` with
-      `remember_state` in the CIE and `restore_state` in the FDE. Also
-      check the saved CFA offset when the CIE ends in a CFA expression.
 - [ ] **AArch64 `DW_OP_AARCH64_operation` (`0xea`).** AADWARF64
       (2025Q4/2026Q3 §4.5) defines `DW_OP_AARCH64_operation`
       (`0xea`, sub-op `DW_SUB_OP_AARCH64_sign = 0x00`), which is currently

@@ -55,7 +55,6 @@ The review found no new work for `reunwind-core`, `reunwind-panic`,
 
 | Area | Start with |
 | --- | --- |
-| [Audit tool](#elf-unwind-audit) | The readelf failure blocking the workspace tests |
 | [Cursor and architecture reviews](#cursor-and-architecture-reviews) | Local x86-64 resume and unaligned remote saves |
 | [Ptrace and coredump](#reunwind-ptrace) | Register transfers and unindexed images |
 | [Shared C ABI](#shared-c-abi) | Saved expressions and foreign address spaces |
@@ -307,15 +306,6 @@ access, three recovered frames and a second stop after resume.
 Confirm the runtime effects on glibc and musl. The December 2026 x86-64
 probes ran on Linux `7.0.0-48-generic`. Test newer interfaces on supporting
 kernels and retain the existing paths where the interfaces are unavailable.
-
-## elf-unwind-audit
-
-- [ ] Recognize LoongArch `$sp`, floating-point ABI names and LLVM
-      `F<n>_64` columns. Report unmapped CIE register names too.
-- [ ] Accept an omitted personality pointer in `cfi::skip_encoded`
-      without consuming an operand. Compare the CIE decoders.
-- [ ] Pass native paths to both external tools with an option terminator.
-      Test a leading dash and a non-UTF-8 filename.
 
 ## Perf compatibility
 

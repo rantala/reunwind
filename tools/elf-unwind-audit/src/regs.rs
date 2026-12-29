@@ -265,10 +265,22 @@ fn loongarch(n: &str) -> Option<u64> {
         "t3", "t4", "t5", "t6", "t7", "t8", "r21", "fp", "s0", "s1", "s2", "s3", "s4", "s5", "s6",
         "s7", "s8",
     ];
+    // GNU readelf prefixes LoongArch register names with `$` (e.g. `$sp`, `$fs0`).
+    let n = n.strip_prefix('$').unwrap_or(n);
     if let Some(i) = ABI.iter().position(|&g| g == n) {
         return Some(i as u64);
     }
-    indexed(n, "r", 32, 0).or_else(|| indexed(n, "f", 32, 32))
+    // llvm-dwarfdump prints 64-bit / 32-bit FP views as `F<n>_64` / `F<n>_32`.
+    let f_name = n
+        .strip_suffix("_64")
+        .or_else(|| n.strip_suffix("_32"))
+        .unwrap_or(n);
+    indexed(n, "r", 32, 0)
+        .or_else(|| indexed(f_name, "f", 32, 32))
+        // LoongArch ELF psABI FP ABI aliases: fa0-fa7 (f0-f7), ft0-ft15 (f8-f23), fs0-fs7 (f24-f31).
+        .or_else(|| indexed(n, "fa", 8, 32))
+        .or_else(|| indexed(n, "ft", 16, 40))
+        .or_else(|| indexed(n, "fs", 8, 56))
 }
 
 #[cfg(test)]
@@ -312,6 +324,18 @@ mod tests {
         assert_eq!(reg_number(EM_RISCV, "ssp"), Some(4113));
         assert_eq!(reg_number(EM_RISCV, "vlenb"), Some(7202));
         assert_eq!(reg_number(EM_RISCV, "r4113"), Some(4113));
+        assert_eq!(reg_number(EM_LOONGARCH, "$sp"), Some(3));
+        assert_eq!(reg_number(EM_LOONGARCH, "$fp"), Some(22));
+        assert_eq!(reg_number(EM_LOONGARCH, "$fa0"), Some(32));
+        assert_eq!(reg_number(EM_LOONGARCH, "$fa7"), Some(39));
+        assert_eq!(reg_number(EM_LOONGARCH, "$ft0"), Some(40));
+        assert_eq!(reg_number(EM_LOONGARCH, "$ft15"), Some(55));
+        assert_eq!(reg_number(EM_LOONGARCH, "$fs0"), Some(56));
+        assert_eq!(reg_number(EM_LOONGARCH, "$fs7"), Some(63));
+        assert_eq!(reg_number(EM_LOONGARCH, "F24_64"), Some(56));
+        assert_eq!(reg_number(EM_LOONGARCH, "F31_64"), Some(63));
+        assert_eq!(reg_number(EM_LOONGARCH, "F0_32"), Some(32));
+        assert_eq!(reg_number(EM_LOONGARCH, "r1_64"), None);
         // These columns have other names.
         assert_eq!(reg_number(EM_AARCH64, "r16"), None);
         assert_eq!(reg_number(EM_RISCV, "r5"), None);

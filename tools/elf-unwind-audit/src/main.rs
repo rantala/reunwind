@@ -138,6 +138,10 @@ fn parse_args() -> Result<Option<Cli>, String> {
             "--file-timeout" => cli.file_timeout = positive(option, &text()?)?,
             "--no-dedup" => cli.dedup = false,
             "-h" | "--help" => return Ok(None),
+            "--" => {
+                cli.paths.extend(args.map(PathBuf::from));
+                break;
+            }
             s if s.starts_with("--") => return Err(format!("unknown option {s}\n{USAGE}")),
             _ => cli.paths.push(PathBuf::from(arg)),
         }

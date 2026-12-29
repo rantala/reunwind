@@ -232,6 +232,10 @@ pub fn enc_size(enc: u8, addr_size: u8) -> Option<usize> {
 }
 
 fn skip_encoded(b: &[u8], pos: &mut usize, enc: u8, addr_size: u8, sec_off: u64) -> Option<()> {
+    // DW_EH_PE_omit (0xff) carries no operand (LSB Core 5.0 §10.5).
+    if enc == 0xff {
+        return Some(());
+    }
     // DW_EH_PE_aligned aligns the field to the address size (LSB Core 5.0 §10.5).
     if enc & 0x70 == 0x50 {
         let a = u64::from(addr_size);
@@ -959,6 +963,29 @@ mod tests {
         // DW_EH_PE_aligned (0x50) with absptr format and addr_size 0 must not divide by 0.
         let mut pos = 0;
         assert!(skip_encoded(&[0u8; 16], &mut pos, 0x50, 0, 0).is_none());
+    }
+
+    #[test]
+    fn skip_encoded_accepts_omitted_pointer_without_consuming_bytes() {
+        let mut pos = 1;
+        assert_eq!(skip_encoded(&[0xaa, 0xbb], &mut pos, 0xff, 8, 0), Some(()));
+        assert_eq!(pos, 1);
+
+        // "zP" CIE with personality encoding DW_EH_PE_omit (0xff) and no operand bytes.
+        let mut rec = vec![
+            0x14, 0, 0, 0, // length = 20
+            0, 0, 0, 0, // CIE ID = 0 (.eh_frame)
+            1, // version
+            b'z', b'P', 0,    // augmentation
+            1,    // code_align_factor
+            0x78, // data_align_factor = -8
+            16,   // return_addr_reg
+            1,    // aug_data_len = 1 (just the 0xff encoding byte)
+            0xff, // DW_EH_PE_omit personality encoding
+        ];
+        rec.resize(0x18, 0);
+        let hdr = decode_cie(&rec, 0, 0x18, false, Kind::Eh, 8).unwrap();
+        assert_eq!(hdr.pers_enc, Some(0xff));
     }
 
     #[test]

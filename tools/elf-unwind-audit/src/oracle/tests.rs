@@ -312,3 +312,43 @@ fn large_fdes_bound_collected_rows_on_both_sides() {
     assert!(truncated);
     assert_eq!(rows.len(), MAX_ORACLE_ROWS);
 }
+
+#[test]
+fn readelf_cie_unmapped_names_propagate_to_empty_fde() {
+    let mut p = ReadelfParser::new(EM_X86_64);
+    for line in [
+        "Contents of the .eh_frame section:",
+        "00000000 00000014 00000000 CIE \"zR\" cf=1 df=-8 ra=16",
+        "   LOC           CFA      ra",
+        "0000000000000000 bogus+8  c-8",
+        "00000018 00000010 0000001c FDE cie=00000000 pc=00001000..00001010",
+    ] {
+        assert!(p.line(line).is_none());
+    }
+    let fde = p.flush().unwrap();
+    assert_eq!(fde.unmapped, vec!["bogus".to_string()]);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "spawns external sh process")]
+fn run_streaming_timeout_kills_process_group_including_grandchildren() {
+    use std::time::Instant;
+
+    let started = Instant::now();
+    let args = vec![
+        OsString::from("-c"),
+        OsString::from("sleep 30 & echo ready; sleep 30"),
+    ];
+    let mut lines = Vec::new();
+    let res = run_streaming("sh", &args, 1, |line| lines.push(line.to_owned()));
+    let elapsed = started.elapsed();
+    let err = res.expect_err("expected timeout");
+    assert!(
+        err.contains("timed out after 1s"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        elapsed.as_secs() < 5,
+        "grandchild kept pipes open past timeout: {elapsed:?}"
+    );
+}

@@ -8,10 +8,14 @@
 //! FDE at a time, so memory stays bounded on large libraries.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read};
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use reunwind_dwarf::{PointerBases, evaluate_cfi_ranges};
 
@@ -52,6 +56,8 @@ struct OCie {
     ra: Option<u64>,
     row: Option<NRow>,
     readelf_alt_ra: Option<u64>,
+    unmapped: Vec<String>,
+    unparsed: Vec<String>,
 }
 
 fn hex(s: &str) -> Option<u64> {
@@ -320,6 +326,8 @@ impl ReadelfParser {
             && c.row.is_none()
         {
             c.row = Some(row);
+            c.unmapped = unmapped.into_iter().take(MAX_ORACLE_NOTES).collect();
+            c.unparsed = unparsed.into_iter().take(MAX_ORACLE_NOTES).collect();
         }
     }
 
@@ -335,6 +343,10 @@ impl ReadelfParser {
             {
                 fde.rows.push((fde.start, row));
                 fde.readelf_alt_ra = cie.readelf_alt_ra;
+                let room = MAX_ORACLE_NOTES.saturating_sub(fde.unmapped.len());
+                fde.unmapped.extend(cie.unmapped.iter().take(room).cloned());
+                let room = MAX_ORACLE_NOTES.saturating_sub(fde.unparsed.len());
+                fde.unparsed.extend(cie.unparsed.iter().take(room).cloned());
             }
         }
         Some(fde)
@@ -560,14 +572,15 @@ pub fn compare_all(
             by_off.insert((s.kind, f.off), (f, im, &s.bases));
         }
     }
-    let mut runs: Vec<(String, Vec<String>, bool)> = Vec::new();
+    let mut runs: Vec<(String, Vec<OsString>, bool)> = Vec::new();
     if let Some(r) = &opts.readelf {
         runs.push((
             r.clone(),
             vec![
-                "-wN".into(),
-                "--debug-dump=frames-interp".into(),
-                path.display().to_string(),
+                OsString::from("-wN"),
+                OsString::from("--debug-dump=frames-interp"),
+                OsString::from("--"),
+                path.as_os_str().to_os_string(),
             ],
             true,
         ));
@@ -576,9 +589,10 @@ pub fn compare_all(
         runs.push((
             l.clone(),
             vec![
-                "--eh-frame".into(),
-                "--debug-frame".into(),
-                path.display().to_string(),
+                OsString::from("--eh-frame"),
+                OsString::from("--debug-frame"),
+                OsString::from("--"),
+                path.as_os_str().to_os_string(),
             ],
             false,
         ));
@@ -868,23 +882,61 @@ fn classify(a: Option<&NRow>, b: Option<&NRow>) -> String {
 /// exited successfully and the start of its stderr.
 fn run_streaming(
     bin: &str,
-    args: &[String],
+    args: &[OsString],
     timeout: u64,
     mut on_line: impl FnMut(&str),
 ) -> Result<(bool, String), String> {
-    let mut child = Command::new("timeout")
-        .arg("-s")
-        .arg("KILL")
-        .arg(timeout.to_string())
-        .arg(bin)
+    // Spawn `bin` directly instead of via `timeout(1)`: uutils `timeout` rejects non-UTF-8
+    // path arguments even after `--`. Place it in its own process group so timeout kills
+    // descendants that inherited stdout/stderr pipes too.
+    let mut child = Command::new(bin)
         .args(args)
         // The parsers match English headings (POSIX.1-2017 XBD §8.2).
         .env("LC_ALL", "C")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .stdin(Stdio::null())
+        .process_group(0)
         .spawn()
         .map_err(|e| format!("spawn {bin}: {e}"))?;
+    let pid = child.id();
+
+    struct WatchState {
+        reaped: bool,
+        timed_out: bool,
+        kill_error: Option<String>,
+    }
+    let state = Arc::new(Mutex::new(WatchState {
+        reaped: false,
+        timed_out: false,
+        kill_error: None,
+    }));
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let watch_state = Arc::clone(&state);
+    let watchdog = std::thread::spawn(move || {
+        if matches!(
+            done_rx.recv_timeout(Duration::from_secs(timeout)),
+            Err(RecvTimeoutError::Timeout)
+        ) {
+            // Coordinate with reaping under the same mutex so we never signal a
+            // PID after `try_wait` has reaped the child.
+            let mut guard = watch_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.reaped {
+                return;
+            }
+            guard.timed_out = true;
+            let pgid = format!("-{pid}");
+            let kill_group = Command::new("kill").args(["-9", "--", &pgid]).status();
+            let kill_pid = Command::new("kill")
+                .args(["-9", "--", &pid.to_string()])
+                .status();
+            if let (Err(e1), Err(e2)) = (kill_group, kill_pid) {
+                guard.kill_error = Some(format!("kill -{pid}: {e1}; kill {pid}: {e2}"));
+            }
+        }
+    });
     let stderr = child.stderr.take();
     let err_thread = std::thread::spawn(move || {
         let mut s = String::new();
@@ -936,11 +988,44 @@ fn run_streaming(
             on_line(&String::from_utf8_lossy(&logical));
         }
     }
-    let status = child.wait().map_err(|e| format!("wait {bin}: {e}"))?;
     let err = err_thread.join().unwrap_or_default();
-    // `timeout -s KILL` ends with the signal that it sent.
-    if matches!(status.code(), Some(124 | 137)) || status.signal() == Some(9) {
+    // Reap via non-blocking `try_wait` under `state` so the watchdog can neither
+    // signal a recycled PID nor set `timed_out` after the child is reaped.
+    let status = loop {
+        let mut guard = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                guard.reaped = true;
+                break status;
+            }
+            Ok(None) => {
+                drop(guard);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => {
+                guard.reaped = true;
+                drop(guard);
+                let _ = done_tx.send(());
+                let _ = watchdog.join();
+                return Err(format!("wait {bin}: {e}"));
+            }
+        }
+    };
+    let _ = done_tx.send(());
+    let _ = watchdog.join();
+    let guard = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.timed_out {
+        if let Some(ref kill_err) = guard.kill_error {
+            return Err(format!("{bin} timed out after {timeout}s ({kill_err})"));
+        }
         return Err(format!("{bin} timed out after {timeout}s"));
+    }
+    if let Some(sig) = status.signal() {
+        return Err(format!("{bin} killed by signal {sig}"));
     }
     Ok((status.success(), err))
 }

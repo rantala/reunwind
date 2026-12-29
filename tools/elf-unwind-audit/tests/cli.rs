@@ -818,3 +818,74 @@ fn arm_thumb_symbol_tag_is_cleared_for_coverage_and_overlap() {
     assert!(!text.contains("fde-start-without-symbol"), "{text}");
     assert!(text.contains("funcs-checked\t2\n"), "{text}");
 }
+
+/// External oracles receive `--` and raw `OsStr` paths so leading-dash and non-UTF-8
+/// filenames work without flag injection or lossy UTF-8 replacement.
+#[test]
+fn oracles_handle_leading_dash_and_non_utf8_filenames() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = TempDir::new("weird-paths");
+    let exe = fs::read(env!("CARGO_BIN_EXE_elf-unwind-audit")).unwrap();
+
+    // 1. Relative filename starting with `-` (invoked with cwd = dir so the path starts with `-`).
+    let dash_name = "-dash.elf";
+    fs::write(dir.0.join(dash_name), &exe).unwrap();
+
+    // 2. Non-UTF-8 filename.
+    let non_utf8_name = OsStr::from_bytes(b"bad\xffname.elf");
+    let non_utf8_path = dir.0.join(non_utf8_name);
+    fs::write(&non_utf8_path, &exe).unwrap();
+
+    // Fake readelf that checks `--` precedes the filename and that the path actually opens.
+    let script = concat!(
+        "#!/bin/sh\n",
+        "seen_sep=0\n",
+        "for a in \"$@\"; do\n",
+        "  if [ \"$seen_sep\" = 1 ]; then\n",
+        "    test -r \"$a\" || { echo \"missing:$a\" >&2; exit 2; }\n",
+        "    exec readelf -wN --debug-dump=frames-interp -- \"$a\"\n",
+        "  fi\n",
+        "  if [ \"$a\" = \"--\" ]; then seen_sep=1; fi\n",
+        "done\n",
+        "echo 'no -- separator' >&2\n",
+        "exit 3\n",
+    );
+    let tool = dir.write("fake-readelf", script.as_bytes());
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Relative leading-dash path with `--` to elf-unwind-audit.
+    let out = Command::new(env!("CARGO_BIN_EXE_elf-unwind-audit"))
+        .current_dir(&dir.0)
+        .args(["file", "--no-llvm", "--readelf"])
+        .arg(&tool)
+        .arg("--")
+        .arg(dash_name)
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(out.status.success(), "{text}");
+    assert!(!text.contains("nonzero-exit"), "{text}");
+    assert!(text.contains("oracle:fake-readelf:fdes-compared"), "{text}");
+    assert!(
+        !text.contains("oracle:fake-readelf:fdes-compared\t0\n"),
+        "{text}"
+    );
+
+    // Non-UTF-8 path.
+    let out = Command::new(env!("CARGO_BIN_EXE_elf-unwind-audit"))
+        .args(["file", "--no-llvm", "--readelf"])
+        .arg(&tool)
+        .arg(&non_utf8_path)
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(out.status.success(), "{text}");
+    assert!(!text.contains("nonzero-exit"), "{text}");
+    assert!(text.contains("oracle:fake-readelf:fdes-compared"), "{text}");
+    assert!(
+        !text.contains("oracle:fake-readelf:fdes-compared\t0\n"),
+        "{text}"
+    );
+}

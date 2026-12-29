@@ -309,14 +309,6 @@ access, three recovered frames and a second stop after resume.
 
 ### reunwind-cabi-common
 
-- [ ] Bound decoded section sizes before mapping output in `decoded.rs`.
-      Enforce the 128 MiB history limit even for larger outputs. Retain
-      only the key for a failed decode. Test a leading skippable Zstandard
-      frame and a second frame needing a larger window.
-- [ ] Include the compression format and declared size in the decoded
-      cache key. `find` compares only source bytes, so a failed decode
-      with a wrong size can hide a later valid section and a cache hit
-      can bypass the size check. Test both lookup orders.
 - [ ] Distinguish an absent dynamic list from a stop in `local_dyn_guard`.
       A successful null list address should allow ordinary procedure
       lookup. Propagate `-UNW_ESTOPUNWIND` instead of returning `NoInfo`.

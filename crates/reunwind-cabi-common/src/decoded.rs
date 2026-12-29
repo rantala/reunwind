@@ -8,6 +8,7 @@
 //! for every frame. Each distinct section is therefore decompressed once and kept. Only the
 //! remote and explicit discovery calls come here. A local step never decompresses.
 
+use core::ffi::c_int;
 use core::sync::atomic::{AtomicPtr, Ordering};
 use core::{ptr, slice};
 
@@ -17,14 +18,30 @@ use reunwind_core::UnwindError;
 use reunwind_elf::{CompressedSection, Compression};
 use reunwind_os::{maps::open_embedded_debuginfo, mmap_pool};
 use zstd_zero::{
-    Decoder, DecoderBuffers, FSE_ENTRIES, FSE_SCRATCH_LEN, FseEntry, HUFFMAN_ENTRIES, HeaderStatus,
-    HuffmanEntry, MAX_BLOCK_SIZE, StreamHeader, inspect_frame,
+    DecodeError, Decoder, DecoderBuffers, FSE_ENTRIES, FSE_SCRATCH_LEN, FseEntry, HUFFMAN_ENTRIES,
+    HeaderStatus, HuffmanEntry, MAX_BLOCK_SIZE, StreamError, StreamHeader, inspect_frame,
 };
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CacheKind {
+    Zlib,
+    Zstd,
+    Embedded,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CacheKey<'a> {
+    kind: CacheKind,
+    declared_size: Option<usize>,
+    source: &'a [u8],
+}
 
 /// Followed in the same mapping by the compressed bytes and the contents. Damaged input has no
 /// contents, so that it is not decompressed again.
 struct Node {
     next: *mut Node,
+    kind: CacheKind,
+    declared_size: Option<usize>,
     source_len: usize,
     len: usize,
 }
@@ -35,6 +52,10 @@ static HEAD: AtomicPtr<Node> = AtomicPtr::new(ptr::null_mut());
 /// takes at least two bits (RFC 1951 §3.2.5). Zstandard has no such limit for repeated bytes, but
 /// CFI stays far below this one, and a small damaged file must not fill the memory.
 const MAX_RATIO: usize = 258 * 4;
+
+/// Maximum decoded section size accepted by the C ABI (`unw_proc_info_t::unwind_info_size` is
+/// `c_int`, and downstream table lookups reject sections larger than `c_int::MAX`).
+const MAX_OUTPUT: usize = c_int::MAX as usize;
 
 /// The largest window of a Zstandard frame to decode, as in the `zstd` tool by default
 /// (`zstd(1)`, `--memory`).
@@ -70,26 +91,30 @@ impl ZstdStorage {
 
 impl Node {
     // SAFETY: `node` heads a published mapping, which is immutable and never unmapped.
-    unsafe fn parts(node: *const Self) -> (&'static [u8], &'static [u8]) {
+    unsafe fn parts(node: *const Self) -> (CacheKey<'static>, &'static [u8]) {
         // SAFETY: The two extents follow the header in the mapping.
         unsafe {
             let source = node.add(1).cast::<u8>();
             let data = source.add((*node).source_len);
             (
-                slice::from_raw_parts(source, (*node).source_len),
+                CacheKey {
+                    kind: (*node).kind,
+                    declared_size: (*node).declared_size,
+                    source: slice::from_raw_parts(source, (*node).source_len),
+                },
                 slice::from_raw_parts(data, (*node).len),
             )
         }
     }
 }
 
-/// Find the contents decoded from `source` in the nodes from `head` up to `end`.
-fn find(head: *mut Node, end: *mut Node, source: &[u8]) -> Option<&'static [u8]> {
+/// Find the contents decoded from `key` in the nodes from `head` up to `end`.
+fn find(head: *mut Node, end: *mut Node, key: CacheKey<'_>) -> Option<&'static [u8]> {
     let mut node = head;
     while node != end && !node.is_null() {
         // SAFETY: Every node reachable from the published head stays valid.
-        let (key, data) = unsafe { Node::parts(node) };
-        if key == source {
+        let (node_key, data) = unsafe { Node::parts(node) };
+        if node_key == key {
             return Some(data);
         }
         // SAFETY: As above.
@@ -116,26 +141,54 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Option<bool> {
     Some(status == TINFLStatus::Done && written == out.len())
 }
 
+enum ZstdAttempt {
+    Ok,
+    NeedHistory(usize),
+    Invalid,
+}
+
+/// Inspect the initial Zstandard frame's window size after skipping any leading RFC 8878 §3.1.2
+/// skippable frames. Returns `None` if no valid Zstandard frame follows or its window exceeds
+/// [`MAX_WINDOW`].
+fn initial_zstd_window(mut rest: &[u8]) -> Option<usize> {
+    loop {
+        match inspect_frame(rest) {
+            Ok(HeaderStatus::Complete {
+                header:
+                    StreamHeader::Skippable {
+                        size: skip_size, ..
+                    },
+                size: header_size,
+            }) => {
+                let skip = header_size.checked_add(usize::try_from(skip_size).ok()?)?;
+                rest = rest.get(skip..)?;
+            }
+            Ok(HeaderStatus::Complete {
+                header: StreamHeader::Zstandard(header),
+                ..
+            }) => {
+                // RFC 8878 §3.1.1.1.2: enforce the 128 MiB history cap regardless of output size.
+                let window = usize::try_from(header.window_size).ok()?;
+                return (window <= MAX_WINDOW).then_some(window.max(1));
+            }
+            _ => return None,
+        }
+    }
+}
+
 /// Decode Zstandard frames (RFC 8878) that must fill `out` exactly. `None` means that no memory
 /// was available for the decoder.
 fn decode_zstd(source: &[u8], out: &mut [u8]) -> Option<bool> {
-    let Ok(HeaderStatus::Complete {
-        header: StreamHeader::Zstandard(header),
-        ..
-    }) = inspect_frame(source)
-    else {
+    let Some(mut window) = initial_zstd_window(source) else {
         return Some(false);
     };
-    // RFC 8878 §3.1.1.1.2: a match reaches back at most one window. A frame without its own
-    // window descriptor has the size of its contents.
-    let window = match usize::try_from(header.window_size) {
-        Ok(window) if window <= MAX_WINDOW.max(out.len()) => window.max(1),
-        _ => return Some(false),
-    };
-    let history = mmap_pool::alloc_bytes(window)?;
-    let result = ZstdStorage::alloc().map(|storage| {
+    let storage = ZstdStorage::alloc()?;
+    let result = loop {
+        let Some(history) = mmap_pool::alloc_bytes(window) else {
+            break None;
+        };
         // SAFETY: Both mappings are initialized, separate and exclusively owned.
-        let complete = unsafe {
+        let attempt = unsafe {
             decode_zstd_with(
                 source,
                 out,
@@ -143,12 +196,23 @@ fn decode_zstd(source: &[u8], out: &mut [u8]) -> Option<bool> {
                 &mut *storage,
             )
         };
-        // SAFETY: The decoder is gone, and the entries own no other storage.
-        unsafe { mmap_pool::free_mapped(storage) };
-        complete
-    });
-    // SAFETY: As above.
-    unsafe { mmap_pool::free_bytes(history, window) };
+        // SAFETY: The decoder is gone and no references into `history` remain.
+        unsafe { mmap_pool::free_bytes(history, window) };
+        match attempt {
+            ZstdAttempt::Ok => break Some(true),
+            ZstdAttempt::Invalid => break Some(false),
+            ZstdAttempt::NeedHistory(required) => {
+                if required > MAX_WINDOW || required <= window {
+                    break Some(false);
+                }
+                // Grow at least exponentially up to MAX_WINDOW so multi-frame streams with
+                // ascending windows retry at most O(log MAX_WINDOW) times.
+                window = required.max(window.saturating_mul(2)).min(MAX_WINDOW);
+            }
+        }
+    };
+    // SAFETY: The decoder is gone, and the entries own no other storage.
+    unsafe { mmap_pool::free_mapped(storage) };
     result
 }
 
@@ -157,7 +221,7 @@ fn decode_zstd_with(
     out: &mut [u8],
     history: &mut [u8],
     storage: &mut ZstdStorage,
-) -> bool {
+) -> ZstdAttempt {
     let Ok(mut decoder) = Decoder::new(DecoderBuffers {
         fse_scratch: &mut storage.fse_scratch,
         fse: &mut storage.fse,
@@ -166,7 +230,7 @@ fn decode_zstd_with(
         block: &mut storage.block,
         literals: &mut storage.literals,
     }) else {
-        return false;
+        return ZstdAttempt::Invalid;
     };
     let mut written = 0;
     let mut write = |bytes: &[u8]| {
@@ -176,20 +240,35 @@ fn decode_zstd_with(
         Ok::<(), ()>(())
     };
     // The decoder checks the XXH64 of a frame that has one (RFC 8878 §3.1.1).
-    let complete =
-        decoder.push(source, &mut write).is_ok() && decoder.finish_with(&mut write).is_ok();
-    complete && written == out.len()
+    let status = decoder
+        .push(source, &mut write)
+        .and_then(|()| decoder.finish_with(&mut write));
+    match status {
+        Ok(()) if written == out.len() => ZstdAttempt::Ok,
+        Err(StreamError::Decode(DecodeError::HistoryTooSmall { required, .. })) => {
+            ZstdAttempt::NeedHistory(required)
+        }
+        _ => ZstdAttempt::Invalid,
+    }
 }
 
 /// Return the contents of a compressed section, or `None` if it is damaged.
 pub(crate) fn contents(section: &CompressedSection<'_>) -> Option<&'static [u8]> {
     let source = section.data;
-    cached(source, |head| {
-        let size = usize::try_from(section.size).ok()?;
-        if size > source.len().saturating_mul(MAX_RATIO) {
-            return None;
-        }
-        publish(source, size, head, |out| match section.format {
+    let size = usize::try_from(section.size).ok()?;
+    if size == 0 || size > MAX_OUTPUT || size > source.len().saturating_mul(MAX_RATIO) {
+        return None;
+    }
+    let key = CacheKey {
+        kind: match section.format {
+            Compression::Zlib => CacheKind::Zlib,
+            Compression::Zstd => CacheKind::Zstd,
+        },
+        declared_size: Some(size),
+        source,
+    };
+    cached(key, |head| {
+        publish(key, size, head, |out| match section.format {
             Compression::Zlib => inflate(source, out),
             Compression::Zstd => decode_zstd(source, out),
         })
@@ -198,7 +277,12 @@ pub(crate) fn contents(section: &CompressedSection<'_>) -> Option<&'static [u8]>
 
 /// Return the `.debug_frame` in the MiniDebugInfo `stream`, or `None` if there is none.
 pub(crate) fn embedded_debug_frame(stream: &[u8]) -> Option<&'static [u8]> {
-    cached(stream, |head| {
+    let key = CacheKey {
+        kind: CacheKind::Embedded,
+        declared_size: None,
+        source: stream,
+    };
+    cached(key, |head| {
         let file = match open_embedded_debuginfo(stream) {
             Ok(file) => Some(file),
             Err(UnwindError::NoMem) => return None,
@@ -208,7 +292,7 @@ pub(crate) fn embedded_debug_frame(stream: &[u8]) -> Option<&'static [u8]> {
             .as_ref()
             .and_then(crate::debug_frame::section)
             .unwrap_or(&[]);
-        publish(stream, frame.len(), head, |out| {
+        publish(key, frame.len(), head, |out| {
             out.copy_from_slice(frame);
             Some(true)
         })
@@ -216,28 +300,29 @@ pub(crate) fn embedded_debug_frame(stream: &[u8]) -> Option<&'static [u8]> {
 }
 
 fn cached(
-    source: &[u8],
+    key: CacheKey<'_>,
     decode: impl FnOnce(*mut Node) -> Option<&'static [u8]>,
 ) -> Option<&'static [u8]> {
-    if source.is_empty() {
+    if key.source.is_empty() {
         return None;
     }
     let head = HEAD.load(Ordering::Acquire);
-    let data = match find(head, ptr::null_mut(), source) {
+    let data = match find(head, ptr::null_mut(), key) {
         Some(data) => data,
         None => decode(head)?,
     };
     (!data.is_empty()).then_some(data)
 }
 
-/// Keep `size` bytes that `fill` writes under the key `source`, unless another thread has done
-/// so. `fill` returns whether the source is intact, or `None` if it had no memory to find out.
+/// Keep `size` bytes that `fill` writes under `key`, unless another thread has done so.
+/// `fill` returns whether the source is intact, or `None` if it had no memory to find out.
 fn publish(
-    source: &[u8],
+    key: CacheKey<'_>,
     size: usize,
     mut head: *mut Node,
     fill: impl FnOnce(&mut [u8]) -> Option<bool>,
 ) -> Option<&'static [u8]> {
+    let source = key.source;
     let total = size_of::<Node>()
         .checked_add(source.len())?
         .checked_add(size)?;
@@ -249,36 +334,55 @@ fn publish(
     // SAFETY: The new mapping holds the header, the key and the contents, in that order, and
     // is not shared yet.
     let filled = unsafe {
-        let key = node.add(1).cast::<u8>();
-        ptr::copy_nonoverlapping(source.as_ptr(), key, source.len());
-        fill(slice::from_raw_parts_mut(key.add(source.len()), size))
+        let key_dst = node.add(1).cast::<u8>();
+        ptr::copy_nonoverlapping(source.as_ptr(), key_dst, source.len());
+        fill(slice::from_raw_parts_mut(key_dst.add(source.len()), size))
     };
-    // SAFETY: Until publication, this call owns the mapping.
-    let discard = || unsafe { mmap_pool::free_bytes(mapping, total) };
     let Some(complete) = filled else {
-        discard();
+        // SAFETY: Until publication, this call owns the mapping.
+        unsafe { mmap_pool::free_bytes(mapping, total) };
         return None;
     };
-    // SAFETY: The header is separate from the key and the contents.
+    // On a failed decode, release the output-sized mapping and retain only a minimal node for
+    // the negative cache so damaged inputs with large declared sizes do not leak VA or pages.
+    let (pub_mapping, pub_total, pub_len) = if complete || size == 0 {
+        (mapping, total, if complete { size } else { 0 })
+    } else {
+        // SAFETY: This call still exclusively owns `mapping`.
+        unsafe { mmap_pool::free_bytes(mapping, total) };
+        let neg_total = size_of::<Node>().checked_add(source.len())?;
+        let neg_mapping = mmap_pool::alloc_bytes(neg_total)?;
+        // SAFETY: `neg_mapping` is freshly allocated and exclusively owned.
+        unsafe {
+            let key_dst = neg_mapping.cast::<Node>().add(1).cast::<u8>();
+            ptr::copy_nonoverlapping(source.as_ptr(), key_dst, source.len());
+        }
+        (neg_mapping, neg_total, 0)
+    };
+    let pub_node = pub_mapping.cast::<Node>();
+    // SAFETY: The header is separate from the key and any contents.
     unsafe {
-        node.write(Node {
+        pub_node.write(Node {
             next: head,
+            kind: key.kind,
+            declared_size: key.declared_size,
             source_len: source.len(),
-            len: if complete { size } else { 0 },
+            len: pub_len,
         });
     }
     loop {
-        match HEAD.compare_exchange(head, node, Ordering::AcqRel, Ordering::Acquire) {
+        match HEAD.compare_exchange(head, pub_node, Ordering::AcqRel, Ordering::Acquire) {
             // SAFETY: The node is published and complete.
-            Ok(_) => return Some(unsafe { Node::parts(node) }.1),
+            Ok(_) => return Some(unsafe { Node::parts(pub_node) }.1),
             Err(new_head) => {
-                if let Some(data) = find(new_head, head, source) {
-                    discard();
+                if let Some(data) = find(new_head, head, key) {
+                    // SAFETY: Failed publication left `pub_mapping` exclusively owned.
+                    unsafe { mmap_pool::free_bytes(pub_mapping, pub_total) };
                     return Some(data);
                 }
                 head = new_head;
                 // SAFETY: Failed publication left this node exclusively owned.
-                unsafe { (*node).next = head };
+                unsafe { (*pub_node).next = head };
             }
         }
     }
@@ -368,5 +472,42 @@ mod tests {
         let mut window = frames;
         window[5] = 18 << 3;
         assert!(section(&window, 7).is_none());
+
+        // Leading RFC 8878 §3.1.2 skippable frame before a valid Zstandard frame.
+        let with_skip = [
+            &[0x50, 0x2a, 0x4d, 0x18, 2, 0, 0, 0, 0xde, 0xad][..],
+            &FRAME,
+        ]
+        .concat();
+        assert_eq!(section(&with_skip, 4).unwrap(), b"abcd");
+
+        // Multi-frame stream where frame 1 has a tiny single-segment window (4 bytes) and
+        // frame 2 requires a larger 1 KiB window.
+        let growing = [
+            &FRAME[..],
+            &[0x28, 0xb5, 0x2f, 0xfd, 0, 0, 0x1b, 0, 0, b'x'],
+        ]
+        .concat();
+        assert_eq!(section(&growing, 7).unwrap(), b"abcdxxx");
+
+        // Cache key distinguishes declared size and format in both lookup orders.
+        let keyed = [
+            0x28, 0xb5, 0x2f, 0xfd, 0x20, 4, 0x21, 0, 0, b'k', b'e', b'y', b'!',
+        ];
+        // Wrong size first must not hide the later valid lookup.
+        assert!(section(&keyed, 3).is_none());
+        assert_eq!(section(&keyed, 4).unwrap(), b"key!");
+        // Valid lookup first must not satisfy a later wrong-size or wrong-format lookup.
+        assert!(section(&keyed, 5).is_none());
+        assert!(
+            contents(&CompressedSection {
+                format: Compression::Zlib,
+                data: &keyed,
+                size: 4,
+            })
+            .is_none()
+        );
+        // Declared size above MAX_OUTPUT (2 GiB - 1) is rejected before mapping.
+        assert!(section(&keyed, MAX_OUTPUT as u64 + 1).is_none());
     }
 }

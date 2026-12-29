@@ -54,7 +54,7 @@ Interpret only the public accessor table of another implementation's address spa
 
 **Why:** unw_create_addr_space(3) publishes only unw_accessors_t; every later field is private, so a mixed install pairing libunwind's local and generic libraries with this library's would otherwise read cache pointers from unrelated bytes.
 
-Code: `crates/libunwind-cabi-aarch64/src/remote.rs`, `crates/libunwind-cabi-loongarch64/src/remote.rs`, `crates/libunwind-cabi-riscv/src/remote.rs`, `crates/libunwind-cabi-s390x/src/remote.rs`, `crates/libunwind-cabi-x86/src/lib.rs`, `crates/libunwind-cabi/src/arm/metadata.rs`, `crates/libunwind-cabi/src/native64/metadata.rs`, `crates/libunwind-cabi/src/x86/metadata.rs`, `crates/reunwind-arch-x86_64/src/remote.rs`, `crates/reunwind-cabi-common/src/abi.rs`, `crates/reunwind-cabi-common/src/addr_space.rs`, `crates/reunwind-cabi-common/src/dwarf.rs`, `crates/reunwind-cabi-common/src/dwarf/registration.rs`, `crates/reunwind-cabi-common/src/native_generic.rs`, `crates/reunwind-common-arm/src/remote.rs`
+Code: `crates/libunwind-cabi-aarch64/src/remote.rs`, `crates/libunwind-cabi-loongarch64/src/remote.rs`, `crates/libunwind-cabi-riscv/src/remote.rs`, `crates/libunwind-cabi-s390x/src/remote.rs`, `crates/libunwind-cabi-x86/src/lib.rs`, `crates/libunwind-cabi/src/arm/metadata.rs`, `crates/libunwind-cabi/src/native64/metadata.rs`, `crates/libunwind-cabi/src/x86/metadata.rs`, `crates/reunwind-arch-x86_64/src/remote.rs`, `crates/reunwind-cabi-common/src/abi.rs`, `crates/reunwind-cabi-common/src/addr_space.rs`, `crates/reunwind-cabi-common/src/dwarf.rs`, `crates/reunwind-cabi-common/src/dwarf/registration.rs`, `crates/reunwind-cabi-common/src/native_generic.rs`, `crates/reunwind-common-arm/src/remote.rs`, `crates/reunwind-common-x86/src/remote.rs`
 
 ## `remote-dyn-cursor-proc-info` (unw_get_proc_info_by_ip man page)
 
@@ -550,7 +550,7 @@ On x86-64 and i386, return any failed register recovery or installation to the c
 
 **Why:** The pinned implementation ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) ignores non-IP/SP read errors and invokes resume even after a rejected IP or SP write. Continuing with a partially restored frame causes silent register corruption.
 
-Code: `crates/reunwind-arch-x86_64/src/local.rs`, `crates/reunwind-arch-x86_64/src/remote.rs`, `crates/reunwind-common-x86/src/remote.rs`
+Code: `crates/reunwind-arch-x86_64/src/local.rs`, `crates/reunwind-arch-x86_64/src/remote.rs`, `crates/reunwind-common-x86/src/remote.rs`, `crates/reunwind-common-x86/src/remote/context.rs`
 
 ## `empty-name-buffer` (unw_get_proc_name_by_ip man page)
 
@@ -854,15 +854,15 @@ Read and write only the low halfword of an i386 segment slot, including when a u
 
 **Why:** Linux UAPI asm/sigcontext.h, sigcontext_32 separates the six selectors from their padding. The pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) exposes and overwrites both halves of the greg even for a single selector.
 
-Code: `crates/reunwind-common-x86/src/remote/context.rs`, `crates/reunwind-common-x86/src/remote/signal.rs`
+Code: `crates/reunwind-common-x86/src/remote/context.rs`, `crates/reunwind-common-x86/src/remote/saves.rs`, `crates/reunwind-common-x86/src/remote/signal.rs`
 
 ## `x86-signal-eflags` (unw_resume man page)
 
-Read, edit and install the interrupted i386 EFLAGS on remote resume. The pin leaves the handler's flags in effect at the resumed instruction.
+Stage explicit saves including EFLAGS into the live sigcontext before sigreturn.
 
-**Why:** The i386 pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) omits this saved register, so a resumed conditional branch can take the wrong path.
+**Why:** The i386 pin ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)) omits EFLAGS on resume, so a resumed conditional branch can take the wrong path.
 
-Code: `crates/reunwind-common-x86/src/remote/signal.rs`
+Code: `crates/reunwind-common-x86/src/remote/context.rs`, `crates/reunwind-common-x86/src/remote/signal.rs`
 
 ## `set-loc-relocation` (DWARF 5 §6.4.2.1)
 

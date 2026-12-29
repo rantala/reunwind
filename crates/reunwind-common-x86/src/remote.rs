@@ -96,6 +96,57 @@ impl RegisterReader for Target {
     }
 }
 
+/// Register reader for CFI expressions: resolves integer and auxiliary DWARF columns
+/// (EFLAGS, FCW, FSW, MXCSR, segment selectors) through the captured or post-signal bank.
+struct CapturedRegisters {
+    target: Target,
+    signal: Option<SignalFrame>,
+    #[cfg(target_arch = "x86")]
+    local: Option<Local>,
+}
+
+impl CapturedRegisters {
+    fn read_word(&self, reg: c_int) -> Result<UnwWord, UnwindError> {
+        #[cfg(target_arch = "x86")]
+        if let Some(local) = self.local {
+            if unw_to_dwarf(reg).is_some() {
+                return context::read_reg(local.context, reg);
+            }
+            let (addr, width) = local
+                .extra_slot(self.signal, reg)
+                .ok_or(UnwindError::BadReg)?;
+            let mut value = [0; 4];
+            let field = value.get_mut(..width).ok_or(UnwindError::BadReg)?;
+            return mem_validate::read(addr, field)
+                .then(|| u32::from_ne_bytes(value))
+                .ok_or(UnwindError::BadReg);
+        }
+        if unw_to_dwarf(reg).is_some() {
+            return self.target.read_register(reg);
+        }
+        if let Some(signal) = self.signal {
+            let mut value = [0; 4];
+            self.target.saved_value(signal, reg, &mut value, false)?;
+            return Ok(u32::from_le_bytes(value));
+        }
+        if extra_register(reg) {
+            self.target.read_register(reg)
+        } else {
+            Err(UnwindError::BadReg)
+        }
+    }
+}
+
+impl RegisterReader for CapturedRegisters {
+    fn read_dwarf_reg(&self, reg: u64) -> Result<u64, UnwindError> {
+        let reg = i32::try_from(reg)
+            .ok()
+            .and_then(saves::public)
+            .ok_or(UnwindError::BadReg)?;
+        self.read_word(reg).map(u64::from)
+    }
+}
+
 #[repr(C)]
 #[derive(Clone)]
 struct RemoteCursor {
@@ -265,14 +316,9 @@ impl RemoteCursor {
         let target = self.target;
         let memory = target.memory()?;
         let cfi_memory = expressions.unwrap_or(&memory);
-        #[cfg(target_arch = "x86")]
-        if let Some(local) = self.local {
-            return self
-                .frame
-                .step_dwarf_remote(row, cfi_memory, &memory, &local);
-        }
+        let registers = self.captured_registers();
         self.frame
-            .step_dwarf_remote(row, cfi_memory, &memory, &target)
+            .step_dwarf_remote(row, cfi_memory, &memory, &registers)
     }
 
     fn try_step(&mut self) -> Result<bool, UnwindError> {
@@ -353,34 +399,17 @@ impl RemoteCursor {
     }
 
     /// Read a word register of the capture or signal frame that the cursor's locations refer to.
+    fn captured_registers(&self) -> CapturedRegisters {
+        CapturedRegisters {
+            target: self.target,
+            signal: self.signal,
+            #[cfg(target_arch = "x86")]
+            local: self.local,
+        }
+    }
+
     fn captured_word(&self, reg: c_int) -> Result<UnwWord, UnwindError> {
-        #[cfg(target_arch = "x86")]
-        if let Some(local) = self.local {
-            if unw_to_dwarf(reg).is_some() {
-                return context::read_reg(local.context, reg);
-            }
-            let (addr, width) = local
-                .extra_slot(self.signal, reg)
-                .ok_or(UnwindError::BadReg)?;
-            let mut value = [0; 4];
-            let field = value.get_mut(..width).ok_or(UnwindError::BadReg)?;
-            return mem_validate::read(addr, field)
-                .then(|| u32::from_ne_bytes(value))
-                .ok_or(UnwindError::BadReg);
-        }
-        if unw_to_dwarf(reg).is_some() {
-            return self.target.read_register(reg);
-        }
-        if let Some(signal) = self.signal {
-            let mut value = [0; 4];
-            self.target.saved_value(signal, reg, &mut value, false)?;
-            return Ok(u32::from_le_bytes(value));
-        }
-        if extra_register(reg) {
-            self.target.read_register(reg)
-        } else {
-            Err(UnwindError::BadReg)
-        }
+        self.captured_registers().read_word(reg)
     }
 
     // SAFETY: The caller must permit writes to the selected register's slot.
@@ -588,7 +617,14 @@ unsafe fn initialize(
     exact_pc: bool,
     #[cfg(target_arch = "x86")] local: Option<Local>,
 ) -> c_int {
-    if cursor.is_null() || !cursor.is_aligned() || as_ptr.is_null() {
+    // DEVIATION(foreign-addr-space, unw_create_addr_space man page): Reject a
+    // foreign space before the first callback. A cursor retains its space
+    // for private cache and register access.
+    if cursor.is_null()
+        || !cursor.is_aligned()
+        // SAFETY: The caller keeps a non-null handle live for the cursor.
+        || !unsafe { crate::UnwAddrSpace::is_own(as_ptr) }
+    {
         return UnwindError::Invalid.to_c_return();
     }
     // Reinitializing storage another thread is using is overlapping use:
@@ -1097,4 +1133,370 @@ pub unsafe fn resume(cursor: *mut UnwCursor) -> c_int {
     c.release_claim();
     // SAFETY: The caller's callback receives its address space, cursor and original argument.
     unsafe { resume(target.as_ptr, cursor, target.arg) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use reunwind_cabi_common::abi::{LocalSpace, UnwAccessors};
+
+    static FOREIGN_CALLBACK_CALLED: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "C" fn foreign_reg(
+        _: UnwAddrSpacePtr,
+        _: c_int,
+        _: *mut UnwWord,
+        _: c_int,
+        _: *mut c_void,
+    ) -> c_int {
+        FOREIGN_CALLBACK_CALLED.store(true, Ordering::Relaxed);
+        0
+    }
+
+    #[test]
+    fn init_remote_rejects_foreign_address_space_before_callbacks() {
+        #[repr(C)]
+        struct ForeignSpace {
+            magic: u64,
+            pad: [u64; 16],
+        }
+        let mut foreign = ForeignSpace {
+            magic: 0xDEAD_BEEF_CAFE_BABE,
+            pad: [0; 16],
+        };
+        let mut cursor = UnwCursor::default();
+        FOREIGN_CALLBACK_CALLED.store(false, Ordering::Relaxed);
+        // SAFETY: Both pointers are aligned and live for the duration of the call.
+        let rc = unsafe {
+            init_remote(
+                &mut cursor,
+                (&raw mut foreign).cast(),
+                core::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, UnwindError::Invalid.to_c_return());
+        assert!(!FOREIGN_CALLBACK_CALLED.load(Ordering::Relaxed));
+
+        // Also ensure an unowned buffer containing real callbacks is rejected before any callback.
+        #[repr(C)]
+        struct ForeignWithAccessors {
+            accessors: UnwAccessors<{ crate::CURSOR_WORDS }, UnwWord, UnwFpreg>,
+            pad: [u64; 32],
+        }
+        let mut with_cb = ForeignWithAccessors {
+            accessors: {
+                let mut acc = UnwAccessors::empty();
+                acc.access_reg = Some(foreign_reg);
+                acc
+            },
+            pad: [0; 32],
+        };
+        // SAFETY: Both pointers are aligned and live for the duration of the call.
+        let rc = unsafe {
+            init_remote(
+                &mut cursor,
+                (&raw mut with_cb).cast(),
+                core::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, UnwindError::Invalid.to_c_return());
+        assert!(!FOREIGN_CALLBACK_CALLED.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn remote_resume_respects_undefined_mxcsr_over_signal_frame() {
+        struct MockTarget {
+            mem: [u8; 0x300],
+            mxcsr_written: bool,
+            eflags_written: Option<u32>,
+            resumed: bool,
+        }
+
+        const BASE: u32 = 0x1000;
+        const RT_CODE: u32 = BASE;
+        const RT_FRAME: u32 = BASE + 0x100;
+        const SC: u32 = RT_FRAME + 164;
+        const FP: u32 = BASE + 0x200;
+
+        unsafe extern "C" fn mock_reg(
+            _: UnwAddrSpacePtr,
+            reg: c_int,
+            val: *mut UnwWord,
+            write: c_int,
+            arg: *mut c_void,
+        ) -> c_int {
+            // SAFETY: Test passes a live `&mut MockTarget`.
+            let t = unsafe { &mut *(arg as *mut MockTarget) };
+            if write != 0 {
+                // SAFETY: Caller provides readable word.
+                let v = unsafe { *val };
+                if reg == simd::MXCSR {
+                    t.mxcsr_written = true;
+                }
+                if reg == 9 {
+                    t.eflags_written = Some(v);
+                }
+                return 0;
+            }
+            let out = match reg {
+                7 => RT_FRAME + 4, // ESP at rt_sigreturn entry
+                8 => RT_CODE,      // EIP at rt_sigreturn entry
+                9 => 0x0202,       // EFLAGS
+                43 => 0x1f80,      // MXCSR
+                0..=6 => 0,
+                _ => return UnwindError::BadReg.to_c_return(),
+            };
+            // SAFETY: Caller provides writable word.
+            unsafe { *val = out };
+            0
+        }
+
+        unsafe extern "C" fn mock_mem(
+            _: UnwAddrSpacePtr,
+            addr: UnwWord,
+            val: *mut UnwWord,
+            write: c_int,
+            arg: *mut c_void,
+        ) -> c_int {
+            if write != 0 || addr < BASE || addr + 4 > BASE + 0x300 {
+                return UnwindError::Invalid.to_c_return();
+            }
+            // SAFETY: Test passes a live `&MockTarget`.
+            let t = unsafe { &*(arg as *const MockTarget) };
+            let off = (addr - BASE) as usize;
+            let bytes: [u8; 4] = t.mem[off..off + 4].try_into().unwrap();
+            // SAFETY: Caller provides writable word.
+            unsafe { *val = u32::from_le_bytes(bytes) };
+            0
+        }
+
+        unsafe extern "C" fn mock_resume(
+            _: UnwAddrSpacePtr,
+            _: *mut UnwCursor,
+            arg: *mut c_void,
+        ) -> c_int {
+            // SAFETY: Test passes a live `&mut MockTarget`.
+            let t = unsafe { &mut *(arg as *mut MockTarget) };
+            t.resumed = true;
+            0
+        }
+
+        static SPACE: LocalSpace<{ crate::CURSOR_WORDS }, UnwFpreg, UnwWord> = {
+            let mut acc = UnwAccessors::empty();
+            acc.access_reg = Some(mock_reg);
+            acc.access_mem = Some(mock_mem);
+            acc.resume = Some(mock_resume);
+            LocalSpace::new(acc)
+        };
+
+        let mut target = MockTarget {
+            mem: [0; 0x300],
+            mxcsr_written: false,
+            eflags_written: None,
+            resumed: false,
+        };
+        // Write rt_sigreturn trampoline bytes at RT_CODE.
+        target.mem[0..7].copy_from_slice(&[0xb8, 0xad, 0, 0, 0, 0xcd, 0x80]);
+        // Populate sigcontext_32 at SC: interrupted ESP = BASE + 0x80, EIP = BASE + 0x40,
+        // EFLAGS = 0x0246, fpstate = FP.
+        let put32 = |mem: &mut [u8], addr: u32, v: u32| {
+            let off = (addr - BASE) as usize;
+            mem[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        put32(&mut target.mem, SC + 28, BASE + 0x80); // ESP
+        put32(&mut target.mem, SC + 56, BASE + 0x40); // EIP
+        put32(&mut target.mem, SC + 64, 0x0246); // EFLAGS
+        put32(&mut target.mem, SC + 76, FP); // fpstate
+        // fpstate: magic == X86_FXSR_MAGIC (upper 16 bits == 0), mxcsr at +136 = 0x9fc0.
+        put32(&mut target.mem, FP + 108, 0);
+        put32(&mut target.mem, FP + 136, 0x9fc0);
+        // Caller's return address at interrupted ESP.
+        put32(&mut target.mem, BASE + 0x80, BASE + 0x60);
+
+        let arg = (&raw mut target).cast::<c_void>();
+        let mut cursor = UnwCursor::default();
+        // SAFETY: Static address space, live target and cursor for this test.
+        unsafe {
+            assert_eq!(init_remote(&mut cursor, SPACE.as_ptr(), arg), 0);
+            // Step 1: step out of rt_sigreturn signal frame.
+            assert_eq!(step(&mut cursor), 1);
+
+            // Step 2: apply a DWARF row with DW_CFA_undefined 39 (MXCSR).
+            let mut row = reunwind_dwarf::CfiRegState::new(EIP, 4, false);
+            row.cfa = reunwind_dwarf::CfaRule::RegisterOffset {
+                reg: ESP,
+                offset: 4,
+            };
+            row.set_reg_rule(EIP, reunwind_dwarf::RegRule::Offset(-4))
+                .unwrap();
+            row.set_reg_rule(39, reunwind_dwarf::RegRule::Undefined)
+                .unwrap();
+            let mut c = RemoteCursor::load(&mut cursor).unwrap();
+            assert_eq!(c.apply(&row, None), Ok(true));
+            let (state, claim) = c.into_parts();
+            (&raw mut cursor)
+                .cast::<RemoteCursor>()
+                .write_unaligned(state);
+            drop(claim);
+
+            // Remote resume must NOT restore MXCSR from the signal frame, while still
+            // restoring un-overridden EFLAGS from the signal frame.
+            assert_eq!(resume(&mut cursor), 0);
+            assert!(target.resumed);
+            assert!(!target.mxcsr_written);
+            assert_eq!(target.eflags_written, Some(0x0246));
+        }
+    }
+
+    #[test]
+    fn dwarf_expressions_read_fresh_and_post_signal_auxiliary_registers() {
+        const BASE: u32 = 0x2_0000;
+        const RT_CODE: u32 = BASE;
+        const RT_FRAME: u32 = BASE + 0x100;
+        const SC: u32 = RT_FRAME + 164;
+        const FP: u32 = BASE + 0x200;
+        const EXPR_BASE: u32 = BASE + 0x2c0;
+
+        struct MockTarget {
+            mem: [u8; 0x300],
+        }
+
+        unsafe extern "C" fn mock_reg(
+            _: UnwAddrSpacePtr,
+            reg: c_int,
+            val: *mut UnwWord,
+            write: c_int,
+            _: *mut c_void,
+        ) -> c_int {
+            if write != 0 {
+                return UnwindError::ReadOnlyReg.to_c_return();
+            }
+            let out = match reg {
+                7 => RT_FRAME + 4, // ESP
+                8 => RT_CODE,      // EIP
+                9 => 0x0202,       // fresh EFLAGS
+                43 => 0x1f80,      // fresh MXCSR
+                0..=6 => 0,
+                _ => return UnwindError::BadReg.to_c_return(),
+            };
+            // SAFETY: Caller provides writable word.
+            unsafe { *val = out };
+            0
+        }
+
+        unsafe extern "C" fn mock_mem(
+            _: UnwAddrSpacePtr,
+            addr: UnwWord,
+            val: *mut UnwWord,
+            write: c_int,
+            arg: *mut c_void,
+        ) -> c_int {
+            if write != 0 || addr < BASE || addr + 4 > BASE + 0x300 {
+                return UnwindError::Invalid.to_c_return();
+            }
+            // SAFETY: Test passes a live `&MockTarget`.
+            let t = unsafe { &*(arg as *const MockTarget) };
+            let off = (addr - BASE) as usize;
+            let bytes: [u8; 4] = t.mem[off..off + 4].try_into().unwrap();
+            // SAFETY: Caller provides writable word.
+            unsafe { *val = u32::from_le_bytes(bytes) };
+            0
+        }
+
+        static SPACE: LocalSpace<{ crate::CURSOR_WORDS }, UnwFpreg, UnwWord> = {
+            let mut acc = UnwAccessors::empty();
+            acc.access_reg = Some(mock_reg);
+            acc.access_mem = Some(mock_mem);
+            LocalSpace::new(acc)
+        };
+
+        let mut target = MockTarget { mem: [0; 0x300] };
+        let put32 = |mem: &mut [u8], addr: u32, v: u32| {
+            let off = (addr - BASE) as usize;
+            mem[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        // rt_sigreturn trampoline bytes at RT_CODE.
+        target.mem[0..7].copy_from_slice(&[0xb8, 0xad, 0, 0, 0, 0xcd, 0x80]);
+        // Return PC at initial ESP for the fresh-capture DWARF step.
+        put32(&mut target.mem, RT_FRAME + 4, BASE + 0x50);
+        // Interrupted sigcontext at SC: ESP = BASE+0x80, EIP = BASE+0x40, EFLAGS = 0x0246, FP.
+        put32(&mut target.mem, SC + 28, BASE + 0x80);
+        put32(&mut target.mem, SC + 56, BASE + 0x40);
+        put32(&mut target.mem, SC + 64, 0x0246);
+        put32(&mut target.mem, SC + 76, FP);
+        put32(&mut target.mem, FP + 108, 0); // X86_FXSR_MAGIC
+        put32(&mut target.mem, FP + 136, 0x9fc0); // post-signal MXCSR
+        put32(&mut target.mem, BASE + 0x80, BASE + 0x60);
+        // DWARF expressions at EXPR_BASE:
+        // [0..2]: DW_OP_breg9 0 (0x79 0x00) -> EFLAGS
+        // [4..7]: DW_OP_bregx 39 0 (0x92 0x27 0x00) -> MXCSR
+        let e_off = (EXPR_BASE - BASE) as usize;
+        target.mem[e_off..e_off + 2].copy_from_slice(&[0x79, 0x00]);
+        target.mem[e_off + 4..e_off + 7].copy_from_slice(&[0x92, 39, 0x00]);
+
+        let mut row = reunwind_dwarf::CfiRegState::new(EIP, 4, false);
+        row.cfa = reunwind_dwarf::CfaRule::RegisterOffset {
+            reg: ESP,
+            offset: 4,
+        };
+        row.set_reg_rule(EIP, reunwind_dwarf::RegRule::Offset(-4))
+            .unwrap();
+        row.set_reg_rule(
+            0, // EAX <- EFLAGS
+            reunwind_dwarf::RegRule::ValExpression {
+                addr: u64::from(EXPR_BASE),
+                len: 2,
+            },
+        )
+        .unwrap();
+        row.set_reg_rule(
+            3, // EBX <- MXCSR
+            reunwind_dwarf::RegRule::ValExpression {
+                addr: u64::from(EXPR_BASE + 4),
+                len: 3,
+            },
+        )
+        .unwrap();
+
+        let arg = (&raw const target).cast::<c_void>().cast_mut();
+        // 1. Fresh capture: reads EFLAGS (0x0202) and MXCSR (0x1f80) via access_reg.
+        let mut cursor = UnwCursor::default();
+        // SAFETY: Static address space, live target and cursor for this test.
+        unsafe {
+            assert_eq!(init_remote(&mut cursor, SPACE.as_ptr(), arg), 0);
+            let mut c = RemoteCursor::load(&mut cursor).unwrap();
+            assert_eq!(c.apply(&row, None), Ok(true));
+            let (state, claim) = c.into_parts();
+            (&raw mut cursor)
+                .cast::<RemoteCursor>()
+                .write_unaligned(state);
+            drop(claim);
+            let (mut eax, mut ebx) = (0, 0);
+            assert_eq!(get_reg(&mut cursor, 0, &mut eax), 0);
+            assert_eq!(get_reg(&mut cursor, 3, &mut ebx), 0);
+            assert_eq!(eax, 0x0202);
+            assert_eq!(ebx, 0x1f80);
+        }
+
+        // 2. Post-signal capture: reads EFLAGS (0x0246) and MXCSR (0x9fc0) from sigcontext/fpstate.
+        let mut sig_cursor = UnwCursor::default();
+        // SAFETY: Static address space, live target and cursor for this test.
+        unsafe {
+            assert_eq!(init_remote(&mut sig_cursor, SPACE.as_ptr(), arg), 0);
+            assert_eq!(step(&mut sig_cursor), 1);
+            let mut c = RemoteCursor::load(&mut sig_cursor).unwrap();
+            assert_eq!(c.apply(&row, None), Ok(true));
+            let (state, claim) = c.into_parts();
+            (&raw mut sig_cursor)
+                .cast::<RemoteCursor>()
+                .write_unaligned(state);
+            drop(claim);
+            let (mut eax, mut ebx) = (0, 0);
+            assert_eq!(get_reg(&mut sig_cursor, 0, &mut eax), 0);
+            assert_eq!(get_reg(&mut sig_cursor, 3, &mut ebx), 0);
+            assert_eq!(eax, 0x0246);
+            assert_eq!(ebx, 0x9fc0);
+        }
+    }
 }

@@ -156,6 +156,10 @@ pub unsafe fn resume_local(
     let Some(local) = c.local else {
         return UnwindError::Invalid.to_c_return();
     };
+    // DEVIATION(x86-resume-write-error, unw_resume man page): Return register-recovery,
+    // MXCSR-validation and signal-frame installation errors before invoking setcontext
+    // or sigreturn.
+    // Why: The i386 pin (commit 7980a47f) ignores failed register restores on resume.
     // Snapshot the sources before writing to a possibly aliased signal frame.
     // The frame used for sigreturn can outlive the interrupted activation.
     let mut registers = [None; DWARF_TO_UNW.len()];
@@ -278,6 +282,10 @@ fn install_signal(
             stage(crate::XMM0 + i as i32, &value.0)?;
         }
     }
+    // DEVIATION(x86-signal-eflags, unw_resume man page): Stage explicit saves including
+    // EFLAGS into the live sigcontext before sigreturn.
+    // Why: The i386 pin (commit 7980a47f) omits EFLAGS on resume, so a resumed
+    // conditional branch can take the wrong path.
     others.each(|reg, value| match value {
         // Linux asm/sigcontext.h: a selector has a two-byte slot, EFLAGS, cw and sw four.
         super::saves::Saved::Word(word) => {

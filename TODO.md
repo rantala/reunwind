@@ -62,15 +62,6 @@ The review found no new work for `reunwind-core`, `reunwind-panic`,
 
 ## Cursor and architecture reviews
 
-### reunwind-common-x86
-
-- [ ] Respect explicit `DW_CFA_undefined` for MXCSR in `other_snapshot`
-      and `restore_signal` so resume cannot reinstall the signal value.
-- [ ] Check ownership in the direct Rust cursor initializers or document
-      the precondition enforced by `_Ux86_init_remote`. Check the local
-      resume sites for missing `x86-resume-write-error` and
-      `x86-signal-eflags` markers.
-
 ### reunwind-arch-loongarch64
 
 - [ ] **Verify** signal CFI with a separate return column, an explicit SP

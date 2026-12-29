@@ -9,6 +9,12 @@ use reunwind_arch_x86::dwarf_to_unw;
 
 /// DWARF column and width of a register that `simd_save` and the integer bank do not cover.
 fn column(reg: c_int) -> Option<(u64, usize)> {
+    // DEVIATION(x86-selector-width, unw_set_reg man page): Read and write
+    // only the low halfword of an i386 segment slot, including when CFI
+    // saves or moves a selector.
+    // Why: Linux UAPI asm/sigcontext.h, sigcontext_32 separates the six
+    // selectors from their padding. The pin (commit 7980a47f) exposes and
+    // overwrites both halves of the greg even for a single selector.
     // libunwind-x86.h x86_regnum_t and Intel386 psABI v1.2 §2.4.2 Table 2.14. FNSTCW and
     // FNSTSW store two bytes and FSTP a ten-byte register (Intel SDM Vol. 2).
     Some(match reg {
@@ -27,7 +33,7 @@ fn column(reg: c_int) -> Option<(u64, usize)> {
 }
 
 /// Public number of a DWARF column.
-fn public(source: i32) -> Option<c_int> {
+pub(super) fn public(source: i32) -> Option<c_int> {
     // The integer columns come first, and every other one has a single public number.
     dwarf_to_unw(source as u64)
         .or_else(|| (9..50).find(|&reg| column(reg).is_some_and(|(c, _)| c == source as u64)))
@@ -116,7 +122,11 @@ impl RemoteCursor {
         provides: impl Fn(c_int) -> Result<bool, UnwindError>,
     ) -> Result<Snapshot, UnwindError> {
         let mut state = Snapshot::default();
-        for reg in WORDS.into_iter().chain(ST0..=ST7) {
+        for reg in WORDS
+            .into_iter()
+            .chain(ST0..=ST7)
+            .chain([super::simd::MXCSR])
+        {
             if self.explicit_save(reg).is_some() {
                 state.ruled |= 1 << reg;
             }

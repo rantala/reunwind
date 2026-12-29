@@ -223,8 +223,9 @@ fn is_other_function(return_ip: usize, (start, end): (usize, usize)) -> bool {
 /// saved SP), while keeping both exact `sp == target` and grown-frame matches on the
 /// interrupted frame (which x86-64 also reports as a signal frame immediately after the
 /// trampoline). For the jumper's own frame (`sp == jumper`), also reject a saved return IP that is
-/// in another function, so a larger sibling frame cannot falsely accept a dead sibling's saved
-/// stack pointer. Accept the frame when the two IPs can be in parts of one split function.
+/// in another function, so a sibling frame of the same size or larger cannot falsely accept a dead
+/// sibling's saved stack pointer. Accept the frame when the two IPs can be in parts of one split
+/// function.
 fn frame_is_active(target: usize, return_ip: Option<usize>, jumper: usize) -> bool {
     // Not every `getcontext` writes the floating-point state and the pointers to it.
     let mut context = MaybeUninit::<Context>::zeroed();
@@ -254,7 +255,7 @@ fn frame_is_active(target: usize, return_ip: Option<usize>, jumper: usize) -> bo
         // trampoline frame on every target (including nested signals).
         let is_trampoline = signal && !prev_was_trampoline;
         prev_was_trampoline = is_trampoline;
-        let bounds = if !is_trampoline && sp == jumper && sp < target && return_ip.is_some() {
+        let bounds = if !is_trampoline && sp == jumper && sp <= target && return_ip.is_some() {
             // SAFETY: `cursor` is initialized for the current frame, and `pi` has room for
             // `unw_proc_info_t`.
             proc_bounds(|pi| unsafe { get_proc_info(cursor, pi) })
@@ -270,14 +271,11 @@ fn frame_is_active(target: usize, return_ip: Option<usize>, jumper: usize) -> bo
             return false;
         };
         if found_jumper {
-            if sp == target {
-                return true;
-            }
             // DEVIATION(setjmp-extended-frame, libunwind-setjmp man page): libunwind accepts only a
             // frame whose stack pointer still equals the saved one, and aborts otherwise. Accept a
             // frame that has grown since setjmp, so a jump past alloca works as with the C library's longjmp.
             // Why: the C standard allows the jump while the function is active (commit 95ce9146).
-            if !is_trampoline && (sp..caller).contains(&target) {
+            if sp == target || (!is_trampoline && (sp..caller).contains(&target)) {
                 let accept = if sp == jumper {
                     match (return_ip, bounds) {
                         (Some(pc), Some((start, end))) if end.saturating_sub(start) > 4 => {

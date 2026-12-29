@@ -158,7 +158,7 @@ pub unsafe extern "C" fn resume(
             Err(e) => return e.to_c_return(),
         }
     }
-    if regs.core[PC as usize] == 0 {
+    if regs.core[PC as usize] & !1 == 0 {
         return UnwindError::InvalidIp.to_c_return();
     }
     if regs.core[SP as usize] == 0 {

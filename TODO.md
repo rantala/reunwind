@@ -62,25 +62,6 @@ The review found no new work for `reunwind-core`, `reunwind-panic`,
 
 ## Cursor and architecture reviews
 
-### reunwind-common-arm
-
-- [ ] Reject a Thumb-tagged null PC in native `context::resume` before
-      changing the saved context. Remote resume already masks bit zero.
-- [ ] Use `AccessorMemory::write_word` for unaligned saves in `set_reg`.
-      Reject out-of-range save addresses before narrowing them in
-      `get_save_loc`, including VFP slots crossing the address limit.
-- [ ] **Verify** the missing-table sentinel in `tables.rs` with EXIDX-only
-      and DWARF-only images. Zeroing the unused descriptor sets its
-      format to `Dynamic`. Compare host `TABLE` support and short remote
-      index searches with the shared DWARF helpers.
-- [ ] Preserve dynamic procedure formats returned by local registrations
-      and custom providers in `proc_info_at`. Test a successful lookup
-      with null EXIDX data and a null header in `get_proc_info_in_range`
-      before attempting a read at address zero.
-- [ ] Track the original context type independently of the current
-      signal frame in `get_save_loc`. Check nested signals and a CFI
-      signal row after `UNW_INIT_SIGNAL_FRAME`.
-
 ### reunwind-arch-x86
 
 - [ ] Keep PC and SP save locations consistent with their values when

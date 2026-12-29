@@ -188,6 +188,9 @@ pub struct RemoteCursor {
 struct LocalContext {
     core: u64,
     generic: bool,
+    /// True only when the cursor started from a plain `unw_context_t` (`flags == 0`),
+    /// independently of whether `signal` is later set or cleared during stepping.
+    captured: bool,
     signal: Option<reunwind_arch_arm::signal::SignalContext>,
 }
 
@@ -394,13 +397,11 @@ impl RemoteCursor {
         let target = self.target;
         match self.frame.location(reg as u64) {
             RegisterLocation::Reg(reg) => target.register(reg, &mut value, 1),
-            RegisterLocation::Mem(address) => {
-                let Some(access) = target.accessors().access_mem else {
-                    return UnwindError::Invalid.to_c_return();
-                };
-                // SAFETY: Invokes its callback with a word in the target's address range.
-                unsafe { access(target.as_ptr, address as UnwWord, &mut value, 1, target.arg) }
-            }
+            RegisterLocation::Mem(address) => target
+                .memory()
+                .map_or_else(UnwindError::to_c_return, |memory| {
+                    memory.write_word(address, value)
+                }),
             RegisterLocation::Val(_) => UnwindError::ReadOnlyReg.to_c_return(),
             RegisterLocation::Null => UnwindError::BadReg.to_c_return(),
         }
@@ -555,6 +556,9 @@ impl RemoteCursor {
         // NoInfo reading a saved register is not a missing unwind recipe.
         let result = target.with_proc_info(ip, 1, registration, |pi| {
             if pi.format == EXIDX_FORMAT && method & METHOD_EXIDX != 0 {
+                if pi.unwind_info.is_null() {
+                    return Err(UnwindError::NoInfo);
+                }
                 return Ok(self.apply_exidx(pi.unwind_info as usize as u64, &memory, method));
             }
             if method & METHOD_DWARF == 0 {
@@ -675,6 +679,7 @@ pub unsafe fn init_local(
             local: Some(LocalContext {
                 core,
                 generic,
+                captured: signal.is_none(),
                 signal,
             }),
         })
@@ -885,10 +890,10 @@ pub unsafe fn get_save_loc(cursor: *mut UnwCursor, reg: c_int, loc: *mut UnwSave
     #[cfg(target_arch = "arm")]
     let location = match (state.local, location) {
         // access_reg takes an unw_context_t. A signal ucontext has its registers elsewhere, so
-        // their slots stay memory locations.
+        // their slots stay memory locations even if a later DWARF signal row clears `local.signal`.
         (Some(local), RegisterLocation::Mem(address))
             if local.generic
-                && local.signal.is_none()
+                && local.captured
                 && address >= local.core
                 && address - local.core < 16 * 4
                 && (address - local.core).is_multiple_of(4) =>
@@ -906,9 +911,14 @@ pub unsafe fn get_save_loc(cursor: *mut UnwCursor, reg: c_int, loc: *mut UnwSave
         }
         _ => location,
     };
+    let max_mem = if (D0..=D31).contains(&reg) {
+        u64::from(UnwWord::MAX) - 7
+    } else {
+        u64::from(UnwWord::MAX)
+    };
     let (kind, u) = match location {
         RegisterLocation::Reg(regnum) => (UnwSaveLocType::Reg, UnwSaveLocUnion { regnum }),
-        RegisterLocation::Mem(addr) => (
+        RegisterLocation::Mem(addr) if addr <= max_mem => (
             UnwSaveLocType::Memory,
             UnwSaveLocUnion {
                 addr: addr as UnwWord,
@@ -1007,10 +1017,9 @@ unsafe fn proc_info_at(target: Target, ip: UnwWord, pi: *mut UnwProcInfo) -> c_i
     };
     // DEVIATION(remote-dyn-cursor-proc-info, unw_get_proc_info_by_ip man page): Keep
     // the DYNAMIC registration's format and metadata for a cursor too.
-    let dynamic = registered.is_some_and(|info| info.format == UnwDynInfoFormat::Dynamic as c_int);
     match target.with_proc_info(ip, 0, registered, |info| Ok(*info)) {
         Ok(mut info) => {
-            if info.format != EXIDX_FORMAT && !dynamic {
+            if info.format != EXIDX_FORMAT && info.format != UnwDynInfoFormat::Dynamic as c_int {
                 info.format = UnwDynInfoFormat::Table as c_int;
             }
             info.unwind_info = ptr::null_mut();
@@ -1203,5 +1212,172 @@ fn rejects_missing_or_unaligned_fp_arguments_before_access() {
         // SAFETY: Both argument errors must be rejected before cursor access.
         let rc = unsafe { set_fpreg_by_ptr(ptr::null_mut(), D0, value) };
         assert_eq!(rc, UnwindError::Invalid.to_c_return());
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+    use reunwind_cabi_common::abi::LocalSpace;
+
+    struct MockTarget {
+        mem: [u32; 4],
+        unaligned_seen: bool,
+        read_zero: bool,
+        find_format: c_int,
+    }
+
+    unsafe extern "C" fn mock_reg(
+        _: UnwAddrSpacePtr,
+        reg: c_int,
+        val: *mut UnwWord,
+        write: c_int,
+        _: *mut c_void,
+    ) -> c_int {
+        if write != 0 {
+            return 0;
+        }
+        // SAFETY: Caller supplies one writable word.
+        unsafe {
+            *val = match reg {
+                13 => 0x1002, // SP (2-byte aligned to exercise unaligned save)
+                14 => 0x2000, // LR
+                15 => 0x3000, // PC
+                _ => 0,
+            };
+        }
+        0
+    }
+
+    unsafe extern "C" fn mock_mem(
+        _: UnwAddrSpacePtr,
+        addr: UnwWord,
+        val: *mut UnwWord,
+        write: c_int,
+        arg: *mut c_void,
+    ) -> c_int {
+        // SAFETY: Test passes a live `&mut MockTarget`.
+        let t = unsafe { &mut *(arg as *mut MockTarget) };
+        if !addr.is_multiple_of(4) {
+            t.unaligned_seen = true;
+            return UnwindError::Invalid.to_c_return();
+        }
+        if write == 0 && addr == 0 {
+            t.read_zero = true;
+        }
+        if (0x1000..0x1010).contains(&addr) {
+            let idx = ((addr - 0x1000) / 4) as usize;
+            if write != 0 {
+                // SAFETY: Caller supplies readable word.
+                t.mem[idx] = unsafe { *val };
+            } else {
+                // SAFETY: Caller supplies writable word.
+                unsafe { *val = t.mem[idx] };
+            }
+            return 0;
+        }
+        UnwindError::Invalid.to_c_return()
+    }
+
+    unsafe extern "C" fn mock_find(
+        _: UnwAddrSpacePtr,
+        ip: UnwWord,
+        pi: *mut UnwProcInfo,
+        _: c_int,
+        arg: *mut c_void,
+    ) -> c_int {
+        // SAFETY: Test passes a live `&mut MockTarget`.
+        let t = unsafe { &*(arg as *const MockTarget) };
+        // SAFETY: Caller provides writable `pi`.
+        unsafe {
+            pi.write(UnwProcInfo {
+                start_ip: ip,
+                end_ip: ip + 0x10,
+                format: t.find_format,
+                unwind_info: ptr::null_mut(),
+                ..UnwProcInfo::default()
+            });
+        }
+        0
+    }
+
+    #[test]
+    fn set_reg_uses_aligned_write_word_and_preserves_dynamic_and_null_guards() {
+        static SPACE: LocalSpace<{ crate::CURSOR_WORDS }, UnwFpreg, UnwWord> = {
+            let mut acc = UnwAccessors::empty();
+            acc.access_reg = Some(mock_reg);
+            acc.access_mem = Some(mock_mem);
+            acc.find_proc_info = Some(mock_find);
+            LocalSpace::new(acc)
+        };
+        let method = AtomicI32::new(METHOD_DWARF | METHOD_EXIDX);
+        let mut target = MockTarget {
+            mem: [0x1122_3344, 0x5566_7788, 0, 0],
+            unaligned_seen: false,
+            read_zero: false,
+            find_format: UnwDynInfoFormat::Dynamic as c_int,
+        };
+        let arg = (&raw mut target).cast::<c_void>();
+        let mut cursor = UnwCursor::default();
+        // SAFETY: Static address space, live target and cursor for this test.
+        unsafe {
+            assert_eq!(init_remote(&mut cursor, SPACE.as_ptr(), arg), 0);
+
+            // proc_info_at preserves UNW_INFO_FORMAT_DYNAMIC returned by find_proc_info.
+            let mut pi = UnwProcInfo::default();
+            assert_eq!(get_proc_info(&mut cursor, &mut pi), 0);
+            assert_eq!(pi.format, UnwDynInfoFormat::Dynamic as c_int);
+
+            // Null eh_frame_header in get_proc_info_in_range returns -UNW_ENOINFO without reading 0.
+            let rc = crate::tables::get_proc_info_in_range(
+                &method,
+                0x3000,
+                0x3010,
+                0,
+                16,
+                0,
+                0,
+                SPACE.as_ptr(),
+                0x3000,
+                &mut pi,
+                0,
+                arg,
+            );
+            assert_eq!(rc, UnwindError::NoInfo.to_c_return());
+            assert!(!target.read_zero);
+
+            // EXIDX with null unwind_info does not read target address 0.
+            target.find_format = EXIDX_FORMAT;
+            assert_eq!(step(&mut cursor, &method), 0);
+            assert!(!target.read_zero);
+
+            // Apply a DWARF row saving R4 at unaligned address 0x1002 (CFA = SP + 0 = 0x1002)
+            // and saving D8 (reg 264) at 0xFFFF_FFFC (wraps 8-byte 32-bit slot).
+            // Verify set_reg writes through aligned AccessorMemory::write_word and
+            // get_save_loc reports UNW_SLT_NONE for the wrapping 8-byte VFP address.
+            let mut row = CfiRegState::new(14, 4, false);
+            row.cfa = reunwind_dwarf::CfaRule::RegisterOffset { reg: SP, offset: 0 };
+            row.set_reg_rule(4, reunwind_dwarf::RegRule::Offset(0))
+                .unwrap();
+            row.set_reg_rule(264, reunwind_dwarf::RegRule::Offset(0xFFFF_EFFA))
+                .unwrap();
+            let mut c = RemoteCursor::load(&mut cursor).unwrap();
+            assert_eq!(c.apply_dwarf(&row, None), Ok(true));
+            let (state, claim) = c.into_parts();
+            (&raw mut cursor)
+                .cast::<RemoteCursor>()
+                .write_unaligned(state);
+            drop(claim);
+
+            let mut loc = core::mem::MaybeUninit::<UnwSaveLoc>::uninit();
+            assert_eq!(get_save_loc(&mut cursor, 264, loc.as_mut_ptr()), 0);
+            assert_eq!(loc.assume_init().kind, UnwSaveLocType::None);
+
+            assert_eq!(set_reg(&mut cursor, 4, 0xdead_beef), 0);
+            assert!(!target.unaligned_seen);
+            let mut got = 0;
+            assert_eq!(get_reg(&mut cursor, 4, &mut got), 0);
+            assert_eq!(got, 0xdead_beef);
+        }
     }
 }

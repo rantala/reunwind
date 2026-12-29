@@ -19,9 +19,7 @@ use reunwind_core::{
     MemoryAccess, SliceMemory, UnwDynInfoFormat, UnwDynInfoUnion, UnwDynRemoteTableInfo,
     UnwindError,
 };
-use reunwind_dwarf::{
-    FdeInfo, PointerBases, TableFormat, parse_fde, search_unwind_table_sized_with,
-};
+use reunwind_dwarf::{FdeInfo, PointerBases, TableFormat, parse_fde, search_remote_unwind_table};
 use reunwind_elf::Elf32File;
 use reunwind_os::maps::MappedElf;
 
@@ -59,7 +57,7 @@ fn lookup_fde(
         }
         Ok(fde)
     };
-    search_unwind_table_sized_with(
+    search_remote_unwind_table(
         memory, table_addr, count, start_base, format, ip, ADDR_SIZE, covering,
     )
 }
@@ -221,14 +219,17 @@ pub unsafe fn dwarf_search_unwind_table(
     need: c_int,
     arg: *mut c_void,
 ) -> c_int {
-    if di.is_null() || pi.is_null() {
-        return UnwindError::Invalid.to_c_return();
+    // SAFETY: Forward to the shared DWARF table search, which supports host-side
+    // UNW_INFO_FORMAT_TABLE (including separate .debug_frame) as well as remote indices
+    // with 32-bit di.gp data bases.
+    let rc = unsafe {
+        reunwind_cabi_common::dwarf::dwarf_search_unwind_table(as_ptr, ip, di, pi, need, arg)
+    };
+    if rc == 0 && need == 0 && !pi.is_null() {
+        // SAFETY: Successful lookup initialized `*pi`; normalize format for range-only queries.
+        unsafe { (*pi).format = UnwDynInfoFormat::Table as c_int };
     }
-    // SAFETY: The C caller supplies a readable descriptor and valid address space.
-    let result = unsafe { TargetMemory::from_addr_space(as_ptr, arg) }
-        .and_then(|memory| unsafe { dwarf_table_info(&memory, ip, &*di, need) });
-    // SAFETY: The C caller supplies a writable descriptor.
-    unsafe { write_info(pi, result) }
+    rc
 }
 
 /// Look up procedure metadata in an EHABI or DWARF table according to its descriptor.
@@ -335,7 +336,7 @@ pub unsafe fn get_proc_info_in_range(
             return unsafe { write_info(pi, result) };
         }
     }
-    if methods & METHOD_DWARF == 0 || eh_frame_len == 0 {
+    if methods & METHOD_DWARF == 0 || eh_frame_header == 0 || eh_frame_len == 0 {
         return UnwindError::NoInfo.to_c_return();
     }
     let result = header_info(&memory, eh_frame_header, eh_frame_len, None, ip, need);
@@ -461,8 +462,10 @@ pub unsafe fn dwarf_find_unwind_table(
             edi.di_arm = exidx;
         } else {
             // SAFETY: `UnwDynInfo` is a plain-old-data descriptor; zeroing
-            // clears any stale cache from an earlier descriptor.
+            // clears any stale cache from an earlier descriptor, and `-1`
+            // preserves libunwind's absent-table sentinel (format 0 is TABLE).
             edi.di_arm = unsafe { core::mem::zeroed() };
+            edi.di_arm.format = -1;
         }
         if let Some(mut dwarf) = dwarf {
             // DEVIATION(arm-dwarf-got, LSB 5.0 §10.5.1): Relocate
@@ -472,8 +475,10 @@ pub unsafe fn dwarf_find_unwind_table(
             edi.di_cache = dwarf;
         } else {
             // SAFETY: `UnwDynInfo` is a plain-old-data descriptor; zeroing
-            // clears any stale cache from an earlier descriptor.
+            // clears any stale cache from an earlier descriptor, and `-1`
+            // preserves libunwind's absent-table sentinel (format 0 is TABLE).
             edi.di_cache = unsafe { core::mem::zeroed() };
+            edi.di_cache.format = -1;
         }
         Some(exidx.is_some() || dwarf.is_some())
     })();
@@ -546,7 +551,7 @@ mod tests {
                 )
             };
             assert_eq!(rc, 1);
-            assert_ne!(edi.di_arm.format, EXIDX_FORMAT);
+            assert_eq!(edi.di_arm.format, -1);
             assert_eq!(edi.di_cache.format, DWARF_FORMAT);
             assert_eq!(edi.di_cache.gp, 0x10f0);
         }
@@ -594,6 +599,7 @@ mod tests {
         };
         assert_eq!(rc, 1);
         assert_eq!(edi.di_arm.format, EXIDX_FORMAT);
+        assert_eq!(edi.di_cache.format, -1);
         // SAFETY: Successful EXIDX discovery initializes the remote-table union member.
         assert_eq!(unsafe { edi.di_arm.u.rti.table_data }, 0x1074);
     }

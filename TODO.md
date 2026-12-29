@@ -77,18 +77,6 @@ access, three recovered frames and a second stop after resume.
 | s390x | Big-endian PSW address, stack offsets and saved R6. |
 | LoongArch64 | Kernel R3 and `csr_era` checked directly at the first stop. |
 
-### reunwind-ptrace
-
-- [ ] Require both words of the FreeBSD AArch64 address-mask note in
-      `code_mask`. The reader currently accepts a note containing only
-      the instruction mask.
-- [ ] Check XSAVE component numbers and support in `Component::from_cpu`
-      and `from_core`. Test legacy, unsupported and supervisor components
-      before interpreting their offsets as user register data.
-- [ ] **Verify** `sve_header` against Linux FPSIMD and inactive SSVE
-      regsets. Record the kernel's `max_size` and returned flags before
-      changing which headers the reader accepts.
-
 ### libunwind-ptrace-cabi
 
 - [ ] In FreeBSD `transfer`, handle RV64 `Register::Zero` as Linux does.

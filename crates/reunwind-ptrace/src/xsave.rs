@@ -36,9 +36,13 @@ pub struct Component {
 }
 
 impl Component {
-    /// Find a component in an `NT_X86_XSAVE_LAYOUT` note. Linux UAPI x86 asm/elf.h,
-    /// `struct x86_xfeat_component`: type, size, offset and flags of 32 bits each.
+    /// Find an extended user component (`number` in `2..63`) in an `NT_X86_XSAVE_LAYOUT` note.
+    /// Linux UAPI x86 asm/elf.h, `struct x86_xfeat_component`: type, size, offset and flags of
+    /// 32 bits each.
     pub fn from_core(order: ByteOrder, layout: &[u8], number: u32) -> Option<Self> {
+        if !(2..63).contains(&number) {
+            return None;
+        }
         let record = layout
             .as_chunks::<16>()
             .0
@@ -51,26 +55,46 @@ impl Component {
         })
     }
 
-    /// Find a component of this machine. A traced process has the same layout.
+    #[cfg(any(target_arch = "x86_64", test))]
+    fn from_cpuid_leaf(number: u32, eax: u32, ebx: u32, ecx: u32) -> Option<Self> {
+        // Intel SDM Vol. 1 §13.2 & Vol. 2A CPUID Table 3-8 (Leaf 0DH):
+        // Sub-leaves 0 and 1 describe XCR0/XSAVE totals rather than individual components;
+        // sub-leaf i >= 2 gives size in EAX, standard-format offset in EBX, and ECX[0] == 1
+        // for supervisor (IA32_XSS) components rather than user (XCR0) components.
+        if !(2..63).contains(&number) || eax == 0 || ecx & 1 != 0 {
+            return None;
+        }
+        let component = Self {
+            number,
+            offset: ebx as usize,
+            size: eax as usize,
+        };
+        component.end()?;
+        Some(component)
+    }
+
+    /// Find an extended user component (`number` in `2..63`) of this machine.
+    /// A traced process has the same layout.
     #[cfg(target_arch = "x86_64")]
     pub fn from_cpu(number: u32) -> Option<Self> {
         use core::arch::x86_64::__cpuid_count;
 
         const XSAVE_LEAF: u32 = 0xd;
-        // Intel SDM Vol. 1 §13.2: sub-leaf i of leaf 0DH gives the size and the
-        // standard-format offset of component i, or zeros.
+        const CPUID_01H_ECX_XSAVE: u32 = 1 << 26;
+        if !(2..63).contains(&number) {
+            return None;
+        }
+        // Intel SDM Vol. 1 §13.2: leaf 0DH is valid only when CPUID.01H:ECX.XSAVE[bit 26] == 1.
         #[allow(unused_unsafe)] // The intrinsic is unsafe in Rust 1.88 and safe in newer releases.
         // SAFETY: Every x86-64 processor has CPUID.
         unsafe {
-            if __cpuid_count(0, 0).eax < XSAVE_LEAF {
+            if __cpuid_count(0, 0).eax < XSAVE_LEAF
+                || __cpuid_count(1, 0).ecx & CPUID_01H_ECX_XSAVE == 0
+            {
                 return None;
             }
             let leaf = __cpuid_count(XSAVE_LEAF, number);
-            Some(Self {
-                number,
-                offset: leaf.ebx as usize,
-                size: leaf.eax as usize,
-            })
+            Self::from_cpuid_leaf(number, leaf.eax, leaf.ebx, leaf.ecx)
         }
     }
 
@@ -85,6 +109,9 @@ impl Component {
     ///
     /// Returns `None` if the thread has no such component or the image does not hold all of it.
     pub fn read(&self, order: ByteOrder, state: &[u8], index: usize) -> Option<u64> {
+        if !(2..63).contains(&self.number) {
+            return None;
+        }
         let bit = 1u64.checked_shl(self.number)?;
         if order.u64(state, ENABLED)? & bit == 0 || order.u64(state, XCOMP_BV)? >> 63 != 0 {
             return None;
@@ -195,6 +222,9 @@ mod tests {
     fn invalid_layouts_are_rejected() {
         let live = image(u64::MAX, u64::MAX);
         for (number, offset, size) in [
+            (0, 960, 128),
+            (1, 960, 128),
+            (63, 960, 128),
             (APX, 0, 128),
             (APX, 568, 128),
             (APX, 1088, 128),
@@ -210,6 +240,37 @@ mod tests {
                 size,
             };
             assert_eq!(component.read(LE, &live, 0), None, "{component:?}");
+        }
+    }
+
+    #[test]
+    fn legacy_supervisor_and_unsupported_components_are_rejected() {
+        let (bytes, len) = layout(&[[0, 512, 0, 0], [1, 256, 576, 0], [63, 64, 960, 0]]);
+        for number in [0, 1, 63, 64] {
+            assert_eq!(Component::from_core(LE, &bytes[..len], number), None);
+        }
+        // CPUID leaf 0DH validation: reject legacy (0, 1), reserved (63), empty (eax == 0),
+        // supervisor (ecx & 1 != 0), and legacy-region offset (< 576).
+        assert_eq!(Component::from_cpuid_leaf(0, 0x1ff, 2688, 0), None);
+        assert_eq!(Component::from_cpuid_leaf(1, 0xf, 2688, 0), None);
+        assert_eq!(Component::from_cpuid_leaf(63, 64, 960, 0), None);
+        assert_eq!(Component::from_cpuid_leaf(OPMASK, 0, 0, 0), None);
+        assert_eq!(Component::from_cpuid_leaf(11, 16, 0, 1), None);
+        assert_eq!(Component::from_cpuid_leaf(OPMASK, 64, 512, 0), None);
+        assert_eq!(
+            Component::from_cpuid_leaf(OPMASK, 64, 1088, 0),
+            Some(Component {
+                number: OPMASK,
+                offset: 1088,
+                size: 64,
+            })
+        );
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(Component::from_cpu(0), None);
+            assert_eq!(Component::from_cpu(1), None);
+            assert_eq!(Component::from_cpu(63), None);
+            assert_eq!(Component::from_cpu(64), None);
         }
     }
 }

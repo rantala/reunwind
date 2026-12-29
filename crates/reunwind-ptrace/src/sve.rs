@@ -45,6 +45,10 @@ struct SveHeader {
 
 fn sve_header(order: ByteOrder, bytes: &[u8], core: bool) -> Option<SveHeader> {
     // Linux UAPI asm/ptrace.h user_sve_header and SVE_PT_SIZE.
+    // Intended: Linux arch/arm64/kernel/ptrace.c (sve_init_header_from_task) always sets
+    // max_size = SVE_PT_SIZE(max_vq, SVE_PT_REGS_SVE) even for FPSIMD-mode and inactive
+    // banks, and only emits SVE_PT_REGS_SVE and SVE_PT_VL_INHERIT on read (SVE_PT_VL_ONEXEC
+    // is write-only on SETREGSET). See docs/intended-behaviour.md.
     let header = bytes.get(..HEADER)?;
     let size = order.u32(header, 0)? as usize;
     let max_size = order.u32(header, 4)? as usize;

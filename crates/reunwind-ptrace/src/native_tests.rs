@@ -88,6 +88,31 @@ fn native_register_layout() {
         }
         check(96, false, 2, 512, 4);
         check(97, false, 2, 516, 4);
+
+        for order in [
+            reunwind_core::ByteOrder::Little,
+            reunwind_core::ByteOrder::Big,
+        ] {
+            let mut full = [0u8; 16];
+            let first = 0x1122_3344_5566_7788u64;
+            let second = 0x8877_6655_4433_2211u64;
+            let (a, b) = if order == reunwind_core::ByteOrder::Little {
+                (first.to_le_bytes(), second.to_le_bytes())
+            } else {
+                (first.to_be_bytes(), second.to_be_bytes())
+            };
+            full[..8].copy_from_slice(&a);
+            full[8..16].copy_from_slice(&b);
+            for len in [0, 8, 15] {
+                assert_eq!(native::code_mask(order, &full[..len]), None);
+            }
+            let expected = if cfg!(target_os = "freebsd") {
+                first
+            } else {
+                second
+            };
+            assert_eq!(native::code_mask(order, &full), Some(expected));
+        }
     }
 
     #[cfg(target_arch = "arm")]

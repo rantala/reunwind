@@ -129,6 +129,17 @@ libunwind returns the same `UNW_SLT_NONE` for `R0`–`R5`, `R14`, `F0`–`F7`,
 
 Code: [`Cursor::save_location`](../crates/reunwind-arch-s390x/src/lib.rs)
 
+## AArch64 SVE/SSVE `max_size` and read flags
+
+Linux `arch/arm64/kernel/ptrace.c` (`sve_init_header_from_task`) sets
+`header->max_size = SVE_PT_SIZE(sve_vq_from_vl(header->max_vl), SVE_PT_REGS_SVE)`
+unconditionally, even for FPSIMD-mode and inactive SSVE banks, and emits only
+`SVE_PT_REGS_SVE` and `SVE_PT_VL_INHERIT` in `header->flags` (`SVE_PT_VL_ONEXEC`
+is a `SETREGSET` input flag). `sve_header` therefore requires `max_size` to
+match the scalable maximum and rejects `SVE_PT_VL_ONEXEC` on read.
+
+Code: [`sve_header`](../crates/reunwind-ptrace/src/sve.rs)
+
 ## `unw_apply_reg_state` returns 1
 
 On success it advances the cursor and returns 1, or 0 at the end of the stack,

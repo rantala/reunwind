@@ -37,7 +37,8 @@ pub const NT_ARM_ADDR_MASK: u32 = 0x406;
 pub const ADDR_MASK_SIZE: usize = 16;
 
 /// The mask for instruction addresses. Linux stores it after the one for data addresses, and
-/// FreeBSD before it.
+/// FreeBSD before it. Require the complete two-word structure on both operating systems.
 pub fn code_mask(order: reunwind_core::ByteOrder, masks: &[u8]) -> Option<u64> {
+    let masks = masks.get(..ADDR_MASK_SIZE)?;
     order.u64(masks, if cfg!(target_os = "freebsd") { 0 } else { 8 })
 }

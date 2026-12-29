@@ -52,6 +52,15 @@ fn query_mapping(pid: i32, ip: u64, path: &mut [u8]) -> Option<MapMatch> {
     query_mapping_id(pid, ip, path, &mut []).map(|(m, _)| m)
 }
 
+fn open_retry_eintr(path: &CStr, flags: libc::c_int) -> libc::c_int {
+    loop {
+        let fd = sys::open(path, flags);
+        if fd >= 0 || crate::errno::errno() != libc::EINTR {
+            return fd;
+        }
+    }
+}
+
 pub(super) fn query_mapping_id(
     pid: i32,
     ip: u64,
@@ -62,7 +71,7 @@ pub(super) fn query_mapping_id(
     let mut proc_path = [0; 40];
     let pathname = format_proc_maps_path(pid, &mut proc_path)?;
     let build_id_size = u32::try_from(id.len()).ok()?;
-    let fd = sys::open(pathname, libc::O_RDONLY | libc::O_CLOEXEC);
+    let fd = open_retry_eintr(pathname, libc::O_RDONLY | libc::O_CLOEXEC);
     if fd < 0 {
         return None;
     }
@@ -87,9 +96,14 @@ pub(super) fn query_mapping_id(
     };
     // asm-generic/ioctl.h: _IOWR('f', 17, struct procmap_query).
     const QUERY: u32 = 0xc000_6611 | ((size_of::<ProcmapQuery>() as u32) << 16);
-    // SAFETY: both output buffers are writable for their advertised sizes through ioctl.
-    // The `libc` request type is `c_ulong` on glibc and `c_int` on musl.
-    let rc = unsafe { libc::ioctl(fd, QUERY as _, &raw mut query) };
+    let rc = loop {
+        // SAFETY: both output buffers are writable for their advertised sizes through ioctl.
+        // The `libc` request type is `c_ulong` on glibc and `c_int` on musl.
+        let rc = unsafe { libc::ioctl(fd, QUERY as _, &raw mut query) };
+        if rc == 0 || crate::errno::errno() != libc::EINTR {
+            break rc;
+        }
+    };
     // SAFETY: fd was opened above and is no longer in use.
     unsafe { sys::close(fd) };
     if rc != 0 || !(query.start..query.end).contains(&ip) {
@@ -622,32 +636,39 @@ pub(super) fn find_header(
     scan_mapping(-1, &mut scanner).map(|_| ())
 }
 
+fn scan_mapping_with(
+    scanner: &mut MapsScanner<'_>,
+    mut read_chunk: impl FnMut(&mut [u8]) -> Result<usize, libc::c_int>,
+) -> Option<MapMatch> {
+    let mut chunk = [0u8; MAPS_READ_CHUNK];
+    loop {
+        let n = match read_chunk(&mut chunk) {
+            Ok(0) => return scanner.finish(),
+            Ok(n) => n,
+            Err(libc::EINTR) => continue,
+            Err(_) => return None,
+        };
+        if let Some(found) = scanner.feed(&chunk[..n.min(chunk.len())]) {
+            return Some(found);
+        }
+    }
+}
+
 fn scan_mapping(pid: i32, scanner: &mut MapsScanner<'_>) -> Option<MapMatch> {
+    let _errno = crate::errno::ErrnoGuard::save();
     let mut proc_path = [0u8; 40];
     let proc_cstr = format_proc_maps_path(pid, &mut proc_path)?;
 
-    let fd = sys::open(proc_cstr, libc::O_RDONLY | libc::O_CLOEXEC);
+    let fd = open_retry_eintr(proc_cstr, libc::O_RDONLY | libc::O_CLOEXEC);
     if fd < 0 {
         return None;
     }
 
-    let mut chunk = [0u8; MAPS_READ_CHUNK];
-    let mut found = None;
-    loop {
+    let found = scan_mapping_with(scanner, |chunk| {
         // SAFETY: `fd` is open and `chunk` is valid writable stack storage.
         let n = unsafe { sys::read(fd, chunk.as_mut_ptr().cast::<c_void>(), chunk.len()) };
-        let Ok(n) = usize::try_from(n) else {
-            break;
-        };
-        if n == 0 {
-            found = scanner.finish();
-            break;
-        }
-        found = scanner.feed(&chunk[..n.min(chunk.len())]);
-        if found.is_some() {
-            break;
-        }
-    }
+        usize::try_from(n).map_err(|_| crate::errno::errno())
+    });
 
     // SAFETY: Closing valid `fd`.
     unsafe { sys::close(fd) };
@@ -685,6 +706,44 @@ mod tests {
             assert_eq!(id.path_len, 0);
         }
         assert!(matching_file(Fd::open(SELF_EXE_PATH).unwrap(), text.file).is_some());
+    }
+
+    #[test]
+    fn scan_mapping_retries_eintr_and_preserves_errno() {
+        let mut out = [MaybeUninit::uninit(); 64];
+        let mut scanner = MapsScanner::new(0x0041_0000, &mut out);
+        let mut step = 0usize;
+        let matched = scan_mapping_with(&mut scanner, |buf| {
+            step += 1;
+            match step {
+                1 | 3 => Err(libc::EINTR),
+                2 => {
+                    let n = 16.min(MAPS_TEXT.len());
+                    buf[..n].copy_from_slice(&MAPS_TEXT[..n]);
+                    Ok(n)
+                }
+                4 => {
+                    let rest = &MAPS_TEXT[16..];
+                    buf[..rest.len()].copy_from_slice(rest);
+                    Ok(rest.len())
+                }
+                _ => Ok(0),
+            }
+        })
+        .expect("EINTR must be retried");
+        assert_eq!(matched.segbase, 0x0040_0000);
+        assert_eq!(matched.path_len, b"/usr/bin/dbus-daemon".len());
+
+        // A non-EINTR error still stops the scan cleanly.
+        let mut scanner = MapsScanner::new(0x0041_0000, &mut out);
+        assert!(scan_mapping_with(&mut scanner, |_| Err(libc::EIO)).is_none());
+
+        // Failed scan_mapping must preserve the thread's errno.
+        let sentinel = libc::EXDEV;
+        // SAFETY: `errno::slot()` returns the calling thread's errno location.
+        unsafe { *crate::errno::slot() = sentinel };
+        assert!(find_mapping_for_ip(i32::MAX, 0x1000, &mut []).is_none());
+        assert_eq!(crate::errno::errno(), sentinel);
     }
 
     #[test]

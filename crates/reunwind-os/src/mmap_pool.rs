@@ -27,6 +27,7 @@ pub fn alloc_bytes(size: usize) -> Option<*mut u8> {
     if size == 0 {
         return None;
     }
+    let _errno = crate::errno::ErrnoGuard::save();
     // SAFETY: `mmap` with `MAP_PRIVATE | MAP_ANONYMOUS`, `fd = -1`, `offset = 0` allocates
     // page-aligned zeroed memory; page alignment satisfies any standard Rust alignment up to 4096.
     let ptr = unsafe {
@@ -92,5 +93,14 @@ mod tests {
             assert_eq!((*p)[511], 0xdead_beef);
             free_mapped(p);
         }
+    }
+
+    #[test]
+    fn failed_alloc_bytes_preserves_errno() {
+        let sentinel = libc::EXDEV;
+        // SAFETY: `errno::slot()` returns the calling thread's errno location.
+        unsafe { *crate::errno::slot() = sentinel };
+        assert!(alloc_bytes(usize::MAX).is_none());
+        assert_eq!(crate::errno::errno(), sentinel);
     }
 }

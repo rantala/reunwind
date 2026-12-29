@@ -241,6 +241,7 @@ impl MappedElf {
     }
 
     fn map_file(fd: Fd) -> Option<Self> {
+        let _errno = crate::errno::ErrnoGuard::save();
         let id = FileId::of_descriptor(fd.raw())?;
         let size = id.size;
         // SAFETY: fd holds the checked regular file through mmap(2).
@@ -297,6 +298,7 @@ impl MappedElf {
         }
         // `slice::from_raw_parts{,_mut}` requires length <= `isize::MAX`.
         let size = isize::try_from(len).ok()? as usize;
+        let _errno = crate::errno::ErrnoGuard::save();
         let mut magic = [0u8; ELF_MAGIC.len()];
         if !read(addr, &mut magic) || magic != ELF_MAGIC {
             return None;
@@ -1028,5 +1030,22 @@ mod tests {
         });
         assert!(copy.is_none());
         assert!(!called);
+    }
+
+    #[test]
+    fn failed_map_file_preserves_errno() {
+        let sentinel = libc::EXDEV;
+        // SAFETY: `errno::slot()` returns the calling thread's errno location.
+        unsafe { *crate::errno::slot() = sentinel };
+        // Opening `/dev/null` fails regular-file validation without leaking errno.
+        // SAFETY: Literal C string is valid and NUL-terminated.
+        let dev_null = unsafe { MappedElf::open_file(c"/dev/null".as_ptr()) };
+        assert!(dev_null.is_none());
+        assert_eq!(crate::errno::errno(), sentinel);
+        // A nonexistent path also preserves errno.
+        // SAFETY: Literal C string is valid and NUL-terminated.
+        let missing = unsafe { MappedElf::open_file(c"/nonexistent-reunwind-path".as_ptr()) };
+        assert!(missing.is_none());
+        assert_eq!(crate::errno::errno(), sentinel);
     }
 }

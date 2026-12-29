@@ -366,8 +366,8 @@ macro_rules! native_generic {
         mod generic {
             use $arch::native::CursorHeader;
             use $arch::{
-                GENERIC_LOCAL_CURSOR_MAGIC, LOCAL_CURSOR_MAGIC, UnwAddrSpacePtr, UnwCursor, UnwDynInfo,
-                UnwProcInfo, UnwWord,
+                GENERIC_LOCAL_CURSOR_MAGIC, LOCAL_CURSOR_MAGIC, UnwAddrSpacePtr, UnwCursor,
+                UnwDynInfo, UnwIteratePhdrFunc, UnwProcInfo, UnwWord,
             };
             use core::ffi::{c_int, c_void};
 
@@ -377,8 +377,15 @@ macro_rules! native_generic {
             unsafe extern "C" {
                 #[link_name = concat!("_UL", $namespace, "_init_local2")]
                 fn base_init_local2(cursor: *mut UnwCursor, context: *mut c_void, flags: c_int) -> c_int;
+                #[link_name = concat!("_UL", $namespace, "_set_caching_policy")]
+                pub(super) fn base_set_caching_policy(as_ptr: *mut c_void, policy: c_int) -> c_int;
                 #[link_name = concat!("_UL", $namespace, "_set_cache_size")]
                 pub(super) fn base_set_cache_size(as_ptr: *mut c_void, size: usize, flag: c_int) -> c_int;
+                #[link_name = concat!("_UL", $namespace, "_set_iterate_phdr_function")]
+                pub(super) fn base_set_iterate_phdr_function(
+                    as_ptr: *mut c_void,
+                    func: UnwIteratePhdrFunc,
+                );
                 #[link_name = concat!("_UL", $namespace, "_get_proc_info_in_range")]
                 fn base_get_proc_info_in_range(
                     start_ip: UnwWord,

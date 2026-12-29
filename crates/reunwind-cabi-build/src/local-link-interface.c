@@ -15,7 +15,9 @@
 extern void *LOCAL(local_addr_space);
 void *LOCAL(local_addr_space);
 FUNCTION(init_local2)
+FUNCTION(set_caching_policy)
 FUNCTION(set_cache_size)
+FUNCTION(set_iterate_phdr_function)
 FUNCTION(get_proc_info_in_range)
 FUNCTION(dwarf_search_unwind_table)
 

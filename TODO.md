@@ -62,16 +62,6 @@ The review found no new work for `reunwind-core`, `reunwind-panic`,
 
 ## Cursor and architecture reviews
 
-### libunwind-cabi-riscv
-
-- [ ] Distinguish `OutsideSample` during CFI lookup from a missing recipe
-      in `try_step`. Test a short FDE read with an available link register.
-      For signal CFI, distinguish a missing saved PC from a genuine fault
-      at zero so the next step cannot invent a caller.
-- [ ] **Verify** native local caching policy and program-header iterator
-      changes with a foreign base library. Check which space receives
-      the changes against the forwarding in `_Uriscv_set_cache_size`.
-
 ### reunwind-arch-arm
 
 - [ ] Propagate `StopUnwind` from VFP expressions in `vfp.rs`. Keep

@@ -204,6 +204,12 @@ pub unsafe extern "C" fn _Us390x_set_caching_policy(
     as_ptr: UnwAddrSpacePtr,
     policy: c_int,
 ) -> c_int {
+    #[cfg(target_arch = "s390x")]
+    if generic::is_local_space(as_ptr) {
+        let space = generic::local_space_for_base();
+        // SAFETY: The base library receives a live local space it can interpret.
+        return unsafe { generic::base_set_caching_policy(space, policy) };
+    }
     // SAFETY: The caller keeps the address space live for the call.
     // The policy is a raw C integer, including for unnamed enum values.
     unsafe { addr_space::set_caching_policy(as_ptr, policy) }
@@ -236,6 +242,13 @@ pub unsafe extern "C" fn _Us390x_set_iterate_phdr_function(
     as_ptr: UnwAddrSpacePtr,
     func: UnwIteratePhdrFunc,
 ) {
+    #[cfg(target_arch = "s390x")]
+    if generic::is_local_space(as_ptr) {
+        let space = generic::local_space_for_base();
+        // SAFETY: The base library receives a live local space it can interpret.
+        unsafe { generic::base_set_iterate_phdr_function(space, func) };
+        return;
+    }
     // SAFETY: Forwards C ABI arguments to validated hook registration.
     unsafe { addr_space::set_iterate_phdr_function(as_ptr, func) };
 }

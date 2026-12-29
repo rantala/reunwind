@@ -233,7 +233,14 @@ impl RemoteCursor {
         let cfi_memory = expressions.unwrap_or(&memory);
         self.frame
             .step_dwarf_remote_with(row, cfi_memory, &memory, &target, |address| {
-                target.read_saved_pc(address, &memory)
+                // Signal CFI rows set activation = true, so coercing a perf short read
+                // to PC = 0 would emit a bogus PC = 0 frame and trigger null-call recovery.
+                // Let memory.read_u64 return OutsideSample so the walk ends cleanly.
+                if row.is_signal_frame {
+                    memory.read_u64(address)
+                } else {
+                    target.read_saved_pc(address, &memory)
+                }
             })
     }
 
@@ -271,8 +278,10 @@ impl RemoteCursor {
             // A decoded row takes precedence (DWARF 5 §6.4.4). If its
             // saved RA is outside a perf sample, propagate the read error
             // instead of consuming the previous frame's RA a second time.
+            // Likewise, OutsideSample from CFI lookup (perf -22 / truncated FDE)
+            // ends the walk cleanly rather than falling back to prologue/RA.
             Ok(step) => step,
-            Err(error @ UnwindError::StopUnwind) => Err(error),
+            Err(error @ (UnwindError::StopUnwind | UnwindError::OutsideSample)) => Err(error),
             Err(_) => {
                 let start = target.procedure_start(self.frame.lookup_ip())?;
                 self.frame

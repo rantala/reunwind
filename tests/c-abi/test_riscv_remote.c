@@ -270,6 +270,8 @@ static int find_proc_info(unw_addr_space_t as, unw_word_t ip, unw_proc_info_t *p
         .u.rti = {.segbase = CFI_ADDR, .table_len = 1, .table_data = TABLE_ADDR},
     };
     f->last_lookup_ip = ip;
+    if (f->refuse_lookup < 0)
+        return f->refuse_lookup;
     if (f->refuse_lookup || ip < CODE_START || ip >= CODE_END)
         return -UNW_ENOINFO;
     return UNW_OBJ(dwarf_search_unwind_table)(as, ip, &di, pi, need_unwind_info, arg);
@@ -670,7 +672,7 @@ static void check_prologue(unw_addr_space_t as, int pinned)
     assert(reg_value(&cursor, UNW_REG_SP) == STACK_ADDR);
 }
 
-static void check_signal_return_column(unw_addr_space_t as)
+static void check_signal_return_column(unw_addr_space_t as, int pinned)
 {
     struct fixture f = {
         .regs = {
@@ -701,6 +703,15 @@ static void check_signal_return_column(unw_addr_space_t as)
     assert(unw_get_proc_info(&cursor, &pi) == 0);
     assert(f.last_lookup_ip == CODE_END);
     assert(pi.start_ip == CODE_END && pi.end_ip == CODE_END + 1);
+
+    if (pinned) return;
+    /* A perf short read (rc == 1, cleared word) at a signal CFI saved PC slot must
+       end the walk cleanly without synthesizing a PC = 0 frame or recovering RA. */
+    f.regs[UNW_RISCV_X2] = STACK_ADDR + sizeof(f.stack) - 8;
+    f.stack_error = 1;
+    assert(unw_init_remote(&cursor, as, &f) == 0);
+    assert(unw_step(&cursor) == 0);
+    assert(reg_value(&cursor, UNW_REG_IP) == STOPPED_PC);
 }
 
 struct captured_state {
@@ -889,7 +900,7 @@ int main(int argc, char **argv)
     }
     check_unwind(as, pinned);
     unw_flush_cache(as, 0, 0);
-    check_signal_return_column(as);
+    check_signal_return_column(as, pinned);
     check_reg_state_and_resume(as, pinned);
     check_metadata(as, pinned);
     if (!pinned) {
@@ -904,6 +915,15 @@ int main(int argc, char **argv)
         nf.regs[UNW_RISCV_X1] = 0;
         assert(unw_init_remote(&nc, as, &nf) == 0);
         assert(unw_step(&nc) == 0 && unw_step(&nc) == 0);
+
+        /* step-into-unmapped-code: find_proc_info returning perf's -EINVAL (-22)
+           ends the walk cleanly without falling back to prologue/RA recovery. */
+        struct fixture uf = normal_frame();
+        uf.refuse_lookup = -22;
+        assert(unw_init_remote(&nc, as, &uf) == 0);
+        assert(unw_step(&nc) == 0);
+        assert(reg_value(&nc, UNW_REG_IP) == STOPPED_PC);
+        assert(reg_value(&nc, UNW_REG_SP) == STACK_ADDR);
     }
     check_prologue(as, pinned);
     unw_destroy_addr_space(as);

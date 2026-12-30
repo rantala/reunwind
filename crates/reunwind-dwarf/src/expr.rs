@@ -545,12 +545,15 @@ where
                     u64::from(op - DW_OP_BREG0)
                 };
                 let off = read_sleb128(expr_mem, &mut cur, Some(end))? as u64;
-                // DEVIATION(expression-unknown-register, DWARF 5 §2.5.1.2): Fail when the
-                // expression reads a register that the target does not track. libunwind reads
-                // register 0 instead and can compute a wrong CFA.
-                // Why: libunwind's register maps turn an unknown number into 0, since commit
-                // 80cf9885 also one with bit 31 set. The object being unwound supplies the
-                // number, so pass on all 64 bits.
+                // DEVIATION(expression-unknown-register, DWARF 5 §2.5.1.2): Fail when
+                // DW_OP_breg0..31 or DW_OP_bregx reads a register that the target does not
+                // track. For decoded operands outside its DWARF register map, libunwind
+                // reads register 0 instead and can compute a wrong CFA.
+                // Why: libunwind's dwarf_to_unw_regnum maps out-of-range operands to 0, since
+                // commit 80cf9885 also those with bit 31 set. 32-bit targets fail ULEB128
+                // decoding above u32::MAX, and AArch64 forwards columns up to 95 to its
+                // register accessor. The object being unwound supplies the number, so pass on
+                // all 64 bits.
                 let base = regs.read_dwarf_reg(reg)?;
                 push(&mut stack, &mut sp, base.wrapping_add(off))?;
             }

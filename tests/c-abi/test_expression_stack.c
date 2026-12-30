@@ -20,9 +20,9 @@
 #include <string.h>
 
 /* AMD64 psABI §§3.2.2, 3.6.2 and DWARF 5 §§6.4.2, 7.7.1, 7.24.
-   Each DW_CFA_def_cfa_expression starts with DW_OP_breg7 +16. Pairs
+   Each expr_frame DW_CFA_def_cfa_expression starts with DW_OP_breg7 +16. Pairs
    of DW_OP_lit0 and DW_OP_drop or a run of DW_OP_nop leave CFA = RSP + 16.
-   All expression lengths fit in two ULEB128 bytes. */
+   All expr_frame expression lengths fit in two ULEB128 bytes. */
 extern int deep_frame(void);
 extern int full_stack(void);
 extern int over_stack(void);
@@ -56,14 +56,16 @@ __asm__(".text\n"
         "expr_frame over_stack,128,0\n"
         "expr_frame at_limit,0,8191\n"
         "expr_frame over_limit,0,8192\n"
-        /* DW_OP_bregx column 0, DW_OP_drop, DW_OP_breg7 +16. The first operand is a
-           ULEB128 (DWARF 5 §7.6): 99, 0x80000000 and 0x100000007. */
+        /* (DW_OP_bregx column 0 - DW_OP_breg0 0) + DW_OP_breg7 +16. The first operand
+           is a ULEB128 (DWARF 5 §7.6): 99, 0x80000000 and 0x100000007. Subtracting
+           RAX (breg0) leaves CFA = RSP + 16 only if bregx resolved to RAX rather than
+           another register such as RSP under 32-bit truncation. */
         ".macro bregx_frame name, len, column:vararg\n"
         ".type \\name,@function\n"
         "\\name:\n"
         ".cfi_startproc\n"
         "sub $8,%rsp\n"
-        ".cfi_escape 0x0f,\\len + 5,0x92,\\column,0,0x13,0x77,16\n"
+        ".cfi_escape 0x0f,\\len + 8,0x92,\\column,0,0x70,0,0x1c,0x77,16,0x22\n"
         "call inspect_frame\n"
         "add $8,%rsp\n"
         ".cfi_def_cfa %rsp,8\n"
@@ -99,6 +101,10 @@ int inspect_frame(void)
     assert(unw_step(&cursor) == 1);
     unw_word_t sp, caller;
     assert(unw_get_reg(&cursor, UNW_REG_SP, &sp) == 0);
+    /* Give RAX a value that no other register holds, so bregx_frame only cancels
+       DW_OP_breg0 when the unknown register resolves to RAX. Zero would not do:
+       several other registers can hold it. */
+    assert(unw_set_reg(&cursor, UNW_X86_64_RAX, 0x5a5a5a5a5a5a5a5a) == 0);
     int rc = unw_step(&cursor);
     if (rc == 1) {
         assert(unw_get_reg(&cursor, UNW_REG_SP, &caller) == 0);
@@ -158,7 +164,7 @@ int main(int argc, char **argv)
        Pinned libunwind completes both expressions without a step limit. */
     assert(at_limit() == 1);
     assert(over_limit() == (pinned ? 1 : -UNW_EBADFRAME));
-    /* expression-unknown-register: pinned libunwind reads RAX and drops the value. */
+    /* expression-unknown-register: pinned libunwind reads RAX, which cancels breg0. */
     int unknown = pinned ? 1 : -UNW_EBADREG;
     assert(column_99() == unknown);
     assert(column_bit_31() == unknown);

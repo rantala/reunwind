@@ -112,6 +112,17 @@ With `aarch64-linux-gnu-gcc` and `qemu-aarch64`, `verify-aarch64.sh`
 checks the AArch64 GNU/Linux headers and runs the Rust frame-stepping tests
 under QEMU, including native local stepping from a captured context.
 
+On an AArch64 host, both scripts run the programs directly and default to
+`AARCH64_CC=gcc`, `AARCH64_OBJCOPY=objcopy` and `AARCH64_SYSROOT=/`. Set
+`AARCH64_QEMU` there to run them under QEMU or in a
+[virtual machine](#emulated-machines) instead.
+
+`verify-aarch64-native.sh` still uses QEMU user mode on such a host for two
+fixtures, on a CPU without SVE and on one with 256-byte vectors.
+`test_aarch64_live_vg.c` runs only there. `test_aarch64_signal_fpreg.c` also
+runs on the host. Without `qemu-aarch64` the script prints `SKIP` for these
+runs.
+
 For ordinary contexts, initialize the cursor on the capturing thread before
 changing its SVE vector length. The compact context lacks a VG slot, so the
 library reads the live length at initialization. Signal cursors use only

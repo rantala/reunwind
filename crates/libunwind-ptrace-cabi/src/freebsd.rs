@@ -147,6 +147,9 @@ pub(crate) unsafe fn transfer(
         if write != 0 {
             return UnwindError::ReadOnlyReg.to_c_return();
         }
+        if capacity < size_of::<u64>() {
+            return bad;
+        }
         // SAFETY: arg is a live handle.
         let pid = unsafe { (*arg.cast::<Handle>()).pid };
         let mut state = [0; sve::CAPACITY];
@@ -157,8 +160,11 @@ pub(crate) unsafe fn transfer(
         let Some(granules) = granules else {
             return bad;
         };
-        // SAFETY: An integer accessor supplies a writable word.
-        unsafe { value.cast::<u64>().write_unaligned(granules) };
+        // SAFETY: value has capacity bytes and the granule count fits in one word.
+        unsafe {
+            ptr::write_bytes(value, 0, capacity);
+            ptr::copy_nonoverlapping(granules.to_ne_bytes().as_ptr(), value, size_of::<u64>());
+        }
         return 0;
     }
     let slot = match native::register(reg, fp) {
@@ -205,14 +211,16 @@ pub(crate) unsafe fn transfer(
     #[cfg(target_arch = "arm")]
     let old_pc = (!fp && reg == native::PC).then(|| [field[0], field[1], field[2], field[3]]);
     // SAFETY: the C accessor supplies capacity initialized bytes.
-    field.copy_from_slice(unsafe { core::slice::from_raw_parts(value, field.len()) });
-    #[cfg(target_arch = "aarch64")]
-    if slot.note == reunwind_ptrace_backend::NT_PRFPREG && write_sve(pid, &slot, field).is_err() {
+    let input = unsafe { core::slice::from_raw_parts(value, field.len()) };
+    field.copy_from_slice(input);
+    let base = state.as_mut_ptr();
+    // SAFETY: base holds the len bytes that the kernel supplied. Commit the fixed regset
+    // before updating NT_ARM_SVE so a failed PT_SETREGSET never leaves SVE partially mutated.
+    if unsafe { regset(libc::PT_SETREGSET, pid, slot.note, base, len) }.is_none() {
         return bad;
     }
-    let base = state.as_mut_ptr();
-    // SAFETY: base holds the len bytes that the kernel supplied.
-    if unsafe { regset(libc::PT_SETREGSET, pid, slot.note, base, len) }.is_none() {
+    #[cfg(target_arch = "aarch64")]
+    if slot.note == reunwind_ptrace_backend::NT_PRFPREG && write_sve(pid, &slot, input).is_err() {
         return bad;
     }
     #[cfg(target_arch = "arm")]

@@ -9,6 +9,8 @@ use core::ffi::{c_char, c_int, c_void};
 pub const CURSOR_WORDS: usize = 127;
 /// `UNW_X86_64_RSP` in `<libunwind-x86_64.h>`.
 pub const STACK_POINTER: c_int = 7;
+/// `UNW_X86_64_RIP` in `<libunwind-x86_64.h>`.
+pub const INSTRUCTION_POINTER: c_int = 16;
 
 unsafe extern "C" {
     #[link_name = "_Ux86_64_getcontext"]
@@ -19,6 +21,8 @@ unsafe extern "C" {
     pub fn step(cursor: *mut c_void) -> c_int;
     #[link_name = "_ULx86_64_get_reg"]
     pub fn get_reg(cursor: *mut c_void, reg: c_int, value: *mut usize) -> c_int;
+    #[link_name = "_ULx86_64_set_reg"]
+    pub fn set_reg(cursor: *mut c_void, reg: c_int, value: usize) -> c_int;
     #[link_name = "_ULx86_64_is_signal_frame"]
     pub fn is_signal_frame(cursor: *mut c_void) -> c_int;
     #[link_name = "_ULx86_64_get_proc_info"]

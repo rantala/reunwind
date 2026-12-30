@@ -5,7 +5,9 @@
    preserved registers, a caller that extends its frame after setjmp, also in
    a function that the compiler splits into hot and cold parts, signal masks, and jumps out of handlers on alternate stacks below and above the
    thread's stack. With -DUNWIND_LONGJMP (x86-64 musl and FreeBSD) also check that
-   longjmp aborts when the frame of setjmp has returned.
+   longjmp aborts when the frame of setjmp has returned. On Linux x86-64 also
+   single-steps into the signal restorer so a nested SIGTRAP interrupts the
+   outer signal trampoline (both active and stale lower-altstack cases).
    Deviation: setjmp-extended-frame. */
 #define _GNU_SOURCE
 /* In a handler on an alternate stack, __longjmp_chk of armhf glibc 2.39 loses
@@ -25,6 +27,9 @@
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__linux__) && defined(__x86_64__)
+#include <ucontext.h>
+#endif
 
 #define CHECK(x)                                                         \
     do {                                                                 \
@@ -240,6 +245,55 @@ static void handler(int sig)
     siglongjmp(masked, sig);
 }
 
+#if defined(__linux__) && defined(__x86_64__)
+static volatile uintptr_t restorer_ip;
+static volatile int restorer_steps;
+
+NOINLINE static void outer_restorer_handler(int sig)
+{
+    (void)sig;
+    restorer_ip = (uintptr_t)__builtin_extract_return_addr(__builtin_return_address(0));
+    restorer_steps = 0;
+    /* Enable x86-64 EFLAGS.TF (bit 8) so SIGTRAP fires returning into __restore_rt. */
+    __asm__ volatile("pushfq\n\torq $0x100, (%%rsp)\n\tpopfq" ::: "cc", "memory");
+}
+
+static void nested_restorer_trap(int sig, siginfo_t *info, void *uap)
+{
+    ucontext_t *uc = uap;
+    (void)info;
+    CHECK(++restorer_steps < 64);
+    if ((uintptr_t)uc->uc_mcontext.gregs[REG_RIP] != restorer_ip) {
+        uc->uc_mcontext.gregs[REG_EFL] |= 0x100;
+        return;
+    }
+    uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x100;
+    siglongjmp(masked, sig);
+}
+
+static void test_nested_restorer_active(void)
+{
+    /* Use TRAP() rather than raise(), which lacks unwind info in musl. */
+    struct sigaction outer = {.sa_handler = outer_restorer_handler, .sa_flags = SA_ONSTACK};
+    struct sigaction trap = {.sa_sigaction = nested_restorer_trap,
+                             .sa_flags = SA_SIGINFO | SA_ONSTACK};
+    struct sigaction old_outer, old_trap;
+    sigemptyset(&outer.sa_mask);
+    sigemptyset(&trap.sa_mask);
+    CHECK(!sigaction(TRAP_SIGNAL, &outer, &old_outer));
+    CHECK(!sigaction(SIGTRAP, &trap, &old_trap));
+    int got = sigsetjmp(masked, 1);
+    if (!got)
+        TRAP();
+    CHECK(got == SIGTRAP && restorer_steps >= 1);
+    sigset_t now;
+    CHECK(!pthread_sigmask(SIG_SETMASK, NULL, &now));
+    CHECK(!sigismember(&now, TRAP_SIGNAL) && !sigismember(&now, SIGTRAP));
+    CHECK(!sigaction(TRAP_SIGNAL, &old_outer, NULL));
+    CHECK(!sigaction(SIGTRAP, &old_trap, NULL));
+}
+#endif
+
 NOINLINE static void trap(int depth)
 {
     volatile char pad[32];
@@ -280,6 +334,9 @@ static void *jump_from_handlers(void *alternate)
         sigset_t now;
         CHECK(!pthread_sigmask(SIG_SETMASK, NULL, &now) && !sigismember(&now, got));
     }
+#if defined(__linux__) && defined(__x86_64__)
+    test_nested_restorer_active();
+#endif
     stack.ss_flags = SS_DISABLE;
     CHECK(!sigaltstack(&stack, NULL));
     return NULL;
@@ -430,6 +487,35 @@ static void stale_lower_altstack(void)
     CHECK(!pthread_join(thread, NULL));
 }
 
+#if defined(__linux__) && defined(__x86_64__)
+static void *stale_nested_restorer_thread(void *alternate)
+{
+    stack_t stack = {.ss_sp = alternate, .ss_size = STACK};
+    CHECK(!sigaltstack(&stack, NULL));
+    struct sigaction outer = {.sa_handler = outer_restorer_handler, .sa_flags = SA_ONSTACK};
+    struct sigaction trap = {.sa_sigaction = nested_restorer_trap,
+                             .sa_flags = SA_SIGINFO | SA_ONSTACK};
+    sigemptyset(&outer.sa_mask);
+    sigemptyset(&trap.sa_mask);
+    CHECK(!sigaction(TRAP_SIGNAL, &outer, NULL));
+    CHECK(!sigaction(SIGTRAP, &trap, NULL));
+    returned_sig();
+    TRAP();
+    return NULL;
+}
+
+static void stale_nested_restorer_lower_altstack(void)
+{
+    char *area = mmap(NULL, 2 * STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(area != MAP_FAILED);
+    pthread_attr_t attr;
+    pthread_t thread;
+    CHECK(!pthread_attr_init(&attr) && !pthread_attr_setstack(&attr, area + STACK, STACK));
+    CHECK(!pthread_create(&thread, &attr, stale_nested_restorer_thread, area));
+    CHECK(!pthread_join(thread, NULL));
+}
+#endif
+
 static void test_stale_frame(void)
 {
     run_stale_case(stale_direct);
@@ -438,6 +524,9 @@ static void test_stale_frame(void)
        larger. */
     for (sibling_size = 16; sibling_size <= 512; sibling_size += 16) run_stale_case(stale_sized_sibling);
     run_stale_case(stale_lower_altstack);
+#if defined(__linux__) && defined(__x86_64__)
+    run_stale_case(stale_nested_restorer_lower_altstack);
+#endif
 }
 #endif
 

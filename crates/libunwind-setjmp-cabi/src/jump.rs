@@ -147,6 +147,45 @@ unsafe fn stack_pointer(cursor: *mut c_void) -> Option<usize> {
     (unsafe { get_reg(cursor, STACK_POINTER, &raw mut sp) } == 0).then_some(sp)
 }
 
+/// The instruction pointer of the cursor's frame.
+///
+/// # Safety
+/// `cursor` must be an initialized libunwind cursor.
+#[cfg(target_arch = "x86_64")]
+unsafe fn instruction_pointer(cursor: *mut c_void) -> Option<usize> {
+    let mut ip = 0;
+    // SAFETY: The caller supplies a valid cursor, and `ip` is a writable word.
+    (unsafe { get_reg(cursor, crate::machine::INSTRUCTION_POINTER, &raw mut ip) } == 0)
+        .then_some(ip)
+}
+
+/// On x86-64, check whether `ip` itself lies in a signal trampoline without the
+/// `after_sigframe` flag carried by the walking cursor.
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn ip_is_trampoline(ip: usize) -> bool {
+    if ip == 0 {
+        return false;
+    }
+    let mut context = MaybeUninit::<Context>::zeroed();
+    let context = context.as_mut_ptr().cast::<c_void>();
+    let Some(mut cursor_buf) = CursorBuf::new() else {
+        return false;
+    };
+    let cursor = cursor_buf.as_mut_ptr();
+    // SAFETY: Both buffers have the size and alignment of the C types, and `cursor` is
+    // freshly initialized (so `after_sigframe` is 0). Setting RIP probes only the code at `ip`.
+    unsafe {
+        if getcontext(context) != 0 || init_local(cursor, context) != 0 {
+            return false;
+        }
+        if crate::machine::set_reg(cursor, crate::machine::INSTRUCTION_POINTER, ip) != 0 {
+            return false;
+        }
+        is_signal_frame(cursor) > 0
+    }
+}
+
 /// Procedure bounds `[start_ip, end_ip)` that `lookup` stores in an `unw_proc_info_t`.
 fn proc_bounds(lookup: impl FnOnce(*mut c_void) -> c_int) -> Option<(usize, usize)> {
     let mut pi = MaybeUninit::<ProcInfo>::zeroed();
@@ -244,17 +283,28 @@ fn frame_is_active(target: usize, return_ip: Option<usize>, jumper: usize) -> bo
         return false;
     };
     let mut found_jumper = false;
+    #[cfg(target_arch = "x86_64")]
     let mut prev_was_trampoline = false;
     loop {
         found_jumper |= sp == jumper;
         // SAFETY: `cursor` describes the current frame before stepping.
         let signal = unsafe { is_signal_frame(cursor) } > 0;
         // On x86-64 `is_signal_frame` returns 1 on both the signal trampoline and the
-        // immediately following interrupted frame; on AArch64, Arm and RV64 it returns 1
-        // only on the trampoline. Toggling via `prev_was_trampoline` isolates the
-        // trampoline frame on every target (including nested signals).
-        let is_trampoline = signal && !prev_was_trampoline;
-        prev_was_trampoline = is_trampoline;
+        // immediately following interrupted frame. When the previous frame was already a
+        // trampoline, probe `ip` on a fresh cursor so a nested signal interrupting a
+        // trampoline is still recognized as a trampoline rather than toggling to false.
+        #[cfg(target_arch = "x86_64")]
+        let is_trampoline = {
+            let is_tramp = signal
+                && (!prev_was_trampoline
+                    // SAFETY: `cursor` is initialized for the current frame.
+                    || unsafe { instruction_pointer(cursor) }.is_some_and(ip_is_trampoline));
+            prev_was_trampoline = is_tramp;
+            is_tramp
+        };
+        // On AArch64, Arm and RV64 `is_signal_frame` returns 1 only on the trampoline itself.
+        #[cfg(not(target_arch = "x86_64"))]
+        let is_trampoline = signal;
         let bounds = if !is_trampoline && sp == jumper && sp <= target && return_ip.is_some() {
             // SAFETY: `cursor` is initialized for the current frame, and `pi` has room for
             // `unw_proc_info_t`.

@@ -387,23 +387,12 @@ unsafe fn with_image(
                 return true;
             }
         }
-        for (i, chunk) in dst.chunks_mut(size_of::<Word>()).enumerate() {
-            let mut word = 0;
-            let Some(at) = addr
-                .checked_add((i * size_of::<Word>()) as u64)
-                .and_then(|at| Word::try_from(at).ok())
-            else {
-                return false;
-            };
-            // SAFETY: word is writable and the callback accepts this handle.
-            let rc = unsafe { read(space, at, &mut word, 0, arg) };
-            if rc != 0 {
-                stopped.set(rc == UnwindError::StopUnwind.to_c_return());
-                return false;
-            }
-            chunk.copy_from_slice(&word.to_ne_bytes()[..chunk.len()]);
+        // SAFETY: `read` is the live space's memory accessor accepting `space` and `arg`.
+        unsafe {
+            reunwind_cabi_common::companion::read_aligned_bytes(
+                space, arg, read, addr, dst, &stopped,
+            )
         }
-        true
     });
     if stopped.get() {
         return UnwindError::StopUnwind.to_c_return();

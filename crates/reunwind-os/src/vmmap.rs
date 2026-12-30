@@ -189,8 +189,9 @@ mod live {
 
     impl Drop for Pages {
         fn drop(&mut self) {
+            let _errno = ErrnoGuard::save();
             // SAFETY: This value owns the mapping, and no borrow of it survives.
-            unsafe { libc::munmap(self.ptr, self.len) };
+            unsafe { crate::sys::munmap(self.ptr, self.len) };
         }
     }
 

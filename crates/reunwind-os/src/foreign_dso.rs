@@ -338,19 +338,51 @@ fn read_word_ne(bytes: &[u8], off: usize) -> Option<u64> {
     }
 }
 
-#[derive(Clone, Copy)]
-struct LoadSeg {
-    start: u64,
-    end: u64,
-    flags: u32,
-}
-
-impl LoadSeg {
-    const EMPTY: Self = Self {
-        start: 0,
-        end: 0,
-        flags: 0,
-    };
+fn has_load_segment(ph_start: u64, phnum: u16, vaddr: u64, required_flag: u32) -> bool {
+    let mut ph_buf = [0u8; PHDR_SIZE];
+    for i in 0..u64::from(phnum) {
+        let Some(at) = ph_start.checked_add(i * PHDR_SIZE as u64) else {
+            return false;
+        };
+        if !mem_validate::read(at, &mut ph_buf) {
+            return false;
+        }
+        let Some(p_type) = read_u32_ne(&ph_buf, 0) else {
+            return false;
+        };
+        if p_type != PT_LOAD {
+            continue;
+        }
+        let (p_flags, p_vaddr, p_memsz) = if WORD == 8 {
+            let (Some(f), Some(v), Some(m)) = (
+                read_u32_ne(&ph_buf, 4),
+                read_word_ne(&ph_buf, 16),
+                read_word_ne(&ph_buf, 40),
+            ) else {
+                return false;
+            };
+            (f, v, m)
+        } else {
+            let (Some(f), Some(v), Some(m)) = (
+                read_u32_ne(&ph_buf, 24),
+                read_word_ne(&ph_buf, 8),
+                read_word_ne(&ph_buf, 20),
+            ) else {
+                return false;
+            };
+            (f, v, m)
+        };
+        if p_memsz == 0 {
+            continue;
+        }
+        if let Some(seg_end) = p_vaddr.checked_add(p_memsz)
+            && (p_flags & required_flag) != 0
+            && (p_vaddr..seg_end).contains(&vaddr)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn inspect_dso(
@@ -405,8 +437,6 @@ fn inspect_dso(
     let mut load_end = 0u64;
     let mut dyn_vaddr = None;
     let mut dyn_memsz = 0u64;
-    let mut loads = [LoadSeg::EMPTY; 16];
-    let mut load_count = 0usize;
     let mut ph_buf = [0u8; PHDR_SIZE];
     for i in 0..u64::from(phnum) {
         let at = ph_start.checked_add(i * PHDR_SIZE as u64)?;
@@ -414,9 +444,8 @@ fn inspect_dso(
             return None;
         }
         let p_type = read_u32_ne(&ph_buf, 0)?;
-        let (p_flags, p_offset, p_vaddr, p_filesz, p_memsz) = if WORD == 8 {
+        let (p_offset, p_vaddr, p_filesz, p_memsz) = if WORD == 8 {
             (
-                read_u32_ne(&ph_buf, 4)?,
                 read_word_ne(&ph_buf, 8)?,
                 read_word_ne(&ph_buf, 16)?,
                 read_word_ne(&ph_buf, 32)?,
@@ -424,7 +453,6 @@ fn inspect_dso(
             )
         } else {
             (
-                read_u32_ne(&ph_buf, 24)?,
                 read_word_ne(&ph_buf, 4)?,
                 read_word_ne(&ph_buf, 8)?,
                 read_word_ne(&ph_buf, 16)?,
@@ -439,14 +467,6 @@ fn inspect_dso(
                 let seg_end = p_vaddr.checked_add(p_memsz)?;
                 load_start = load_start.min(p_vaddr);
                 load_end = load_end.max(seg_end);
-                if load_count < loads.len() {
-                    loads[load_count] = LoadSeg {
-                        start: p_vaddr,
-                        end: seg_end,
-                        flags: p_flags,
-                    };
-                    load_count += 1;
-                }
             }
             PT_DYNAMIC => {
                 dyn_vaddr = Some(p_vaddr);
@@ -524,12 +544,8 @@ fn inspect_dso(
     // Require ELF PT_LOAD permissions matching a function (PF_X) and readable object (PF_R).
     let func_vaddr = clear_thumb_bit(func_addr).checked_add_signed(bias.checked_neg()?)?;
     let data_vaddr = data_addr.checked_add_signed(bias.checked_neg()?)?;
-    let func_in_exec = loads[..load_count]
-        .iter()
-        .any(|seg| (seg.flags & PF_X) != 0 && (seg.start..seg.end).contains(&func_vaddr));
-    let data_in_read = loads[..load_count]
-        .iter()
-        .any(|seg| (seg.flags & PF_R) != 0 && (seg.start..seg.end).contains(&data_vaddr));
+    let func_in_exec = has_load_segment(ph_start, phnum, func_vaddr, PF_X);
+    let data_in_read = has_load_segment(ph_start, phnum, data_vaddr, PF_R);
     (func_in_exec && data_in_read).then_some((func_addr, data_addr))
 }
 

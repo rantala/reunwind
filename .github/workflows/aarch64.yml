@@ -1,0 +1,109 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+
+name: Linux AArch64
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  workspace:
+    name: Native AArch64 workspace tests
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      RUSTDOCFLAGS: -D warnings
+      # The generic libraries of other targets build only on x86-64 and on their own target.
+      WORKSPACE: >-
+        --workspace
+        --exclude libunwind-cabi-arm
+        --exclude libunwind-cabi-loongarch64
+        --exclude libunwind-cabi-riscv
+        --exclude libunwind-cabi-s390x
+        --exclude libunwind-cabi-x86
+        --exclude libunwind-cabi-x86_64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Install Rust 1.88.0 and current stable Rust
+        run: |
+          rustup toolchain install 1.88.0 --profile minimal
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup target add aarch64-unknown-linux-musl
+      - name: Build with Rust 1.88.0
+        run: cargo +1.88.0 build $WORKSPACE --locked --target-dir target/msrv
+      - name: Lint all targets
+        run: cargo clippy $WORKSPACE --all-targets --locked -- -D warnings
+      - name: Run workspace tests and doctests
+        run: cargo test $WORKSPACE --locked --no-fail-fast
+      - name: Verify the headers and frame stepping on musl
+        run: ./scripts/verify-aarch64.sh
+      - name: Build the documentation
+        run: cargo doc $WORKSPACE --locked --no-deps
+
+  c-abi:
+    name: Native AArch64 C ABI
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      DEBUGINFOD_URLS: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Install current stable Rust and the test tools
+        run: |
+          rustup toolchain install stable --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y abigail-tools gdb meson ninja-build qemu-user ripgrep
+          for tool in abidw abidiff gcc gdb go nm objcopy qemu-aarch64 readelf rg; do command -v "$tool"; done
+      - name: Show the CPU and kernel
+        run: |
+          uname -a
+          lscpu
+          getconf PAGESIZE
+      - name: Build the pinned AArch64 reference libraries
+        run: |
+          meson setup target/ci-reference vendor/libunwind -Ddocumentation=disabled -Ddebug_frame=enabled -Dptrace=enabled -Dcoredump=enabled
+          ninja -C target/ci-reference src/libunwind.so.11.0.0 src/libunwind-aarch64.so.11.0.0 src/libunwind-ptrace.so.0.0.0 src/libunwind-coredump.so.0.1.0
+          ref="$PWD/target/ci-reference/src"
+          for lib in libunwind.so.11 libunwind-aarch64.so.11 libunwind-ptrace.so.0 libunwind-coredump.so.0; do test -f "$ref/$lib"; done
+          {
+            echo "REF_AARCH64_NATIVE_LIBDIR=$ref"
+            echo "REF_PTRACE_LIBDIR=$ref"
+            echo "REF_COREDUMP_LIBDIR=$ref"
+          } >>"$GITHUB_ENV"
+      - name: Verify the local and generic C ABI
+        run: ./scripts/verify-aarch64-native.sh
+      - name: Verify the release build of the C ABI
+        env:
+          REUNWIND_PROFILE: release
+          RUSTFLAGS: -Cforce-unwind-tables=yes
+        run: ./scripts/verify-aarch64-native.sh
+      - name: Verify ptrace walks of stopped children
+        run: ./scripts/verify-ptrace-native.sh
+      - name: Verify walks of GDB and kernel core files
+        run: |
+          ./scripts/verify-coredump-native.sh
+          sudo sysctl kernel.core_pattern=core kernel.core_uses_pid=0
+          COREDUMP_CAPTURE_MODE=kernel ./scripts/verify-coredump-native.sh
+      - name: Check libunwind-setjmp
+        run: |
+          ./scripts/verify-setjmp.sh
+          REUNWIND_PROFILE=release ./scripts/verify-setjmp.sh
+      - name: Walk a Go program
+        run: ./scripts/verify-go.sh
+      - name: Run the local library under AddressSanitizer
+        run: |
+          rustup toolchain install nightly --profile minimal --component rust-src
+          ./scripts/verify-aarch64-asan.sh

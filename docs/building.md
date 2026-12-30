@@ -417,6 +417,17 @@ It also runs `verify-setjmp.sh` for both C libraries and
 `verify-step-trace.sh`.
 See the [Cargo packages workflow](../.github/workflows/packages.yml).
 
+The [Linux AArch64 workflow](../.github/workflows/aarch64.yml) runs on an
+AArch64 machine. It runs Clippy and the workspace tests, without the
+generic libraries of other targets, and then `verify-aarch64.sh`,
+`verify-aarch64-native.sh` in debug and release, `verify-ptrace-native.sh`,
+`verify-coredump-native.sh` with GDB and kernel cores, `verify-setjmp.sh`,
+`verify-go.sh` and `verify-aarch64-asan.sh`. The native C ABI, ptrace and
+coredump verifiers compare against libunwind built on the same machine. The
+workflow also builds the workspace with Rust 1.88.0, which covers the code
+that x86-64 builds leave out, and builds the documentation with warnings
+denied.
+
 [Dependabot](../.github/dependabot.yml) opens weekly pull requests for the
 pinned actions in the workflows, once a release is a week old.
 

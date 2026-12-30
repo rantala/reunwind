@@ -7,10 +7,12 @@
  *   and the bytes on both sides of the output (`empty-name-buffer`, `elf-image-short-path`,
  *   `x86-64-truncated-filename-offset`);
  * - -UNW_EUNSPEC from _Ux86_64_get_elf_image for a negative process ID or an unmapped address;
- * - _ULx86_64_dwarf_find_unwind_table and search, including .debug_frame;
+ * - _ULx86_64_dwarf_find_unwind_table and search, including .debug_frame and rejecting an
+ *   oversized image (> PTRDIFF_MAX);
  * - _U_dyn_register/_U_dyn_cancel, and the frame-pointer fallback for DYNAMIC entries
  *   without operations;
- * - unw_reg_states_iterate and unw_apply_reg_state, _Ux86_64_setcontext and unw_resume;
+ * - unw_reg_states_iterate (including deterministic, initialized padding bytes) and
+ *   unw_apply_reg_state, _Ux86_64_setcontext and unw_resume;
  * - unw_set_iterate_phdr_function, unw_init_local2 flags and UNW_CACHE_PER_THREAD;
  * - unw_set_cache_size with size 0, combined error precedence, and -UNW_ENOMEM for 129 and
  *   SIZE_MAX (`fixed-rs-cache-capacity`).
@@ -242,6 +244,14 @@ static void test_elf_image_and_find_table(void) {
         assert((dbg_pi.flags & UNW_PI_FLAG_DEBUG_FRAME) != 0);
     }
 
+    struct elf_dyn_info oversized;
+    memset(&oversized, 0, sizeof(oversized));
+    oversized.ei.image = edi.ei.image;
+    oversized.ei.size = (size_t)PTRDIFF_MAX + 1;
+    assert(_ULx86_64_dwarf_find_unwind_table(
+               &oversized, unw_local_addr_space, "oversized", segbase, mapoff, ip) ==
+           -UNW_EINVAL);
+
     munmap(edi.ei.image, edi.ei.size);
 }
 
@@ -357,8 +367,17 @@ static void test_dyn_frame_pointer_fallback(void) {
 struct saved_rs_ctx {
     unw_word_t target_ip;
     void *buf;
+    size_t size;
     int count;
 };
+
+__attribute__((noinline))
+static void dirty_stack(unsigned char byte) {
+    volatile unsigned char buf[1024];
+    for (size_t i = 0; i < sizeof(buf); ++i) {
+        buf[i] = byte;
+    }
+}
 
 static int rs_iter_cb(
     void *token,
@@ -373,6 +392,7 @@ static int rs_iter_cb(
     if (ctx->target_ip >= start_ip && ctx->target_ip < end_ip) {
         ctx->buf = malloc(reg_states_data_size);
         assert(ctx->buf);
+        ctx->size = reg_states_data_size;
         memcpy(ctx->buf, reg_states_data, reg_states_data_size);
         return 7; /* test early-stop propagation */
     }
@@ -394,10 +414,31 @@ static void reg_states_callee(void) {
     memset(&ctx, 0, sizeof(ctx));
     ctx.target_ip = cur_ip;
 
+    dirty_stack(0x5a);
     int rc = unw_reg_states_iterate(&c1, rs_iter_cb, &ctx);
     assert(rc == 7);
     assert(ctx.count >= 1);
     assert(ctx.buf);
+    assert(ctx.size > 0);
+
+    struct saved_rs_ctx ctx2;
+    memset(&ctx2, 0, sizeof(ctx2));
+    ctx2.target_ip = cur_ip;
+    dirty_stack(0xa5);
+    assert(unw_reg_states_iterate(&c1, rs_iter_cb, &ctx2) == 7);
+    assert(ctx2.buf);
+    assert(ctx.size == ctx2.size);
+
+    /* Branch on every byte so Memcheck flags any uninitialized padding. */
+    volatile unsigned acc = 0;
+    const unsigned char *bytes = (const unsigned char *)ctx.buf;
+    for (size_t i = 0; i < ctx.size; ++i) {
+        if (bytes[i] != 0)
+            acc ^= bytes[i];
+    }
+    (void)acc;
+    assert(memcmp(ctx.buf, ctx2.buf, ctx.size) == 0);
+    free(ctx2.buf);
 
     /* Step c1 normally via unw_step, and c2 via cached unw_apply_reg_state; IPs must match! */
     assert(unw_step(&c1) > 0);

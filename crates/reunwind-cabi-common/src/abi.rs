@@ -251,12 +251,19 @@ impl<const N: usize, W: CAbiWord, F: Copy> UnwAddrSpace<N, W, F> {
         cache
     }
 
-    /// The target whose rows a lookup with `arg` may use, or `None` if the
-    /// space has one target ([`crate::cache::RsCache`]).
-    pub fn cache_target(&self, arg: *mut c_void) -> Option<u64> {
-        self.keyed_by_arg
-            .load(Ordering::Relaxed)
-            .then_some(arg as usize as u64)
+    /// The target whose rows a lookup with `arg` may use ([`crate::cache::RsCache`]).
+    ///
+    /// Pass the returned token to [`crate::cache::RsCache::lookup_context`] so `keyed_by_arg`
+    /// is read with `Acquire` ordering after the cache epoch.
+    pub fn cache_target(&self, arg: *mut c_void) -> CacheTarget<'_> {
+        if self.is_local {
+            CacheTarget::UNKEYED
+        } else {
+            CacheTarget {
+                keyed: Some(&self.keyed_by_arg),
+                arg: arg as usize as u64,
+            }
+        }
     }
 
     /// Whether `as_ptr` names a space this implementation created.
@@ -349,11 +356,41 @@ impl TargetHandle {
         // Other callback tables keep that behaviour, because perf passes a new
         // argument for every sample of the same process.
         let space = as_ptr.cast::<()>();
-        if !keyed.load(Ordering::Relaxed) || self.space.load(Ordering::Relaxed) != space {
-            keyed.store(true, Ordering::Relaxed);
+        if !keyed.load(Ordering::Acquire) || self.space.load(Ordering::Acquire) != space {
+            // Release-store `keyed` before flushing so any lookup that observes the new epoch
+            // in `lookup_context` also observes `keyed == true` via its Acquire load.
+            keyed.store(true, Ordering::Release);
             cache.flush(0, 0);
-            self.space.store(space, Ordering::Relaxed);
+            self.space.store(space, Ordering::Release);
         }
+    }
+}
+
+/// Identifies whether a cache lookup is partitioned by callback argument.
+#[derive(Copy, Clone, Debug)]
+pub struct CacheTarget<'a> {
+    keyed: Option<&'a AtomicBool>,
+    arg: u64,
+}
+
+impl CacheTarget<'_> {
+    /// A space whose lookups share rows without per-handle keying.
+    pub const UNKEYED: Self = Self {
+        keyed: None,
+        arg: 0,
+    };
+
+    /// Whether this space keeps cached rows partitioned by callback argument.
+    /// Call after reading [`crate::cache::RsCache::epoch`].
+    #[inline]
+    pub(crate) fn is_keyed(self) -> bool {
+        self.keyed.is_some_and(|k| k.load(Ordering::Acquire))
+    }
+
+    /// Raw callback argument identifying the target process or core file.
+    #[inline]
+    pub(crate) fn arg(self) -> u64 {
+        self.arg
     }
 }
 

@@ -92,10 +92,12 @@ impl PointerBases {
     }
 }
 
-// LSB Core 5.0 §§10.5.1, 10.6.1.2 and 10.6.2. Counts and lengths
-// are nonnegative scalars. Keep the entire value for bounds checks,
-// including when an ELF32 object uses an eight-byte or LEB128 field.
-pub(crate) fn read_encoded_scalar<M: MemoryAccess + ?Sized>(
+/// Decode a nonnegative scalar operand (LSB Core 5.0 §§10.5.1, 10.6.1.2, and 10.6.2).
+///
+/// Counts and lengths forbid `DW_EH_PE_INDIRECT` and nonzero application nibbles, and signed
+/// encodings reject negative values. Returns `Ok(None)` for `DW_EH_PE_OMIT`, and keeps the full
+/// value for bounds checks, including when an ELF32 object uses an eight-byte or LEB128 field.
+pub fn read_encoded_scalar<M: MemoryAccess + ?Sized>(
     mem: &M,
     addr: &mut u64,
     end: Option<u64>,

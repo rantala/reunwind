@@ -23,4 +23,4 @@ pub use eh_frame::{
 pub use expr::{ExprResult, RegisterReader, address_mask, eval_expression};
 pub use frame::{FrameRules, RegisterLocation};
 pub use leb128::{read_sleb128, read_uleb128};
-pub use pe::{PointerBases, read_encoded_pointer};
+pub use pe::{PointerBases, read_encoded_pointer, read_encoded_scalar};

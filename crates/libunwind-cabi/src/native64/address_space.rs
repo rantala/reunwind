@@ -100,7 +100,7 @@ pub(super) unsafe fn step(
         cursor.step_with(|ip| {
             cache.lookup_or_fetch(
                 policy,
-                None,
+                reunwind_cabi_common::abi::CacheTarget::UNKEYED,
                 ip,
                 || {
                     let (fde, bases, info) =

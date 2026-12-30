@@ -42,35 +42,68 @@ pub fn with_proc_symbol<R>(
 ) -> Result<R, UnwindError> {
     with_mapped_elf(ip, |path, elf, bias| {
         let debug = open_separate_debuginfo(path, &elf);
-        let sym = match &debug {
-            Some(debug) => debug.elf()?.lookup_symbol(ip, bias),
-            None => elf.lookup_symbol(ip, bias),
-        }?;
+        let sym = lookup_with_fallback(
+            &elf,
+            debug.as_ref().and_then(|file| file.elf()),
+            None,
+            ip,
+            bias,
+        )?;
         Some(visit(sym))
     })
 }
 
-/// Like [`with_proc_symbol`], for `unw_get_proc_name`: without a separate debug file, look for a
-/// closer symbol in the file's MiniDebugInfo.
+/// Like [`with_proc_symbol`], for `unw_get_proc_name`: when neither a separate debug file nor
+/// the main ELF holds a covering symbol, look for a closer symbol in the file's MiniDebugInfo.
 pub fn with_proc_name<R>(
     ip: u64,
     visit: impl FnOnce(SymbolMatch<'_>) -> R,
 ) -> Result<R, UnwindError> {
     with_mapped_elf(ip, |path, elf, bias| {
-        if let Some(debug) = open_separate_debuginfo(path, &elf) {
-            return Some(visit(debug.elf()?.lookup_symbol(ip, bias)?));
+        let debug = open_separate_debuginfo(path, &elf);
+        let separate = debug
+            .as_ref()
+            .and_then(|file| file.elf()?.lookup_symbol(ip, bias));
+        if let Some(symbol) = separate
+            && symbol.st_size != 0
+        {
+            return Some(visit(symbol));
         }
         let main = elf.lookup_symbol(ip, bias);
+        let best = closer_symbol(separate, main);
         // Nothing can improve on a symbol that covers the address, and decompression is slow.
-        let embedded = match main {
+        let embedded = match best {
             Some(symbol) if symbol.st_size != 0 => None,
             _ => open_embedded_debuginfo(elf.gnu_debugdata().unwrap_or(&[])).ok(),
         };
         let found = embedded
             .as_ref()
             .and_then(|file| file.elf()?.lookup_symbol(ip, bias));
-        Some(visit(closer_symbol(main, found)?))
+        Some(visit(closer_symbol(best, found)?))
     })
+}
+
+fn lookup_with_fallback<'a>(
+    main_elf: &Elf64File<'a>,
+    separate_elf: Option<Elf64File<'a>>,
+    embedded_elf: Option<Elf64File<'a>>,
+    ip: u64,
+    bias: u64,
+) -> Option<SymbolMatch<'a>> {
+    let separate = separate_elf.and_then(|file| file.lookup_symbol(ip, bias));
+    // A covering symbol from separate debuginfo cannot be beaten by main or MiniDebugInfo.
+    if let Some(symbol) = separate
+        && symbol.st_size != 0
+    {
+        return Some(symbol);
+    }
+    let main = main_elf.lookup_symbol(ip, bias);
+    let best = closer_symbol(separate, main);
+    if best.is_some_and(|symbol| symbol.st_size != 0) {
+        return best;
+    }
+    let embedded = embedded_elf.and_then(|file| file.lookup_symbol(ip, bias));
+    closer_symbol(best, embedded)
 }
 
 fn procedure_gp(pltgot: u64, bias: u64, relocated: bool) -> Option<u64> {
@@ -648,5 +681,108 @@ mod tests {
         };
         assert_eq!(gp(bias, link), small);
         assert_eq!(gp(0, link), link);
+    }
+
+    #[test]
+    fn symbol_lookup_falls_back_from_separate_debuginfo_to_main_and_mini() {
+        extern crate std;
+        // Minimal ELF64 LE object with SHT_SYMTAB + SHT_STRTAB defining one STT_FUNC symbol.
+        let build_elf = |sym: Option<(&[u8], u64, u64)>| -> std::vec::Vec<u8> {
+            let mut strtab = std::vec![0u8];
+            let (name_off, value, size) = match sym {
+                Some((name, v, s)) => {
+                    let off = strtab.len() as u32;
+                    strtab.extend_from_slice(name);
+                    strtab.push(0);
+                    (off, v, s)
+                }
+                None => (0, 0, 0),
+            };
+            let mut symtab = std::vec![0u8; 24]; // STN_UNDEF
+            if sym.is_some() {
+                let mut e = [0u8; 24];
+                e[0..4].copy_from_slice(&name_off.to_le_bytes());
+                e[4] = 0x12; // STB_GLOBAL | STT_FUNC
+                e[6..8].copy_from_slice(&1u16.to_le_bytes()); // shndx != SHN_UNDEF
+                e[8..16].copy_from_slice(&value.to_le_bytes());
+                e[16..24].copy_from_slice(&size.to_le_bytes());
+                symtab.extend_from_slice(&e);
+            }
+            let sym_off = 64usize;
+            let str_off = sym_off + symtab.len();
+            let sh_off = (str_off + strtab.len()).next_multiple_of(8);
+            let mut buf = std::vec![0u8; sh_off + 3 * 64];
+            buf[0..4].copy_from_slice(b"\x7fELF");
+            buf[4] = 2; // ELFCLASS64
+            buf[5] = 1; // ELFDATA2LSB
+            buf[6] = 1; // EV_CURRENT
+            buf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+            buf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+            buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+            buf[40..48].copy_from_slice(&(sh_off as u64).to_le_bytes());
+            buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+            buf[58..60].copy_from_slice(&64u16.to_le_bytes());
+            buf[60..62].copy_from_slice(&3u16.to_le_bytes());
+            buf[sym_off..sym_off + symtab.len()].copy_from_slice(&symtab);
+            buf[str_off..str_off + strtab.len()].copy_from_slice(&strtab);
+            // Section 1: SHT_SYMTAB (type 2), link = 2, entsize = 24
+            let s1 = sh_off + 64;
+            buf[s1 + 4..s1 + 8].copy_from_slice(&2u32.to_le_bytes());
+            buf[s1 + 24..s1 + 32].copy_from_slice(&(sym_off as u64).to_le_bytes());
+            buf[s1 + 32..s1 + 40].copy_from_slice(&(symtab.len() as u64).to_le_bytes());
+            buf[s1 + 40..s1 + 44].copy_from_slice(&2u32.to_le_bytes());
+            buf[s1 + 56..s1 + 64].copy_from_slice(&24u64.to_le_bytes());
+            // Section 2: SHT_STRTAB (type 3)
+            let s2 = sh_off + 128;
+            buf[s2 + 4..s2 + 8].copy_from_slice(&3u32.to_le_bytes());
+            buf[s2 + 24..s2 + 32].copy_from_slice(&(str_off as u64).to_le_bytes());
+            buf[s2 + 32..s2 + 40].copy_from_slice(&(strtab.len() as u64).to_le_bytes());
+            buf
+        };
+
+        let empty = build_elf(None);
+        let sep_unsized = build_elf(Some((b"sep_unsized", 0x1000, 0)));
+        let sep_covering = build_elf(Some((b"sep_cover", 0x1000, 0x40)));
+        let main_covering = build_elf(Some((b"main_cover", 0x1000, 0x40)));
+        let main_empty = build_elf(None);
+        let mini_covering = build_elf(Some((b"mini_cover", 0x1000, 0x40)));
+
+        let e_empty = Elf64File::parse(&empty).unwrap();
+        let e_sep_unsized = Elf64File::parse(&sep_unsized).unwrap();
+        let e_sep_covering = Elf64File::parse(&sep_covering).unwrap();
+        let e_main_covering = Elf64File::parse(&main_covering).unwrap();
+        let e_main_empty = Elf64File::parse(&main_empty).unwrap();
+        let e_mini_covering = Elf64File::parse(&mini_covering).unwrap();
+
+        // Separate debuginfo misses -> falls back to main ELF.
+        let sym = lookup_with_fallback(&e_main_covering, Some(e_empty), None, 0x1010, 0).unwrap();
+        assert_eq!(sym.name, b"main_cover");
+
+        // Separate debuginfo has only an unsized symbol -> covering symbol in main wins.
+        let sym =
+            lookup_with_fallback(&e_main_covering, Some(e_sep_unsized), None, 0x1010, 0).unwrap();
+        assert_eq!(sym.name, b"main_cover");
+
+        // Separate debuginfo misses and main is empty -> falls back to MiniDebugInfo.
+        let sym = lookup_with_fallback(
+            &e_main_empty,
+            Some(e_empty),
+            Some(e_mini_covering),
+            0x1010,
+            0,
+        )
+        .unwrap();
+        assert_eq!(sym.name, b"mini_cover");
+
+        // Separate debuginfo covers the address -> wins over main and MiniDebugInfo.
+        let sym = lookup_with_fallback(
+            &e_main_covering,
+            Some(e_sep_covering),
+            Some(e_mini_covering),
+            0x1010,
+            0,
+        )
+        .unwrap();
+        assert_eq!(sym.name, b"sep_cover");
     }
 }

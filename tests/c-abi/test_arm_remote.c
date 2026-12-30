@@ -49,8 +49,9 @@
      fails before writing a register (`remote-resume-errors`).
    - A return is distinguished from a sample at the same PC across a DWARF row
      boundary, also on a warm cache.
-   - The resume callback sees the target PC, SP and R4, and a failed PC write
-     fails resume before the callback runs.
+   - The resume callback sees the target PC, SP and R4, a failed PC write
+     fails resume before the callback runs, and an unstepped Thumb stop at a
+     halfword PC without bit 0 (`0x1002`) succeeds.
    - A DWARF-only FDE reaches the caller where pinned remote libunwind stops
      (`arm-remote-dwarf-step`), with get_proc_name and get_elf_filename offsets.
    - Registered (dynamic list) EXIDX entries are walked. A registered
@@ -169,6 +170,7 @@ struct fixture {
     int upper_fp, deny_d31;
     int jit, jit_dynamic;
     int stop_dyn_list;
+    unw_word_t expect_resume_ip;
 };
 
 #ifdef __FreeBSD__
@@ -387,8 +389,8 @@ static int resume(unw_addr_space_t as, unw_cursor_t *cursor, void *arg)
         return 0;
     }
     assert(!f->deny_pc_write);
-    assert(f->regs[UNW_REG_IP] == SAVED_LR);
-    assert(f->regs[UNW_REG_SP] == STACK + 8);
+    assert(f->regs[UNW_REG_IP] == (f->expect_resume_ip ? f->expect_resume_ip : SAVED_LR));
+    assert(f->regs[UNW_REG_SP] == (f->expect_resume_ip ? STACK : STACK + 8));
     assert(f->regs[UNW_ARM_R4] == SAVED_R4);
     return -UNW_ESTOPUNWIND;
 }
@@ -982,6 +984,17 @@ int main(int argc, char **argv)
         assert(unw_resume(cursor) == -UNW_ESTOPUNWIND);
         f.deny_pc_write = 1;
         assert(unw_resume(cursor) == -UNW_EREADONLYREG);
+        /* A stopped Thumb target reports a halfword PC without bit 0. */
+        {
+            struct fixture tf = {
+                .regs = {[UNW_REG_IP] = CODE_START + 2, [UNW_REG_SP] = STACK,
+                         [UNW_ARM_R4] = SAVED_R4},
+                .expect_resume_ip = CODE_START + 2,
+            };
+            assert(unw_init_remote(cursor, as, &tf) == 0);
+            assert(unw_resume(cursor) == -UNW_ESTOPUNWIND);
+            assert(tf.regs[UNW_REG_IP] == CODE_START + 2);
+        }
         /* arm-remote-dwarf-step: assert a caller where pinned remote libunwind stops. */
         f.dwarf_only = 1;
         f.regs[UNW_REG_IP] = STOPPED_PC;

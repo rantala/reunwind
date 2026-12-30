@@ -9,7 +9,8 @@ use std::path::{Component, Path, PathBuf};
 use reunwind_core::{ByteOrder, MemoryAccess};
 use reunwind_dwarf::{
     CfiRegState, DebugFrameSection, FdeInfo, PointerBases, TableFormat, evaluate_cfi,
-    evaluate_cfi_ranges, parse_cie, parse_fde, read_encoded_pointer, search_unwind_table,
+    evaluate_cfi_ranges, parse_cie, parse_fde, read_encoded_pointer, read_encoded_scalar,
+    search_unwind_table,
 };
 
 use crate::cfi::{self, Kind, NRow, ProgCtx, RawRecord};
@@ -973,17 +974,21 @@ fn audit_cie(
         if let Some(a) = h.addr_size {
             b.addr_size = a;
         }
-        let direct = read_encoded_pointer(img, &mut cur, None, enc & 0x7f, &b);
-        let name = match direct {
-            Ok(Some(slot)) if enc & 0x80 != 0 => match syms.name_at(slot) {
-                Some(n) => n.strip_prefix("DW.ref.").unwrap_or(n).to_string(),
-                None => "indirect(no symbol at slot)".to_string(),
-            },
-            Ok(Some(target)) => syms
-                .name_at(target)
-                .map_or_else(|| "direct(no symbol)".to_string(), str::to_string),
-            Ok(None) => "omitted".to_string(),
-            Err(e) => format!("undecodable({e:?})"),
+        let name = if enc == 0xff {
+            "omitted".to_string()
+        } else {
+            let direct = read_encoded_pointer(img, &mut cur, None, enc & 0x7f, &b);
+            match direct {
+                Ok(Some(slot)) if enc & 0x80 != 0 => match syms.name_at(slot) {
+                    Some(n) => n.strip_prefix("DW.ref.").unwrap_or(n).to_string(),
+                    None => "indirect(no symbol at slot)".to_string(),
+                },
+                Ok(Some(target)) => syms
+                    .name_at(target)
+                    .map_or_else(|| "direct(no symbol)".to_string(), str::to_string),
+                Ok(None) => "omitted".to_string(),
+                Err(e) => format!("undecodable({e:?})"),
+            }
         };
         ctx.count(format!("personality:{name}"), 1);
     }
@@ -1039,6 +1044,7 @@ fn audit_cie(
                         code_align: r.code_align_factor,
                         fde_enc: r.fde_encoding,
                         addr_size: r.addr_size,
+                        segment_size: r.segment_size,
                         start_loc: 0,
                         end_loc: 0,
                         cfa_reg_defined: false,
@@ -1297,6 +1303,7 @@ fn audit_fde(
             code_align: f.cie.code_align_factor,
             fde_enc: f.cie.fde_encoding,
             addr_size: f.cie.addr_size,
+            segment_size: f.cie.segment_size,
             start_loc: f.initial_location,
             end_loc: f
                 .initial_location
@@ -1439,7 +1446,7 @@ fn audit_eh_frame_hdr(
         }
         _ => {}
     }
-    let count = match read_encoded_pointer(img, &mut cur, Some(end), cnt_enc, bases) {
+    let count = match read_encoded_scalar(img, &mut cur, Some(end), cnt_enc, bases.addr_size) {
         Ok(Some(c)) => c,
         Ok(None) => {
             ctx.count("hdr:no-search-table", 1);

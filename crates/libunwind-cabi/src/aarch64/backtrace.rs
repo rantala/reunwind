@@ -73,12 +73,15 @@ pub unsafe extern "C" fn unw_backtrace2(
 
 // SAFETY: Called by the backtrace entry points with unchanged SP and LR.
 // X2 supplies the internal PC to emit before the caller, or zero to omit it.
+//
+// FreeBSD's <execinfo.h> declares backtrace(3) with a size_t result, so fill the whole return
+// register. Callers that expect an int read its low half (AAPCS64 §6.4.2).
 #[unsafe(naked)]
 unsafe extern "C" fn capture_and_walk(
     _buffer: *mut *mut c_void,
     _size: c_int,
     _entry_pc: u64,
-) -> c_int {
+) -> isize {
     // AAPCS64 §6.1.1 and §6.5: the untouched link register holds the
     // return continuation and SP still belongs to the caller. Save both
     // before using a normal Rust function so neither its prologue nor
@@ -130,7 +133,7 @@ unsafe extern "C" fn walk_caller(
     size: c_int,
     context: *const c_void,
     entry_pc: u64,
-) -> c_int {
+) -> isize {
     if buffer.is_null() || size <= 0 {
         return 0;
     }
@@ -142,11 +145,11 @@ unsafe extern "C" fn walk_caller(
         count = 1;
     }
     if count == size {
-        return count;
+        return count as isize;
     }
 
     let Ok(mut cursor) = LocalCursor::from_backtrace_capture(context as usize as u64) else {
-        return count;
+        return count as isize;
     };
     cursor.set_return_address_lookup();
     // SAFETY: Count is below size, and the caller provides size writable slots.
@@ -159,7 +162,7 @@ unsafe extern "C" fn walk_context(
     size: c_int,
     context: *mut c_void,
     flags: c_int,
-) -> c_int {
+) -> isize {
     if buffer.is_null() || size <= 0 {
         return 0;
     }
@@ -182,7 +185,7 @@ unsafe fn collect(
     size: c_int,
     mut count: c_int,
     cursor: &mut LocalCursor,
-) -> c_int {
+) -> isize {
     loop {
         // SAFETY: The current count is strictly below size.
         unsafe {
@@ -198,7 +201,7 @@ unsafe fn collect(
                 Ok(true)
             )
         {
-            return count;
+            return count as isize;
         }
     }
 }

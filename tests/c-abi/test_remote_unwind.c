@@ -96,6 +96,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include "asan.h"
 #include "x86_64_context.h"
@@ -894,6 +896,32 @@ static void test_repeated_pop(void) {
     assert(unw_get_reg(&c, UNW_X86_64_RBX, &word) == 0 && word == stack[1]);
     assert(unw_get_save_loc(&c, UNW_X86_64_RBX, &loc) == 0);
     assert(loc.type == UNW_SLT_MEMORY && loc.u.addr == (uintptr_t)&stack[1]);
+}
+
+static void test_page_edge_prologue(void) {
+    size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+    uint8_t *area = mmap(NULL, 2 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(area != MAP_FAILED);
+    assert(mprotect(area + pg, pg, PROT_NONE) == 0);
+    area[16] = 0xe8; /* CALL rel32; keep 8+ readable bytes before it for follows_call */
+    unw_word_t caller = (uintptr_t)(area + 21);
+    /* 2-byte push %r12 followed by 1-byte nop right before the guard page. */
+    static const uint8_t insns[3] = {0x41, 0x54, 0x90};
+    memcpy(area + pg - 3, insns, sizeof(insns));
+    unw_word_t stack[2] = {0x123456789abcdef0ULL, caller};
+    struct remote_ctx ctx = {
+        .force_no_cfi = true,
+        .proc_start = (uintptr_t)(area + pg - 3),
+        .unreadable_addr = (uintptr_t)(area + pg),
+    };
+    CONTEXT_REGS(&ctx.uc)[REG_RIP] = (greg_t)(uintptr_t)(area + pg - 1);
+    CONTEXT_REGS(&ctx.uc)[REG_RSP] = (uintptr_t)stack;
+    unw_cursor_t c;
+    unw_word_t ip = 0, r12 = 0;
+    assert(unw_init_remote(&c, g_as, &ctx) == 0 && unw_step(&c) == 1);
+    assert(unw_get_reg(&c, UNW_REG_IP, &ip) == 0 && ip == caller);
+    assert(unw_get_reg(&c, UNW_X86_64_R12, &r12) == 0 && r12 == stack[0]);
+    assert(munmap(area, 2 * pg) == 0);
 }
 
 static void test_leaf_fallbacks(void) {
@@ -2150,6 +2178,7 @@ int main(void) {
     test_vsyscall_step();
     test_leaf_fallbacks();
     test_repeated_pop();
+    test_page_edge_prologue();
 
     /* 5. The configured libunwind-x86_64.h has no public FP columns.
        test_aarch64_remote exercises the shared SysV trampoline with V0. */

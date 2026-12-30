@@ -7,8 +7,10 @@
      with and without a captured vlenb. The PTRACE_VECTOR build reads it through
      libunwind-ptrace and an interposed ptrace(2) (`riscv-companion-vlenb`).
    - Samples each instruction of ordinary and compressed prologues and epilogues without
-     CFI, checking SP, s0, the return address and its save location. Two consecutive
-     frames test a return address at the end of the symbol.
+     CFI, checking SP, s0, the return address and its save location. Also covers Zcb ALU
+     instructions (`c.mul`, `c.not`) and reserved `LOAD` `funct3 = 7`
+     (`riscv-prologue-unknown-insn`). Two consecutive frames test a return address at the
+     end of the symbol.
    - With a valid DWARF row or a scanned prologue and a truncated stack, negative accessor
      errors propagate even when the link register is readable; a failed scanned prologue
      leaves SP, RA and saved registers unchanged so retrying after the error recovers.
@@ -569,6 +571,33 @@ static void check_prologue(unw_addr_space_t as, int pinned)
     assert(unw_init_remote(&cursor, as, &f) == 0);
     assert(unw_step(&cursor) == 1 && reg_value(&cursor, UNW_REG_IP) == INCOMING_RA);
     assert(reg_value(&cursor, UNW_REG_SP) == STACK_ADDR);
+
+    /* Zcb ALU instructions (RISC-V Unprivileged ISA §29.5.4) must not cancel
+       the prologue scan: c.addi sp,-32; c.sdsp ra,24(sp); c.sdsp s0,16(sp);
+       c.mul a0,a1; c.not a0. */
+    static const uint16_t zcb[] = {0x1101, 0xec06, 0xe822, 0x9d4d, 0x9d75};
+    f = normal_frame();
+    f.refuse_lookup = 1;
+    f.stack[2] = SAVED_FP;
+    f.stack[3] = CODE_END;
+    memcpy(f.code, zcb, sizeof(zcb));
+    f.regs[UNW_REG_IP] = CODE_START + sizeof(zcb);
+    assert(unw_init_remote(&cursor, as, &f) == 0);
+    assert(unw_step(&cursor) == 1);
+    assert(reg_value(&cursor, UNW_REG_IP) == CODE_END);
+    assert(reg_value(&cursor, UNW_REG_SP) == STACK_ADDR + 32);
+    assert(reg_value(&cursor, UNW_RISCV_X8) == SAVED_FP);
+
+    /* riscv-prologue-unknown-insn: LOAD with funct3 = 7 cancels the scan. */
+    if (!pinned) {
+        const uint32_t reserved_load = 0x00007503u;
+        memcpy(f.code + 4, &reserved_load, sizeof(reserved_load));
+        f.regs[UNW_REG_IP] = CODE_START + 8;
+        assert(unw_init_remote(&cursor, as, &f) == 0);
+        assert(unw_step(&cursor) == 1);
+        assert(reg_value(&cursor, UNW_REG_IP) == INCOMING_RA);
+        assert(reg_value(&cursor, UNW_REG_SP) == STACK_ADDR);
+    }
 
     /* get_proc_name is optional (unw_create_addr_space(3)). */
     unw_accessors_t accessors = *unw_get_accessors(as);

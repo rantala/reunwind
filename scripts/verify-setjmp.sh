@@ -5,7 +5,8 @@ set -euo pipefail
 
 # Check libunwind-setjmp for one target and run its C fixtures.
 # Environment: SETJMP_TARGET (Rust target, default: host), CC (its C compiler),
-# SETJMP_RUNNER (command that runs its programs, such as "qemu-aarch64 -L <sysroot>").
+# SETJMP_RUNNER (command that runs its programs, such as "qemu-aarch64 -L <sysroot>"),
+# REUNWIND_PROFILE (debug or release, default: debug).
 cd "$(dirname "$0")/.."
 host=$(rustc -vV | sed -n 's/^host: //p')
 target=${SETJMP_TARGET:-$host}
@@ -36,8 +37,17 @@ elif [[ $target == *-musl* ]]; then
 else
     cc=${CC:-cc}
 fi
-cargo build --locked --target "$target" -p libunwind-setjmp-cabi -p libunwind-cabi -p "libunwind-cabi-$arch"
-build=$(realpath "${CARGO_TARGET_DIR:-target}")/$target/debug
+profile=${REUNWIND_PROFILE:-debug}
+cargo_args=()
+if [[ $profile == release ]]; then
+    cargo_args=(--release)
+    export RUSTFLAGS="${RUSTFLAGS:-} -Cforce-unwind-tables=yes"
+elif [[ $profile != debug ]]; then
+    echo "Unsupported REUNWIND_PROFILE $profile" >&2
+    exit 1
+fi
+cargo build --locked --target "$target" "${cargo_args[@]}" -p libunwind-setjmp-cabi -p libunwind-cabi -p "libunwind-cabi-$arch"
+build=$(realpath "${CARGO_TARGET_DIR:-target}")/$target/$profile
 out=$(realpath "${CARGO_TARGET_DIR:-target}")/setjmp/$target
 mkdir -p "$out/lib" "$out/upstream-test-include"
 # Upstream tests include "compiler.h"; expose only that file, not upstream's private headers.
@@ -73,15 +83,17 @@ shared=(-L"$out/lib" -Wl,--disable-new-dtags "-Wl,-rpath,$out/lib" "-Wl,-rpath-l
 static=(-static "$build/libunwind_setjmp.a" "$build/libunwind.a")
 for link in shared static; do
     declare -n libs=$link
-    for opt in -O0 -O2; do
-        fixture="$out/setjmp-$link$opt"
-        "$cc" -std=c11 "$opt" -Wall -Wextra -Werror -Wno-clobbered -fasynchronous-unwind-tables \
+    for opt in "-O0" "-O2" "-O2 -fomit-frame-pointer"; do
+        read -r -a opt_flags <<<"$opt"
+        suffix=${opt// /}
+        fixture="$out/setjmp-$link$suffix"
+        "$cc" -std=c11 "${opt_flags[@]}" -Wall -Wextra -Werror -Wno-clobbered -fasynchronous-unwind-tables \
             "${flags[@]}" tests/c-abi/test_setjmp.c "${libs[@]}" -pthread -o "$fixture"
         timeout 60 "${runner[@]}" "$fixture"
-        "$cc" "$opt" -fasynchronous-unwind-tables "${flags[@]}" -D_GNU_SOURCE -I"$out/upstream-test-include" \
+        "$cc" "${opt_flags[@]}" -fasynchronous-unwind-tables "${flags[@]}" -D_GNU_SOURCE -I"$out/upstream-test-include" \
             vendor/libunwind/tests/test-setjmp.c "${libs[@]}" -o "$fixture-upstream"
         timeout 60 "${runner[@]}" "$fixture-upstream"
-        echo "PASS: $target $link$opt upstream test-setjmp"
+        echo "PASS: $target $link$suffix upstream test-setjmp"
     done
 done
 echo "PASS: $target libunwind-setjmp"

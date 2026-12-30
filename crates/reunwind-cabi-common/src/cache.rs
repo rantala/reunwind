@@ -11,7 +11,7 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use reunwind_core::{UnwCachingPolicy, UnwindError};
 use reunwind_dwarf::{CfaRule, CfiRegState, RegRule};
 
-use crate::abi::{UnwProcInfo, UnwTdepProcInfo};
+use crate::abi::{CacheTarget, UnwProcInfo, UnwTdepProcInfo};
 use crate::registry::DynListState;
 
 /// Number of independently locked shards in the register-state cache (power of two).
@@ -342,15 +342,19 @@ impl RsCache {
     pub fn lookup_context(
         &self,
         policy: &AtomicI32,
-        target: Option<u64>,
+        target: CacheTarget<'_>,
     ) -> Option<(RsCacheEpoch, u64)> {
         let epoch = self.epoch();
         let policy = policy.load(Ordering::Relaxed);
         if policy == UnwCachingPolicy::None as c_int {
             return None;
         }
-        let tag = if let Some(target) = target {
-            target
+        let tag = if target.is_keyed() {
+            // Avoid colliding a null callback argument with the global tag `0`.
+            if target.arg() == 0 {
+                return None;
+            }
+            target.arg()
         } else if policy == UnwCachingPolicy::PerThread as c_int {
             current_thread_tag()
         } else {
@@ -365,7 +369,7 @@ impl RsCache {
     pub(crate) fn dyn_list_address(
         &self,
         policy: &AtomicI32,
-        target: Option<u64>,
+        target: CacheTarget<'_>,
         fetch: impl FnOnce() -> Result<Option<u64>, UnwindError>,
     ) -> Result<Option<u64>, UnwindError> {
         let Some((epoch, thread_tag)) = self.lookup_context(policy, target) else {
@@ -431,7 +435,7 @@ impl RsCache {
     pub fn lookup_or_fetch<R>(
         &self,
         policy: &AtomicI32,
-        target: Option<u64>,
+        target: CacheTarget<'_>,
         ip: u64,
         fetch: impl FnOnce() -> Result<(UnwProcInfo, CfiRegState, bool), UnwindError>,
         consume: impl FnOnce(UnwProcInfo, &CfiRegState) -> R,

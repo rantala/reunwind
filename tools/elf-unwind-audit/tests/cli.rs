@@ -889,3 +889,155 @@ fn oracles_handle_leading_dash_and_non_utf8_filenames() {
         "{text}"
     );
 }
+
+#[test]
+fn eh_frame_hdr_rejects_non_scalar_and_negative_fde_counts() {
+    let dir = TempDir::new("fde-count");
+    for (name, cnt_enc, cnt_bytes) in [
+        ("indirect", 0x83u8, 0u32.to_le_bytes()), // DW_EH_PE_indirect | udata4
+        ("pcrel", 0x1b, 0u32.to_le_bytes()),      // DW_EH_PE_pcrel | sdata4
+        ("negative", 0x0b, (-1i32).to_le_bytes()), // sdata4 = -1
+    ] {
+        // version=1, eh_frame_ptr=pcrel sdata4 (offset 4), fde_count=cnt_enc, table=omit
+        let mut data = vec![1, 0x1b, cnt_enc, 0xff, 8, 0, 0, 0];
+        data.extend_from_slice(&cnt_bytes);
+        data.extend_from_slice(&[0u8; 4]);
+        let file = elf64(
+            |at| {
+                vec![
+                    (PT_LOAD, at, 0x1000, data.len() as u64, data.len() as u64),
+                    (PT_GNU_EH_FRAME, at, 0x1000, 12, 12),
+                ]
+            },
+            2,
+            &data,
+        );
+        let text = records(&dir.write(name, &file));
+        assert!(
+            text.contains("anom:eh-frame-hdr-fde-count-undecodable"),
+            "{name}: {text}"
+        );
+    }
+}
+
+#[test]
+fn cie_omitted_personality_is_counted_as_omitted() {
+    let dir = TempDir::new("pers-omit");
+    // .eh_frame with a single CIE "zP" whose personality encoding is DW_EH_PE_omit (0xff),
+    // mapped in a PT_LOAD segment with SHF_ALLOC.
+    let mut cie = vec![
+        0x10, 0, 0, 0, // length = 16
+        0, 0, 0, 0, // CIE id = 0
+        1, // version
+        b'z', b'P', 0,    // augmentation
+        1,    // code_align
+        0x78, // data_align = -8
+        16,   // ra = 16
+        1,    // aug len = 1
+        0xff, // DW_EH_PE_omit
+    ];
+    cie.resize(20, 0);
+    // Build ELF64 with 1 PT_LOAD covering .eh_frame at vaddr 0x1000.
+    let mut file = elf64(
+        |at| vec![(PT_LOAD, at, 0x1000, cie.len() as u64, cie.len() as u64)],
+        1,
+        &cie,
+    );
+    let shstrtab = b"\0.eh_frame\0.shstrtab\0";
+    let eh_off = 64u64 + 56;
+    let str_off = file.len() as u64;
+    file.extend_from_slice(shstrtab);
+    let shoff = file.len() as u64;
+    let mut shdrs = vec![0u8; 64]; // SHT_NULL
+    let push_shdr =
+        |out: &mut Vec<u8>, name: u32, ty: u32, flags: u64, addr: u64, off: u64, sz: u64| {
+            out.extend_from_slice(&name.to_le_bytes());
+            out.extend_from_slice(&ty.to_le_bytes());
+            out.extend_from_slice(&flags.to_le_bytes());
+            out.extend_from_slice(&addr.to_le_bytes());
+            out.extend_from_slice(&off.to_le_bytes());
+            out.extend_from_slice(&sz.to_le_bytes());
+            out.extend_from_slice(&[0u8; 24]); // link, info, addralign, entsize
+        };
+    push_shdr(&mut shdrs, 1, 1, 2, 0x1000, eh_off, cie.len() as u64); // SHF_ALLOC = 2
+    push_shdr(&mut shdrs, 11, 3, 0, 0, str_off, shstrtab.len() as u64);
+    file.extend_from_slice(&shdrs);
+    file[40..48].copy_from_slice(&shoff.to_le_bytes());
+    file[58..60].copy_from_slice(&64u16.to_le_bytes());
+    file[60..62].copy_from_slice(&3u16.to_le_bytes());
+    file[62..64].copy_from_slice(&2u16.to_le_bytes());
+
+    let text = records(&dir.write("omit", &file));
+    assert!(text.contains("personality:omitted\t1"), "{text}");
+}
+
+#[test]
+fn nonzero_oracle_exit_does_not_flush_partial_fde_or_report_missing() {
+    let dir = TempDir::new("oracle-nonzero");
+    let exe = std::env::current_exe().unwrap();
+    // Print heading + first FDE header (with partial rows, no blank line terminator) then exit 2.
+    let script = concat!(
+        "#!/bin/sh\n",
+        "readelf -wN --debug-dump=frames-interp -- \"$2\" | awk '",
+        "/^Contents of the \\.eh_frame section:/ { on = 1 } ",
+        "on { print; if ($0 ~ / FDE /) n++; if (n == 2) exit 2 } ",
+        "END { exit 2 }'\n",
+        "exit 2\n",
+    );
+    let tool = dir.write("readelf-fail", script.as_bytes());
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_elf-unwind-audit"))
+        .args(["file", "--no-llvm", "--readelf"])
+        .arg(&tool)
+        .arg(&exe)
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("oracle:readelf-fail:nonzero-exit\t1"),
+        "{text}"
+    );
+    assert!(!text.contains("fde-missing-in-oracle-output"), "{text}");
+    assert!(!text.contains("no FDE recognized"), "{text}");
+}
+
+#[test]
+fn scan_fails_immediately_when_records_tsv_cannot_be_created() {
+    let dir = TempDir::new("records-dir");
+    let input = dir.0.join("in");
+    let out_dir = dir.0.join("out");
+    fs::create_dir(&input).unwrap();
+    fs::create_dir_all(out_dir.join("records.tsv")).unwrap();
+    let file = elf64(|at| vec![(PT_LOAD, at, 0x1000, 16, 16)], 1, &[0; 16]);
+    fs::write(input.join("a"), file).unwrap();
+    // Block worker spawn too; scan must still fail at records.tsv creation without spawning workers.
+    let result = audit(
+        &["scan", "--jobs", "2", "--out", out_dir.to_str().unwrap()],
+        &[&input],
+    );
+    assert_eq!(result.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("records.tsv"),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(!out_dir.join("worker-0.stderr").exists());
+}
+
+#[test]
+fn empty_gnu_build_id_note_is_ignored_in_section_and_phdr() {
+    let dir = TempDir::new("empty-build-id");
+    let mut note = [4u32, 0, 3].map(u32::to_le_bytes).concat();
+    note.extend_from_slice(b"GNU\0");
+    // SHT_NOTE = 7, PT_NOTE = 4.
+    let sec_file = elf64_sections(&[(b".note.gnu.build-id", 7, &note)]);
+    let sec_text = records(&dir.write("sec", &sec_file));
+    assert!(!sec_text.contains("build_id:0"), "{sec_text}");
+    let phdr_file = elf64(
+        |at| vec![(4, at, 0, note.len() as u64, note.len() as u64)],
+        1,
+        &note,
+    );
+    let phdr_text = records(&dir.write("phdr", &phdr_file));
+    assert!(!phdr_text.contains("build_id:0"), "{phdr_text}");
+}

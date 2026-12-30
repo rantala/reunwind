@@ -9,7 +9,8 @@
      at its advertised save slot, and the accessor reads that number
      (`arm-local-vfp-alias`). unw_set_fpreg also updates a caller's real D8 spill.
      A call through a null pointer steps, and unless `--pinned-local` backtraces, to
-     its caller (`null-call-recovery`).
+     its caller (`null-call-recovery`). Local resume also rejects zero and
+     halfword-only misaligned IPs (`pc & 3 == 2`).
    - direct, walk, caller, caller-direct: a SIGUSR1 handler on an alternate stack
      starts from the signal context or walks through the restorer
      (`arm-sigreturn-recognition`), then resumes the interrupted frame or its
@@ -34,6 +35,7 @@
 /* Ordinary resume must return to the captured instruction set and stack with
    the value supplied for r0. Both -marm and -mthumb use the public capture. */
 static volatile sig_atomic_t continued;
+static int pinned_local;
 static void ordinary(void)
 {
     unw_context_t uc = {0};
@@ -67,6 +69,14 @@ static void ordinary(void)
     assert(a->access_fpreg(unw_local_addr_space, loc.u.regnum, &fp, 0, &uc) == 0 && fp == 73.0L);
 #endif
     assert(unw_set_reg(&c, UNW_ARM_R0, 73) == 0);
+    if (!pinned_local) {
+        unw_cursor_t bad;
+        assert(unw_init_local(&bad, &uc) == 0);
+        assert(unw_set_reg(&bad, UNW_REG_IP, ((uintptr_t)ordinary & ~3u) + 2) == 0);
+        assert(unw_resume(&bad) == -UNW_EINVALIDIP);
+        assert(unw_set_reg(&bad, UNW_REG_IP, 0) == 0);
+        assert(unw_resume(&bad) == -UNW_EINVALIDIP);
+    }
     continued = 1;
     unw_resume(&c);
     assert(0);
@@ -162,7 +172,6 @@ extern void arm_null_outer(void);
 extern const char arm_after_zero[], arm_null_outer_start[], arm_null_outer_end[];
 static volatile sig_atomic_t saw_null_call;
 /* unw_backtrace lives in the local library, which stops at the zero PC in the pin. */
-static int pinned_local;
 
 __asm__(".text\n.syntax unified\n.arm\n.balign 4\n"
         ".type arm_null_caller,%function\n"

@@ -162,6 +162,15 @@ void check_ptrace_accessors(unw_addr_space_t as, void *ui, pid_t child)
         assert(aligned_only_reads >= 2);
         assert(pi.handler == 0x12345678u);
         _UPT_put_unwind_info(aligned_as, &pi, ui);
+        const unw_word_t vdso = vdso_base();
+        if (vdso) {
+            char vdso_name[64];
+            aligned_only_reads = 0;
+            if (_UPT_find_proc_info(aligned_as, vdso, &pi, 1, ui) == 0)
+                _UPT_put_unwind_info(aligned_as, &pi, ui);
+            (void)_UPT_get_proc_name(aligned_as, vdso, vdso_name, sizeof(vdso_name), &off, ui);
+            assert(aligned_only_reads > 0);
+        }
         unw_destroy_addr_space(aligned_as);
 
         custom.access_mem = refuse_memory;

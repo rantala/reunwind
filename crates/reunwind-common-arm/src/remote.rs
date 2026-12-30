@@ -325,6 +325,8 @@ impl RemoteCursor {
 
     fn install_registers(&self) -> Result<(), UnwindError> {
         // DEVIATION(resume-zero-ip, unw_resume man page): As on AArch64.
+        // Remote accessors such as ptrace report a Thumb PC without bit 0
+        // (see docs/intended-behaviour.md).
         if self.frame.pc() & !1 == 0 {
             return Err(UnwindError::InvalidIp);
         }
@@ -517,18 +519,21 @@ impl RemoteCursor {
                 fn _U_dyn_info_list_addr() -> u32;
             }
             // SAFETY: The public registry head has process lifetime.
-            let (state, seen) = unsafe {
-                (
-                    reunwind_cabi_common::registry::DynListState::shared(
-                        _U_dyn_info_list_addr() as *const _
-                    ),
-                    &(*target.as_ptr).dyn_list_key,
-                )
-            };
-            // DEVIATION(dyn-registration-flushes-cache, _U_dyn_cancel man page): Invalidate
-            // cached DWARF rows when the shared JIT list changes.
-            cache.sync_dyn_list(seen, state);
-            skip_registered = state.cancels_silently();
+            let list =
+                unsafe { _U_dyn_info_list_addr() as *const reunwind_core::UnwDynInfoList<u32> };
+            if !list.is_null() {
+                // SAFETY: Non-null list points to the process-lifetime registry header.
+                let (state, seen) = unsafe {
+                    (
+                        reunwind_cabi_common::registry::DynListState::shared(list),
+                        &(*target.as_ptr).dyn_list_key,
+                    )
+                };
+                // DEVIATION(dyn-registration-flushes-cache, _U_dyn_cancel man page): Invalidate
+                // cached DWARF rows when the shared JIT list changes.
+                cache.sync_dyn_list(seen, state);
+                skip_registered = state.cancels_silently();
+            }
         }
         let context = cache.lookup_context(policy, cache_target);
         let registration = target.registered(ip, 1)?;
@@ -914,7 +919,7 @@ pub unsafe fn get_save_loc(cursor: *mut UnwCursor, reg: c_int, loc: *mut UnwSave
     let max_mem = if (D0..=D31).contains(&reg) {
         u64::from(UnwWord::MAX) - 7
     } else {
-        u64::from(UnwWord::MAX)
+        u64::from(UnwWord::MAX) - 3
     };
     let (kind, u) = match location {
         RegisterLocation::Reg(regnum) => (UnwSaveLocType::Reg, UnwSaveLocUnion { regnum }),
@@ -1378,6 +1383,93 @@ mod regression_tests {
             let mut got = 0;
             assert_eq!(get_reg(&mut cursor, 4, &mut got), 0);
             assert_eq!(got, 0xdead_beef);
+        }
+    }
+
+    #[test]
+    fn remote_resume_accepts_thumb_halfword_pc_and_save_loc_rejects_wrapping_gpr_addr() {
+        static RESUME_CALLS: AtomicI32 = AtomicI32::new(0);
+        unsafe extern "C" fn mock_pc_reg(
+            _: UnwAddrSpacePtr,
+            reg: c_int,
+            val: *mut UnwWord,
+            write: c_int,
+            _: *mut c_void,
+        ) -> c_int {
+            if write == 0 && !val.is_null() {
+                // SAFETY: Caller supplies a writable word.
+                unsafe {
+                    *val = if reg == PC as c_int { 0x1002 } else { 0x2000 };
+                }
+            }
+            0
+        }
+        unsafe extern "C" fn mock_resume(
+            _: UnwAddrSpacePtr,
+            _: *mut UnwCursor,
+            _: *mut c_void,
+        ) -> c_int {
+            RESUME_CALLS.fetch_add(1, Ordering::Relaxed);
+            UnwindError::StopUnwind.to_c_return()
+        }
+        unsafe extern "C" fn mock_pc_mem(
+            _: UnwAddrSpacePtr,
+            _: UnwWord,
+            val: *mut UnwWord,
+            _: c_int,
+            _: *mut c_void,
+        ) -> c_int {
+            if !val.is_null() {
+                // SAFETY: Caller supplies a writable word.
+                unsafe { *val = 0 };
+            }
+            0
+        }
+        static SPACE: LocalSpace<{ crate::CURSOR_WORDS }, UnwFpreg, UnwWord> = {
+            let mut acc = UnwAccessors::empty();
+            acc.access_reg = Some(mock_pc_reg);
+            acc.access_mem = Some(mock_pc_mem);
+            acc.resume = Some(mock_resume);
+            LocalSpace::new(acc)
+        };
+        RESUME_CALLS.store(0, Ordering::Relaxed);
+        let mut cursor = UnwCursor::default();
+        // SAFETY: Static address space and valid cursor storage.
+        unsafe {
+            assert_eq!(init_remote(&mut cursor, SPACE.as_ptr(), ptr::null_mut()), 0);
+            assert_eq!(resume(&mut cursor), UnwindError::StopUnwind.to_c_return());
+            assert_eq!(RESUME_CALLS.load(Ordering::Relaxed), 1);
+
+            for bad_pc in [0, 1] {
+                assert_eq!(set_reg(&mut cursor, PC as c_int, bad_pc), 0);
+                assert_eq!(resume(&mut cursor), UnwindError::InvalidIp.to_c_return());
+            }
+            assert_eq!(RESUME_CALLS.load(Ordering::Relaxed), 1);
+
+            let mut c = RemoteCursor::load(&mut cursor).unwrap();
+            let mut row = CfiRegState::new(14, 4, false);
+            row.cfa = reunwind_dwarf::CfaRule::RegisterOffset { reg: SP, offset: 0 };
+            // R4 at 0xFFFF_FFFD wraps a 4-byte slot; R5 at 0xFFFF_FFFC fits.
+            row.set_reg_rule(4, reunwind_dwarf::RegRule::Offset(0xFFFF_DFFD))
+                .unwrap();
+            row.set_reg_rule(5, reunwind_dwarf::RegRule::Offset(0xFFFF_DFFC))
+                .unwrap();
+            row.set_reg_rule(14, reunwind_dwarf::RegRule::ValOffset(0))
+                .unwrap();
+            assert_eq!(c.apply_dwarf(&row, None), Ok(true));
+            let (state, claim) = c.into_parts();
+            (&raw mut cursor)
+                .cast::<RemoteCursor>()
+                .write_unaligned(state);
+            drop(claim);
+
+            let mut loc = core::mem::MaybeUninit::<UnwSaveLoc>::uninit();
+            assert_eq!(get_save_loc(&mut cursor, 4, loc.as_mut_ptr()), 0);
+            assert_eq!(loc.assume_init().kind, UnwSaveLocType::None);
+            assert_eq!(get_save_loc(&mut cursor, 5, loc.as_mut_ptr()), 0);
+            let r5 = loc.assume_init();
+            assert_eq!(r5.kind, UnwSaveLocType::Memory);
+            assert_eq!(r5.u.addr, 0xFFFF_FFFC);
         }
     }
 }

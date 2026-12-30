@@ -106,18 +106,18 @@ case "$MODE" in
         ;;
 esac
 
-TMPDIR="$(mktemp -d)"
-trap 'rm -rf "$TMPDIR"' EXIT
+WORKDIR="$(mktemp -d)"
+trap 'rm -rf "$WORKDIR"' EXIT
 REF_DIR="$(cd "$(dirname "$REF_SO")" && pwd)"
 
 echo "==> Differential test ($MODE): reunwind vs $REF_SO"
 CFLAGS=(-std=c11 -O1 -fno-omit-frame-pointer -fno-optimize-sibling-calls -Wall -Wextra -Werror)
 cc "${CFLAGS[@]}" -I"$STAGE/include" "$ROOT/tests/c-abi/test_diff_oracle.c" \
     -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind -ldl \
-    -o "$TMPDIR/oracle-rust"
+    -o "$WORKDIR/oracle-rust"
 cc "${CFLAGS[@]}" -I"$STAGE/include" "$ROOT/tests/c-abi/test_diff_oracle.c" \
     "$REF_SO" -Wl,-rpath,"$REF_DIR" -ldl \
-    -o "$TMPDIR/oracle-ref"
+    -o "$WORKDIR/oracle-ref"
 
 # The libraries may share a SONAME; make sure each oracle loads the intended one.
 check_loaded() {
@@ -131,8 +131,8 @@ check_loaded() {
     fi
 }
 REF_SONAME="$(readelf -d "$REF_SO" | sed -n 's/.*(SONAME).*\[\(.*\)\]/\1/p')"
-check_loaded "$TMPDIR/oracle-rust" libunwind.so.11 "$STAGE/lib"
-check_loaded "$TMPDIR/oracle-ref" "$REF_SONAME" "$REF_DIR"
+check_loaded "$WORKDIR/oracle-rust" libunwind.so.11 "$STAGE/lib"
+check_loaded "$WORKDIR/oracle-ref" "$REF_SONAME" "$REF_DIR"
 
 # Run the same x86-64 C probes against both implementations. The probes
 # check the documented differences directly, outside the text comparison.
@@ -148,22 +148,22 @@ for fixture in test_eh_frame_hdr test_expression_stack test_native_cache test_pl
         extra=(-fuse-ld=lld "$ROOT/tests/c-abi/overlapping_fdes.S")
     fi
     cc "${CFLAGS[@]}" "${extra[@]}" -DUNW_LOCAL_ONLY -pthread -I"$STAGE/include" "$ROOT/tests/c-abi/$fixture.c" \
-        -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind -o "$TMPDIR/$fixture"
-    LD_LIBRARY_PATH="$STAGE/lib" "$TMPDIR/$fixture"
+        -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind -o "$WORKDIR/$fixture"
+    LD_LIBRARY_PATH="$STAGE/lib" "$WORKDIR/$fixture"
     if [[ $fixture == test_overlapping_fdes ]]; then
         # Keep the live index and record bytes, but hide the section bounds
         # needed to verify an enclosing match (overlapping-fdes).
-        objcopy --rename-section .eh_frame=.unnamed "$TMPDIR/$fixture" "$TMPDIR/no-section"
-        LD_LIBRARY_PATH="$STAGE/lib" "$TMPDIR/no-section" --no-section
+        objcopy --rename-section .eh_frame=.unnamed "$WORKDIR/$fixture" "$WORKDIR/no-section"
+        LD_LIBRARY_PATH="$STAGE/lib" "$WORKDIR/no-section" --no-section
     fi
     if [[ $MODE == strict && $REF_SONAME == libunwind.so.11 ]]; then
-        check_loaded "$TMPDIR/$fixture" "$REF_SONAME" "$REF_DIR"
-        LD_LIBRARY_PATH="$REF_DIR" "$TMPDIR/$fixture" --pinned
+        check_loaded "$WORKDIR/$fixture" "$REF_SONAME" "$REF_DIR"
+        LD_LIBRARY_PATH="$REF_DIR" "$WORKDIR/$fixture" --pinned
     fi
 done
 
-LD_LIBRARY_PATH="$STAGE/lib" "$TMPDIR/oracle-rust" >"$TMPDIR/out-rust.txt"
-LD_LIBRARY_PATH="$REF_DIR" "$TMPDIR/oracle-ref" >"$TMPDIR/out-ref.txt"
+LD_LIBRARY_PATH="$STAGE/lib" "$WORKDIR/oracle-rust" >"$WORKDIR/out-rust.txt"
+LD_LIBRARY_PATH="$REF_DIR" "$WORKDIR/oracle-ref" >"$WORKDIR/out-ref.txt"
 
 if [ "$MODE" = legacy ]; then
     # See the header comment for the upstream commits behind each rewrite.
@@ -184,8 +184,8 @@ if [ "$MODE" = legacy ]; then
             { print }
         ' "$1"
     }
-    normalize_legacy "$TMPDIR/out-ref.txt" >"$TMPDIR/cmp-ref.txt"
-    normalize_legacy "$TMPDIR/out-rust.txt" >"$TMPDIR/cmp-rust.txt"
+    normalize_legacy "$WORKDIR/out-ref.txt" >"$WORKDIR/cmp-ref.txt"
+    normalize_legacy "$WORKDIR/out-rust.txt" >"$WORKDIR/cmp-rust.txt"
 else
     # elf-symbol-ranking: accept a glibc internal STB_LOCAL `__GI_` / `__GI___`
     # alias prefix on a reference `lib` frame only when stripping it makes that
@@ -205,11 +205,11 @@ else
             }
             print line
         }
-    ' "$TMPDIR/out-rust.txt" "$TMPDIR/out-ref.txt" >"$TMPDIR/cmp-ref.txt"
-    cp "$TMPDIR/out-rust.txt" "$TMPDIR/cmp-rust.txt"
+    ' "$WORKDIR/out-rust.txt" "$WORKDIR/out-ref.txt" >"$WORKDIR/cmp-ref.txt"
+    cp "$WORKDIR/out-rust.txt" "$WORKDIR/cmp-rust.txt"
 fi
 
-if diff -u "$TMPDIR/cmp-ref.txt" "$TMPDIR/cmp-rust.txt"; then
+if diff -u "$WORKDIR/cmp-ref.txt" "$WORKDIR/cmp-rust.txt"; then
     echo "PASS: reunwind output matches $REF_SO ($MODE)"
 else
     echo "FAIL: differential output mismatch between $REF_SO and reunwind ($MODE)" >&2

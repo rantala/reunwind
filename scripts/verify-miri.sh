@@ -21,7 +21,7 @@ cargo +nightly miri test --locked -p reunwind-cabi-common --lib "$@" \
     --skip copy_name_initializes_only_the_c_string \
     --skip copy_name_saturates_offset_below_start
 
-cargo +nightly miri test --locked -p libunwind-cabi-riscv --lib "$@"
+cargo +nightly miri test --locked -p libunwind-cabi-riscv -p libunwind-setjmp-cabi --lib "$@"
 
 # Select tests that need neither live process mappings nor memory probes.
 cargo +nightly miri test --locked -p reunwind-os --lib "$@" \

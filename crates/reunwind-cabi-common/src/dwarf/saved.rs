@@ -6,6 +6,7 @@
 //! apply them after put_unwind_info has released the original CIE and FDE.
 
 use core::ffi::{c_int, c_void};
+use core::mem::offset_of;
 
 use reunwind_core::{ByteOrder, MemoryAccess, UnwindError};
 use reunwind_dwarf::CfiRegState;
@@ -18,12 +19,32 @@ struct Header {
     big_endian: u8,
 }
 
+const _: () = assert!(offset_of!(Header, row) == 0);
+const _: () = assert!(align_of::<Header>() <= 8);
+
 // Keep common rows on the stack. A temporary mapping bounds stack use for
 // larger rows during unw_reg_states_iterate(3). See docs/intended-behaviour.md.
-#[repr(C)]
+// Store raw bytes for the header so struct and enum padding stay zero-initialized.
+#[repr(C, align(8))]
 struct Inline {
-    header: Header,
+    header: [u8; size_of::<Header>()],
     bytes: [u8; 256],
+}
+
+fn write_header(
+    dst: &mut [u8; size_of::<Header>()],
+    row: &CfiRegState,
+    format: c_int,
+    big_endian: u8,
+) {
+    // SAFETY: `Header` starts with `row: CfiRegState` (asserted above) and `dst` has
+    // `size_of::<Header>() >= size_of::<CfiRegState>()` exclusive writable bytes.
+    let row_dst = unsafe { &mut *dst.as_mut_ptr().cast::<[u8; size_of::<CfiRegState>()]>() };
+    row.write_raw_initialized(row_dst);
+    dst[size_of::<CfiRegState>()..].fill(0);
+    let fmt_off = offset_of!(Header, format);
+    dst[fmt_off..fmt_off + size_of::<c_int>()].copy_from_slice(&format.to_ne_bytes());
+    dst[offset_of!(Header, big_endian)] = big_endian;
 }
 
 /// The expression bytes appended to a saved row, at the addresses they were copied from.
@@ -101,14 +122,7 @@ pub fn emit_saved_state(
     row: &CfiRegState,
     callback: impl FnOnce(*mut c_void, usize) -> c_int,
 ) -> c_int {
-    let mut inline = Inline {
-        header: Header {
-            row: *row,
-            format,
-            big_endian: u8::from(memory.byte_order() == ByteOrder::Big),
-        },
-        bytes: [0; 256],
-    };
+    let big_endian = u8::from(memory.byte_order() == ByteOrder::Big);
     let Some(expressions) = expression_bytes(row) else {
         return UnwindError::NoMem.to_c_return();
     };
@@ -125,10 +139,15 @@ pub fn emit_saved_state(
         }
         Ok::<(), UnwindError>(())
     };
-    if let Some(bytes) = inline.bytes.get_mut(..expressions) {
-        if let Err(e) = copy(bytes) {
+    if expressions <= 256 {
+        let mut inline = Inline {
+            header: [0; size_of::<Header>()],
+            bytes: [0; 256],
+        };
+        if let Err(e) = copy(&mut inline.bytes[..expressions]) {
             return e.to_c_return();
         }
+        write_header(&mut inline.header, row, format, big_endian);
         return callback((&raw mut inline).cast(), size);
     }
     let Some(ptr) = mmap_pool::alloc_bytes(size) else {
@@ -140,8 +159,9 @@ pub fn emit_saved_state(
         unsafe { core::slice::from_raw_parts_mut(ptr.add(size_of::<Header>()), expressions) };
     let result = match copy(bytes) {
         Ok(()) => {
-            // SAFETY: The mapping starts at a page boundary and the header fits.
-            unsafe { ptr.cast::<Header>().write(inline.header) };
+            // SAFETY: The mapping starts at a page boundary and has exclusive room for Header.
+            let header = unsafe { &mut *ptr.cast::<[u8; size_of::<Header>()]>() };
+            write_header(header, row, format, big_endian);
             callback(ptr.cast(), size)
         }
         Err(e) => e.to_c_return(),
@@ -270,6 +290,54 @@ mod tests {
                 |_, _| unreachable!(),
             );
             assert_eq!(rc, error.to_c_return());
+        }
+    }
+
+    #[test]
+    fn emitted_state_bytes_are_fully_initialized_and_deterministic() {
+        let format = UnwDynInfoFormat::Table as c_int;
+        let source = [0x42u8; 300];
+        let memory = SliceMemory::with_byte_order(0, &source, ByteOrder::Little);
+        for cfa in [
+            CfaRule::Undefined,
+            CfaRule::RegisterOffset { reg: 7, offset: 8 },
+            CfaRule::Expression { addr: 0, len: 2 },
+            CfaRule::Expression { addr: 0, len: 300 },
+        ] {
+            let mut row = CfiRegState::new(16, 8, false);
+            row.cfa = cfa;
+            row.set_reg_rule(16, RegRule::Offset(-8)).unwrap();
+            let mut first = [0u8; size_of::<Header>() + 300];
+            let mut second = [0u8; size_of::<Header>() + 300];
+            let mut out_len = 0usize;
+            for dst in [&mut first, &mut second] {
+                let rc = emit_saved_state(&memory, format, &row, |ptr, size| {
+                    out_len = size;
+                    // SAFETY: Callback payload covers `size` bytes; reading every byte checks
+                    // that no struct or enum padding remains uninitialized under Miri/Memcheck.
+                    let slice = unsafe { core::slice::from_raw_parts(ptr.cast::<u8>(), size) };
+                    dst[..size].copy_from_slice(slice);
+                    0
+                });
+                assert_eq!(rc, 0);
+            }
+            assert_eq!(&first[..out_len], &second[..out_len]);
+            // Verify trailing Header padding after `big_endian` is explicitly zeroed.
+            let pad_start = offset_of!(Header, big_endian) + 1;
+            assert!(
+                first[pad_start..size_of::<Header>()]
+                    .iter()
+                    .all(|&b| b == 0)
+            );
+            // SAFETY: `first` holds the full deterministic payload.
+            let rc = unsafe {
+                apply_saved_state(first.as_mut_ptr().cast(), |saved_fmt, decoded, _| {
+                    assert_eq!(saved_fmt, format);
+                    assert_eq!(*decoded, row);
+                    Ok(true)
+                })
+            };
+            assert_eq!(rc, 1);
         }
     }
 

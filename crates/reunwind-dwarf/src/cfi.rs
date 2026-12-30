@@ -80,6 +80,8 @@ pub enum CfaRule {
     Expression { addr: u64, len: u64 } = 2,
 }
 
+const _: () = assert!(size_of::<CfaRule>() == align_of::<u64>() + 16);
+
 impl CfaRule {
     const MAX_TAG: u8 = 2;
 }
@@ -124,6 +126,7 @@ impl RuleKind {
 }
 
 /// A rule in 16 bytes, since the interpreter keeps several rows on the stack.
+#[repr(C)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 struct RuleEntry {
     /// Offset, source register or expression address.
@@ -198,6 +201,7 @@ impl RuleEntry {
     }
 }
 
+#[repr(C)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 struct RegisterRules {
     entries: [RuleEntry; MAX_CFI_RULES],
@@ -324,6 +328,51 @@ impl CfiRegState {
             gnu_args_size: 0,
             expression_bias: 0,
         }
+    }
+
+    /// Serialize `self` into `dst` with every byte—including struct and enum padding—initialized
+    /// to zero, so callers can safely expose the raw byte copy across the C ABI.
+    pub fn write_raw_initialized(&self, dst: &mut [u8; size_of::<Self>()]) {
+        use core::mem::{align_of, offset_of, size_of};
+
+        dst.fill(0);
+        // `CfaRule` is `#[repr(C, u8)]` with discriminant at offset 0 and two 8-byte fields
+        // aligned at `align_of::<u64>()` (checked by the compile-time assertion above).
+        let cfa = offset_of!(Self, cfa);
+        let payload = cfa + align_of::<u64>();
+        match self.cfa {
+            CfaRule::Undefined => dst[cfa] = 0,
+            CfaRule::RegisterOffset { reg, offset } => {
+                dst[cfa] = 1;
+                dst[payload..payload + 8].copy_from_slice(&reg.to_ne_bytes());
+                dst[payload + 8..payload + 16].copy_from_slice(&offset.to_ne_bytes());
+            }
+            CfaRule::Expression { addr, len } => {
+                dst[cfa] = 2;
+                dst[payload..payload + 8].copy_from_slice(&addr.to_ne_bytes());
+                dst[payload + 8..payload + 16].copy_from_slice(&len.to_ne_bytes());
+            }
+        }
+        let regs_off = offset_of!(Self, regs);
+        // SAFETY: `RuleEntry` is `#[repr(C)]` without padding (`8 + 4 + 3 + 1 == 16`) and
+        // `RegisterRules` is `#[repr(C)]` holding `[RuleEntry; MAX_CFI_RULES]`, so every byte of
+        // `self.regs` is initialized. `dst` covers `size_of::<Self>()` writable bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                (&raw const self.regs).cast::<u8>(),
+                dst.as_mut_ptr().add(regs_off),
+                size_of::<RegisterRules>(),
+            );
+        }
+        let ra_off = offset_of!(Self, return_addr_reg);
+        dst[ra_off..ra_off + 8].copy_from_slice(&self.return_addr_reg.to_ne_bytes());
+        dst[offset_of!(Self, addr_size)] = self.addr_size;
+        dst[offset_of!(Self, is_signal_frame)] = u8::from(self.is_signal_frame);
+        dst[offset_of!(Self, ra_sign_state)] = self.ra_sign_state as u8;
+        let args_off = offset_of!(Self, gnu_args_size);
+        dst[args_off..args_off + 8].copy_from_slice(&self.gnu_args_size.to_ne_bytes());
+        let bias_off = offset_of!(Self, expression_bias);
+        dst[bias_off..bias_off + 8].copy_from_slice(&self.expression_bias.to_ne_bytes());
     }
 
     /// Check that every `bool`, enum discriminant, and `addr_size` byte in a raw byte copy of
@@ -1776,6 +1825,43 @@ mod tests {
                 CfiRegState::has_valid_raw_fields(ptr)
             };
             assert!(!ok, "offset={offset} bad={bad}");
+        }
+    }
+
+    #[test]
+    fn write_raw_initialized_round_trips_all_cfa_variants_without_uninit_bytes() {
+        for cfa in [
+            CfaRule::Undefined,
+            CfaRule::RegisterOffset {
+                reg: 7,
+                offset: -16,
+            },
+            CfaRule::Expression {
+                addr: 0x1234_5678,
+                len: 9,
+            },
+        ] {
+            let mut row = CfiRegState::new(16, 8, true);
+            row.cfa = cfa;
+            row.ra_sign_state = RaSignState::SignedSpPc;
+            row.gnu_args_size = 32;
+            row.expression_bias = 0x4000;
+            row.set_reg_rule(6, RegRule::Offset(-8)).unwrap();
+            row.set_reg_rule(16, RegRule::ValExpression { addr: 0x20, len: 3 })
+                .unwrap();
+
+            let mut raw = [0xaau8; size_of::<CfiRegState>()];
+            row.write_raw_initialized(&mut raw);
+            let mut raw2 = [0x55u8; size_of::<CfiRegState>()];
+            row.write_raw_initialized(&mut raw2);
+            // Reading every byte detects uninitialized padding under Miri/Memcheck.
+            assert_eq!(raw, raw2);
+            // SAFETY: `raw` holds `size_of::<CfiRegState>()` fully initialized bytes.
+            unsafe {
+                assert!(CfiRegState::has_valid_raw_fields(raw.as_ptr()));
+                let decoded = raw.as_ptr().cast::<CfiRegState>().read_unaligned();
+                assert_eq!(decoded, row);
+            }
         }
     }
 }

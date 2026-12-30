@@ -1103,3 +1103,18 @@ mod remote_dyn_name_stop {
         assert_eq!(state.reads.get(), 3);
     }
 }
+
+#[test]
+fn dwarf_find_unwind_table_rejects_image_larger_than_isize_max() {
+    let mut space = UnwAddrSpace::<1>::new_remote(UnwAccessors::empty(), ByteOrder::Little);
+    let mut byte = 0u8;
+    // SAFETY: `UnwElfDynInfo` holds only integers, raw pointers, and a C union.
+    let mut edi: UnwElfDynInfo = unsafe { core::mem::zeroed() };
+    edi.ei.image = (&raw mut byte).cast();
+    edi.ei.size = (isize::MAX as usize) + 1;
+    // SAFETY: `edi` and `space` are valid live pointers; the size guard rejects before slicing.
+    let rc = unsafe {
+        dwarf_find_unwind_table(&mut edi, &mut space, core::ptr::null(), 0x1000, 0, 0x1000)
+    };
+    assert_eq!(rc, UnwindError::Invalid.to_c_return());
+}

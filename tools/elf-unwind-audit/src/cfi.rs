@@ -236,6 +236,10 @@ fn skip_encoded(b: &[u8], pos: &mut usize, enc: u8, addr_size: u8, sec_off: u64)
     if enc == 0xff {
         return Some(());
     }
+    // Reserved application nibbles 0x60 and 0x70 (LSB Core 5.0 §10.5, Table 10-6).
+    if matches!(enc & 0x70, 0x60 | 0x70) {
+        return None;
+    }
     // DW_EH_PE_aligned aligns the field to the address size (LSB Core 5.0 §10.5).
     if enc & 0x70 == 0x50 {
         let a = u64::from(addr_size);
@@ -456,6 +460,7 @@ pub struct ProgCtx {
     pub code_align: u64,
     pub fde_enc: u8,
     pub addr_size: u8,
+    pub segment_size: u8,
     pub start_loc: u64,
     pub end_loc: u64,
     /// Whether a CFA register rule is in force at program start (from the CIE).
@@ -527,6 +532,11 @@ pub fn walk_ops(prog: &[u8], ctx: &ProgCtx) -> OpStats {
             _ => match op {
                 0x00 => {}
                 0x01 => {
+                    let seg = usize::from(ctx.segment_size);
+                    if seg != 0 {
+                        need!(prog.get(pos..pos + seg));
+                        pos += seg;
+                    }
                     let size = enc_size(ctx.fde_enc, ctx.addr_size).filter(|&s| s > 0);
                     let (Some(size), 0x00 | 0x10) = (size, ctx.fde_enc & 0x70) else {
                         st.set_loc_unsupported = Some(ctx.fde_enc);
@@ -542,6 +552,11 @@ pub fn walk_ops(prog: &[u8], ctx: &ProgCtx) -> OpStats {
                         (ctx.prog_addr + pos as u64).wrapping_add(raw)
                     } else {
                         raw
+                    };
+                    let new = if ctx.addr_size == 4 {
+                        new & u64::from(u32::MAX)
+                    } else {
+                        new
                     };
                     pos += size;
                     if ctx.is_cie {
@@ -834,6 +849,7 @@ mod tests {
                 code_align: 1,
                 fde_enc: 0x1b,
                 addr_size: 8,
+                segment_size: 0,
                 start_loc: 0x1000,
                 end_loc: 0x1010,
                 cfa_reg_defined: true,
@@ -860,6 +876,7 @@ mod tests {
             code_align: 1,
             fde_enc: 0x1b,
             addr_size: 8,
+            segment_size: 0,
             start_loc: 0x1000,
             end_loc: 0x1010,
             cfa_reg_defined: true,
@@ -885,6 +902,7 @@ mod tests {
             code_align: 1,
             fde_enc: 0x1b,
             addr_size: 8,
+            segment_size: 0,
             start_loc: 0x1000,
             end_loc: 0x1010,
             cfa_reg_defined: true,
@@ -998,5 +1016,40 @@ mod tests {
         rec[10] = 0; // address_size (corrupt)
         rec[11] = 0; // segment_selector_size
         assert!(decode_cie(&rec, 0, 0x20, false, Kind::Eh, 8).is_err());
+    }
+
+    #[test]
+    fn skip_encoded_rejects_reserved_application_nibbles() {
+        for enc in [0x63u8, 0x73, 0xe3, 0xf3] {
+            let mut pos = 0;
+            assert!(
+                skip_encoded(&[0u8; 16], &mut pos, enc, 8, 0).is_none(),
+                "enc={enc:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn set_loc_skips_segment_selector_and_masks_32_bit_addresses() {
+        // segment_size = 2 (selector 0xaa, 0xbb), followed by 32-bit PC-relative sdata4 offset
+        // from prog_addr + 3 = 0xffff_fff3 + 0x20 = 0x1_0000_0013 -> masked to 0x13.
+        let prog = [0x01, 0xaa, 0xbb, 0x20, 0x00, 0x00, 0x00];
+        let stats = walk_ops(
+            &prog,
+            &ProgCtx {
+                endian: ByteOrder::Little,
+                is_cie: false,
+                code_align: 1,
+                fde_enc: 0x1b,
+                addr_size: 4,
+                segment_size: 2,
+                start_loc: 0x10,
+                end_loc: 0x12,
+                cfa_reg_defined: true,
+                prog_addr: 0xffff_fff0,
+            },
+        );
+        assert!(stats.truncated.is_none());
+        assert_eq!(stats.past_end, Some((0xffff_fff0, 0x13)));
     }
 }

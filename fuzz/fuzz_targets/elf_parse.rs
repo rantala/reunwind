@@ -40,6 +40,8 @@ fn fuzz_elf64(elf: &Elf64File, raw: u64, bias: u64) {
     let _ = elf.eh_frame_hdr_range();
     let _ = elf.eh_frame_range();
     let _ = elf.debug_frame_range();
+    let _ = elf.compressed_debug_frame();
+    let _ = elf.gnu_debugdata();
     let _ = elf.gnu_build_id();
     let _ = elf.gnu_debuglink();
     let _ = elf.pltgot();
@@ -71,8 +73,11 @@ fn fuzz_elf32(elf: &Elf32File, raw: u32, bias: u32) {
         }
     }
     let _ = elf.eh_frame_hdr_range();
+    let _ = elf.eh_frame_range();
     let _ = elf.arm_exidx_range();
     let _ = elf.debug_frame_range();
+    let _ = elf.compressed_debug_frame();
+    let _ = elf.gnu_debugdata();
     let _ = elf.gnu_build_id();
     let _ = elf.gnu_debuglink();
     let _ = elf.pltgot();

@@ -28,7 +28,11 @@
  *   plus resume of a standalone capture initialized with UNW_INIT_SIGNAL_FRAME
  *   (`direct-signal-resume`). The trampoline walk also checks the interrupted RAX slot;
  * - an unreadable saved callee register aborts unw_resume before control transfers
- *   (`x86-resume-write-error`).
+ *   (`x86-resume-write-error`);
+ * - on Linux x86-64, single-stepping into the signal restorer so a nested SIGTRAP interrupts
+ *   SIGUSR1's trampoline: both trampolines report as signal frames on the walk and on a fresh
+ *   IP probe, the interrupted frame reports 1 on the walk and 0 on a fresh probe, and
+ *   unw_resume unwinds out of both handlers.
  */
 
 #define _GNU_SOURCE
@@ -399,6 +403,97 @@ static void check_null_call(void) {
     CHECK(saw_zero == 2);
 }
 
+#if defined(__linux__) && defined(__x86_64__)
+static volatile uintptr_t nested_restorer_ip;
+static volatile int nested_restorer_steps;
+static volatile int nested_saw_pair;
+static volatile int nested_continued;
+
+__attribute__((noinline)) static void outer_restorer_handler(int sig) {
+    (void)sig;
+    nested_restorer_ip = (uintptr_t)__builtin_extract_return_addr(__builtin_return_address(0));
+    nested_restorer_steps = 0;
+    __asm__ volatile("pushfq\n\torq $0x100, (%%rsp)\n\tpopfq" ::: "cc", "memory");
+}
+
+static int probe_is_signal_ip(unw_context_t *here, unw_word_t ip) {
+    unw_cursor_t probe;
+    CHECK(unw_init_local(&probe, here) == 0);
+    CHECK(unw_set_reg(&probe, UNW_REG_IP, ip) == 0);
+    return unw_is_signal_frame(&probe);
+}
+
+static void on_nested_restorer_trap(int sig, siginfo_t *info, void *ctx) {
+    ucontext_t *uc = ctx;
+    (void)sig;
+    (void)info;
+    CHECK(++nested_restorer_steps < 64);
+    if ((uintptr_t)CONTEXT_REGS(uc)[REG_RIP] != nested_restorer_ip) {
+        CONTEXT_REGS(uc)[REG_EFL] |= 0x100;
+        return;
+    }
+    CONTEXT_REGS(uc)[REG_EFL] &= ~(greg_t)0x100;
+
+    unw_context_t here;
+    unw_cursor_t c;
+    unw_word_t ip1 = 0, ip2 = 0, ip3 = 0;
+    CHECK(unw_getcontext(&here) == 0 && unw_init_local(&c, &here) == 0);
+    int depth = 0;
+    while (unw_is_signal_frame(&c) == 0)
+        CHECK(depth++ < 4 && unw_step(&c) == 1);
+    /* Frame 1: SIGTRAP's trampoline. */
+    CHECK(unw_is_signal_frame(&c) == 1);
+    CHECK(unw_get_reg(&c, UNW_REG_IP, &ip1) == 0);
+    CHECK(probe_is_signal_ip(&here, ip1) == 1);
+    /* Frame 2: SIGUSR1's interrupted trampoline. */
+    CHECK(unw_step(&c) == 1);
+    CHECK(unw_is_signal_frame(&c) == 1);
+    CHECK(unw_get_reg(&c, UNW_REG_IP, &ip2) == 0 && ip2 == nested_restorer_ip);
+    CHECK(probe_is_signal_ip(&here, ip2) == 1);
+    /* Frame 3: interrupted main-stack frame (`after_sigframe` is 1, IP probe is 0). */
+    CHECK(unw_step(&c) == 1);
+    CHECK(unw_is_signal_frame(&c) == 1);
+    CHECK(unw_get_reg(&c, UNW_REG_IP, &ip3) == 0);
+    CHECK(probe_is_signal_ip(&here, ip3) == 0);
+    /* Frame 4: caller on main stack; resume out of both handlers. */
+    CHECK(unw_step(&c) == 1);
+    CHECK(unw_is_signal_frame(&c) == 0);
+    nested_saw_pair = 1;
+    unw_resume(&c);
+    CHECK(0);
+}
+
+__attribute__((noinline)) static void send_nested_usr1(void) {
+    kill(getpid(), SIGUSR1);
+    nested_continued++;
+}
+
+static void check_nested_restorer(void) {
+    struct sigaction usr1, trap, old_usr1, old_trap;
+    sigset_t mask;
+    stack_t ss;
+    memset(&usr1, 0, sizeof(usr1));
+    memset(&trap, 0, sizeof(trap));
+    usr1.sa_handler = outer_restorer_handler;
+    usr1.sa_flags = SA_ONSTACK;
+    sigemptyset(&usr1.sa_mask);
+    trap.sa_sigaction = on_nested_restorer_trap;
+    trap.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&trap.sa_mask);
+    CHECK(sigaction(SIGUSR1, &usr1, &old_usr1) == 0);
+    CHECK(sigaction(SIGTRAP, &trap, &old_trap) == 0);
+    nested_saw_pair = 0;
+    nested_continued = 0;
+    send_nested_usr1();
+    CHECK(nested_saw_pair == 1 && nested_continued == 1 && nested_restorer_steps >= 1);
+    CHECK(sigprocmask(SIG_SETMASK, NULL, &mask) == 0);
+    CHECK(!sigismember(&mask, SIGUSR1) && !sigismember(&mask, SIGTRAP));
+    CHECK(sigaltstack(NULL, &ss) == 0 && !(ss.ss_flags & SS_ONSTACK));
+    CHECK(sigaction(SIGUSR1, &old_usr1, NULL) == 0);
+    CHECK(sigaction(SIGTRAP, &old_trap, NULL) == 0);
+}
+#endif
+
 int main(void) {
     check_null_call();
     check_fp_controls(0);
@@ -418,6 +513,10 @@ int main(void) {
     ss.ss_sp = altstack;
     ss.ss_size = sizeof(altstack);
     CHECK(sigaltstack(&ss, NULL) == 0);
+
+#if defined(__linux__) && defined(__x86_64__)
+    check_nested_restorer();
+#endif
 
     for (int on_altstack = 0; on_altstack <= 1; on_altstack++) {
         run_round(0, on_altstack); /* resume the interrupted kill() */

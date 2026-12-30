@@ -14,6 +14,8 @@ const OPENAT2_REGULAR: u64 = 1 << 32;
 
 impl Fd {
     fn openat2(dir: c_int, path: &CStr, flags: u64, resolve: u64) -> Result<Self, c_int> {
+        // open(2): 32-bit musl sets O_LARGEFILE in its wrapper; match crate::sys::open.
+        let flags = flags | u64::from(libc::O_LARGEFILE as u32);
         // Linux UAPI linux/openat2.h, struct open_how: flags, mode, resolve.
         // No O_CREAT or O_TMPFILE, so mode must be zero.
         let how = [flags, 0, resolve];
@@ -32,7 +34,12 @@ impl Fd {
     }
 
     pub(super) fn regular(dir: c_int, path: &CStr, resolve: u64, fallback: &CStr) -> Option<Self> {
-        match Self::openat2(dir, path, FLAGS as u64 | OPENAT2_REGULAR, resolve) {
+        match Self::openat2(
+            dir,
+            path,
+            u64::from(FLAGS as u32) | OPENAT2_REGULAR,
+            resolve,
+        ) {
             Ok(fd) => Some(fd),
             // openat2(2), seccomp(2): missing syscall, unknown flag or
             // filtered syscall. Never retry EFTYPE (Linux fs/namei.c,
@@ -97,7 +104,7 @@ impl TaskFiles {
         Fd::openat2(
             exe.raw(),
             c"",
-            FLAGS as u64 | OPENAT2_REGULAR | O_EMPTYPATH,
+            u64::from(FLAGS as u32) | OPENAT2_REGULAR | O_EMPTYPATH,
             0,
         )
         .ok()

@@ -881,14 +881,52 @@ fn signal_trampoline_wraps_cleanly_at_address_boundaries() {
     assert_eq!(cursor_top.try_is_signal_trampoline(&top_mem), Ok(false));
 
     // At PC = 0, PC is rejected as null -> Ok(false).
-    // At PC = 4 with svc #0, checking PC - 4 = 0 reads an unreadable address when not mapped
-    // (on Linux standalone), and a readable mismatching word rules it out.
+    // At PC = 0x1000 with svc #0 and unreadable 0x0ffc: once a trampoline
+    // instruction matches, an unreadable adjacent slot returns NoInfo in both
+    // explicit queries and stepping so stepping does not fall back to CFI or LR.
     let svc_bytes = SVC_0.to_le_bytes();
     let svc_mem = SliceMemory::new(0x1000, &svc_bytes);
     let regs_svc = captured(0x1000, 0x8000, 0);
-    let cursor_svc = Cursor::new(&regs_svc).unwrap();
+    let mut cursor_svc = Cursor::new(&regs_svc).unwrap();
     assert_eq!(
         cursor_svc.try_is_signal_trampoline(&svc_mem),
         Err(UnwindError::NoInfo)
+    );
+    assert_eq!(
+        cursor_svc.try_step_signal(&svc_mem),
+        Err(UnwindError::NoInfo)
+    );
+
+    // StopUnwind on the adjacent instruction still propagates in both modes.
+    struct StopAdjacent;
+    impl reunwind_core::MemoryAccess for StopAdjacent {
+        fn read_u8(&self, _: u64) -> Result<u8, UnwindError> {
+            Err(UnwindError::NoInfo)
+        }
+        fn read_u16(&self, _: u64) -> Result<u16, UnwindError> {
+            Err(UnwindError::NoInfo)
+        }
+        fn read_u32(&self, _: u64) -> Result<u32, UnwindError> {
+            Err(UnwindError::NoInfo)
+        }
+        fn read_u64(&self, _: u64) -> Result<u64, UnwindError> {
+            Err(UnwindError::NoInfo)
+        }
+        fn read_bytes(&self, addr: u64, buf: &mut [u8]) -> Result<(), UnwindError> {
+            if addr == 0x1000 && buf.len() == 4 {
+                buf.copy_from_slice(&SVC_0.to_le_bytes());
+                Ok(())
+            } else {
+                Err(UnwindError::StopUnwind)
+            }
+        }
+    }
+    assert_eq!(
+        cursor_svc.try_is_signal_trampoline(&StopAdjacent),
+        Err(UnwindError::StopUnwind)
+    );
+    assert_eq!(
+        cursor_svc.try_step_signal(&StopAdjacent),
+        Err(UnwindError::StopUnwind)
     );
 }

@@ -24,6 +24,7 @@
  *   Both ELF32 templates advance past a shorter alias. Stepping must use the
  *   template row and iteration must stop at the registered end.
  * - On Arm and i386, a data-relative FDE uses gp, distinct from the index address (`arm-dwarf-got`).
+ * - On Arm, unw_get_proc_info_by_ip resolves a registered UNW_INFO_FORMAT_ARM_EXIDX table.
  * - On AArch64 and i386, ordinary local, direct signal and remote (generic only) samples
  *   compare a row transition and adjacent FDEs that use distinct caller slots. Procedure
  *   bounds and the first step must agree at the boundary.
@@ -530,6 +531,33 @@ int main(int argc, char **argv)
         assert(pi.handler == proc.u.pi.handler && pi.unwind_info == &proc);
         accessors->put_unwind_info(unw_local_addr_space, &pi, NULL);
         _U_dyn_cancel(&proc);
+
+#if defined(__arm__)
+        static struct {
+            uint32_t insns[2];
+            uint32_t exidx[2];
+        } arm_exidx_dyn;
+        arm_exidx_dyn.exidx[0] =
+            (uint32_t)((uintptr_t)arm_exidx_dyn.insns - (uintptr_t)&arm_exidx_dyn.exidx[0]) &
+            0x7fffffffU;
+        arm_exidx_dyn.exidx[1] = 0x80b0b0b0U;
+        unw_dyn_info_t exidx_di = {
+            .start_ip = (unw_word_t)(uintptr_t)arm_exidx_dyn.insns,
+            .end_ip = (unw_word_t)(uintptr_t)(arm_exidx_dyn.insns + 2),
+            .format = UNW_INFO_FORMAT_ARM_EXIDX,
+            .u.rti = {
+                .table_data = (unw_word_t)(uintptr_t)arm_exidx_dyn.exidx,
+                .table_len = sizeof(arm_exidx_dyn.exidx),
+            },
+        };
+        _U_dyn_register(&exidx_di);
+        memset(&pi, 0, sizeof(pi));
+        assert(unw_get_proc_info_by_ip(unw_local_addr_space, exidx_di.start_ip + 4, &pi, NULL) ==
+               0);
+        assert(pi.format == UNW_INFO_FORMAT_ARM_EXIDX);
+        assert(pi.start_ip == exidx_di.start_ip && pi.end_ip == exidx_di.end_ip - 1);
+        _U_dyn_cancel(&exidx_di);
+#endif
     }
     return 0;
 }

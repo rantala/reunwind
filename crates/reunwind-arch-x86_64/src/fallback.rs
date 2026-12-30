@@ -230,16 +230,19 @@ pub fn decode_prologue(mem: &impl CodeMemory, start: u64, ip: u64) -> Option<Dec
             continue;
         }
         let b1 = mem.byte(pc.checked_add(1)?)?;
+        if op == 0x41 && matches!(b1, 0x50..=0x57) {
+            push(8 + (b1 - 0x50), &mut depth)?;
+            pc = pc.checked_add(2)?;
+            continue;
+        }
         let b2 = mem.byte(pc.checked_add(2)?)?;
+        // REX.W MOV with ModR/M E5 (mode 11, reg %rsp, r/m %rbp): `mov %rsp, %rbp`.
+        if (op, b1, b2) == (0x48, 0x89, 0xe5) {
+            return None;
+        }
         let b3 = mem.byte(pc.checked_add(3)?)?;
         match (op, b1, b2, b3) {
-            (0x41, 0x50..=0x57, _, _) => {
-                push(8 + (b1 - 0x50), &mut depth)?;
-                pc = pc.checked_add(2)?;
-            }
             (0xf3, 0x0f, 0x1e, 0xfa) => pc = pc.checked_add(4)?,
-            // REX.W MOV with ModR/M E5 (mode 11, reg %rsp, r/m %rbp): `mov %rsp, %rbp`.
-            (0x48, 0x89, 0xe5, _) => return None,
             // REX.W SUB with ModR/M EC (mode 11, /5, r/m %rsp): `sub $imm, %rsp`.
             (0x48, 0x83, 0xec, imm8) => {
                 if imm8 & 0x80 != 0 {
@@ -409,6 +412,29 @@ mod tests {
             0x48, 0x81, 0xec, 0x00, 0x10, 0x00, 0x00, 0x90, 0x90, 0x90, 0x90,
         ]);
         assert_eq!(f.map(|f| f.ra_offset), Some(0x1000));
+        // 2-byte push %r12 right at the end of a mapped page succeeds without reading past it.
+        let f = decode_prologue(
+            &Code {
+                base: 0xffe,
+                bytes: &[0x41, 0x54],
+            },
+            0xffe,
+            0x1000,
+        )
+        .unwrap();
+        assert_eq!((f.ra_offset, f.saved[R12]), (8, Some(0)));
+        // 3-byte `mov %rsp, %rbp` right at the end of a mapped page is recognized and rejected.
+        assert_eq!(
+            decode_prologue(
+                &Code {
+                    base: 0xffd,
+                    bytes: &[0x48, 0x89, 0xe5],
+                },
+                0xffd,
+                0x1000,
+            ),
+            None
+        );
     }
 
     #[test]

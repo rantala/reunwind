@@ -4,7 +4,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use reunwind_core::SliceMemory;
+use reunwind_core::{ByteOrder, SliceMemory};
 use reunwind_dwarf::eh_frame::{visit_section_fdes, CieInfo, FdeInfo};
 use reunwind_dwarf::pe::DW_EH_PE_OMIT;
 use reunwind_dwarf::{evaluate_cfi, evaluate_cfi_ranges, PointerBases};
@@ -17,8 +17,13 @@ fuzz_target!(|data: &[u8]| {
     if data.len() > MAX_INPUT {
         return;
     }
+    let order = if data.first().is_some_and(|b| b & 0x40 != 0) {
+        ByteOrder::Big
+    } else {
+        ByteOrder::Little
+    };
     let bases = PointerBases::new_64(Some(BASE));
-    let mem = SliceMemory::new(BASE, data);
+    let mem = SliceMemory::with_byte_order(BASE, data, order);
     // Path 1: evaluate FDEs of a wire-format section. Walking the records
     // reaches an FDE after its CIE, which an .eh_frame CIE pointer requires
     // (LSB Core 5.0 section 10.6.1.2). The FDE count bounds repeated CIE runs.
@@ -44,7 +49,7 @@ fuzz_target!(|data: &[u8]| {
         let selector = data[0];
         let program = &data[2..];
         let split = (usize::from(data[1])).min(program.len());
-        let prog_mem = SliceMemory::new(BASE, program);
+        let prog_mem = SliceMemory::with_byte_order(BASE, program, order);
         let code_align = u64::from(selector & 0x3) + 1;
         let data_align = i64::from((selector >> 2) & 0x7) - 4;
         let data_align = if data_align == 0 { -8 } else { data_align * 4 };
@@ -75,7 +80,7 @@ fuzz_target!(|data: &[u8]| {
             insns_end: BASE + program.len() as u64,
         };
         // Bounded: interpreter walks each byte once; remember-state depth 8,
-        // register rules capped at 56 entries.
+        // register rules capped at 72 entries.
         let _ = evaluate_cfi(&prog_mem, &fde, CODE_BASE, &bases);
         let _ = evaluate_cfi(&prog_mem, &fde, CODE_BASE + 0x200, &bases);
         let mut rows = 0usize;

@@ -1329,12 +1329,32 @@ mod tests {
                 // Another handle at the address of the first one starts empty.
                 TargetHandle::default().claim(remote);
                 assert_ne!(cached(remote, a, 48), own);
+                // In keyed mode, a null callback argument bypasses the cache instead of
+                // colliding with the global tag `0`.
+                let null = core::ptr::null_mut();
+                assert_eq!(cached(remote, null, 64), 64);
+                assert_eq!(cached(remote, null, 80), 80);
+                assert_eq!(
+                    (*remote)
+                        .rs_cache
+                        .lookup_context(&(*remote).caching_policy, (*remote).cache_target(null)),
+                    None
+                );
             }
 
             let mut local = Space::new_local(none);
             let local: *mut Space = &mut local;
             TargetHandle::default().claim(local);
-            assert_eq!((*local).cache_target(a), None);
+            assert_eq!(
+                (*local)
+                    .rs_cache
+                    .lookup_context(
+                        &(*local).caching_policy,
+                        (*local).cache_target(core::ptr::null_mut())
+                    )
+                    .map(|(_, tag)| tag),
+                Some(0)
+            );
         }
     }
 

@@ -89,18 +89,16 @@ pub(super) unsafe fn step(
             &(*space).dyn_list_key,
         )
     };
-    if space != LOCAL.as_ptr() {
-        // DEVIATION(dyn-registration-flushes-cache, _U_dyn_cancel man page): Check
-        // the shared JIT list generation before using the generic library's own cache.
-        cache.sync_dyn_list(seen, reunwind_cabi_common::registry::DynListState::own());
-    }
+    // DEVIATION(dyn-registration-flushes-cache, _U_dyn_cancel man page): Check
+    // the shared JIT list generation before using either native local cache.
+    cache.sync_dyn_list(seen, reunwind_cabi_common::registry::DynListState::own());
     // SAFETY: The cursor's address space supplies its iterator.
     let hook = unsafe { local_hook(space) };
     let step = |cursor: &mut LocalCursor| {
         cursor.step_with(|ip| {
             cache.lookup_or_fetch(
                 policy,
-                None,
+                reunwind_cabi_common::abi::CacheTarget::UNKEYED,
                 ip,
                 || {
                     let (fde, bases, info) =

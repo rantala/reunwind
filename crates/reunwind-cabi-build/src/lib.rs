@@ -469,6 +469,7 @@ fn companion_local_symbols(companion: &str) -> &'static [&'static str] {
             "L:init_local",
             "L:step",
             "L:get_reg",
+            "L:set_reg",
             "L:is_signal_frame",
             "L:get_proc_info",
             "L:get_proc_info_by_ip",

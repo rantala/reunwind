@@ -514,6 +514,9 @@ pub unsafe fn dwarf_find_unwind_table<const N: usize, F: Copy>(
         edi_ref.ei.size = size;
     }
 
+    if edi_ref.ei.size > isize::MAX as usize {
+        return UnwindError::Invalid.to_c_return();
+    }
     // SAFETY: `edi_ref.ei.image` points to `edi_ref.ei.size` readable ELF bytes.
     let bytes =
         unsafe { core::slice::from_raw_parts(edi_ref.ei.image.cast::<u8>(), edi_ref.ei.size) };

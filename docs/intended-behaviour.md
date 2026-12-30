@@ -354,3 +354,27 @@ dynamic segment into `edi->di_cache.gp` without adding the runtime load offset.
 libunwind does the same on PIE binaries and shared objects (verified on x86-64).
 
 Code: [`dwarf_find_unwind_table`](../crates/reunwind-cabi-common/src/dwarf.rs)
+
+## AArch64 `unw_step` fails on a partial signal-trampoline match
+
+When the instruction at the PC cannot be read at all, `unw_step` ignores the
+signal-trampoline probe and continues with DWARF CFI or frame-pointer
+unwinding, because perf samples can omit code pages. Once an instruction of the
+trampoline matches, however, an unreadable adjacent instruction fails the step
+with `-UNW_ENOINFO` instead of assuming an ordinary frame and falling back to
+`x30` or CFI ([`aarch64-signal-read`](deviations.md)).
+
+Code: [`Cursor::signal_trampoline`](../crates/reunwind-arch-aarch64/src/signal.rs)
+
+## Remote Arm `unw_resume` accepts a halfword-aligned PC without bit 0
+
+Linux `NT_PRSTATUS` and FreeBSD `struct reg` report a stopped Thumb thread's PC
+without bit 0, keeping the instruction set in `CPSR.T`. Remote `unw_resume`
+therefore rejects only `0` and `1` (`pc & !1 == 0`) so resuming an unstepped
+Thumb stop at an address ending in `0b10` succeeds and `PcWrite` preserves
+`CPSR.T`. Local `unw_resume` loads `r15` with an Arm `ldmia` that interworks on
+bit 0, so it still rejects `pc & 3 == 2` as an unaligned Arm address, as
+`check_return_address` does for stepped return addresses.
+
+Code: [`RemoteCursor::install_registers`](../crates/reunwind-common-arm/src/remote.rs),
+[`PcWrite::select_instruction_set`](../crates/reunwind-ptrace/src/native/arm.rs)

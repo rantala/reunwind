@@ -624,12 +624,12 @@ pub fn compare_all(
                 on_fde(ctx, o);
             }
         });
-        // An FDE cut off by the timeout has only some of its rows.
+        // An FDE cut off by the timeout or a nonzero exit may have only some of its rows.
+        let complete = matches!(status, Ok((true, _)));
         let last = if is_readelf { re.flush() } else { ll.flush() };
-        if let Some(o) = last.filter(|_| status.is_ok()) {
+        if let Some(o) = last.filter(|_| complete) {
             on_fde(ctx, o);
         }
-        let complete = status.is_ok();
         match status {
             Ok((true, _)) => {}
             Ok((false, err)) => {
@@ -960,31 +960,47 @@ fn run_streaming(
         }
         s
     });
+    let mut truncated_line = false;
+    let mut read_err = None;
+    const MAX_ORACLE_LINE: usize = 1 << 20;
     if let Some(out) = child.stdout.take() {
         let mut r = BufReader::with_capacity(1 << 16, out);
         // Accumulate one logical line at a time, capped at 1 MiB, so a spewing
         // oracle cannot exhaust worker memory with a single giant line.
-        const MAX_ORACLE_LINE: usize = 1 << 20;
         let mut logical: Vec<u8> = Vec::new();
+        let mut discarding_line = false;
         loop {
             let mut chunk = Vec::new();
             let mut limited = r.by_ref().take(64 * 1024);
             match limited.read_until(b'\n', &mut chunk) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
+                Err(e) => {
+                    read_err = Some(e);
+                    break;
+                }
                 Ok(_) => {
                     let ends_line = chunk.ends_with(b"\n");
-                    if logical.len() < MAX_ORACLE_LINE {
-                        let room = MAX_ORACLE_LINE - logical.len();
-                        logical.extend_from_slice(&chunk[..room.min(chunk.len())]);
+                    if !discarding_line {
+                        let room = MAX_ORACLE_LINE.saturating_sub(logical.len());
+                        if chunk.len() > room {
+                            truncated_line = true;
+                            discarding_line = true;
+                            logical.clear();
+                        } else {
+                            logical.extend_from_slice(&chunk);
+                        }
                     }
                     if ends_line {
-                        on_line(&String::from_utf8_lossy(&logical));
-                        logical.clear();
+                        if !discarding_line {
+                            on_line(&String::from_utf8_lossy(&logical));
+                            logical.clear();
+                        }
+                        discarding_line = false;
                     }
                 }
             }
         }
-        if !logical.is_empty() {
+        if !discarding_line && !logical.is_empty() {
             on_line(&String::from_utf8_lossy(&logical));
         }
     }
@@ -1026,6 +1042,14 @@ fn run_streaming(
     }
     if let Some(sig) = status.signal() {
         return Err(format!("{bin} killed by signal {sig}"));
+    }
+    if let Some(e) = read_err {
+        return Err(format!("read {bin} stdout: {e}"));
+    }
+    if truncated_line {
+        return Err(format!(
+            "{bin} stdout line exceeded {MAX_ORACLE_LINE} bytes"
+        ));
     }
     Ok((status.success(), err))
 }

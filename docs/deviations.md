@@ -230,7 +230,7 @@ libunwind accepts only a frame whose stack pointer still equals the saved one, a
 
 **Why:** the C standard allows the jump while the function is active ([commit 95ce9146](https://github.com/libunwind/libunwind/commit/95ce9146)).
 
-Code: `crates/libunwind-setjmp-cabi/src/jump.rs`
+Code: `crates/libunwind-setjmp-cabi/src/active.rs`
 
 ## `aarch64-elr-mode` (AADWARF64 §4.1)
 

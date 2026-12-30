@@ -34,19 +34,31 @@ extern crate reunwind_panic;
 
 pub use reunwind_native_debug::DEBUG_LEVEL;
 
-#[cfg(target_os = "freebsd")]
-mod freebsd;
 #[cfg(any(
+    test,
     target_os = "freebsd",
     all(target_arch = "x86_64", target_env = "musl")
+))]
+mod active;
+#[cfg(all(not(test), target_os = "freebsd"))]
+mod freebsd;
+#[cfg(all(
+    not(test),
+    any(
+        target_os = "freebsd",
+        all(target_arch = "x86_64", target_env = "musl")
+    )
 ))]
 mod jump;
-#[cfg(any(
-    target_os = "freebsd",
-    all(target_arch = "x86_64", target_env = "musl")
+#[cfg(all(
+    not(test),
+    any(
+        target_os = "freebsd",
+        all(target_arch = "x86_64", target_env = "musl")
+    )
 ))]
 mod machine;
-#[cfg(all(target_arch = "x86_64", target_env = "musl"))]
+#[cfg(all(not(test), target_arch = "x86_64", target_env = "musl"))]
 mod musl;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]

@@ -7,6 +7,7 @@
 use core::ffi::{c_int, c_void};
 use core::mem::MaybeUninit;
 
+use crate::active::{Step, is_whole_function_name, walk_frames};
 #[cfg(target_os = "freebsd")]
 use crate::freebsd::{JumpBuffer, stale_frame};
 use crate::machine::{
@@ -226,11 +227,7 @@ fn is_whole_function(start: usize) -> bool {
         )
     };
     // A truncated name is an error, so the markers cannot be cut off unnoticed.
-    rc == 0
-        && offset == 0
-        && ![&b".cold"[..], b".__part."]
-            .iter()
-            .any(|marker| name.windows(marker.len()).any(|part| part == *marker))
+    rc == 0 && offset == 0 && is_whole_function_name(&name)
 }
 
 /// Whether `return_ip` is certainly in another function than the procedure `[start, end)`.
@@ -279,72 +276,41 @@ fn frame_is_active(target: usize, return_ip: Option<usize>, jumper: usize) -> bo
         return false;
     }
     // SAFETY: `init_local` succeeded.
-    let Some(mut sp) = (unsafe { stack_pointer(cursor) }) else {
+    let Some(initial_sp) = (unsafe { stack_pointer(cursor) }) else {
         return false;
     };
-    let mut found_jumper = false;
     #[cfg(target_arch = "x86_64")]
-    let mut prev_was_trampoline = false;
-    loop {
-        found_jumper |= sp == jumper;
+    let probe_ip = || {
+        // SAFETY: `cursor` is initialized for the current frame.
+        unsafe { instruction_pointer(cursor) }.is_some_and(ip_is_trampoline)
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let probe_ip = || false;
+    walk_frames(
+        initial_sp,
+        target,
+        return_ip,
+        jumper,
+        cfg!(target_arch = "x86_64"),
         // SAFETY: `cursor` describes the current frame before stepping.
-        let signal = unsafe { is_signal_frame(cursor) } > 0;
-        // On x86-64 `is_signal_frame` returns 1 on both the signal trampoline and the
-        // immediately following interrupted frame. When the previous frame was already a
-        // trampoline, probe `ip` on a fresh cursor so a nested signal interrupting a
-        // trampoline is still recognized as a trampoline rather than toggling to false.
-        #[cfg(target_arch = "x86_64")]
-        let is_trampoline = {
-            let is_tramp = signal
-                && (!prev_was_trampoline
-                    // SAFETY: `cursor` is initialized for the current frame.
-                    || unsafe { instruction_pointer(cursor) }.is_some_and(ip_is_trampoline));
-            prev_was_trampoline = is_tramp;
-            is_tramp
-        };
-        // On AArch64, Arm and RV64 `is_signal_frame` returns 1 only on the trampoline itself.
-        #[cfg(not(target_arch = "x86_64"))]
-        let is_trampoline = signal;
-        let bounds = if !is_trampoline && sp == jumper && sp <= target && return_ip.is_some() {
-            // SAFETY: `cursor` is initialized for the current frame, and `pi` has room for
-            // `unw_proc_info_t`.
-            proc_bounds(|pi| unsafe { get_proc_info(cursor, pi) })
-        } else {
-            None
-        };
-        // SAFETY: The cursor stays valid between steps.
-        if unsafe { step(cursor) } <= 0 {
-            break;
-        }
-        // SAFETY: The step succeeded, so the cursor describes the caller.
-        let Some(caller) = (unsafe { stack_pointer(cursor) }) else {
-            return false;
-        };
-        if found_jumper {
-            // DEVIATION(setjmp-extended-frame, libunwind-setjmp man page): libunwind accepts only a
-            // frame whose stack pointer still equals the saved one, and aborts otherwise. Accept a
-            // frame that has grown since setjmp, so a jump past alloca works as with the C library's longjmp.
-            // Why: the C standard allows the jump while the function is active (commit 95ce9146).
-            if sp == target || (!is_trampoline && (sp..caller).contains(&target)) {
-                let accept = if sp == jumper {
-                    match (return_ip, bounds) {
-                        (Some(pc), Some((start, end))) if end.saturating_sub(start) > 4 => {
-                            !is_other_function(pc, (start, end))
-                        }
-                        _ => true,
-                    }
-                } else {
-                    true
-                };
-                if accept {
-                    return true;
-                }
+        || unsafe { is_signal_frame(cursor) } > 0,
+        probe_ip,
+        // SAFETY: `cursor` is initialized for the current frame, and `pi` has room for
+        // `unw_proc_info_t`.
+        || proc_bounds(|pi| unsafe { get_proc_info(cursor, pi) }),
+        || {
+            // SAFETY: The cursor stays valid between steps.
+            if unsafe { step(cursor) } <= 0 {
+                return Step::End;
             }
-        }
-        sp = caller;
-    }
-    // The size of the last frame is unknown.
-    (found_jumper || sp == jumper) && sp == target
+            // SAFETY: The step succeeded, so the cursor describes the caller.
+            match unsafe { stack_pointer(cursor) } {
+                Some(caller) => Step::Caller(caller),
+                None => Step::Err,
+            }
+        },
+        is_other_function,
+    )
 }
 
 /// Return `value`, or 1 instead of 0, from the `setjmp` call that filled in `env`.

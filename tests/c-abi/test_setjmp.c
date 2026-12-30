@@ -7,7 +7,9 @@
    thread's stack. With -DUNWIND_LONGJMP (x86-64 musl and FreeBSD) also check that
    longjmp aborts when the frame of setjmp has returned. On Linux x86-64 also
    single-steps into the signal restorer so a nested SIGTRAP interrupts the
-   outer signal trampoline (both active and stale lower-altstack cases).
+   outer signal trampoline (both active and stale lower-altstack cases) and
+   checks that longjmp and siglongjmp abort across an untracked (CFI-less,
+   frame-pointerless) intermediate frame.
    Deviation: setjmp-extended-frame. */
 #define _GNU_SOURCE
 /* In a handler on an alternate stack, __longjmp_chk of armhf glibc 2.39 loses
@@ -53,6 +55,11 @@
 #else
 #define TRAP() raise(SIGUSR2)
 #define TRAP_SIGNAL SIGUSR2
+#endif
+#if defined(__x86_64__) || defined(__i386__)
+/* Poison raise so x86 tests use TRAP() and cannot rely on a distro musl
+   happening to keep frame pointers. */
+#pragma GCC poison raise
 #endif
 
 enum { STACK = 256 * 1024 };
@@ -516,6 +523,58 @@ static void stale_nested_restorer_lower_altstack(void)
 }
 #endif
 
+#ifdef __x86_64__
+/* An intermediate call frame without .eh_frame CFI and with %rbp cleared,
+   matching a libc wrapper built with -fomit-frame-pointer and no unwind
+   tables. Both direct longjmp and signal-handler siglongjmp must abort
+   even while the setjmp caller above it is still active. */
+extern void untracked_call(void (*fn)(void));
+__asm__(".pushsection .text\n"
+        ".globl untracked_call\n"
+        ".hidden untracked_call\n"
+        ".type untracked_call,@function\n"
+        "untracked_call:\n"
+        "push %rbp\n"
+        "xor %ebp,%ebp\n"
+        "sub $16,%rsp\n"
+        "call *%rdi\n"
+        "add $16,%rsp\n"
+        "pop %rbp\n"
+        "ret\n"
+        ".size untracked_call,.-untracked_call\n"
+        ".popsection\n");
+
+NOINLINE static void untracked_longjmp_leaf(void)
+{
+    volatile char pad[16];
+    pad[0] = 1;
+    longjmp(plain, 1);
+    sink += (unsigned)pad[0];
+}
+
+static void stale_untracked_direct(void)
+{
+    if (setjmp(plain)) _exit(3);
+    untracked_call(untracked_longjmp_leaf);
+}
+
+NOINLINE static void untracked_trap_leaf(void)
+{
+    volatile char pad[16];
+    pad[0] = 1;
+    TRAP();
+    sink += (unsigned)pad[0];
+}
+
+static void stale_untracked_signal(void)
+{
+    struct sigaction action = {.sa_handler = stale_handler};
+    CHECK(!sigaction(TRAP_SIGNAL, &action, NULL));
+    if (sigsetjmp(masked, 1)) _exit(3);
+    untracked_call(untracked_trap_leaf);
+}
+#endif
+
 static void test_stale_frame(void)
 {
     run_stale_case(stale_direct);
@@ -526,6 +585,10 @@ static void test_stale_frame(void)
     run_stale_case(stale_lower_altstack);
 #if defined(__linux__) && defined(__x86_64__)
     run_stale_case(stale_nested_restorer_lower_altstack);
+#endif
+#ifdef __x86_64__
+    run_stale_case(stale_untracked_direct);
+    run_stale_case(stale_untracked_signal);
 #endif
 }
 #endif

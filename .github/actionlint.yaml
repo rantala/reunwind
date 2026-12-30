@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+
+# actionlint 1.7.12 does not know this GitHub-hosted runner.
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04

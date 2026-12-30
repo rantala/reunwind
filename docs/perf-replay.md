@@ -112,10 +112,11 @@ On December 27, 2026 all checks passed with perf 7.3, Ubuntu 24.04 and
 Alpine 3.22 containers, and the callchains were the same as those of
 libunwind (commit `7980a47f`).
 
-CI runs [verify-container-replay.sh](../scripts/verify-container-replay.sh)
-instead. It needs no perf: a small C program samples a container and replays
-the samples with the right files, without the library and with another build
-of it.
+CI does not run this script. It runs
+[verify-container-replay.sh](../scripts/verify-container-replay.sh), which needs
+no perf: a small C program samples a container and replays the samples with the
+right files, without the library and with another build of it. CI also builds
+perf from Linux 7.3 for `verify-perf-fp.sh`.
 
 ## AArch64
 

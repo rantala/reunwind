@@ -35,12 +35,15 @@ FRAME(pac_set_sp_pc, "0x2b,2,0x7f", "0x2b,0,0")
 FRAME(pac_set_reserved, "0x2b,3,0", "0x2b,0,0")
 
 static uintptr_t frame, frame_end, caller, caller_sp;
+// The signature changed the return address that the frame saved below caller_sp.
+static int changed;
 
 __attribute__((noinline, used)) int walk(void)
 {
     unw_context_t context;
     unw_cursor_t cursor;
     unw_word_t ip, sp;
+    changed = ((uintptr_t *)caller_sp)[-1] != caller;
     assert(unw_getcontext(&context) == 0);
     assert(unw_init_local(&cursor, &context) == 0);
     do {
@@ -73,7 +76,11 @@ int main(int argc, char **argv)
 {
     int pinned = argc == 2 && !strcmp(argv[1], "--pinned");
     assert(call(pac_sp, pac_sp_end));
-    assert(call(pac_sp_pc, pac_sp_pc_end) == !pinned);
+    // libunwind does not strip this signature. It still finds the caller when
+    // there is nothing to strip: without FEAT_PAuth, or when the signature is
+    // zero, which has a chance of 1 in 128 with 48-bit addresses.
+    int found = call(pac_sp_pc, pac_sp_pc_end);
+    assert(found == (!pinned || !changed));
     assert(call(pac_set_sp, pac_set_sp_end) == !pinned);
     assert(call(pac_set_sp_pc, pac_set_sp_pc_end) == !pinned);
     // States 3 to 15 are reserved, so the row must not be guessed.

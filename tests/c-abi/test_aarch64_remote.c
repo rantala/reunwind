@@ -28,6 +28,9 @@
      sample. Writes to either update only that register; SP writes fail.
    - A VG save at CFA - 16 replaces the sampled vector length, and
      unw_get_save_loc reports the stack address (`aarch64-saved-vg`).
+   - DW_OP_AARCH64_operation / DW_SUB_OP_AARCH64_sign is rejected with
+     -UNW_EBADVERSION on remote targets without privileged PAC keys
+     (`aarch64-dw-op-operation`).
    - ELR_mode is rejected as an LR source even when Linux PSTATE is available
      (`aarch64-elr-mode`).
    - X30 and X19 saved in V0 and V1 are recovered, and an X19 edit through V1
@@ -67,8 +70,9 @@
 
    --pinned (native only) skips the allocating-leaf, PAC, bad-return, resume,
    vector and SIMD-source checks. It expects the pin to stop at zero X29, lose
-   the VG save, return -UNW_EINVAL for unreadable trampoline code, take PSTATE
-   as the ELR_mode return address and accept big-endian address spaces. */
+   the VG save, return -UNW_EINVAL for DW_OP_AARCH64_operation and unreadable
+   trampoline code, take PSTATE as the ELR_mode return address and accept
+   big-endian address spaces. */
 
 #define _GNU_SOURCE
 #include <assert.h>
@@ -688,6 +692,40 @@ static void check_saved_vg(unw_addr_space_t as, bool pinned)
     assert(loc.type == UNW_SLT_MEMORY && loc.u.addr == STACK_ADDR);
 }
 
+static void check_aarch64_sign_op(unw_addr_space_t as, bool pinned)
+{
+    /* DWARF 5 §6.4.2.3 + AADWARF64 §4.5: DW_CFA_val_expression x19 with
+       DW_OP_breg20 0, DW_OP_breg21 0, DW_OP_AARCH64_operation, sign, IA. */
+    static const unsigned char sign_eh_frame[sizeof(eh_frame)] = {
+        0x10, 0, 0, 0,  0, 0, 0, 0,  1, 'z', 'R', 0,
+        1, 0x78, 30, 1, 0x1b,  0x0c, 31, 16,
+        0x18, 0, 0, 0,  0x18, 0, 0, 0,  0xe4, 0xcf, 0xff, 0xff,
+        0, 1, 0, 0,  0,
+        0x16, 19, 7, 0x84, 0, 0x85, 0, 0xea, 0, 0,  0,
+        0, 0, 0, 0,
+    };
+    struct fixture fixture = {
+        .regs = {
+            [UNW_AARCH64_PC] = STOPPED_PC,
+            [UNW_AARCH64_SP] = STACK_ADDR,
+            /* libunwind stops before dwarf_step when X29 is zero. */
+            [UNW_AARCH64_X29] = STACK_ADDR,
+            [UNW_AARCH64_X20] = STACK_ADDR,
+            [UNW_AARCH64_X21] = CALLER_PC,
+            [UNW_AARCH64_X30] = INCOMING_LR,
+        },
+        .stack = {CALLER_FP, CALLER_PC},
+    };
+    memcpy(fixture.frame_data, sign_eh_frame, sizeof(sign_eh_frame));
+    unw_cursor_t cursor;
+    assert(unw_init_remote(&cursor, as, &fixture) == 0);
+    /* aarch64-dw-op-operation: remote hosts lack privileged PAC keys;
+       libunwind rejects unknown opcode 0xea with -UNW_EINVAL. */
+    assert(unw_step(&cursor) == (pinned ? -UNW_EINVAL : -UNW_EBADVERSION));
+    assert(reg_value(&cursor, UNW_REG_IP) == STOPPED_PC);
+    assert(reg_value(&cursor, UNW_REG_SP) == STACK_ADDR);
+}
+
 static void check_signal_errors(unw_addr_space_t as, bool pinned)
 {
     /* aarch64-signal-read: missing MOV, then MOV with a missing SVC. */
@@ -1221,6 +1259,8 @@ int main(int argc, char **argv)
     check_unwind(as, true);
     unw_flush_cache(as, 0, 0);
     check_saved_vg(as, pinned);
+    unw_flush_cache(as, 0, 0);
+    check_aarch64_sign_op(as, pinned);
     unw_flush_cache(as, 0, 0);
     if (!pinned)
         check_resume(as);

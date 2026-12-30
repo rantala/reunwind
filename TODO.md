@@ -79,14 +79,6 @@ access, three recovered frames and a second stop after resume.
 
 ## reunwind-dwarf
 
-- [ ] **AArch64 `DW_OP_AARCH64_operation` (`0xea`).** AADWARF64
-      (2025Q4/2026Q3 §4.5) defines `DW_OP_AARCH64_operation`
-      (`0xea`, sub-op `DW_SUB_OP_AARCH64_sign = 0x00`), which is currently
-      unrecognized in [expr.rs](crates/reunwind-dwarf/src/expr.rs) (while
-      the `'B'`, `'G'`, `'N'` CIE augmentations and
-      `DW_CFA_AARCH64_set_ra_state` `0x2b` are already handled). Track
-      producer adoption; PAC signing sub-operations cannot execute on
-      foreign-arch remote hosts because PAC keys are privileged.
 - Address-indexed rule caches must never cache walk-dependent evaluation
   failures (short sampled stack reads, unknown register values, or
   arithmetic overflow on corrupt stack values). Any future x86-64

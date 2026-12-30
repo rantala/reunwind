@@ -487,6 +487,15 @@ impl RegisterReader for FrameRegisters<'_> {
             self.registers,
         )
     }
+
+    fn aarch64_sign(
+        &self,
+        key: reunwind_dwarf::AArch64SignKey,
+        addr: u64,
+        salt: u64,
+    ) -> Result<u64, UnwindError> {
+        self.registers.aarch64_sign(key, addr, salt)
+    }
 }
 
 fn register_location(locations: &[RegisterLocation; NUM_REGS], reg: u64) -> RegisterLocation {

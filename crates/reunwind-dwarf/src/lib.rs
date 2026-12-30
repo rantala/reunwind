@@ -20,7 +20,7 @@ pub use eh_frame::{
     search_eh_frame_table, search_remote_unwind_table, search_unwind_table,
     search_unwind_table_sized, search_unwind_table_sized_with,
 };
-pub use expr::{ExprResult, RegisterReader, address_mask, eval_expression};
+pub use expr::{AArch64SignKey, ExprResult, RegisterReader, address_mask, eval_expression};
 pub use frame::{FrameRules, RegisterLocation};
 pub use leb128::{read_sleb128, read_uleb128};
 pub use pe::{PointerBases, read_encoded_pointer, read_encoded_scalar};

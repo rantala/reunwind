@@ -930,3 +930,69 @@ fn signal_trampoline_wraps_cleanly_at_address_boundaries() {
         Err(UnwindError::StopUnwind)
     );
 }
+
+#[test]
+fn dw_op_aarch64_sign_delegates_through_frame_registers_or_fails_cleanly() {
+    use reunwind_dwarf::AArch64SignKey;
+
+    struct MockSigner(Registers);
+    impl RegisterReader for MockSigner {
+        fn read_dwarf_reg(&self, reg: u64) -> Result<u64, UnwindError> {
+            self.0.read_dwarf_reg(reg)
+        }
+
+        fn aarch64_sign(
+            &self,
+            key: AArch64SignKey,
+            addr: u64,
+            salt: u64,
+        ) -> Result<u64, UnwindError> {
+            if (key, addr, salt) == (AArch64SignKey::InstructionA, 0x1122_3344, 0x8000) {
+                Ok(0xaa55_0000_1122_3344)
+            } else {
+                Err(UnwindError::Invalid)
+            }
+        }
+    }
+
+    // DWARF 5 §7.7.1 + AADWARF64 §4.5: push salt (x20), push addr (x21),
+    // DW_OP_AARCH64_operation (0xea), DW_SUB_OP_AARCH64_sign (0x00), Key IA (0x00).
+    let expr = [0x84, 0x00, 0x85, 0x00, 0xea, 0x00, 0x00];
+    let unwind = SliceMemory::new(0x400, &expr);
+    let stack = SliceMemory::new(0x8000, &[]);
+    let mut regs = captured(0x1000, 0x8000, 0x2004);
+    regs.0[20] = 0x8000;
+    regs.0[21] = 0x1122_3344;
+    let mut frame = row(SP, 16);
+    frame
+        .set_reg_rule(
+            19,
+            RegRule::ValExpression {
+                addr: 0x400,
+                len: expr.len() as u64,
+            },
+        )
+        .unwrap();
+
+    // Default RegisterReader returns BadVersion without mutating cursor state.
+    let mut unsigned_cursor = Cursor::new(&regs).unwrap();
+    assert_eq!(
+        unsigned_cursor.step_dwarf(&frame, &unwind, &stack, &regs, None),
+        Err(UnwindError::BadVersion)
+    );
+    assert_eq!(unsigned_cursor.pc(), 0x1000);
+    assert_eq!(unsigned_cursor.read_reg(SP, &stack, &regs), Ok(0x8000));
+
+    // Custom RegisterReader implementing aarch64_sign supplies the signed value.
+    let signer = MockSigner(regs);
+    let mut signed_cursor = Cursor::new(&signer).unwrap();
+    assert_eq!(
+        signed_cursor.step_dwarf(&frame, &unwind, &stack, &signer, None),
+        Ok(true)
+    );
+    assert_eq!(signed_cursor.pc(), 0x2004);
+    assert_eq!(
+        signed_cursor.read_reg(19, &stack, &signer),
+        Ok(0xaa55_0000_1122_3344)
+    );
+}

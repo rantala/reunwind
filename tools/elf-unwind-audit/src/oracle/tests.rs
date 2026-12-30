@@ -352,3 +352,23 @@ fn run_streaming_timeout_kills_process_group_including_grandchildren() {
         "grandchild kept pipes open past timeout: {elapsed:?}"
     );
 }
+
+#[test]
+#[cfg_attr(miri, ignore = "spawns external sh process")]
+fn run_streaming_reports_nonzero_exit_and_oversized_line() {
+    let args = vec![OsString::from("-c"), OsString::from("echo ok; exit 7")];
+    let mut lines = Vec::new();
+    let res = run_streaming("sh", &args, 5, |line| lines.push(line.to_owned())).unwrap();
+    assert!(!res.0);
+    assert_eq!(lines, vec!["ok\n"]);
+
+    // Exceeding the 1 MiB logical line cap fails instead of silently truncating.
+    let args = vec![
+        OsString::from("-c"),
+        OsString::from("head -c 1100000 /dev/zero | tr '\\0' 'a'; printf '\\ntail\\n'"),
+    ];
+    let mut seen = Vec::new();
+    let err = run_streaming("sh", &args, 5, |line| seen.push(line.to_owned())).unwrap_err();
+    assert!(err.contains("exceeded"), "unexpected error: {err}");
+    assert_eq!(seen, vec!["tail\n"]);
+}

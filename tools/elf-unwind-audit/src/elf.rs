@@ -635,7 +635,7 @@ impl Elf {
             }
             if let Some(n) = notes
                 .into_iter()
-                .find(|n| n.name == b"GNU" && n.ntype == NT_GNU_BUILD_ID)
+                .find(|n| n.name == b"GNU" && n.ntype == NT_GNU_BUILD_ID && !n.desc.is_empty())
             {
                 return Some(n.desc);
             }
@@ -652,7 +652,7 @@ impl Elf {
             }
             if let Some(n) = notes
                 .into_iter()
-                .find(|n| n.name == b"GNU" && n.ntype == NT_GNU_BUILD_ID)
+                .find(|n| n.name == b"GNU" && n.ntype == NT_GNU_BUILD_ID && !n.desc.is_empty())
             {
                 return Some(n.desc);
             }

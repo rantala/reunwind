@@ -350,6 +350,9 @@ fn stderr_tail(p: &Path) -> String {
 fn dedup_key(p: &Path) -> Option<String> {
     let e = elf::Elf::open(p).ok()?;
     let id = e.build_id()?;
+    if id.is_empty() {
+        return None;
+    }
     let has_eh = e.section(".eh_frame").is_some_and(|s| s.has_file_data());
     let has_text = e.sections.iter().any(|s| s.is_exec() && s.has_file_data());
     Some(format!(
@@ -367,6 +370,14 @@ fn scan(cli: &Cli) -> i32 {
         eprintln!("create {}: {e}", cli.out.display());
         return 1;
     }
+    let rec_path = cli.out.join("records.tsv");
+    let mut recs = match File::create(&rec_path) {
+        Ok(f) => BufWriter::new(f),
+        Err(e) => {
+            eprintln!("create {}: {e}", rec_path.display());
+            return 1;
+        }
+    };
     let t0 = Instant::now();
     let (mut files, collect_skipped) = collect(&cli.paths);
     files.sort_by_key(|f| std::cmp::Reverse(f.1));
@@ -427,14 +438,6 @@ fn scan(cli: &Cli) -> i32 {
                 .first()
                 .map_or_else(|| "scan".into(), |p| p.display().to_string())
         });
-        let rec_path = cli.out.join("records.tsv");
-        let mut recs = match File::create(&rec_path) {
-            Ok(f) => BufWriter::new(f),
-            Err(e) => {
-                eprintln!("create {}: {e}", rec_path.display());
-                return 1;
-            }
-        };
         let mut summary = Summary::default();
         let mut done = 0usize;
         // The first write error, and records that say that a worker died.
@@ -528,14 +531,19 @@ fn worker_thread(
             && let Some(key) = dedup_key(&path)
             && !ids.lock().unwrap_or_else(|e| e.into_inner()).insert(key)
         {
-            let _ = tx.send(
-                Rec::Count {
-                    key: "dedup:skipped-same-build-id".into(),
-                    value: 1,
-                }
-                .to_line(&shown),
-            );
-            let _ = tx.send(DONE.into());
+            if tx
+                .send(
+                    Rec::Count {
+                        key: "dedup:skipped-same-build-id".into(),
+                        value: 1,
+                    }
+                    .to_line(&shown),
+                )
+                .is_err()
+                || tx.send(DONE.into()).is_err()
+            {
+                break;
+            }
             continue;
         }
         let Some(proc_) = w.as_mut() else { return };
@@ -575,7 +583,9 @@ fn worker_thread(
                             finished = true;
                             break;
                         }
-                        let _ = tx.send(l.to_string());
+                        if tx.send(l.to_string()).is_err() {
+                            break;
+                        }
                     }
                 }
             }
@@ -588,23 +598,32 @@ fn worker_thread(
             let _ = proc_.child.kill();
             let status = proc_.child.wait();
             let tail = stderr_tail(&proc_.stderr_path);
-            let _ = tx.send(
-                Rec::Error {
-                    msg: format!("worker died ({status:?}): {tail}"),
-                }
-                .to_line(&shown),
-            );
-            let _ = tx.send(
-                Rec::Count {
-                    key: "worker-crash".into(),
-                    value: 1,
-                }
-                .to_line(&shown),
-            );
+            if tx
+                .send(
+                    Rec::Error {
+                        msg: format!("worker died ({status:?}): {tail}"),
+                    }
+                    .to_line(&shown),
+                )
+                .is_err()
+                || tx
+                    .send(
+                        Rec::Count {
+                            key: "worker-crash".into(),
+                            value: 1,
+                        }
+                        .to_line(&shown),
+                    )
+                    .is_err()
+            {
+                break;
+            }
             let _ = std::fs::write(&proc_.stderr_path, b"");
             w = None;
         }
-        let _ = tx.send(DONE.into());
+        if tx.send(DONE.into()).is_err() {
+            break;
+        }
     }
     if let Some(mut p) = w {
         drop(p.stdin);

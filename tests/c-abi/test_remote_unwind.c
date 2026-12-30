@@ -58,25 +58,27 @@
  *      recovered locations remain visible after unw_get_proc_info, and the next step retains
  *      a spill and drops a register marked undefined (`x86-64-scratch-saves`).
  *  12. RBP frame-pointer fallback when no CFI is available.
- *  13. Vsyscall and lazy PLT entries: zero and unreadable return addresses, stack pointer
+ *  13. Zeroed ordinary return-address slot with CFI (mirroring x86-64 CET shstk_ra) stops
+ *      cleanly without fabricating a caller from RBP.
+ *  14. Vsyscall and lazy PLT entries: zero and unreadable return addresses, stack pointer
  *      overflow, and a return PC on a function boundary, where the next lookup uses the
  *      preceding byte while the cursor reports the actual return PC. A vsyscall frame steps
  *      to the return address at the top of the stack (`vsyscall-step-updates-ip`). Lazy PLT
  *      classification is compared with stepping, and repeated pops report the final RBX
  *      save (`x86-64-last-pop`).
- *  14. FP register requests are rejected before either accessor is invoked.
- *  15. Rejected and repeated IP writes to the live RIP register and a stack return word,
+ *  15. FP register requests are rejected before either accessor is invoked.
+ *  16. Rejected and repeated IP writes to the live RIP register and a stack return word,
  *      checking both the cursor and the backing storage after each attempt, including the
  *      stack slot after a failed indirect call (`x86-rejected-ip-write`). SP and CFA writes
  *      fail before and after a step (`x86-64-readonly-rsp`). A frame-pointer step reports
  *      the frame record as the save slot of RBP and writes through it.
- *  16. Rejected writes to the IP, SP and a preserved register, and an unreadable saved
+ *  17. Rejected writes to the IP, SP and a preserved register, and an unreadable saved
  *      register, each abort unw_resume; the resume callback runs only after successful
  *      installation (`x86-resume-write-error`).
- *  17. An explicit stop from each accessor call of a step without CFI is returned and
+ *  18. An explicit stop from each accessor call of a step without CFI is returned and
  *      leaves the cursor unchanged, and every memory access is an aligned word
  *      (`fallback-stop-unwind`).
- *  18. dlopen("libunwind-x86_64.so.11") pulls in libunwind.so.11 via DT_NEEDED. The
+ *  19. dlopen("libunwind-x86_64.so.11") pulls in libunwind.so.11 via DT_NEEDED. The
  *      local-only _ULx86_64_get_save_loc export receives a generic remote cursor while both
  *      libraries are loaded, and its R12 location must remain a register.
  */
@@ -877,6 +879,43 @@ static void test_vsyscall_step(void) {
     assert(unw_step(&cursor) == 0);
     unpoison_region(&fake_stack[1], sizeof(*fake_stack));
     free(fake_stack);
+}
+
+/* Mirrors perf-backtrace-test-progs src/x86/shstk.S (shstk_ra): a frame with
+ * ordinary CFI whose stack return-address slot is zero stops cleanly without
+ * falling back to RBP to fabricate a caller. */
+extern const char shstk_ra_fixture_site[];
+__asm__(".text\n"
+        ".type shstk_ra_fixture,@function\n"
+        "shstk_ra_fixture:\n"
+        ".cfi_startproc\n"
+        "pushq %rbx\n"
+        ".cfi_adjust_cfa_offset 8\n"
+        ".cfi_offset %rbx, -16\n"
+        "shstk_ra_fixture_site:\n"
+        "nop\n"
+        "popq %rbx\n"
+        ".cfi_adjust_cfa_offset -8\n"
+        ".cfi_restore %rbx\n"
+        "ret\n"
+        ".cfi_endproc\n"
+        ".size shstk_ra_fixture,.-shstk_ra_fixture\n");
+
+static void test_shstk_zeroed_return_slot(void) {
+    unw_word_t fake_caller = (unw_word_t)(uintptr_t)&rbp_outer + 1;
+    unw_word_t stack[4] = {0, 0, 0, fake_caller};
+    struct remote_ctx ctx = {0};
+    CONTEXT_REGS(&ctx.uc)[REG_RIP] = (greg_t)(uintptr_t)shstk_ra_fixture_site;
+    CONTEXT_REGS(&ctx.uc)[REG_RSP] = (greg_t)(uintptr_t)&stack[0];
+    CONTEXT_REGS(&ctx.uc)[REG_RBP] = (greg_t)(uintptr_t)&stack[2];
+
+    unw_flush_cache(g_as, 0, 0);
+    unw_cursor_t cursor;
+    assert(unw_init_remote(&cursor, g_as, &ctx) == 0);
+    assert(unw_step(&cursor) == 0);
+    unw_word_t ip = 1;
+    assert(unw_get_reg(&cursor, UNW_REG_IP, &ip) == 0 && ip == 0);
+    assert(unw_step(&cursor) == 0);
 }
 
 /* x86-64-last-pop: Intel SDM Vol. 2 POP, RET, CALL. */
@@ -2179,6 +2218,7 @@ int main(void) {
     test_leaf_fallbacks();
     test_repeated_pop();
     test_page_edge_prologue();
+    test_shstk_zeroed_return_slot();
 
     /* 5. The configured libunwind-x86_64.h has no public FP columns.
        test_aarch64_remote exercises the shared SysV trampoline with V0. */

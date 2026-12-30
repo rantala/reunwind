@@ -10,95 +10,130 @@ import struct
 import sys
 
 
-def u16(data: bytes, off: int) -> int:
-    return struct.unpack_from("<H", data, off)[0]
+def endian_prefix(data: bytes) -> str:
+    if len(data) < 6 or data[:4] != b"\x7fELF":
+        raise SystemExit("not an ELF file")
+    if data[5] == 1:
+        return "<"
+    if data[5] == 2:
+        return ">"
+    raise SystemExit("unknown ELF endianness")
 
 
-def u32(data: bytes, off: int) -> int:
-    return struct.unpack_from("<I", data, off)[0]
+def u16(data: bytes, off: int, endian: str) -> int:
+    return struct.unpack_from(f"{endian}H", data, off)[0]
 
 
-def u64(data: bytes, off: int) -> int:
-    return struct.unpack_from("<Q", data, off)[0]
+def u32(data: bytes, off: int, endian: str) -> int:
+    return struct.unpack_from(f"{endian}I", data, off)[0]
 
 
-def shdr_offset_size_link(data: bytes, sh: int) -> tuple[int, int, int]:
+def u64(data: bytes, off: int, endian: str) -> int:
+    return struct.unpack_from(f"{endian}Q", data, off)[0]
+
+
+def shdr_fields(data: bytes, sh: int, endian: str) -> tuple[int, int, int, int]:
     if data[4] == 1:
-        return u32(data, sh + 0x10), u32(data, sh + 0x14), u32(data, sh + 0x18)
-    return u64(data, sh + 0x18), u64(data, sh + 0x20), u32(data, sh + 0x28)
+        return (
+            u32(data, sh + 0x10, endian),
+            u32(data, sh + 0x14, endian),
+            u32(data, sh + 0x18, endian),
+            u32(data, sh + 0x24, endian),
+        )
+    return (
+        u64(data, sh + 0x18, endian),
+        u64(data, sh + 0x20, endian),
+        u32(data, sh + 0x28, endian),
+        u64(data, sh + 0x38, endian),
+    )
 
 
 def vaddr_to_offset(data: bytes, vaddr: int) -> int | None:
+    endian = endian_prefix(data)
     if data[4] == 1:
-        e_phoff, e_phentsize, e_phnum = u32(data, 0x1C), u16(data, 0x2A), u16(data, 0x2C)
+        e_phoff = u32(data, 0x1C, endian)
+        e_phentsize = u16(data, 0x2A, endian)
+        e_phnum = u16(data, 0x2C, endian)
         for i in range(e_phnum):
             ph = e_phoff + i * e_phentsize
-            if u32(data, ph) != 1:
+            if u32(data, ph, endian) != 1:
                 continue
-            p_offset, p_vaddr, p_filesz = u32(data, ph + 4), u32(data, ph + 8), u32(data, ph + 0x10)
+            p_offset = u32(data, ph + 4, endian)
+            p_vaddr = u32(data, ph + 8, endian)
+            p_filesz = u32(data, ph + 0x10, endian)
             if p_vaddr <= vaddr < p_vaddr + p_filesz:
                 return p_offset + (vaddr - p_vaddr)
     else:
-        e_phoff, e_phentsize, e_phnum = u64(data, 0x20), u16(data, 0x36), u16(data, 0x38)
+        e_phoff = u64(data, 0x20, endian)
+        e_phentsize = u16(data, 0x36, endian)
+        e_phnum = u16(data, 0x38, endian)
         for i in range(e_phnum):
             ph = e_phoff + i * e_phentsize
-            if u32(data, ph) != 1:
+            if u32(data, ph, endian) != 1:
                 continue
-            p_offset, p_vaddr, p_filesz = u64(data, ph + 8), u64(data, ph + 0x10), u64(data, ph + 0x28)
+            p_offset = u64(data, ph + 8, endian)
+            p_vaddr = u64(data, ph + 0x10, endian)
+            p_filesz = u64(data, ph + 0x28, endian)
             if p_vaddr <= vaddr < p_vaddr + p_filesz:
                 return p_offset + (vaddr - p_vaddr)
     return None
 
 
 def find_symbol(data: bytes, name: bytes) -> tuple[int, int]:
-    if data[:4] != b"\x7fELF":
-        raise SystemExit("not an ELF file")
+    endian = endian_prefix(data)
     if data[4] == 1:
-        e_shoff, e_shentsize, e_shnum, e_shstrndx = (
-            u32(data, 0x20),
-            u16(data, 0x2E),
-            u16(data, 0x30),
-            u16(data, 0x32),
-        )
-        sym_ent = 16
+        if len(data) < 52:
+            raise SystemExit("truncated ELF32 header")
+        e_shoff = u32(data, 0x20, endian)
+        e_shentsize = u16(data, 0x2E, endian)
+        e_shnum = u16(data, 0x30, endian)
+        default_sym_ent = 16
     elif data[4] == 2:
-        e_shoff, e_shentsize, e_shnum, e_shstrndx = (
-            u64(data, 0x28),
-            u16(data, 0x3A),
-            u16(data, 0x3C),
-            u16(data, 0x3E),
-        )
-        sym_ent = 24
+        if len(data) < 64:
+            raise SystemExit("truncated ELF64 header")
+        e_shoff = u64(data, 0x28, endian)
+        e_shentsize = u16(data, 0x3A, endian)
+        e_shnum = u16(data, 0x3C, endian)
+        default_sym_ent = 24
     else:
         raise SystemExit("unknown ELF class")
 
-    for shi in range(e_shnum):
-        sh = e_shoff + shi * e_shentsize
-        if u32(data, sh + 4) != 2:  # SHT_SYMTAB
-            continue
-        sym_off, sym_size, sh_link = shdr_offset_size_link(data, sh)
-        link = e_shoff + sh_link * e_shentsize
-        str_off, str_size, _ = shdr_offset_size_link(data, link)
-        strtab = data[str_off : str_off + str_size]
-        for off in range(0, sym_size, sym_ent):
-            so = sym_off + off
-            st_name = u32(data, so)
-            if data[4] == 1:
-                st_value = u32(data, so + 4)
-                st_size = u32(data, so + 8)
-                st_info = data[so + 12]
-            else:
-                st_info = data[so + 4]
-                st_value = u64(data, so + 8)
-                st_size = u64(data, so + 16)
-            if st_name == 0 or st_value == 0:
+    # Prefer SHT_DYNSYM (11) so stripped shared objects work, then fall back to SHT_SYMTAB (2).
+    for wanted_type in (11, 2):
+        for shi in range(e_shnum):
+            sh = e_shoff + shi * e_shentsize
+            if u32(data, sh + 4, endian) != wanted_type:
                 continue
-            if st_info & 0x0F not in (0, 1):  # NOTYPE or OBJECT
+            sym_off, sym_size, sh_link, sh_entsize = shdr_fields(data, sh, endian)
+            if sh_link >= e_shnum:
                 continue
-            end = strtab.find(b"\0", st_name)
-            if end < 0 or strtab[st_name:end] != name:
+            sym_ent = sh_entsize or default_sym_ent
+            if sym_ent < default_sym_ent:
                 continue
-            return st_value, st_size
+            link = e_shoff + sh_link * e_shentsize
+            str_off, str_size, _, _ = shdr_fields(data, link, endian)
+            strtab = data[str_off : str_off + str_size]
+            for off in range(0, sym_size - (sym_size % sym_ent), sym_ent):
+                so = sym_off + off
+                st_name = u32(data, so, endian)
+                if data[4] == 1:
+                    st_value = u32(data, so + 4, endian)
+                    st_size = u32(data, so + 8, endian)
+                    st_info = data[so + 12]
+                    st_shndx = u16(data, so + 14, endian)
+                else:
+                    st_info = data[so + 4]
+                    st_shndx = u16(data, so + 6, endian)
+                    st_value = u64(data, so + 8, endian)
+                    st_size = u64(data, so + 16, endian)
+                if st_name == 0 or st_shndx == 0:  # unnamed or SHN_UNDEF
+                    continue
+                if st_info & 0x0F not in (0, 1):  # NOTYPE or OBJECT
+                    continue
+                end = strtab.find(b"\0", st_name)
+                if end < 0 or strtab[st_name:end] != name:
+                    continue
+                return st_value, st_size
     raise SystemExit(f"symbol {name.decode()} not found")
 
 

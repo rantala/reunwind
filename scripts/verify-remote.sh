@@ -33,7 +33,7 @@ done
 lib="$stage/lib/libunwind-$arch.so.11"
 "$ROOT/scripts/check-symbols.sh" "--$arch-remote" "$lib"
 needed="$(readelf -d "$lib")"
-if ! rg -q 'Shared library: \[libunwind.so.11\]' <<<"$needed"; then
+if ! grep -qF 'Shared library: [libunwind.so.11]' <<<"$needed"; then
     printf '%s\n' 'ERROR: Foreign backend is missing DT_NEEDED libunwind.so.11' >&2
     exit 1
 fi
@@ -55,7 +55,7 @@ if command -v abidw >/dev/null 2>&1; then
     }
     diff -u \
         <(sed "/_U${arch}_local_addr_space/s/size='4'/size='8'/" "$baseline" | abi_exports |
-            rg -v "name='(_U${arch}_(dwarf_find_debug_frame|get_exe_image_path|init_local2)|_UI${arch}_debug_level)'") \
+            grep -Ev "name='(_U${arch}_(dwarf_find_debug_frame|get_exe_image_path|init_local2)|_UI${arch}_debug_level)'") \
         <(abi_exports "$stage/libunwind-$arch.abi")
     echo "OK: Remote SONAME and defined symbols match the projected upstream ABI"
 else

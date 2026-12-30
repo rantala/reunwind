@@ -4,7 +4,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use reunwind_core::SliceMemory;
+use reunwind_core::{ByteOrder, SliceMemory};
 use reunwind_dwarf::eval_expression;
 
 const BASE: u64 = 0x2_0000;
@@ -16,7 +16,12 @@ fuzz_target!(|data: &[u8]| {
     }
     let selector = data[0];
     let program = &data[1..];
-    let mem = SliceMemory::new(BASE, program);
+    let order = if selector & 4 != 0 {
+        ByteOrder::Big
+    } else {
+        ByteOrder::Little
+    };
+    let mem = SliceMemory::with_byte_order(BASE, program, order);
     // Register file: deterministic pseudo-values so DW_OP_breg/reg reads vary.
     let mut regs = [0u64; 32];
     for (i, reg) in regs.iter_mut().enumerate() {
@@ -24,7 +29,7 @@ fuzz_target!(|data: &[u8]| {
     }
     let addr_size = if selector & 1 == 0 { 8 } else { 4 };
     let initial = (selector & 2 != 0).then_some(0x7fff_0000u64);
-    // Bounded: evaluator caps steps at 1024 and stack depth at 64.
+    // Bounded: evaluator caps steps at 8192 and stack depth at 128.
     let _ = eval_expression(
         &mem,
         &mem,

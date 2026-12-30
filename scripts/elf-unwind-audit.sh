@@ -118,12 +118,19 @@ if [[ -n $image ]]; then
         create+=(--platform "$platform")
     fi
     ctr=$("${create[@]}" "$image" /bin/true)
-    # Only directories that hold ELF files; tar reports members it could not find.
+    # Only directories that hold ELF files; tar exits 2 for members it could not find.
+    ps=(0 0)
     "${slow[@]}" docker export "$ctr" |
         "${slow[@]}" tar -x -C "$tree" --no-same-owner --wildcards \
             --exclude='usr/share/*' --exclude='*.py' --exclude='*.pyc' \
             'usr/bin/*' 'usr/sbin/*' 'usr/lib*' 'usr/libexec/*' 'usr/local/*' \
-            'bin*' 'sbin*' 'lib*' 'opt/*' 2>/dev/null || true
+            'bin*' 'sbin*' 'lib*' 'opt/*' 2>/dev/null || ps=("${PIPESTATUS[@]}")
+    if ((ps[0] != 0)); then
+        exit "${ps[0]}"
+    fi
+    if ((ps[1] != 0 && ps[1] != 2)); then
+        exit "${ps[1]}"
+    fi
     dirs+=("$tree")
     root=${root:-$tree}
     label=${label:-$image${platform:+ ($platform)}}

@@ -62,5 +62,5 @@ if [ "$have_qemu" -eq 0 ] || ! command -v clang >/dev/null || [ ! -d "$target_li
 else
     echo "==> Arm, DWARF, ELF, and Linux crate tests for $rust_target under QEMU"
     QEMU="$qemu" "$ROOT/scripts/cargo-test-qemu.sh" "$rust_target" -p reunwind-arch-arm \
-        -p reunwind-dwarf -p reunwind-os -p reunwind-elf -p reunwind-core
+        -p reunwind-common-arm -p reunwind-dwarf -p reunwind-os -p reunwind-elf -p reunwind-core
 fi

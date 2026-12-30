@@ -72,6 +72,16 @@ fn address(function: *const ()) -> u64 {
     function as usize as u64 & !1
 }
 
+/// Start of the `.ARM.exidx` entry that covers a function. A linker may merge the entries of
+/// adjacent functions with equal unwinding instructions, as LLD does, so this can be the start
+/// of an earlier function.
+fn entry(function: fn(&mut Fixture)) -> Result<u64, UnwindError> {
+    let start = address(function as *const ());
+    exidx(start)
+        .lookup(&LocalMemory, start)
+        .map(|entry| entry.start_ip)
+}
+
 // Rust -> `arm_unwind_outer` (Arm state) -> `thumb_unwind_inner` (Thumb state) -> callback,
 // with the unwinding directives of GNU as and LLVM (`.fnstart`, `.save`, `.setfp`, `.pad`,
 // `.fnend`) building the `.ARM.exidx` entries. Each function records its registers in the
@@ -260,19 +270,24 @@ fn ehabi_unwinds_assembly_and_rust_frames() {
     let middle = &frames[2];
     assert_eq!(middle.pc, u64::from(fixture.entry_lr));
     assert_eq!(reg(middle, SP), Ok(fixture.entry_sp.into()));
-    assert_eq!(
-        middle.function,
-        Ok(address(chain_middle as fn(&mut Fixture) as *const ()))
-    );
+    assert_eq!(middle.function, entry(chain_middle));
     assert_eq!(middle.step, Ok(true));
-    assert_eq!(
-        frames[3].function,
-        Ok(address(chain_top as fn(&mut Fixture) as *const ()))
-    );
+    assert_eq!(frames[3].function, entry(chain_top));
     assert_eq!(frames[3].step, Ok(true));
-    assert_eq!(
-        frames[4].function,
-        Ok(address(chain_root as fn(&mut Fixture) as *const ()))
+    assert_eq!(frames[4].function, entry(chain_root));
+
+    // The three functions can share an index entry, so tell the callers apart by PC and SP.
+    let starts = [chain_middle, chain_top, chain_root]
+        .map(|function: fn(&mut Fixture)| address(function as *const ()));
+    for (frame, start) in frames[2..].iter().zip(starts) {
+        let nearest = starts.into_iter().filter(|&start| start < frame.pc).max();
+        assert_eq!(nearest, Some(start), "{frames:#x?}");
+    }
+    assert!(
+        frames[2..]
+            .windows(2)
+            .all(|pair| reg(&pair[0], SP).unwrap() < reg(&pair[1], SP).unwrap()),
+        "{frames:#x?}"
     );
 }
 

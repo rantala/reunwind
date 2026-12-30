@@ -34,7 +34,8 @@
 #define STR2(x) #x
 #define STR(x) STR2(x)
 
-/* Reserve FRAME bytes and trap. Every instruction has a fixed length. The CFA
+/* Reserve FRAME bytes and trap. Every instruction has a fixed length. On x86 and
+   s390x the PC stops after the trap, so another trap follows it. The CFA
    is the caller's SP by each psABI's definition, plus the return address on x86
    and the 160-byte register save area on s390x. */
 void stop_here(void);
@@ -66,7 +67,7 @@ __asm__(".text\n"
         "addi.d $sp, $sp, -" STR(FRAME) "\n.cfi_def_cfa_offset " STR(FRAME) "\nbreak 0\n"
 #elif defined(__s390x__)
         "stg %r15, 120(%r15)\n.cfi_offset 15, -40\naghi %r15, -" STR(FRAME) "\n"
-        ".cfi_adjust_cfa_offset " STR(FRAME) "\n.short 0x0001\n"
+        ".cfi_adjust_cfa_offset " STR(FRAME) "\n.short 0x0001\n.short 0x0001\n"
 #else
 #error "Unsupported architecture"
 #endif

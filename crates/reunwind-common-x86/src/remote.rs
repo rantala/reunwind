@@ -342,7 +342,7 @@ impl RemoteCursor {
         #[allow(unused_mut, reason = "only a native local cursor shares the list")]
         let mut skip_registered = false;
         #[cfg(target_arch = "x86")]
-        if self.local.is_some_and(|local| local.generic) {
+        if self.local.is_some() {
             // Both native libraries use the base library's public registry.
             // SAFETY: This accessor returns a process-lifetime registry head.
             unsafe extern "C" {
@@ -849,8 +849,16 @@ pub unsafe fn get_save_loc(cursor: *mut UnwCursor, reg: c_int, loc: *mut UnwSave
         Ok(loc) => loc,
         Err(e) => return e.to_c_return(),
     };
+    // Reject multi-byte save locations whose span wraps past the 32-bit address space.
+    let width: u64 = match reg {
+        ST0..=ST7 => 10,
+        XMM0_LO..=XMM7_HI => 8,
+        XMM0..=XMM7 => 16,
+        44..=49 => 2,
+        _ => 4,
+    };
     if let RegisterLocation::Mem(addr) = location
-        && UnwWord::try_from(addr).is_err()
+        && (UnwWord::try_from(addr).is_err() || addr > u64::from(UnwWord::MAX) - (width - 1))
     {
         return UnwindError::BadReg.to_c_return();
     }
@@ -1497,6 +1505,86 @@ mod tests {
             assert_eq!(get_reg(&mut sig_cursor, 3, &mut ebx), 0);
             assert_eq!(eax, 0x0246);
             assert_eq!(ebx, 0x9fc0);
+        }
+    }
+
+    #[test]
+    fn get_save_loc_rejects_wrapping_multi_byte_addresses() {
+        unsafe extern "C" fn mock_reg(
+            _: UnwAddrSpacePtr,
+            _: c_int,
+            val: *mut UnwWord,
+            write: c_int,
+            _: *mut c_void,
+        ) -> c_int {
+            if write == 0 && !val.is_null() {
+                // SAFETY: Caller supplies a writable word.
+                unsafe { *val = 0x1000 };
+            }
+            0
+        }
+        unsafe extern "C" fn mock_mem(
+            _: UnwAddrSpacePtr,
+            _: UnwWord,
+            val: *mut UnwWord,
+            _: c_int,
+            _: *mut c_void,
+        ) -> c_int {
+            // SAFETY: Caller supplies a writable word.
+            unsafe { *val = 0x2000 };
+            0
+        }
+        static MEM_SPACE: LocalSpace<{ crate::CURSOR_WORDS }, UnwFpreg, UnwWord> = {
+            let mut acc = UnwAccessors::empty();
+            acc.access_reg = Some(mock_reg);
+            acc.access_mem = Some(mock_mem);
+            LocalSpace::new(acc)
+        };
+        let mut cursor = UnwCursor::default();
+        // SAFETY: Static address space and valid cursor storage.
+        unsafe {
+            assert_eq!(
+                init_remote(&mut cursor, MEM_SPACE.as_ptr(), ptr::null_mut()),
+                0
+            );
+            let mut c = RemoteCursor::load(&mut cursor).unwrap();
+            let mut row = reunwind_dwarf::CfiRegState::new(EIP, 4, false);
+            row.cfa = reunwind_dwarf::CfaRule::RegisterOffset {
+                reg: ESP,
+                offset: 0,
+            };
+            row.set_reg_rule(EIP, reunwind_dwarf::RegRule::ValOffset(0x1000))
+                .unwrap();
+            // EAX (column 0): 4-byte GPR at 0xFFFF_FFFD wraps past u32::MAX.
+            row.set_reg_rule(0, reunwind_dwarf::RegRule::Offset(0xFFFF_EFFD))
+                .unwrap();
+            // ECX (column 1): 4-byte GPR at 0xFFFF_FFFC fits inside u32::MAX.
+            row.set_reg_rule(1, reunwind_dwarf::RegRule::Offset(0xFFFF_EFFC))
+                .unwrap();
+            // XMM0 (column 21): 16-byte register at 0xFFFF_FFF5 wraps past u32::MAX.
+            row.set_reg_rule(21, reunwind_dwarf::RegRule::Offset(0xFFFF_EFF5))
+                .unwrap();
+            assert_eq!(c.apply(&row, None), Ok(true));
+            let (state, claim) = c.into_parts();
+            (&raw mut cursor)
+                .cast::<RemoteCursor>()
+                .write_unaligned(state);
+            drop(claim);
+
+            let mut loc = core::mem::MaybeUninit::<UnwSaveLoc>::uninit();
+            assert_eq!(
+                get_save_loc(&mut cursor, DWARF_TO_UNW[0], loc.as_mut_ptr()),
+                UnwindError::BadReg.to_c_return()
+            );
+            assert_eq!(
+                get_save_loc(&mut cursor, DWARF_TO_UNW[1], loc.as_mut_ptr()),
+                0
+            );
+            let ecx_loc = loc.assume_init();
+            assert_eq!(ecx_loc.kind, UnwSaveLocType::Memory);
+            assert_eq!(ecx_loc.u.addr, 0xFFFF_FFFC);
+            assert_eq!(get_save_loc(&mut cursor, crate::XMM0, loc.as_mut_ptr()), 0);
+            assert_eq!(loc.assume_init().kind, UnwSaveLocType::None);
         }
     }
 }

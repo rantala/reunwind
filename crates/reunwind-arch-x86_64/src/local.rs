@@ -599,8 +599,11 @@ unsafe extern "C" fn local_access_reg(
     write: c_int,
     arg: *mut c_void,
 ) -> c_int {
-    if valp.is_null() || arg.is_null() || regnum < 0 || (regnum as usize) >= REG_OFFSETS.len() {
+    if regnum < 0 || (regnum as usize) >= REG_OFFSETS.len() {
         return UnwindError::BadReg.to_c_return();
+    }
+    if valp.is_null() || arg.is_null() {
+        return UnwindError::Invalid.to_c_return();
     }
     let slot =
         (arg as usize as u64).wrapping_add(REG_OFFSETS[regnum as usize]) as usize as *mut UnwWord;
@@ -1066,6 +1069,52 @@ mod tests {
                 );
                 assert_eq!(uc.0, before, "context mutated on rejected local_resume");
             }
+        }
+    }
+
+    #[test]
+    fn local_access_reg_error_precedence() {
+        let mut uc = LocalUcontextBuf::zeroed();
+        let mut word = 0u64;
+        // Invalid register returns BadReg even when value or arg is null.
+        for bad_reg in [-1, REG_OFFSETS.len() as UnwRegnum] {
+            // SAFETY: Invalid register numbers return before either pointer is dereferenced.
+            unsafe {
+                assert_eq!(
+                    local_access_reg(
+                        core::ptr::null_mut(),
+                        bad_reg,
+                        core::ptr::null_mut(),
+                        0,
+                        core::ptr::null_mut(),
+                    ),
+                    UnwindError::BadReg.to_c_return()
+                );
+            }
+        }
+        // Valid register with null value or arg returns Invalid.
+        // SAFETY: Null checks return before either pointer is dereferenced.
+        unsafe {
+            assert_eq!(
+                local_access_reg(
+                    core::ptr::null_mut(),
+                    X86_64Regnum::Rip as UnwRegnum,
+                    core::ptr::null_mut(),
+                    0,
+                    uc.as_mut_ptr(),
+                ),
+                UnwindError::Invalid.to_c_return()
+            );
+            assert_eq!(
+                local_access_reg(
+                    core::ptr::null_mut(),
+                    X86_64Regnum::Rip as UnwRegnum,
+                    &mut word,
+                    0,
+                    core::ptr::null_mut(),
+                ),
+                UnwindError::Invalid.to_c_return()
+            );
         }
     }
 }

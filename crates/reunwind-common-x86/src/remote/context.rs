@@ -166,7 +166,8 @@ pub unsafe fn resume_local(
     for (column, reg) in DWARF_TO_UNW.into_iter().enumerate() {
         let dwarf = column as u64;
         match c.get_reg(reg) {
-            Ok(0) if matches!(dwarf, ESP | EIP) => return UnwindError::BadFrame.to_c_return(),
+            Ok(0) if dwarf == EIP => return UnwindError::InvalidIp.to_c_return(),
+            Ok(0) if dwarf == ESP => return UnwindError::BadFrame.to_c_return(),
             Ok(value) => registers[column] = Some(value),
             // Intel386 psABI §2.2.1. A caller need not recover volatile
             // registers. An explicit exception argument above still wins.
@@ -226,8 +227,8 @@ pub unsafe fn resume_local(
         let offset = greg_offset(reg).unwrap_or_default() as usize;
         uc[(20 + offset) / 4] = value.unwrap_or_default();
     }
-    // The pinned ABI restores the current mask for a direct ordinary/context
-    // resume. Only stepping through a signal restorer reinstalls its saved mask.
+    // GNU/Linux sys/ucontext.h: offset 96 is uc_mcontext.fpregs; preserve it for setcontext.
+    // The signal mask starts at offset 108 (uc_sigmask) and is restored only by sigreturn.
     uc[96 / 4] = mem_validate::read_u32(local.context as u64 + 96).unwrap_or(0);
     c.release_claim();
     if simd.mask != 0 {
@@ -722,6 +723,27 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn resume_local_rejects_zero_eip_with_invalid_ip_and_zero_esp_with_bad_frame() {
+        unsafe extern "C" fn unreachable_setcontext(_: *const c_void) -> c_int {
+            panic!("setcontext must not be called for zero EIP or ESP");
+        }
+        let eip_idx = (20 + greg_offset(DWARF_TO_UNW[EIP as usize]).unwrap() as usize) / 4;
+        let esp_idx = (20 + greg_offset(DWARF_TO_UNW[ESP as usize]).unwrap() as usize) / 4;
+        for (zero_eip, expected) in [
+            (true, UnwindError::InvalidIp),
+            (false, UnwindError::BadFrame),
+        ] {
+            let mut uc = [0u32; 25];
+            uc[eip_idx] = if zero_eip { 0 } else { 0x1000 };
+            uc[esp_idx] = if zero_eip { 0x2000 } else { 0 };
+            let mut cursor = make_local_cursor(&mut uc);
+            // SAFETY: `cursor` is an initialized local cursor backed by `uc`.
+            let rc = unsafe { resume_local(&mut cursor, unreachable_setcontext) };
+            assert_eq!(rc, expected.to_c_return(), "zero_eip={zero_eip}");
         }
     }
 }

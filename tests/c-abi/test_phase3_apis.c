@@ -7,6 +7,7 @@
  *   and the bytes on both sides of the output (`empty-name-buffer`, `elf-image-short-path`,
  *   `x86-64-truncated-filename-offset`);
  * - -UNW_EUNSPEC from _Ux86_64_get_elf_image for a negative process ID or an unmapped address;
+ * - local access_reg error precedence (-UNW_EBADREG before -UNW_EINVAL for null arguments);
  * - _ULx86_64_dwarf_find_unwind_table and search, including .debug_frame and rejecting an
  *   oversized image (> PTRDIFF_MAX);
  * - _U_dyn_register/_U_dyn_cancel, and the frame-pointer fallback for DYNAMIC entries
@@ -596,8 +597,21 @@ static void test_per_thread_cache(void) {
     assert(unw_set_caching_policy(unw_local_addr_space, UNW_CACHE_GLOBAL) == 0);
 }
 
+static void test_local_access_reg_errors(void) {
+    unw_accessors_t *acc = unw_get_accessors(unw_local_addr_space);
+    assert(acc != NULL && acc->access_reg != NULL);
+    unw_context_t uc;
+    memset(&uc, 0, sizeof(uc));
+    unw_word_t val = 0;
+    assert(acc->access_reg(unw_local_addr_space, -1, NULL, 0, NULL) == -UNW_EBADREG);
+    assert(acc->access_reg(unw_local_addr_space, UNW_REG_IP, NULL, 0, NULL) == -UNW_EINVAL);
+    assert(acc->access_reg(unw_local_addr_space, UNW_REG_IP, NULL, 0, &uc) == -UNW_EINVAL);
+    assert(acc->access_reg(unw_local_addr_space, UNW_REG_IP, &val, 0, NULL) == -UNW_EINVAL);
+}
+
 int main(void) {
     test_names_and_files();
+    test_local_access_reg_errors();
     test_elf_image_and_find_table();
     test_dyn_registry();
     test_dyn_frame_pointer_fallback();

@@ -1023,3 +1023,63 @@ fn clobbered_unsaved_registers_are_discarded_and_huge_depth_cancels() {
     let frame = walk_large(&huge, 0x2400, 2 * huge.len() as u64).unwrap();
     assert_eq!((frame.pc(), frame.sp()), (LINK, 0x100));
 }
+
+#[test]
+fn reserved_load_cancels_and_zcb_alu_preserves_frame() {
+    // LOAD with funct3 = 7 (opcode 0x03, bits 14:12 = 111): 0x0000_7503.
+    let reserved_load = [0x1141, 0xe406, 0x7503, 0x0000];
+    let frame = scan(&reserved_load).unwrap();
+    assert_eq!((frame.pc(), frame.sp()), (LINK, STACK));
+
+    // Ratified Zcb ALU instructions (§29.5.4) keep the scanned frame intact:
+    // c.mul a0, a1; c.zext.b a0; c.sext.b a0; c.zext.h a0; c.sext.h a0;
+    // c.zext.w a0; c.not a0.
+    for insn in [0x9d4d, 0x9d61, 0x9d65, 0x9d69, 0x9d6d, 0x9d71, 0x9d75] {
+        let code = [0x1141, 0xe406, insn];
+        let frame = scan(&code).unwrap();
+        assert_eq!((frame.pc(), frame.sp()), (0x5050, STACK + 16), "{insn:#x}");
+    }
+
+    // c.mul s0, s0 (0x9c41) preserves the frame and clobbers unsaved s0.
+    let frame = scan(&[0x1141, 0xe406, 0x9c41]).unwrap();
+    assert_eq!((frame.pc(), frame.sp()), (0x5050, STACK + 16));
+    assert_eq!(frame.location(FP), RegisterLocation::Null);
+
+    // Unary Zcb c.not a0 (0x9d75) shares low bits with a3 (0b101), so a frame
+    // address held in a3 must not taint a0 and cancel the scan on c.sd a2, 0(a0).
+    let unary = [0x1101, 0xec06, 0xe822, 0x0034, 0x9d75, 0xe110];
+    assert_saved(
+        &walk(&unary, START, START + 2 * unary.len() as u64).unwrap(),
+        STACK + 32,
+        &[(FP, 16)],
+    );
+}
+
+#[test]
+fn sp_overflow_after_scan_still_consumes_live_ra_on_error() {
+    struct FailRa;
+    impl reunwind_arch_riscv::RegisterReader for FailRa {
+        fn read_dwarf_reg(&self, reg: u64) -> Result<u64, UnwindError> {
+            if reg == RA {
+                Err(UnwindError::NoInfo)
+            } else {
+                Ok(0)
+            }
+        }
+    }
+    // C.ADDI sp, -16 (0x1141) with sp = u64::MAX - 8 overflows sp.checked_add(16).
+    let code = [0x1141u16];
+    let mut image = vec![0; START as usize];
+    image.extend(code.iter().flat_map(|p| p.to_le_bytes()));
+    let mut regs = [0; PC as usize + 1];
+    regs[PC as usize] = START + 2;
+    regs[SP as usize] = u64::MAX - 8;
+    regs[RA as usize] = LINK;
+    let mut cursor = Cursor::new(&regs).unwrap();
+    let err = cursor
+        .step_without_info(Some(START), &SliceMemory::new(0, &image), &FailRa)
+        .unwrap_err();
+    assert_eq!(err, UnwindError::NoInfo);
+    // Live RA must have been consumed because the scanned frame could not be applied.
+    assert_eq!(cursor.location(RA), RegisterLocation::Null);
+}

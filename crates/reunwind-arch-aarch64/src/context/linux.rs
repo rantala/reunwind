@@ -169,7 +169,7 @@ fn scan_sve_vl(
         if magic == 0 && size == 0 {
             return Ok(found);
         }
-        if size == 0 || !size.is_multiple_of(RECORD_ALIGN) || size > window {
+        if magic == 0 || size == 0 || !size.is_multiple_of(RECORD_ALIGN) || size > window {
             return keep(found, UnwindError::BadFrame);
         }
         if magic == SVE_MAGIC {
@@ -277,16 +277,37 @@ pub(crate) fn signal_sve_registers(ucontext: u64) -> Result<Option<(u64, u64)>, 
         return Ok(None); // Header only: no scalable state to restore.
     }
     let vl_addr = addr.checked_add(8).ok_or(UnwindError::BadFrame)?;
-    let vl = u64::from(memory.read_u16(vl_addr)?);
+    let flags_addr = addr.checked_add(10).ok_or(UnwindError::BadFrame)?;
+    let vl = memory.read_u16(vl_addr)?;
+    let flags = memory.read_u16(flags_addr)?;
     // SVE_SIG_CONTEXT_SIZE: 32 Z registers, 16 predicates and FFR.
-    if vl == 0
-        || !vl.is_multiple_of(ALIGNMENT)
-        || size < ALIGNMENT + crate::FP_COUNT as u64 * vl + 17 * (vl / 8)
+    if flags & !SVE_SIG_FLAG_SM != 0
+        || !sve_vl_valid(vl)
+        || size < ALIGNMENT + crate::FP_COUNT as u64 * u64::from(vl) + 17 * (u64::from(vl) / 8)
     {
         return Err(UnwindError::BadFrame);
     }
     Ok(Some((
         addr.checked_add(ALIGNMENT).ok_or(UnwindError::BadFrame)?,
-        vl,
+        u64::from(vl),
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reunwind_core::SliceMemory;
+
+    #[test]
+    fn scan_sve_vl_rejects_zero_magic_with_nonzero_size() {
+        let mut frame = [0u8; 64];
+        // Record 0: magic = 0, size = 16 (invalid terminator/header).
+        frame[4..8].copy_from_slice(&16u32.to_le_bytes());
+        // Record 1: valid SVE header with vl = 32 (vg = 4) that must not be reached.
+        frame[16..20].copy_from_slice(&SVE_MAGIC.to_le_bytes());
+        frame[20..24].copy_from_slice(&16u32.to_le_bytes());
+        frame[24..26].copy_from_slice(&32u16.to_le_bytes());
+        let mem = SliceMemory::new(0x1000, &frame);
+        assert_eq!(scan_sve_vl(&mem, 0, 0x1000), Err(UnwindError::BadFrame));
+    }
 }

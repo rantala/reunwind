@@ -643,7 +643,8 @@ impl Frame {
             (0x23, width @ 0..=3) => {
                 self.store_at(Some(rs2), rs1, (imm & !31) | rd as i64, 1 << width)
             }
-            (0x03, width) => self.load_at(rd, rs1, imm, width == 3),
+            (0x03, width @ 0..=6) => self.load_at(rd, rs1, imm, width == 3),
+            (0x03, _) => None,
             // §§24.1, 21.5, 22.3 and 23.1: FSH, FSW, FSD and FSQ. Vector stores
             // share the opcode (§31.7) and have no fixed extent.
             (0x27, width @ 1..=4) => self.store_at(None, rs1, (imm & !31) | rd as i64, 1 << width),
@@ -851,9 +852,11 @@ impl Frame {
                 self.derive(rd, &[rd], None)?;
                 self.set_constant(rd, shifted)
             }
-            // §28.5.3: C.SRLI, C.SRAI and C.ANDI compute rd' from rd' and an
-            // immediate; C.SUB, C.XOR, C.OR, C.AND, C.SUBW and C.ADDW (bits
-            // 11:10 set) from rd' and rs2'.
+            // §§28.5.3, 29.5.4: C.SRLI, C.SRAI, C.ANDI and Zcb unary ops
+            // (C.ZEXT.*, C.SEXT.*, C.NOT: bits 12, 11:10 and 6:5 all set)
+            // compute rd' from rd' alone; C.SUB, C.XOR, C.OR, C.AND, C.SUBW,
+            // C.ADDW and Zcb C.MUL (bits 11:10 set) from rd' and rs2'.
+            (1, 4) if insn & 0x1c60 == 0x1c60 => self.derive(rd_compact, &[rd_compact], None),
             (1, 4) if insn & 0x0c00 == 0x0c00 => {
                 self.derive(rd_compact, &[rd_compact, rs2_compact], None)
             }
@@ -941,10 +944,11 @@ impl Cursor {
             None => None,
         };
         let mut next = self.clone();
-        let scanned = frame.is_some();
+        let mut scanned = false;
         if let Some(frame) = frame
             && let Some(cfa) = next.sp.checked_add(frame.depth)
         {
+            scanned = true;
             for (reg, (location, slot)) in next.locations.iter_mut().zip(frame.saved).enumerate() {
                 if let Some(distance) = slot {
                     // Every save lies between the sampled SP and the CFA.

@@ -271,13 +271,16 @@ impl Cursor {
         }
         next[SP as usize] = RegisterLocation::Val(rules.cfa());
         let prev_r0 = next[0];
+        if row.return_addr_reg == 0 {
+            next[0] = RegisterLocation::Null;
+        }
         if TRACK_FP {
             rules.apply_registers(&mut next)?;
         } else {
             rules.apply_registers(&mut next[..GPRS])?;
         }
         let return_address = if row.return_addr_reg == 0 {
-            let ra = rules.register(0, RegisterLocation::Null)?;
+            let ra = next[0];
             next[0] = prev_r0;
             ra
         } else {

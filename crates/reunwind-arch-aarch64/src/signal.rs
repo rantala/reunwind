@@ -73,9 +73,10 @@ impl Cursor {
                 _ => UnwindError::NoInfo,
             })
         };
-        // Perf samples can omit code entirely. Once a trampoline prefix
+        // Perf samples can omit code entirely. Once a trampoline instruction
         // matches, require its other instructions before assuming an ordinary
-        // frame. Explicit accessor stops always terminate the probe.
+        // frame (see docs/intended-behaviour.md). Explicit accessor stops always
+        // terminate the probe.
         let first = match read(self.pc) {
             Err(UnwindError::NoInfo) if allow_missing_code => return Ok(false),
             other => other?,

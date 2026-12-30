@@ -203,8 +203,11 @@ pub unsafe extern "C" fn _ULarm_get_proc_info_by_ip(
     arg: *mut c_void,
 ) -> c_int {
     super::init_unwind_method();
-    // SAFETY: Forwards C ABI pointers to validated proc_info_by_ip routine.
-    unsafe { addr_space::get_proc_info_by_ip(as_ptr, ip, pip, arg) }
+    // SAFETY: Forwards C ABI pointers to validated proc_info_by_ip routine,
+    // searching both Arm EXIDX and DWARF dynamic registrations.
+    unsafe {
+        addr_space::get_proc_info_by_ip_with(as_ptr, ip, pip, arg, tables::search_unwind_table)
+    }
 }
 
 // SAFETY: The caller supplies valid C ABI input and output buffers for this address space.

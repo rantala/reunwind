@@ -9,7 +9,8 @@
    - ordinary: resuming across an EBP-only assembly frame restores EBX, ESI
      and EDI in the caller (`x86-ebp-resume`; `--pinned` only reports the
      preserved mask). An unreadable ECX spill must return the read error
-     before control transfers (skipped with `--pinned`). A plain resume
+     before control transfers (skipped with `--pinned`), and zero EIP fails
+     local resume with `-UNW_EINVALIDIP`. A plain resume
      installs an EAX override. A signal after any instruction of the
      resume must not corrupt it. After a call through a null pointer, the
      backtrace functions report the zero PC and the callers, with and
@@ -336,8 +337,14 @@ int main(int argc, char **argv)
             printf("Pinned EBP resume preserved register mask %#x of 0x7\n", restored);
         else
             assert(restored == 7);
-        if (!pinned)
+        if (!pinned) {
             check_unreadable_spill();
+            unw_context_t uc = {0};
+            unw_cursor_t c;
+            assert(unw_getcontext(&uc) == 0 && unw_init_local(&c, &uc) == 0);
+            assert(unw_set_reg(&c, UNW_REG_IP, 0) == 0);
+            assert(unw_resume(&c) == -UNW_EINVALIDIP);
+        }
         check_signals_during_resume();
         check_null_call();
         ordinary();

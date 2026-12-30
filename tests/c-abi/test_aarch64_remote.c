@@ -994,6 +994,34 @@ static void check_signal_vectors(unw_addr_space_t as)
 #endif
     assert(unw_init_remote(&c, as, &f) == 0 && unw_step(&c) == 1);
     assert(unw_get_fpreg(&c, UNW_AARCH64_V8, &v) == -UNW_EBADREG);
+
+#ifndef __FreeBSD__
+    /* Zero magic with nonzero size terminates the scan before a later SVE record. */
+    unw_word_t vg = 0;
+    memset(f.fpsimd, 0, sizeof(f.fpsimd));
+    f.fpsimd[0] = UINT64_C(16) << 32;
+    f.fpsimd[2] = (UINT64_C(16) << 32) | 0x53564501;
+    f.fpsimd[3] = 32;
+    f.regs[UNW_AARCH64_PC] = TRAMPOLINE_ADDR;
+    f.regs[UNW_AARCH64_SP] = SIGNAL_FRAME_ADDR;
+    assert(unw_init_remote(&c, as, &f) == 0 && unw_step(&c) == 1);
+    assert(unw_get_reg(&c, UNW_AARCH64_VG, &vg) == -UNW_EBADREG);
+
+    /* Valid SVE header reports VG; reserved flags are rejected. */
+    memset(f.fpsimd, 0, sizeof(f.fpsimd));
+    f.fpsimd[0] = (UINT64_C(16) << 32) | 0x53564501;
+    f.fpsimd[1] = 32;
+    f.regs[UNW_AARCH64_PC] = TRAMPOLINE_ADDR;
+    f.regs[UNW_AARCH64_SP] = SIGNAL_FRAME_ADDR;
+    assert(unw_init_remote(&c, as, &f) == 0 && unw_step(&c) == 1);
+    assert(unw_get_reg(&c, UNW_AARCH64_VG, &vg) == 0 && vg == 4);
+
+    f.fpsimd[1] = (UINT64_C(0x100) << 16) | 32;
+    f.regs[UNW_AARCH64_PC] = TRAMPOLINE_ADDR;
+    f.regs[UNW_AARCH64_SP] = SIGNAL_FRAME_ADDR;
+    assert(unw_init_remote(&c, as, &f) == 0 && unw_step(&c) == 1);
+    assert(unw_get_reg(&c, UNW_AARCH64_VG, &vg) == -UNW_EBADREG);
+#endif
 }
 
 static void check_plt_and_register_writes(unw_addr_space_t as)

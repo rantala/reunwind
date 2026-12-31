@@ -101,7 +101,9 @@ fn captured_simd() -> [PackedLocation; 9] {
     SIMD_COLUMNS.map(|column| PackedLocation::Reg(column as u8))
 }
 
-// Intel386 psABI v1.2 §2.4.2 Table 2.14: EFLAGS, ST0 to ST7, FCW, FSW and ES to GS.
+// Intel386 psABI v1.2 §2.4.2 Table 2.14 lists EFLAGS, ST0 to ST7 and ES to GS.
+// The table skips 37 and 38. Follow GDB's i386_svr4_reg_to_regnum
+// (gdb/i386-tdep.c) for the x87 control and status words, respectively.
 const OTHER_COLUMNS: [u64; 17] = [
     9, 11, 12, 13, 14, 15, 16, 17, 18, 37, 38, 40, 41, 42, 43, 44, 45,
 ];

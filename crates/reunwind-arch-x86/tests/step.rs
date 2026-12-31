@@ -610,8 +610,8 @@ fn greg_offsets_pin_sigcontext_layout() {
     assert_eq!(greg_offset(999), None);
 }
 
-// Intel386 psABI §2.4.2 Table 2.14 and DWARF 5 §6.4.2.3: EFLAGS is column 9, ST1 12, FCW 37
-// and GS 45.
+// Intel386 psABI §2.4.2 Table 2.14 and DWARF 5 §6.4.2.3: EFLAGS is column 9, ST1 12
+// and GS 45. GDB's i386_svr4_reg_to_regnum assigns FCW to 37.
 #[test]
 fn flags_x87_and_selectors_follow_their_rules() {
     let regs = captured(0x1000, 0x8000, 0x800c);

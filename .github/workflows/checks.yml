@@ -187,13 +187,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Initialize the libunwind submodule
-        run: git submodule update --init --depth 1 vendor/libunwind
+      - name: Initialize libunwind and the perf workloads
+        run: git submodule update --init --depth 1 vendor/libunwind vendor/perf-backtrace-test-progs
       - name: Install Rust and the build dependencies
         run: |
           rustup toolchain install stable --profile minimal
           sudo apt-get update
-          sudo apt-get install -y bison flex libdw-dev libelf-dev libtraceevent-dev lld pkg-config
+          sudo apt-get install -y bison flex libdw-dev libelf-dev libtraceevent-dev lld meson ninja-build pkg-config
+      - name: Build the pinned reference libraries for perf
+        run: |
+          meson setup target/ci-reference vendor/libunwind -Ddocumentation=disabled -Ddebug_frame=enabled
+          ninja -C target/ci-reference src/libunwind.so.11.0.0 src/libunwind-x86_64.so.11.0.0
       - name: Stage the libraries
         run: |
           ./scripts/verify-phase0.sh --smoke
@@ -225,8 +229,11 @@ jobs:
           git -C linux fetch -q --depth 1 --filter=blob:none https://github.com/torvalds/linux "$LINUX_COMMIT"
           git -C linux checkout -q FETCH_HEAD
           mkdir perf
+          # Linux v7.3 assigns the .debug_frame table pointer to uint64_t.
+          # GCC 15 treats that conversion as an error even with WERROR=0.
           make -s -C linux/tools/perf O="$PWD/perf" -j"$(nproc)" LIBUNWIND=1 LIBUNWIND_DIR="$STAGE" \
-              NO_LIBBPF=1 BUILD_BPF_SKEL=0 NO_LIBPYTHON=1 NO_LIBPERL=1 WERROR=0
+              NO_LIBBPF=1 BUILD_BPF_SKEL=0 NO_LIBPYTHON=1 NO_LIBPERL=1 NO_JEVENTS=1 \
+              EXTRA_CFLAGS=-Wno-error=int-conversion WERROR=0
       - name: Check perf callchains
         run: |
           sudo sysctl kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
@@ -234,6 +241,7 @@ jobs:
           LD_LIBRARY_PATH="$STAGE/lib" "$perf" test -v dwarf 2>&1 | tee perf-test.log
           grep -Eq 'dwarf unwind +: Ok' perf-test.log
           ./scripts/verify-perf-fp.sh "$perf" "$STAGE/lib"
+          PERF="$perf" REF_LIB="$PWD/target/ci-reference/src" RUST_LIB="$STAGE/lib" ./scripts/verify-perf-stack.sh
 
   coverage:
     name: Line coverage

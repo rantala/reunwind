@@ -41,8 +41,11 @@
 #            tools/compare.py with the reference library, which compares libunwind
 #            with libdw on the same perf.data. A program:scenario entry also gets
 #            that scenario's expected callchain checked with both libraries.
-#   prune    (always, unless KEEP=1) Delete the recordings and reports of programs
-#            whose callchains match, and the rootfs once no recording needs it.
+#            The two stack_dump controls must pass. Report other differences
+#            for inspection, including known deviations from libunwind.
+#   prune    (after compare, unless KEEP=1) Delete the recordings and reports of programs
+#            with nonempty, matching reports and successful scenario checks,
+#            and the rootfs once no recording needs it.
 #
 # The summary goes to $OUT/summary.txt. Differing samples are in
 # $OUT/<release>/cmp/<program>.diff. Building requires Docker but not root on the
@@ -69,7 +72,7 @@
 #   BUILD_CPUS  CPUs for the build container (default 4)
 #   REBUILD=1   rebuild the rootfs even if it exists. Remove an image cached before
 #               this script gained a toolchain package, or its programs are missing.
-#   LIBDW=0     skip tools/compare.py
+#   LIBDW=0     skip the extra libdw report (scenario checks still use libdw)
 #   KEEP=1      keep every recording, report, and rootfs
 set -euo pipefail
 
@@ -88,6 +91,9 @@ export ROUNDS=${ROUNDS:-1}
 export SCENARIO_ROUNDS=${SCENARIO_ROUNDS:-40}
 export FREQ=${FREQ:-499}
 export STACK=${STACK:-65528}
+# perf-backtrace-test-progs/tools/run.sh: the saved return address occupies
+# bytes 4088..4095. The short recording must end immediately before it.
+SHORT_STACK=4088
 export EVENT=${EVENT:-cycles:u}
 export MMAP_PAGES=${MMAP_PAGES:-512}
 export JOBS=${JOBS:-1}
@@ -325,7 +331,7 @@ ensure_image() {
         echo "$rel: toolchain installation failed, see $OUT/$rel/install.log" >&2
         return 1
     fi
-    docker commit "$ctr" "$image" >/dev/null
+    docker commit "$ctr" "$image" >/dev/null || return 1
     docker rm "$ctr" >/dev/null
 }
 
@@ -341,6 +347,7 @@ build_release() {
     mkdir -p "$dir"
     if [ -f "$dir/rootfs/work/programs.txt" ] && [ -z "$REBUILD" ]; then
         echo "$rel: reusing $dir/rootfs"
+        cp "$dir/rootfs/work/programs.txt" "$dir/programs.txt" || return 1
         if [ -d "$dir/rootfs/work/symmaps" ] && [ ! -d "$dir/symmaps" ]; then
             cp -a "$dir/rootfs/work/symmaps" "$dir/symmaps"
         fi
@@ -355,12 +362,20 @@ build_release() {
     ensure_image "$rel" || return 1
     progs=${PROGRAMS:-$ALL_PROGS}
     docker rm -f "$ctr" >/dev/null 2>&1 || true
-    docker run --platform linux/amd64 --cpus "$BUILD_CPUS" --name "$ctr" -v "$PROGS:/src:ro" \
+    if ! docker run --platform linux/amd64 --cpus "$BUILD_CPUS" --name "$ctr" -v "$PROGS:/src:ro" \
         -e PROGRAMS_TO_BUILD="$(echo $progs)" "$IMAGE_REPO:$rel" \
-        bash -c "$BUILD_SCRIPT" >"$dir/build.log" 2>&1 || true
+        bash -c "$BUILD_SCRIPT" >"$dir/build.log" 2>&1; then
+        docker rm -f "$ctr" >/dev/null 2>&1 || true
+        echo "$rel: build failed, see $dir/build.log" >&2
+        return 1
+    fi
     remove_tree "$dir/rootfs"
     mkdir -p "$dir/rootfs"
-    docker cp "$ctr:/stage" - | tar -x -C "$dir/rootfs" --no-same-owner --strip-components=1
+    if ! docker cp "$ctr:/stage" - | tar -x -C "$dir/rootfs" --no-same-owner --strip-components=1; then
+        docker rm "$ctr" >/dev/null
+        remove_tree "$dir/rootfs"
+        return 1
+    fi
     docker rm "$ctr" >/dev/null
     # Keep the build description beside the rootfs, which pruning may remove.
     for f in programs.txt toolchain.txt make.log notes.txt; do
@@ -398,11 +413,27 @@ symbol_map_of() {
     done
 }
 
+clear_reports() {
+    local dir=$1 p=$2
+    rm -f "$dir/cmp/$p.diff" "$dir/cmp/$p".{ref,rust}.{txt,err,status}
+}
+
+clear_results() {
+    local dir=$1 p=$2
+    clear_reports "$dir" "$p"
+    rm -f "$dir/cmp/$p.summary" "$dir/cmp/$p".{ref,rust}.chain{,.status} "$dir/libdw/$p.txt"
+}
+
 record_one() {
-    local rel=$1 p=${2/:/.} root=$OUT/$1/rootfs dir=$OUT/$1 bin loader beside libpath= workload status
-    local buildid_arg=--no-buildid
+    local rel=$1 p=${2/:/.} root=$OUT/$1/rootfs dir=$OUT/$1 bin loader beside libpath='' workload status
+    local buildid_arg=--no-buildid stack=$STACK
+    if [[ $2 == cfi-edge:stack_dump_short ]]; then stack=$SHORT_STACK; fi
     bin=$root/work/bin/${2%%:*}
     mkdir -p "$dir/data"
+    # Invalidate an earlier pass even if the loader check fails before perf
+    # starts. Preserve the previous capture as perf record would.
+    clear_results "$dir" "$p"
+    if [ -e "$dir/data/$p.data" ]; then mv "$dir/data/$p.data" "$dir/data/$p.data.old"; fi
     workload=("$bin" "$ROUNDS")
     [[ $2 != *:* ]] || workload=("$bin" "$SCENARIO_ROUNDS" "${2#*:}")
     if [ -n "$(interp "$bin")" ]; then
@@ -426,7 +457,7 @@ record_one() {
     # corner's fork+execv; perf gets its libunwind through --library-path instead.
     status=0
     LD_LIBRARY_PATH=$libpath "$PERF_LOADER" --library-path "$REF_LIB" "$PERF" record -q \
-        "$buildid_arg" -m "$MMAP_PAGES" -e "$EVENT" -F "$FREQ" --call-graph "dwarf,$STACK" \
+        "$buildid_arg" -m "$MMAP_PAGES" -e "$EVENT" -F "$FREQ" --call-graph "dwarf,$stack" \
         -o "$dir/data/$p.data" -- "${workload[@]}" >/dev/null 2>"$dir/data/$p.rec.err" || status=$?
     echo "$status" >"$dir/data/$p.rec.status"
 }
@@ -435,6 +466,9 @@ compare_one() {
     local rel=$1 p=${2/:/.} dir=$OUT/$1 lib name status
     local data=$dir/data/$p.data cmp=$dir/cmp
     mkdir -p "$cmp"
+    # Pruning a pass removes both files. Leave its reports intact on replay.
+    if [[ ! -e $data && ! -e $dir/data/$p.rec.status ]] && passed "$dir" "$2"; then return 0; fi
+    clear_results "$dir" "$p"
     [ -s "$data" ] || return 0
     for name in ref rust; do
         lib=$REF_LIB
@@ -476,6 +510,16 @@ for chain in ref:
 print(rel, prog, pset, n, differ, srec, status["ref"], status["rust"], len(foreign),
       ",".join(sorted(foreign)) or "-")
 PY
+    # Compare-only runs can reuse a capture made with the wrong stack size.
+    if [[ $2 == cfi-edge:stack_dump_short ]] &&
+        ! LD_LIBRARY_PATH=$REF_LIB "$PERF" evlist -v -i "$data" |
+        grep -E "sample_stack_user: $SHORT_STACK(,|$)" >/dev/null; then
+        for name in ref rust; do
+            echo "$p: expected a $SHORT_STACK-byte stack dump, record again" >"$cmp/$p.$name.chain"
+            echo 1 >"$cmp/$p.$name.chain.status"
+        done
+        return
+    fi
     local symmap symmap_args=()
     symmap=$(symbol_map_of "$rel" "$2")
     [ -z "$symmap" ] || symmap_args=(--symbol-map "$symmap")
@@ -497,22 +541,42 @@ PY
     fi
 }
 
-# Delete the recordings and reports of matching programs, then the rootfs if nothing
-# needs it any more.
-prune_release() {
-    local rel=$1 dir=$OUT/$1 rel_ p n differ srec sref srust nforeign rest s
-    [ -z "$KEEP" ] || return 0
-    for s in "$dir"/cmp/*.summary; do
-        [ -f "$s" ] || continue
-        read -r rel_ p rest n differ srec sref srust nforeign rest <"$s"
-        if [ "$differ" = 0 ] && [ "$srec" = 0 ] && [ "$sref" = 0 ] && [ "$srust" = 0 ] &&
-            [ "$nforeign" = 0 ]; then
-            rm -f "$dir/data/$p.data" "$dir/data/$p.rec.status" "$dir/cmp/$p.diff" \
-                "$dir/cmp/$p".{ref,rust}.{txt,err,status}
+passed() {
+    local dir=$1 p=${2/:/.} n differ srec sref srust nforeign name
+    [ -s "$dir/cmp/$p.summary" ] || return 1
+    read -r _ _ _ n differ srec sref srust nforeign _ <"$dir/cmp/$p.summary"
+    [[ $n -gt 0 && $differ == 0 && $srec == 0 && $sref == 0 && $srust == 0 && $nforeign == 0 ]] || return 1
+    if [[ $2 == *:* ]]; then
+        # Two identical callchains can both violate the workload's contract.
+        for name in ref rust; do
+            grep -qx 0 "$dir/cmp/$p.$name.chain.status" || return 1
+        done
+    fi
+}
+
+finish_release() {
+    local rel=$1 dir=$OUT/$1 entry p all_passed=1
+    for entry in "${selected[@]}"; do
+        p=${entry/:/.}
+        if ! passed "$dir" "$entry"; then
+            all_passed=0
+            if [[ $entry == cfi-edge:stack_dump || $entry == cfi-edge:stack_dump_short ]]; then
+                echo "$rel/$entry: stack dump check failed" >&2
+                failed=1
+            fi
+        elif [ ! -e "$dir/data/$p.data" ]; then
+            pruned+=("$rel/$entry")
+            continue
+        elif [ -z "$KEEP" ]; then
+            rm -f "$dir/data/$p.data" "$dir/data/$p.rec.status"
+            clear_reports "$dir" "$p"
             [ -s "$dir/data/$p.rec.err" ] || rm -f "$dir/data/$p.rec.err"
         fi
-    done
-    if ! ls "$dir"/data/*.data >/dev/null 2>&1; then
+        cat "$dir/cmp/$p.summary" 2>/dev/null ||
+            echo "$rel $p $(program_set "$entry") 0 0 norecord - - 0 -"
+    done >>"$OUT/summary.raw"
+    if [[ -z $KEEP && $all_passed == 1 ]] && ! compgen -G "$dir/data/*.data" >/dev/null &&
+        ! compgen -G "$dir/data/*.rec.status" >/dev/null; then
         remove_tree "$dir/rootfs"
     fi
 }
@@ -524,7 +588,10 @@ if [ "${1:-}" = __compare ]; then
 fi
 
 [ $# -eq 0 ] || RELEASES="$*"
-for tool in docker readelf python3; do
+tools=(readelf python3)
+if [[ " $STEPS " == *" build "* ]]; then tools+=(docker); fi
+if [[ " $STEPS " == *" record "* || " $STEPS " == *" compare "* ]]; then tools+=(cmp); fi
+for tool in "${tools[@]}"; do
     command -v "$tool" >/dev/null || {
         echo "ERROR: $tool not found" >&2
         exit 1
@@ -534,48 +601,90 @@ if [ ! -e "$PROGS/Makefile" ]; then
     echo "ERROR: no test programs in $PROGS. Run git submodule update --init vendor/perf-backtrace-test-progs or set PROGS." >&2
     exit 1
 fi
-for f in "$PERF" "$REF_LIB/libunwind.so.11" "$RUST_LIB/libunwind.so.11"; do
-    [ -e "$f" ] || {
-        echo "ERROR: $f not found" >&2
+if [[ " $STEPS " == *" record "* || " $STEPS " == *" compare "* ]]; then
+    unset LD_PRELOAD
+    PERF_LOADER=$(interp "$PERF") || true
+    if [ -z "$PERF_LOADER" ]; then
+        echo "ERROR: $PERF has no program interpreter" >&2
         exit 1
-    }
-done
+    fi
+    # A perf linked to the system libunwind can ignore both .so.11 trees.
+    # Ask its loader to resolve the same dependencies as each replay.
+    for lib in "$REF_LIB" "$RUST_LIB"; do
+        loaded=$(LC_ALL=C LD_LIBRARY_PATH=$lib "$PERF_LOADER" --list "$PERF")
+        for so in libunwind.so.11 libunwind-x86_64.so.11; do
+            path=$(awk -v so="$so" '$1 == so && $2 == "=>" {
+                sub(/^.*=> /, ""); sub(/ \(0x[[:xdigit:]]+\)$/, ""); print
+            }' <<<"$loaded")
+            if [[ ! $path -ef $lib/$so ]]; then
+                echo "ERROR: $PERF did not load $so from $lib" >&2
+                exit 1
+            fi
+            if [[ $lib == "$RUST_LIB" ]] && cmp -s "$REF_LIB/$so" "$RUST_LIB/$so"; then
+                echo "ERROR: REF_LIB and RUST_LIB point to the same $so" >&2
+                exit 1
+            fi
+        done
+    done
+fi
 mkdir -p "$OUT"
 printf '[unwind]\n\tstyle = libunwind\n' >"$OUT/perfconfig"
-PERF_LOADER=$(interp "$PERF")
-if [ -z "$PERF_LOADER" ]; then
-    echo "ERROR: $PERF has no program interpreter" >&2
-    exit 1
-fi
 
-programs_of() {
+select_programs() {
     local rel=$1 p
-    [ -f "$OUT/$rel/programs.txt" ] || return 0
+    if [ ! -s "$OUT/$rel/programs.txt" ]; then
+        echo "$rel: missing or empty programs.txt, run the build step" >&2
+        return 1
+    fi
+    selected=()
     while read -r p; do
-        if [ -z "$PROGRAMS" ] || [[ " $(echo $PROGRAMS) " == *" $p "* ]]; then
-            echo "$p"
+        if [ -z "$PROGRAMS" ] || [[ " $PROGRAMS " == *" $p "* ]]; then
+            selected+=("$p")
         fi
     done <"$OUT/$rel/programs.txt"
+    # A partial build (including a cached subset) can omit the controls.
+    for p in cfi-edge:stack_dump cfi-edge:stack_dump_short; do
+        if [[ -z $PROGRAMS || " $PROGRAMS " == *" $p "* ]] && [[ " ${selected[*]} " != *" $p "* ]]; then
+            echo "$rel: missing $p in programs.txt, rebuild with REBUILD=1" >&2
+            return 1
+        fi
+    done
+    if ((${#selected[@]} == 0)); then
+        echo "$rel: none of the selected programs were built" >&2
+        return 1
+    fi
 }
 
+PROGRAMS=${PROGRAMS//[[:space:]]/ }
+failed=0
+pruned=()
+if [[ " $STEPS " == *" compare "* ]]; then : >"$OUT/summary.raw"; fi
 for rel in $RELEASES; do
     for step in $STEPS; do
+        if [[ $step == record || $step == compare ]] && ! select_programs "$rel"; then
+            failed=1
+            continue 2
+        fi
         case $step in
             build)
                 # Reuses a finished rootfs. A pruned release needs it again to record.
-                build_release "$rel" || continue 2
+                if ! build_release "$rel"; then
+                    failed=1
+                    continue 2
+                fi
                 ;;
             record)
                 if [ ! -d "$OUT/$rel/rootfs" ]; then
                     echo "$rel: no rootfs, run the build step" >&2
+                    failed=1
                     continue 2
                 fi
                 echo "$rel: recording"
-                programs_of "$rel" | while read -r p; do record_one "$rel" "$p"; done
+                for p in "${selected[@]}"; do record_one "$rel" "$p"; done
                 ;;
             compare)
                 echo "$rel: comparing"
-                programs_of "$rel" | sed "s/^/$rel /" | xargs -P "$JOBS" -L1 "$SELF" __compare
+                printf '%s\n' "${selected[@]}" | xargs -P "$JOBS" -n1 "$SELF" __compare "$rel"
                 ;;
             *)
                 echo "ERROR: unknown step $step" >&2
@@ -583,19 +692,13 @@ for rel in $RELEASES; do
                 ;;
         esac
     done
-    prune_release "$rel"
+    if [[ " $STEPS " == *" compare "* ]]; then finish_release "$rel"; fi
 done
 
-case " $STEPS " in *" compare "*) ;; *) exit 0 ;; esac
+case " $STEPS " in *" compare "*) ;; *) exit "$failed" ;; esac
 
 # Summary: per release and program set, then every program with a difference.
 summary=$OUT/summary.txt
-for rel in $RELEASES; do
-    programs_of "$rel" | while read -r p; do
-        cat "$OUT/$rel/cmp/${p/:/.}.summary" 2>/dev/null ||
-            echo "$rel ${p/:/.} $(program_set "$p") 0 0 norecord - - 0 -"
-    done
-done >"$OUT/summary.raw"
 python3 -I - "$OUT/summary.raw" "$OUT" >"$summary" <<'PY'
 import collections
 import os
@@ -708,8 +811,8 @@ def parse_chain(path, prog):
                 entries.append((None, f"error (exit {status}): {issues.pop(0)}"))
             else:
                 entries.append((None, f"error (exit {status})"))
-        elif not issues and not saw_libdw:
-            issues.append(f"checker exited {status}")
+        elif not issues:
+            issues.append(f"checker exited {status}" + (" (includes libdw)" if saw_libdw else ""))
     elif not entries:
         entries.append((None, "no result"))
 
@@ -769,4 +872,9 @@ for rel, prog, *_ in rows:
                 break
     print(f"{rel:8} {prog:42} {row}")
 PY
+if ((${#pruned[@]})); then
+    printf '\nPreviously passed and pruned, not replayed:\n' >>"$summary"
+    printf '  %s\n' "${pruned[@]}" >>"$summary"
+fi
 cat "$summary"
+exit "$failed"

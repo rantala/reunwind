@@ -41,9 +41,10 @@ git submodule update --init vendor/dwarf-doc
 `.gitmodules` marks the specifications as shallow, so Git fetches only the
 pinned commit. Pass `--no-recommend-shallow` for their full history.
 
-`git submodule update --init --recursive` fetches every submodule below. CI jobs
-initialize only `vendor/libunwind` (with `--depth 1`) when C headers or ABI
-baselines are needed, and skip submodules altogether in pure-Rust jobs.
+`git submodule update --init --recursive` fetches every submodule below. CI
+uses shallow checkouts of `vendor/libunwind` for C headers, ABI baselines
+and reference builds. Only the strace, perf and Go job also fetches
+`vendor/perf-backtrace-test-progs`. Pure Rust jobs skip submodules.
 
 Without `--recursive`, `riscv-isa-manual` lacks its nested `docs-resources`
 submodule. Only building the manual needs it, not reading the sources.
@@ -55,8 +56,9 @@ it builds the reference library or perf, `./scripts/prepare-perf-bench.sh`. Unde
 [clean-room rules](../AGENTS.md#clean-room-implementation-and-licensing),
 implementation code in `vendor/libunwind/src/` is never copied or translated.
 
-`vendor/perf-backtrace-test-progs` is used by `./scripts/perf-ubuntu-matrix.sh`
-and `./scripts/prepare-perf-bench.sh` when `PROGS` or `--workloads` is not set.
+`vendor/perf-backtrace-test-progs` supplies the workloads for
+`./scripts/perf-ubuntu-matrix.sh`, `./scripts/verify-perf-stack.sh` and
+`./scripts/prepare-perf-bench.sh` when `PROGS` or `--workloads` is not set.
 
 ## Submodules
 

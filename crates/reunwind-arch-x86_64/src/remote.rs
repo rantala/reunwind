@@ -677,7 +677,7 @@ pub unsafe fn get_save_loc_for_namespace(
     // AMD64 psABI §§3.2.1 and 3.6.2: RBX, RBP, RSP, R12-R15 and RIP
     // have locations by default. Signal and explicit CFI saves can
     // supply locations for the other columns too.
-    // DEVIATION(x86-64-scratch-saves, DWARF5 §6.4.2.3): Report scratch
+    // DEVIATION(x86-64-scratch-saves, DWARF 5 §6.4.2.3): Report scratch
     // locations recovered from explicit register rules or a signal context.
     // Why: libunwind (commit 80cf9885) reports no save even when the cursor
     // reads and writes a real spill or a redirected register. Callers need

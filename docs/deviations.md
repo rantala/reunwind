@@ -600,7 +600,7 @@ Keep the cached IP and its backing location intact on a failed write.
 
 Code: `crates/reunwind-arch-x86_64/src/remote.rs`, `crates/reunwind-common-x86/src/remote.rs`
 
-## `x86-64-scratch-saves` (DWARF5 §6.4.2.3)
+## `x86-64-scratch-saves` (DWARF 5 §6.4.2.3)
 
 Report scratch locations recovered from explicit register rules or a signal context.
 

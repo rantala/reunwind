@@ -29,16 +29,24 @@ const fn slot(addr: u64) -> u64 {
 }
 
 fn image(code: &[u32]) -> Vec<u8> {
-    let mut image = vec![0; START as usize];
-    for (index, word) in image[STACK as usize..]
-        .as_chunks_mut::<8>()
-        .0
-        .iter_mut()
-        .enumerate()
-    {
-        *word = slot(STACK + 8 * index as u64).to_le_bytes();
+    static BASE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let base = BASE.get_or_init(|| {
+        let mut image = vec![0; START as usize];
+        for (index, word) in image[STACK as usize..]
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            *word = slot(STACK + 8 * index as u64).to_le_bytes();
+        }
+        image
+    });
+    let mut image = Vec::with_capacity(base.len() + 4 * code.len());
+    image.extend_from_slice(base);
+    for insn in code {
+        image.extend_from_slice(&insn.to_le_bytes());
     }
-    image.extend(code.iter().flat_map(|insn| insn.to_le_bytes()));
     image
 }
 

@@ -32,6 +32,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Speed up scratch I/O
+        run: ./scripts/ci-fast-io.sh
       - name: Install shfmt and actionlint
         run: |
           go install mvdan.cc/sh/v3/cmd/shfmt@v3.15.0
@@ -63,6 +65,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Speed up scratch I/O
+        run: ./scripts/ci-fast-io.sh target
       - name: Initialize the libunwind submodule
         run: git submodule update --init --depth 1 vendor/libunwind
       - name: Install Rust and the test tools
@@ -98,40 +102,63 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Speed up scratch I/O
+        run: ./scripts/ci-fast-io.sh target
       - name: Initialize the libunwind submodule
         run: git submodule update --init --depth 1 vendor/libunwind
-      - name: Install Rust, Clang and Valgrind
+      - name: Install Rust and the check tools
+        env:
+          MODE: ${{ matrix.mode }}
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup toolchain install nightly --profile minimal
           sudo apt-get update
-          sudo apt-get install -y clang libclang-rt-18-dev lld valgrind
+          if [[ $MODE == asan ]]; then
+            rustup toolchain install nightly --profile minimal
+            sudo apt-get install -y clang libclang-rt-18-dev lld
+          else
+            rustup toolchain install stable --profile minimal
+            sudo apt-get install -y lld valgrind
+          fi
       - name: Run the C fixtures
         env:
           CLANG: clang-18
         run: ./scripts/verify-memory.sh ${{ matrix.mode }}
 
   fuzz:
-    name: Fuzz the parsers
+    name: Fuzz the parsers, part ${{ matrix.part }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
     env:
       RUSTUP_TOOLCHAIN: nightly
       FUZZ_SECONDS: ${{ github.event_name == 'schedule' && 1500 || 60 }}
+      PART: ${{ matrix.part }}
+      CARGO_FUZZ_VERSION: 0.13.2
+      CARGO_FUZZ_SHA256: b5b704018b63e0f151c17a057ac53b5111e1db545d1b9f72fee79f08a545931c
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Speed up scratch I/O
+        run: ./scripts/ci-fast-io.sh fuzz/target
       - name: Install nightly Rust and cargo-fuzz
         run: |
           rustup toolchain install nightly --profile minimal
-          cargo install --locked cargo-fuzz@0.13.2
+          archive="$RUNNER_TEMP/cargo-fuzz.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" \
+              "https://github.com/rust-fuzz/cargo-fuzz/releases/download/$CARGO_FUZZ_VERSION/cargo-fuzz-$CARGO_FUZZ_VERSION-x86_64-unknown-linux-musl.tar.gz"
+          echo "$CARGO_FUZZ_SHA256  $archive" | sha256sum -c
+          tar -xzf "$archive" -C "$HOME/.cargo/bin" cargo-fuzz
+          rm -f "$archive"
       - name: Check the frame header seeds
+        if: matrix.part == 1
         working-directory: fuzz
         run: cargo test --locked --bin eh_frame_hdr
       - name: Build the fuzz targets
         working-directory: fuzz
-        run: cargo fuzz build
+        run: cargo fuzz build --target x86_64-unknown-linux-gnu
       - name: Fuzz every target from its seeds
         working-directory: fuzz
         run: |
@@ -139,14 +166,15 @@ jobs:
           cp -r corpus/. "$corpus"
           # A finding ends up in the log, with the input in Base64.
           run() {
-              cargo fuzz run "$1" "$2/$1" -- "-max_total_time=$FUZZ_SECONDS" >"$2/$1.log" 2>&1 && status=0 || status=$?
+              cargo fuzz run --target x86_64-unknown-linux-gnu "$1" "$2/$1" -- "-max_total_time=$FUZZ_SECONDS" >"$2/$1.log" 2>&1 && status=0 || status=$?
               echo "::group::$1: status $status"
               if ((status)); then cat "$2/$1.log"; else tail -n 60 "$2/$1.log"; fi
               echo "::endgroup::"
               return "$status"
           }
           export -f run
-          cargo fuzz list | xargs -P 4 -I{} bash -c 'run "$@"' _ {} "$corpus"
+          cargo fuzz list | awk -v shard="$((PART - 1))" -v total=2 '(NR - 1) % total == shard' \
+              | xargs -P 4 -I{} bash -c 'run "$@"' _ {} "$corpus"
 
   properties:
     name: Property tests with more cases
@@ -158,6 +186,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Speed up scratch I/O
+        run: ./scripts/ci-fast-io.sh target
       - run: rustup toolchain install stable --profile minimal
       - run: cargo test --release --locked -p reunwind-core -p reunwind-dwarf -p reunwind-elf --test properties
 
@@ -169,6 +199,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Speed up scratch I/O
+        run: ./scripts/ci-fast-io.sh target
       - run: rustup toolchain install stable --profile minimal
       # Findings do not fail the scan. A panic, a crash or a timeout does.
       - name: Scan the programs and libraries of the runner
@@ -190,6 +222,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Speed up scratch I/O
+        run: ./scripts/ci-fast-io.sh target "$RUNNER_TEMP/consumers"
       - name: Initialize libunwind and the perf workloads
         run: git submodule update --init --depth 1 vendor/libunwind vendor/perf-backtrace-test-progs
       - name: Install Rust and the build dependencies
@@ -213,19 +247,19 @@ jobs:
       - name: Walk the threads of a Go program
         run: ./scripts/verify-go.sh
       - name: Build strace
-        working-directory: ${{ runner.temp }}
+        working-directory: ${{ runner.temp }}/consumers
         run: |
           curl -fsSLO --retry 3 "https://github.com/strace/strace/releases/download/v$STRACE_VERSION/strace-$STRACE_VERSION.tar.xz"
           echo "$STRACE_SHA256  strace-$STRACE_VERSION.tar.xz" | sha256sum -c
           tar xf "strace-$STRACE_VERSION.tar.xz"
-          cd "strace-$STRACE_VERSION"
+          cd "strace-$STRACE_VERSION" || exit
           LD_LIBRARY_PATH="$STAGE/lib" ./configure --with-libunwind="$STAGE" --without-libdw \
               --enable-mpers=no LDFLAGS="-L$STAGE/lib"
           make -j"$(nproc)"
       - name: Check the stacks that strace prints
-        run: ./scripts/verify-strace.sh "$RUNNER_TEMP/strace-$STRACE_VERSION/src/strace" "$STAGE/lib"
+        run: ./scripts/verify-strace.sh "$RUNNER_TEMP/consumers/strace-$STRACE_VERSION/src/strace" "$STAGE/lib"
       - name: Build perf
-        working-directory: ${{ runner.temp }}
+        working-directory: ${{ runner.temp }}/consumers
         run: |
           git init -q linux
           git -C linux sparse-checkout set tools scripts include/uapi include/linux arch lib kernel/bpf
@@ -240,7 +274,7 @@ jobs:
       - name: Check perf callchains
         run: |
           sudo sysctl kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
-          perf="$RUNNER_TEMP/perf/perf"
+          perf="$RUNNER_TEMP/consumers/perf/perf"
           LD_LIBRARY_PATH="$STAGE/lib" "$perf" test -v dwarf 2>&1 | tee perf-test.log
           grep -Eq 'dwarf unwind +: Ok' perf-test.log
           ./scripts/verify-perf-fp.sh "$perf" "$STAGE/lib"
@@ -250,16 +284,26 @@ jobs:
     name: Line coverage
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    env:
+      LLVM_COV_VERSION: 0.9.4
+      LLVM_COV_SHA256: d01fe75620737e7319bedcee93cd3a44d312ed0c0702cff6d4ea3e1a1f98b482
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Speed up scratch I/O
+        run: ./scripts/ci-fast-io.sh target
       - name: Initialize the libunwind submodule
         run: git submodule update --init --depth 1 vendor/libunwind
       - name: Install Rust, cargo-llvm-cov and the test tools
         run: |
           rustup toolchain install stable --profile minimal --component clippy,rustfmt,llvm-tools-preview
-          cargo install --locked cargo-llvm-cov@0.9.4
+          archive="$RUNNER_TEMP/cargo-llvm-cov.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" \
+              "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v$LLVM_COV_VERSION/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz"
+          echo "$LLVM_COV_SHA256  $archive" | sha256sum -c
+          tar -xzf "$archive" -C "$HOME/.cargo/bin" cargo-llvm-cov
+          rm -f "$archive"
           sudo apt-get update
           sudo apt-get install -y abigail-tools gdb lld meson ninja-build
       # The procedure in docs/test-coverage.md.

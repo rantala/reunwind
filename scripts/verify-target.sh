@@ -55,25 +55,58 @@ target_dir=$(realpath "$target_dir")
 step() { printf '\n==> %s: %s\n' "$arch" "$*"; }
 
 ref=
+ref_root=
+pin=
+need_ref=0
 if [[ $arch != loongarch64 ]]; then
-    ref=$target_dir/reference-$arch
+    ref_root=$target_dir/reference-$arch
     pin=$(git -C vendor/libunwind rev-parse HEAD)
-    if [[ ! -f $ref/pin || $(<"$ref/pin") != "$pin" ]]; then
-        step "build the pinned libunwind"
-        scripts/build-reference.sh "$arch" "$ref"
-        echo "$pin" >"$ref/pin"
+    if [[ ! -f $ref_root/pin || $(<"$ref_root/pin") != "$pin" ]]; then
+        need_ref=1
     fi
-    ref=$ref/src
+    ref=$ref_root/src
     export "REF_${arch^^}_NATIVE_LIBDIR=$ref"
 fi
 
 if [[ -n $guest ]]; then
     vm=$target_dir/vm-$guest
     mkdir -p "$vm"
+    ref_pid=
+    ref_log=
+    cleanup() {
+        if [[ -n $ref_pid ]]; then
+            kill "$ref_pid" 2>/dev/null || true
+            wait "$ref_pid" 2>/dev/null || true
+        fi
+        [[ -z $ref_log ]] || rm -f "$ref_log"
+        scripts/qemu-vm.sh stop "$guest"
+    }
+    trap cleanup EXIT
+    if ((need_ref)); then
+        step "build the pinned libunwind"
+        ref_log=$(mktemp)
+        scripts/build-reference.sh "$arch" "$ref_root" >"$ref_log" 2>&1 &
+        ref_pid=$!
+    fi
     scripts/qemu-vm.sh start "$guest" "$target_dir"
-    trap 'scripts/qemu-vm.sh stop "$guest"' EXIT
+    if [[ -n $ref_pid ]]; then
+        ref_rc=0
+        wait "$ref_pid" || ref_rc=$?
+        ref_pid=
+        cat "$ref_log"
+        rm -f "$ref_log"
+        ref_log=
+        ((ref_rc == 0)) || exit "$ref_rc"
+        echo "$pin" >"$ref_root/pin"
+    fi
     scripts/qemu-vm.sh link "$guest" "$vm/qemu"
     scripts/qemu-vm.sh link-runner "$guest" "$vm/runner"
+    if [[ $arch == arm && $guest == aarch64 ]]; then
+        step "32-bit Arm C ABI on the $guest kernel"
+        ARM_QEMU=$vm/qemu ARM_COMPAT_RUNNER=$vm/runner scripts/verify-arm-native.sh
+        echo "PASS: 32-bit Arm checks on the $guest kernel"
+        exit
+    fi
     # The guest has only BusyBox, so its kernel writes the core files.
     {
         head -n 2 "$vm/qemu"
@@ -97,6 +130,12 @@ if [[ -n $guest ]]; then
     CC=$cc COREDUMP_TARGET=$target COREDUMP_RUNNER=$vm/coredump-runner scripts/verify-coredump-native.sh
     echo "PASS: $arch checks on the $guest kernel"
     exit
+fi
+
+if ((need_ref)); then
+    step "build the pinned libunwind"
+    scripts/build-reference.sh "$arch" "$ref_root"
+    echo "$pin" >"$ref_root/pin"
 fi
 
 step "Clippy"

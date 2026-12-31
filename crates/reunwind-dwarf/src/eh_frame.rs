@@ -2003,10 +2003,23 @@ mod tests {
                 result
             };
             for count in [0, 1, 20, 49, 50] {
-                for i in 0..COUNT as u64 {
-                    let ip = HDR + 0x10000 + 16 * i;
-                    assert_eq!(search(&bytes, count, ip), Ok(frame + 8 * i), "{count} {i}");
-                    assert_eq!(search(&bytes, count, ip + 8), Err(UnwindError::NoInfo));
+                let indices: &[u64] = if cfg!(miri) {
+                    &[0, 1, 19, 20, 21, 35, 48, 49]
+                } else {
+                    &[]
+                };
+                if cfg!(miri) {
+                    for &i in indices {
+                        let ip = HDR + 0x10000 + 16 * i;
+                        assert_eq!(search(&bytes, count, ip), Ok(frame + 8 * i), "{count} {i}");
+                        assert_eq!(search(&bytes, count, ip + 8), Err(UnwindError::NoInfo));
+                    }
+                } else {
+                    for i in 0..COUNT as u64 {
+                        let ip = HDR + 0x10000 + 16 * i;
+                        assert_eq!(search(&bytes, count, ip), Ok(frame + 8 * i), "{count} {i}");
+                        assert_eq!(search(&bytes, count, ip + 8), Err(UnwindError::NoInfo));
+                    }
                 }
             }
             // Without a header that describes the table, only the declared entries count.

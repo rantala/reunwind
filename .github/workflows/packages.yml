@@ -11,6 +11,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}-${{ github.event_name }}
+  cancel-in-progress: true
+
 jobs:
   msrv:
     name: Rust 1.88 workspace build and release smoke test
@@ -19,6 +23,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Speed up scratch I/O
+        run: ./scripts/ci-fast-io.sh target
       - name: Initialize the libunwind submodule
         run: git submodule update --init --depth 1 vendor/libunwind
       - name: Install Rust 1.88.0
@@ -33,6 +39,7 @@ jobs:
         run: ./scripts/verify-phase0.sh --smoke
 
   packages:
+    name: Cargo archives, lints and docs
     runs-on: ubuntu-24.04
     env:
       RUSTUP_TOOLCHAIN: stable
@@ -41,10 +48,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Speed up scratch I/O
+        run: ./scripts/ci-fast-io.sh target
       - name: Initialize the libunwind submodule
         run: git submodule update --init --depth 1 vendor/libunwind
       - name: Install current stable Rust
         run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - name: Check formatting and deviation list
+        run: |
+          cargo fmt --all -- --check
+          ./scripts/list-deviations.sh --check
       - name: Lint all workspace targets
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Lint the portable packages for FreeBSD
@@ -54,10 +67,33 @@ jobs:
           FREEBSD_TARGET=aarch64-unknown-freebsd ./scripts/check-freebsd.sh
       - name: Run workspace tests and doctests
         run: cargo test --workspace --locked
-      - name: Build the pinned x86-64 reference libraries
+      - name: Verify the Cargo archives
+        run: ./scripts/verify-packages.sh
+      - name: Build workspace documentation
+        run: cargo doc --workspace --locked --no-deps
+
+  x86-64-linux:
+    name: x86-64 C ABI, musl, setjmp and container
+    runs-on: ubuntu-24.04
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      DEBUGINFOD_URLS: ''
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Speed up scratch I/O
+        run: ./scripts/ci-fast-io.sh target
+      - name: Initialize the libunwind submodule
+        run: git submodule update --init --depth 1 vendor/libunwind
+      - name: Install current stable Rust and the test tools
         run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup target add x86_64-unknown-linux-musl
           sudo apt-get update
           sudo apt-get install -y abigail-tools gdb meson ninja-build lld musl-tools
+      - name: Build the pinned x86-64 reference libraries
+        run: |
           meson setup target/ci-reference vendor/libunwind -Ddocumentation=disabled -Ddebug_frame=enabled -Dptrace=enabled -Dcoredump=enabled
           ninja -C target/ci-reference src/libunwind-ptrace.so.0.0.0 src/libunwind-coredump.so.0.1.0
       - name: Verify the x86-64 C ABI and companion differentials
@@ -76,7 +112,6 @@ jobs:
         run: sudo ./scripts/verify-container-replay.sh
       - name: Check signal cleanup and extended ELF numbering
         run: |
-          rustup target add x86_64-unknown-linux-musl
           ./scripts/verify-musl-signal.sh
           ./scripts/verify-musl-shared.sh
           ./scripts/verify-extended-elf.sh
@@ -85,7 +120,3 @@ jobs:
           ./scripts/verify-setjmp.sh
           SETJMP_TARGET=x86_64-unknown-linux-musl ./scripts/verify-setjmp.sh
           ./scripts/verify-step-trace.sh
-      - name: Verify the Cargo archives
-        run: ./scripts/verify-packages.sh
-      - name: Build workspace documentation
-        run: cargo doc --workspace --locked --no-deps

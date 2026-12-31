@@ -59,6 +59,9 @@ coredump suites on the kernel of an [emulated machine](#emulated-machines).
 ./scripts/verify-target.sh riscv --vm riscv64
 ```
 
+Use `./scripts/verify-target.sh arm --vm aarch64` to run the 32-bit Arm C ABI
+checks on the `aarch64` kernel's compatibility signal page.
+
 It needs the C and C++ cross compilers, LLVM, Meson, Ninja, ripgrep and libabigail
 besides the tools of each suite. i386 also needs GDB and an i386 glibc, such as
 Ubuntu's `libc6:i386`, because its ptrace and coredump tests run on the host.

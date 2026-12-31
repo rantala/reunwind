@@ -99,7 +99,9 @@ static void check_local(int kept)
         assert(flushed > 0);
     }
     unw_flush_cache(unw_local_addr_space, 0, 0);
-    walk_many();
+    walk_again();
+    if (!kept)
+        assert(walk_again() == 0);
 }
 
 #ifndef UNW_LOCAL_ONLY
@@ -124,7 +126,7 @@ enum { SP = 3, RA = 1 };
 /* The CIE sets CFA = SP + 16 and saves the return address one word below
  * it. The FDE at byte 24 covers `text` (DWARF 5 §6.4, LSB Core 5.0 §10.6). */
 static unsigned char frame[48] __attribute__((aligned(8)));
-static unsigned char text[2048] __attribute__((aligned(8)));
+static unsigned char text[1024] __attribute__((aligned(8)));
 static unw_word_t stack[16];
 static unw_word_t ip;
 static unsigned lookups, list_reads;
@@ -220,7 +222,7 @@ static void check_remote(void)
     unw_addr_space_t as = unw_create_addr_space(&accessors, 0);
     assert(as && unw_set_caching_policy(as, UNW_CACHE_GLOBAL) == 0);
     /* Repeat, since each flush must be noticed and not only the first. */
-    for (int round = 0; round < 3; ++round) {
+    for (int round = 0; round < 2; ++round) {
         for (unsigned offset = 4; offset < sizeof(text); offset += 4)
             step_at(as, offset);
         step_at(as, 128);

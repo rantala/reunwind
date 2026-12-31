@@ -84,6 +84,14 @@ impl CCursor {
             error.to_c_return()
         }
     }
+
+    fn apply_dwarf_row_with_expr(
+        &mut self,
+        row: &reunwind_dwarf::CfiRegState,
+        memory: &dyn reunwind_core::MemoryAccess,
+    ) -> Result<bool, UnwindError> {
+        self.frame.apply_dwarf_row_with_expr(row, memory)
+    }
 }
 
 // SAFETY: The caller supplies a writable cursor and a live Linux ucontext.

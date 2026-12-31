@@ -224,41 +224,61 @@ pub fn decode_prologue(mem: &impl CodeMemory, start: u64, ip: u64) -> Option<Dec
     let mut pc = start;
     while pc < ip {
         let op = mem.byte(pc)?;
-        if let 0x50..=0x57 = op {
-            push(op - 0x50, &mut depth)?;
-            pc = pc.checked_add(1)?;
-            continue;
-        }
-        let b1 = mem.byte(pc.checked_add(1)?)?;
-        if op == 0x41 && matches!(b1, 0x50..=0x57) {
-            push(8 + (b1 - 0x50), &mut depth)?;
-            pc = pc.checked_add(2)?;
-            continue;
-        }
-        let b2 = mem.byte(pc.checked_add(2)?)?;
-        // REX.W MOV with ModR/M E5 (mode 11, reg %rsp, r/m %rbp): `mov %rsp, %rbp`.
-        if (op, b1, b2) == (0x48, 0x89, 0xe5) {
-            return None;
-        }
-        let b3 = mem.byte(pc.checked_add(3)?)?;
-        match (op, b1, b2, b3) {
-            (0xf3, 0x0f, 0x1e, 0xfa) => pc = pc.checked_add(4)?,
-            // REX.W SUB with ModR/M EC (mode 11, /5, r/m %rsp): `sub $imm, %rsp`.
-            (0x48, 0x83, 0xec, imm8) => {
-                if imm8 & 0x80 != 0 {
-                    return None;
+        match op {
+            0x50..=0x57 => {
+                push(op - 0x50, &mut depth)?;
+                pc = pc.checked_add(1)?;
+            }
+            0x41 => {
+                let b1 = mem.byte(pc.checked_add(1)?)?;
+                if !matches!(b1, 0x50..=0x57) {
+                    break;
                 }
-                depth = depth.checked_add(u64::from(imm8))?;
+                push(8 + (b1 - 0x50), &mut depth)?;
+                pc = pc.checked_add(2)?;
+            }
+            0xf3 => {
+                if mem.byte(pc.checked_add(1)?)? != 0x0f
+                    || mem.byte(pc.checked_add(2)?)? != 0x1e
+                    || mem.byte(pc.checked_add(3)?)? != 0xfa
+                {
+                    break;
+                }
                 pc = pc.checked_add(4)?;
             }
-            (0x48, 0x81, 0xec, _) => {
-                let imm = imm32(mem, pc.checked_add(3)?)?;
-                if imm & 0x8000_0000 != 0 {
-                    return None;
+            0x48 => match mem.byte(pc.checked_add(1)?)? {
+                // REX.W MOV with ModR/M E5 (mode 11, reg %rsp, r/m %rbp): `mov %rsp, %rbp`.
+                0x89 => {
+                    if mem.byte(pc.checked_add(2)?)? == 0xe5 {
+                        return None;
+                    }
+                    break;
                 }
-                depth = depth.checked_add(u64::from(imm))?;
-                pc = pc.checked_add(7)?;
-            }
+                // REX.W SUB with ModR/M EC (mode 11, /5, r/m %rsp): `sub $imm, %rsp`.
+                0x83 => {
+                    if mem.byte(pc.checked_add(2)?)? != 0xec {
+                        break;
+                    }
+                    let imm8 = mem.byte(pc.checked_add(3)?)?;
+                    if imm8 & 0x80 != 0 {
+                        return None;
+                    }
+                    depth = depth.checked_add(u64::from(imm8))?;
+                    pc = pc.checked_add(4)?;
+                }
+                0x81 => {
+                    if mem.byte(pc.checked_add(2)?)? != 0xec {
+                        break;
+                    }
+                    let imm = imm32(mem, pc.checked_add(3)?)?;
+                    if imm & 0x8000_0000 != 0 {
+                        return None;
+                    }
+                    depth = depth.checked_add(u64::from(imm))?;
+                    pc = pc.checked_add(7)?;
+                }
+                _ => break,
+            },
             _ => break,
         }
     }
@@ -536,5 +556,67 @@ mod tests {
             }
         }
         assert!(!is_lazy_plt_entry(&PltWrap, u64::MAX - 1));
+    }
+
+    #[test]
+    fn decode_prologue_stops_without_reading_past_non_prologue_opcode() {
+        // `push %rbx; nop` with only 2 bytes mapped.
+        let f = decode_prologue(
+            &Code {
+                base: 0x1000,
+                bytes: &[0x53, 0x90],
+            },
+            0x1000,
+            0x1010,
+        )
+        .unwrap();
+        assert_eq!(f.ra_offset, 8);
+        assert_eq!(f.saved[RBX], Some(0));
+
+        // `push %rbx; pause` (`0xf3 0x90`) at end of mapped code.
+        let f = decode_prologue(
+            &Code {
+                base: 0x1000,
+                bytes: &[0x53, 0xf3, 0x90],
+            },
+            0x1000,
+            0x1010,
+        )
+        .unwrap();
+        assert_eq!(f.ra_offset, 8);
+        assert_eq!(f.saved[RBX], Some(0));
+
+        // `push %rbx` followed by a 2-byte non-prologue REX.W prefix (`0x48 0x31`).
+        let f = decode_prologue(
+            &Code {
+                base: 0x1000,
+                bytes: &[0x53, 0x48, 0x31],
+            },
+            0x1000,
+            0x1010,
+        )
+        .unwrap();
+        assert_eq!(f.ra_offset, 8);
+        assert_eq!(f.saved[RBX], Some(0));
+
+        // Truncated genuine prologue prefixes still fail.
+        for truncated in [
+            &[0x53, 0x41][..],
+            &[0x53, 0x48, 0x89][..],
+            &[0x53, 0x48, 0x83, 0xec][..],
+        ] {
+            assert_eq!(
+                decode_prologue(
+                    &Code {
+                        base: 0x1000,
+                        bytes: truncated,
+                    },
+                    0x1000,
+                    0x1010,
+                ),
+                None,
+                "{truncated:x?}"
+            );
+        }
     }
 }

@@ -17,7 +17,12 @@
  * - A SIGUSR1 handler on an alternate stack steps through the trampoline to
  *   the interrupted IP, SP and X19 and resumes there. A SIGUSR2 raised in the
  *   handler arrives only after unw_resume restores the interrupted mask.
- * --pinned expects no VG save location and skips the PROT_NONE query. */
+ * - For a non-trampoline `.cfi_signal_frame` helper, unw_apply_reg_state and
+ *   unw_step agree on UNW_AARCH64_PC, UNW_REG_IP and UNW_REG_SP.
+ * - On Linux, unw_resume rejects synthetic signal frames with a damaged
+ *   trailing record after FPSIMD or SVE.
+ * --pinned expects no VG save location and skips the PROT_NONE,
+ * .cfi_signal_frame, and damaged-resume checks. */
 
 #define _GNU_SOURCE
 #include <assert.h>
@@ -340,6 +345,138 @@ static void check_null_call(void)
     assert(sigaction(SIGSEGV, &old, NULL) == 0 && saw_null_call == 1);
 }
 
+extern void aarch64_cfi_signal_frame_call(void (*fn)(void));
+
+__asm__(".text\n"
+        ".balign 4\n"
+        ".globl aarch64_cfi_signal_frame_call\n"
+        ".type aarch64_cfi_signal_frame_call,@function\n"
+        "aarch64_cfi_signal_frame_call:\n"
+        ".cfi_startproc\n"
+        ".cfi_signal_frame\n"
+        "stp x29, x30, [sp, #-16]!\n"
+        ".cfi_def_cfa_offset 16\n"
+        ".cfi_offset 29, -16\n"
+        ".cfi_offset 30, -8\n"
+        "mov x29, sp\n"
+        "blr x0\n"
+        "ldp x29, x30, [sp], #16\n"
+        ".cfi_def_cfa_offset 0\n"
+        ".cfi_restore 29\n"
+        ".cfi_restore 30\n"
+        "ret\n"
+        ".cfi_endproc\n"
+        ".size aarch64_cfi_signal_frame_call,.-aarch64_cfi_signal_frame_call\n");
+
+struct signal_row_capture {
+    unw_word_t ip;
+    unsigned char state[4096];
+    int found;
+};
+
+static int capture_signal_row(void *token, void *row, size_t size,
+                              unw_word_t start, unw_word_t end)
+{
+    struct signal_row_capture *cap = token;
+    if (!cap->found && start <= cap->ip && cap->ip < end) {
+        assert(size > 0 && size <= sizeof(cap->state));
+        memcpy(cap->state, row, size);
+        cap->found = 1;
+        return 1;
+    }
+    return 0;
+}
+
+__attribute__((noinline)) static void check_inside_cfi_signal_frame(void)
+{
+    unw_context_t ctx = {0};
+    unw_cursor_t cursor, stepped, applied;
+    unw_word_t initial_pc = 0, ip = 0;
+    unw_word_t step_ip = 0, step_sp = 0, step_pc = 0;
+    unw_word_t app_ip = 0, app_sp = 0, app_pc = 0;
+    struct signal_row_capture cap = {0};
+
+    assert(unw_getcontext(&ctx) == 0);
+    assert(unw_init_local(&cursor, &ctx) == 0);
+    assert(unw_get_reg(&cursor, UNW_AARCH64_PC, &initial_pc) == 0);
+    assert(unw_step(&cursor) == 1);
+    assert(unw_is_signal_frame(&cursor) == 0);
+    assert(unw_get_reg(&cursor, UNW_REG_IP, &ip) == 0);
+    cap.ip = ip - 1;
+    assert(unw_reg_states_iterate(&cursor, capture_signal_row, &cap) == 1);
+    assert(cap.found == 1);
+
+    stepped = cursor;
+    applied = cursor;
+    assert(unw_step(&stepped) == 1);
+    assert(unw_get_reg(&stepped, UNW_REG_IP, &step_ip) == 0);
+    assert(unw_get_reg(&stepped, UNW_REG_SP, &step_sp) == 0);
+    assert(unw_get_reg(&stepped, UNW_AARCH64_PC, &step_pc) == 0);
+
+    assert(unw_apply_reg_state(&applied, cap.state) == 1);
+    assert(unw_get_reg(&applied, UNW_REG_IP, &app_ip) == 0);
+    assert(unw_get_reg(&applied, UNW_REG_SP, &app_sp) == 0);
+    assert(unw_get_reg(&applied, UNW_AARCH64_PC, &app_pc) == 0);
+
+    assert(step_ip == app_ip && step_sp == app_sp);
+    assert(step_pc == initial_pc && app_pc == initial_pc);
+}
+
+static void check_cfi_signal_frame_reg_state(void)
+{
+    aarch64_cfi_signal_frame_call(check_inside_cfi_signal_frame);
+}
+
+#ifndef __FreeBSD__
+static void check_damaged_signal_resume(void)
+{
+    enum {
+        SIGINFO_BYTES = 128,
+        UCONTEXT_GPRS_OFF = 184,
+        SIGNAL_RECORDS_OFF = 176 + 288,
+        FPSIMD_MAGIC_VAL = 0x46508001u,
+        FPSIMD_BYTES = 528,
+        SVE_MAGIC_VAL = 0x53564501u,
+        SVE_VL_VAL = 16,
+        SVE_BYTES = 576
+    };
+    _Alignas(16) unsigned char frame[SIGINFO_BYTES + SIGNAL_RECORDS_OFF + 4096];
+    unsigned char *uc = frame + SIGINFO_BYTES;
+    unsigned char *recs = uc + SIGNAL_RECORDS_OFF;
+    uint64_t sp = 0x20000;
+    uint64_t pc = (uint64_t)(uintptr_t)check_damaged_signal_resume;
+    uint32_t magic, size;
+    uint16_t vl = SVE_VL_VAL;
+    unw_cursor_t cursor;
+
+    for (int with_sve = 0; with_sve <= 1; ++with_sve) {
+        size_t tail = FPSIMD_BYTES;
+        memset(frame, 0, sizeof(frame));
+        memcpy(uc + UCONTEXT_GPRS_OFF + UNW_AARCH64_SP * 8, &sp, sizeof(sp));
+        memcpy(uc + UCONTEXT_GPRS_OFF + UNW_AARCH64_PC * 8, &pc, sizeof(pc));
+        magic = FPSIMD_MAGIC_VAL;
+        size = FPSIMD_BYTES;
+        memcpy(recs, &magic, sizeof(magic));
+        memcpy(recs + 4, &size, sizeof(size));
+        if (with_sve) {
+            magic = SVE_MAGIC_VAL;
+            size = SVE_BYTES;
+            memcpy(recs + tail, &magic, sizeof(magic));
+            memcpy(recs + tail + 4, &size, sizeof(size));
+            memcpy(recs + tail + 8, &vl, sizeof(vl));
+            tail += SVE_BYTES;
+        }
+        magic = 0xdeadbeefu;
+        size = 12;
+        memcpy(recs + tail, &magic, sizeof(magic));
+        memcpy(recs + tail + 4, &size, sizeof(size));
+
+        assert(unw_init_local2(&cursor, (unw_context_t *)(void *)uc, UNW_INIT_SIGNAL_FRAME) == 0);
+        assert(unw_resume(&cursor) == -UNW_EBADFRAME);
+    }
+}
+#endif
+
 int main(int argc, char **argv)
 {
     int pinned = argc == 2 && !strcmp(argv[1], "--pinned");
@@ -349,5 +486,11 @@ int main(int argc, char **argv)
     check_resume();
     check_signal();
     check_null_call();
+    if (!pinned) {
+        check_cfi_signal_frame_reg_state();
+#ifndef __FreeBSD__
+        check_damaged_signal_resume();
+#endif
+    }
     return 0;
 }

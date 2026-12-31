@@ -86,6 +86,19 @@ impl CCursor {
         }
         Ok(stepped)
     }
+
+    fn apply_dwarf_row_with_expr(
+        &mut self,
+        row: &reunwind_dwarf::CfiRegState,
+        memory: &dyn reunwind_core::MemoryAccess,
+    ) -> Result<bool, UnwindError> {
+        let signal_frame = self.frame.signal_frame_address();
+        let stepped = self.frame.apply_dwarf_row_with_expr(row, memory)?;
+        if stepped && self.frame.signal_frame_address() != signal_frame {
+            self.context_pc = self.frame.pc();
+        }
+        Ok(stepped)
+    }
 }
 
 const _: () = assert!(size_of::<CCursor>() <= size_of::<UnwCursor>());

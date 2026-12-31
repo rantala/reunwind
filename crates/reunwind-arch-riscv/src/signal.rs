@@ -95,7 +95,14 @@ impl Cursor {
         let sp_slot = slot(SP)?;
         let pc = memory.read_u64(pc_slot)?;
         let sp = memory.read_u64(sp_slot)?;
-        self.finish_step(locations, pc, RegisterLocation::Mem(pc_slot), sp, true)
+        self.finish_step(
+            locations,
+            RegisterLocation::Null,
+            pc,
+            RegisterLocation::Mem(pc_slot),
+            sp,
+            true,
+        )
     }
 }
 

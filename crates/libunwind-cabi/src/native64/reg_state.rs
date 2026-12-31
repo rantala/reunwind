@@ -79,7 +79,7 @@ pub unsafe extern "C" fn apply_reg_state(cursor: *mut UnwCursor, state: *mut c_v
     // touching the original unwind table.
     unsafe {
         dwarf::apply_saved_state(state, |_, row, memory| {
-            c.frame.apply_dwarf_row_with_expr(row, memory)
+            c.apply_dwarf_row_with_expr(row, memory)
         })
     }
 }

@@ -23,8 +23,9 @@
      (`riscv-consumed-ra`). The pin reports that frame twice.
    - Also covers the zRS return column, register-state replay, resume and name lookups.
    - Mirrors RV64 Zicfiss (`DW_CFA_expression ra: DW_OP_bregx 4113, 0`) to confirm
-     the walk stops with `-UNW_EBADREG` instead of fabricating a caller from `x1`
-     (`expression-unknown-register`).
+     a missing `ssp` stops with `-UNW_EBADREG` instead of fabricating a caller from
+     `x1` (`expression-unknown-register`), and a supplied `ssp` recovers `ra` from
+     the shadow stack once before stopping with `-UNW_EBADREG` if `ssp` is not updated.
    - A registered DYNAMIC procedure is reported by IP and for a cursor
      (test_remote_dynamic.h, `remote-dyn-cursor-proc-info`).
    - Only a zero accessor status is a success, and an unreadable or rejected
@@ -168,6 +169,7 @@ struct fixture {
     unw_word_t stack[9]; /* Aligned SP when the final ra slot falls just outside. */
     unsigned char code[CODE_END - CODE_START];
     unw_word_t vlenb;
+    unw_word_t ssp;
     int stack_error;
     int stack_keep_value;
     unw_word_t stack_error_value;
@@ -241,6 +243,13 @@ static int access_reg(unw_addr_space_t as, unw_regnum_t reg, unw_word_t *value,
         *value = f->vlenb;
         return 0;
 #endif
+    }
+    /* RISC-V psABI, DWARF Register Numbers: CSR ssp (Zicfiss) occupies column 4096 + 0x011. */
+    if (reg == 4096 + 0x011 && !write) {
+        if (!f->ssp)
+            return -UNW_EBADREG;
+        *value = f->ssp;
+        return 0;
     }
     /* Linux perf samples x1–x31 and PC. It does not provide x0. */
     if ((reg < UNW_RISCV_X1 || reg > UNW_RISCV_X31) && reg != UNW_RISCV_PC)
@@ -790,6 +799,27 @@ static void check_zicfiss_stop(unw_addr_space_t as, int pinned)
     assert(rc == (pinned ? 0 : -UNW_EBADREG));
     assert(reg_value(&cursor, UNW_REG_IP) == (pinned ? 0 : STOPPED_PC));
     assert(reg_value(&cursor, UNW_REG_SP) == (pinned ? STACK_ADDR + 16 : STACK_ADDR));
+
+    if (!pinned) {
+        /* When the accessor supplies Zicfiss ssp (column 4113), recover ra from the shadow stack. */
+        f.stack[2] = CODE_END;
+        f.ssp = STACK_ADDR + 16;
+        assert(unw_init_remote(&cursor, as, &f) == 0);
+        assert(unw_step(&cursor) == 1);
+        assert(reg_value(&cursor, UNW_REG_IP) == CODE_END);
+        assert(reg_value(&cursor, UNW_REG_SP) == STACK_ADDR + 16);
+
+        /* Re-entering the same Zicfiss FDE without an ssp update rule must not reuse
+           the captured ssp and loop forever. */
+        f.stack[2] = STOPPED_PC;
+        assert(unw_init_remote(&cursor, as, &f) == 0);
+        assert(unw_step(&cursor) == 1);
+        assert(reg_value(&cursor, UNW_REG_IP) == STOPPED_PC);
+        assert(reg_value(&cursor, UNW_REG_SP) == STACK_ADDR + 16);
+        assert(unw_step(&cursor) == -UNW_EBADREG);
+        assert(reg_value(&cursor, UNW_REG_IP) == STOPPED_PC);
+        assert(reg_value(&cursor, UNW_REG_SP) == STACK_ADDR + 16);
+    }
 }
 
 struct captured_state {

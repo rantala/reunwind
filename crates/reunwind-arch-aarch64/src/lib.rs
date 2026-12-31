@@ -13,6 +13,10 @@ pub use reunwind_dwarf::{
 #[cfg_attr(target_os = "freebsd", path = "context/freebsd.rs")]
 #[cfg_attr(not(target_os = "freebsd"), path = "context/linux.rs")]
 mod context;
+#[cfg(all(test, not(target_os = "freebsd")))]
+#[path = "context/freebsd.rs"]
+#[allow(dead_code)]
+mod freebsd_context;
 mod leaf;
 #[cfg(all(
     target_arch = "aarch64",

@@ -499,13 +499,19 @@ fn prefers_note_segments_and_falls_back_to_note_sections() {
 }
 
 #[test]
-fn build_id_skips_invalid_note_alignments() {
+fn build_id_accepts_small_segment_and_section_alignments() {
     let mut bytes = metadata_fixture();
     // System V gABI, ELF32 program and section headers, p_align and sh_addralign.
     put_u32(&mut bytes, 80, 2);
     let elf = Elf32File::parse(&bytes).unwrap();
+    assert_eq!(elf.gnu_build_id(), Some([1, 2, 3].as_slice()));
+
+    // An unsupported segment alignment still allows section fallback.
+    put_u32(&mut bytes, 80, 6);
+    put_u32(&mut bytes, metadata_shdr(NOTE) + 32, 2);
+    let elf = Elf32File::parse(&bytes).unwrap();
     assert_eq!(elf.gnu_build_id(), Some([4, 5, 6].as_slice()));
 
-    put_u32(&mut bytes, metadata_shdr(NOTE) + 32, 2);
+    put_u32(&mut bytes, metadata_shdr(NOTE) + 32, 6);
     assert_eq!(Elf32File::parse(&bytes).unwrap().gnu_build_id(), None);
 }

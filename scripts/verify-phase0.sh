@@ -431,10 +431,12 @@ if [ -d /usr/lib/debug ] && unshare -rm true 2>/dev/null; then
     cp -a "$DD/stale" "$DD/missing"
     objcopy --remove-section=.note.gnu.build-id "$DD/src/libru-dd-stale.debug" \
         "$DD/missing/root/.build-id/$BID"
-    # Same ID, wrong symbol name. Invalid note alignment must force debuglink
-    # fallback even though the descriptor bytes match (Linux ABI, Note Sections).
-    cp -a "$DD/stale" "$DD/unaligned"
-    objcopy --redefine-sym ru_longpath_local=ru_stale_local --set-section-alignment .note.gnu.build-id=2 \
+    # Like GDB, resolve the build ID when both files declare two-byte note
+    # alignment. The stripped DSO has no debuglink to fall back on.
+    mkdir -p "$DD/unaligned/root/.build-id/${BID%/*}"
+    objcopy --strip-all --set-section-alignment .note.gnu.build-id=2 \
+        "$DD/src/libru-dd.so" "$DD/unaligned/libru-dd.so"
+    objcopy --set-section-alignment .note.gnu.build-id=2 \
         "$DD/src/libru-dd.debug" "$DD/unaligned/root/.build-id/$BID"
     for case in build-id global stale missing unaligned; do
         # Expand positional arguments inside the mount namespace.

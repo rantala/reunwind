@@ -6,10 +6,11 @@
  * verify-phase0.sh runs it in a mount namespace with a fake /usr/lib/debug, to cover the
  * global debug directory (GDB Manual §18.3):
  *
- * - /usr/lib/debug/.build-id/<nn>/<rest>.debug;
+ * - /usr/lib/debug/.build-id/<nn>/<rest>.debug, including when both files declare
+ *   two-byte note alignment and the stripped image has no debuglink;
  * - /usr/lib/debug/<dir>/<link> for an image in <dir> (deviation debuglink-global-dir);
- * - a .build-id file with a different or absent ID or invalid note alignment, skipped
- *   for the .gnu_debuglink next to the image (deviation build-id-debug-file-match).
+ * - a .build-id file with a different or absent ID, skipped for the .gnu_debuglink next to
+ *   the image (deviation build-id-debug-file-match).
  *
  * A stopped child also resolves an unlinked DSO by kernel build ID at
  * function entry and inside the function, even when objcopy reuses the

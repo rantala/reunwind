@@ -230,7 +230,7 @@ fn parses_synthetic_elf_and_resolves_symbols() {
 }
 
 #[test]
-fn build_id_requires_valid_note_section_alignment() {
+fn build_id_accepts_small_note_section_alignments() {
     // System V gABI, ELF64 section header. Use a section without a PT_NOTE.
     for order in [ELFDATA2LSB, ELFDATA2MSB] {
         let mut img = build_synthetic_elf(order);
@@ -242,9 +242,12 @@ fn build_id_requires_valid_note_section_alignment() {
         put_u32(&mut img, 1604, 4);
         put_u32(&mut img, 1608, reunwind_elf::NT_GNU_BUILD_ID);
         img[1612..1620].copy_from_slice(b"GNU\0abcd");
-        for (align, expected) in [(4, Some(b"abcd".as_slice())), (2, None)] {
+        for align in 0..=4 {
             put_u64(&mut img, sh + 48, align);
-            assert_eq!(Elf64File::parse(&img).unwrap().gnu_build_id(), expected);
+            assert_eq!(
+                Elf64File::parse(&img).unwrap().gnu_build_id(),
+                Some(b"abcd".as_slice())
+            );
         }
     }
 }

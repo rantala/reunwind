@@ -165,7 +165,7 @@ static const unsigned char signal_eh_frame[] = {
 
 struct fixture {
     unw_word_t regs[UNW_RISCV_PC + 1];
-    unw_word_t stack[8];
+    unw_word_t stack[9]; /* Aligned SP when the final ra slot falls just outside. */
     unsigned char code[CODE_END - CODE_START];
     unw_word_t vlenb;
     int stack_error;
@@ -522,6 +522,17 @@ static void check_prologue(unw_addr_space_t as, int pinned)
     static const uint16_t compressed[] = {
         0x1101, 0xec06, 0xe822, 0x1000, 0x9502, 0x60e2, 0x6442, 0x6105, 0x8082,
     };
+    if (!pinned) {
+        /* ADDI sp,sp,-8 would imply a misaligned caller. Use the link register. */
+        struct fixture f = normal_frame();
+        f.refuse_lookup = 1;
+        f.regs[UNW_REG_IP] = CODE_START + 4;
+        memcpy(f.code, (uint32_t[]){0xff810113}, 4);
+        unw_cursor_t c;
+        assert(unw_init_remote(&c, as, &f) == 0 && unw_step(&c) == 1);
+        assert(reg_value(&c, UNW_REG_IP) == INCOMING_RA);
+        assert(reg_value(&c, UNW_REG_SP) == STACK_ADDR);
+    }
     for (size_t width = 2; width <= 4; width += 2) {
         struct fixture f = normal_frame();
         f.refuse_lookup = 1;

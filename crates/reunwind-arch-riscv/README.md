@@ -17,7 +17,9 @@ advertises V. The first such read may activate the thread's vector state.
 
 When a frame has no CFI, pass the start of the procedure containing
 `cursor.lookup_ip()` to `step_without_info`. It scans up to 4 KiB of
-straight-line RV64GCV code before the PC. It tracks SP adjustments by an
+straight-line RV64GCV code before the PC. If the computed entry SP lacks
+16-byte alignment, the cursor discards the scan and tries the link register.
+It tracks SP adjustments by an
 immediate or by a register holding a known constant, such as the
 `lui a0, 2; addi a0, a0, -656; sub sp, sp, a0` of a large frame, and stack
 saves and reloads of RA and s0–s11, including compressed forms. Constants

@@ -30,6 +30,13 @@ fn scan(code: &[u16]) -> Result<Cursor, UnwindError> {
 }
 
 #[test]
+fn misaligned_entry_sp_discards_the_scan() {
+    // ADDI sp,sp,-8 would leave the caller misaligned (psABI, Stack).
+    let frame = scan(&[0x0113, 0xff81]).unwrap();
+    assert_eq!((frame.pc(), frame.sp()), (LINK, STACK));
+}
+
+#[test]
 fn saves_remain_relative_to_entry_sp_across_split_allocations() {
     // C.ADDI16SP -512; C.SDSP s11,504(sp); ADDI sp,sp,-2048;
     // SD ra,2040(sp); ECALL; C.JALR a0 (§§2.4, 2.8, 4.3, 28.3–28.5).
@@ -958,7 +965,7 @@ fn large_frames_allocate_through_a_register_constant() {
     // C.LUI, C.ADDIW and C.ADD. LI a0,1; SLLI a0,a0,13; SUB sp,sp,a0, and
     // as C.LI and C.SLLI. A call between the constant and the allocation
     // may change a0, as does LD a0,0(a2), and an unknown register cancels
-    // the scan. LUI a0,0x80000; ADDIW a0,a0,-1 wraps to 0x7fffffff.
+    // the scan. LUI a0,0x80000; ADDIW a0,a0,-16 wraps to 0x7ffffff0.
     for (case, depth) in [
         (
             &[0xe2b7, 0xffff, 0x829b, 0x0002, 0x0133, 0x0051][..],
@@ -974,8 +981,8 @@ fn large_frames_allocate_through_a_register_constant() {
         (&[0x0133, 0x40b1][..], None),
         (&[0x6509, 0x3503, 0x0006, 0x0133, 0x40a1][..], None),
         (
-            &[0x0537, 0x8000, 0x051b, 0xfff5, 0x0133, 0x40a1][..],
-            Some(0x7fff_ffff),
+            &[0x0537, 0x8000, 0x051b, 0xff05, 0x0133, 0x40a1][..],
+            Some(0x7fff_fff0),
         ),
     ] {
         let frame = walk_large(case, 0x2400, 2 * case.len() as u64).unwrap();

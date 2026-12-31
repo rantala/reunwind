@@ -947,6 +947,9 @@ impl Cursor {
         let mut scanned = false;
         if let Some(frame) = frame
             && let Some(cfa) = next.sp.checked_add(frame.depth)
+            // RISC-V psABI, Integer Calling Convention. A standard LP64D
+            // caller enters with 128-bit alignment. Ignore an implausible scan.
+            && cfa.is_multiple_of(16)
         {
             scanned = true;
             for (reg, (location, slot)) in next.locations.iter_mut().zip(frame.saved).enumerate() {

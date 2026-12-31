@@ -191,6 +191,27 @@ fn retry_eintr(mut f: impl FnMut() -> isize) -> Option<usize> {
     }
 }
 
+/// Repeat a pipe write interrupted by a signal handler, halving `chunk` on `EAGAIN` /
+/// `EWOULDBLOCK` when a pipe shrinks under buffer pressure (FreeBSD `pipe(2)`).
+fn pipe_write_with(
+    limit: usize,
+    chunk: &mut usize,
+    mut write_fn: impl FnMut(usize) -> Result<usize, c_int>,
+) -> Option<usize> {
+    loop {
+        let n = limit.min(*chunk);
+        match write_fn(n) {
+            Ok(written) if written > 0 => return Some(written),
+            Ok(_) => return None,
+            Err(libc::EINTR) => continue,
+            Err(e) if (e == libc::EAGAIN || e == libc::EWOULDBLOCK) && n > 1 => {
+                *chunk = n / 2;
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 /// Both ends of a private pipe, closed on drop.
 struct Pipe([c_int; 2]);
 
@@ -219,11 +240,18 @@ unsafe fn pipe_transfer(src: usize, dst: usize, len: usize) -> Option<()> {
     let pipe = Pipe::new()?;
     let [rd, wr] = pipe.0;
     let mut read = 0usize;
+    let mut chunk = PIPE_CHUNK;
     while read < len {
-        let n = (len - read).min(PIPE_CHUNK);
         // The kernel validates the source range and fails with `EFAULT` if unreadable.
-        let written =
-            read + retry_eintr(|| sys::write(wr, src.wrapping_add(read) as *const c_void, n))?;
+        let written = read
+            + pipe_write_with(len - read, &mut chunk, |n| {
+                let res = sys::write(wr, src.wrapping_add(read) as *const c_void, n);
+                if res >= 0 {
+                    Ok(res as usize)
+                } else {
+                    Err(errno())
+                }
+            })?;
         // Drain the pipe, so that the next write starts with an empty one.
         while read < written {
             // SAFETY: The kernel validates the destination range and fails with `EFAULT` if it
@@ -554,5 +582,38 @@ mod tests {
         unsafe { *crate::errno::slot() = 1234 };
         assert_eq!(read_u64(MIN_USER_ADDR), None);
         assert_eq!(errno(), 1234);
+    }
+
+    #[test]
+    fn pipe_write_halves_chunk_on_eagain_and_retries_eintr() {
+        for cap in [512usize, 700, 1] {
+            let mut chunk = PIPE_CHUNK;
+            let mut saw_eintr = false;
+            let written = pipe_write_with(PIPE_CHUNK, &mut chunk, |n| {
+                if !saw_eintr {
+                    saw_eintr = true;
+                    return Err(libc::EINTR);
+                }
+                if n > cap { Err(libc::EAGAIN) } else { Ok(n) }
+            });
+            assert_eq!(written, Some(chunk), "cap={cap}");
+            assert!(chunk <= cap && chunk >= 1, "cap={cap} chunk={chunk}");
+        }
+
+        // EAGAIN even for a 1-byte write terminates without looping.
+        let mut chunk = PIPE_CHUNK;
+        assert_eq!(
+            pipe_write_with(PIPE_CHUNK, &mut chunk, |_| Err(libc::EAGAIN)),
+            None
+        );
+        assert_eq!(chunk, 1);
+
+        // EFAULT stops immediately without shrinking chunk.
+        let mut chunk = PIPE_CHUNK;
+        assert_eq!(
+            pipe_write_with(PIPE_CHUNK, &mut chunk, |_| Err(libc::EFAULT)),
+            None
+        );
+        assert_eq!(chunk, PIPE_CHUNK);
     }
 }

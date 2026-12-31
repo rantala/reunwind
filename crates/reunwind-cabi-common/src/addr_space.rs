@@ -112,7 +112,7 @@ pub unsafe fn flush_cache<const N: usize, W: CAbiWord, F: Copy>(
 ///
 /// It bounds the recursion of a peer library that sends the flush back to this one. Flushes on
 /// other threads, and in handlers that interrupt a flush, are independent and must all reach
-/// the peer.
+/// the peer. Intentionally not reset across `fork()`; see `docs/intended-behaviour.md`.
 #[cfg(target_os = "linux")]
 struct ActiveForwards([AtomicUsize; 32]);
 
@@ -1406,5 +1406,31 @@ mod tests {
             }
             assert_eq!(foreign.0, before, "foreign space bytes must be untouched");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn active_forwards_remains_nonblocking_when_full_or_held_by_another_thread() {
+        let forwards = ActiveForwards::new();
+        for slot in &forwards.0 {
+            slot.store(99, Ordering::Relaxed);
+        }
+        // Full table of another thread's IDs still allows forwarding without blocking.
+        let guard = forwards.enter(42);
+        assert!(guard.is_some());
+        drop(guard);
+
+        // Same thread is bounded at MAX_NESTED.
+        let mut guards = [const { None }; ActiveForwards::MAX_NESTED];
+        forwards.0[0].store(0, Ordering::Relaxed);
+        for slot in &forwards.0[1..ActiveForwards::MAX_NESTED] {
+            slot.store(0, Ordering::Relaxed);
+        }
+        for g in &mut guards {
+            *g = forwards.enter(7);
+            assert!(g.is_some());
+        }
+        assert!(forwards.enter(7).is_none());
+        drop(guards);
     }
 }

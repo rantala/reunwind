@@ -72,6 +72,7 @@ pub(crate) unsafe fn munmap(ptr: *mut c_void, len: usize) {
 /// The `AT_HWCAP` entry of the auxiliary vector, or 0 if there is none.
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 pub(crate) fn hwcap() -> core::ffi::c_ulong {
+    let _errno = crate::errno::ErrnoGuard::save();
     // SAFETY: getauxval(3) reads the process's immutable auxiliary vector.
     #[cfg(target_os = "linux")]
     return unsafe { libc::getauxval(libc::AT_HWCAP) };
@@ -87,5 +88,18 @@ pub(crate) fn hwcap() -> core::ffi::c_ulong {
             )
         };
         bits
+    }
+}
+
+#[cfg(all(test, any(target_arch = "aarch64", target_arch = "riscv64")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hwcap_preserves_errno() {
+        // SAFETY: The function returns the calling thread's valid `errno` slot.
+        unsafe { *crate::errno::slot() = 1234 };
+        let _ = hwcap();
+        assert_eq!(crate::errno::errno(), 1234);
     }
 }

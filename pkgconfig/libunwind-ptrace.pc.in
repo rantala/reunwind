@@ -7,7 +7,7 @@ includedir=${prefix}/include
 
 Name: libunwind-ptrace
 Description: reunwind drop-in compatible Linux ptrace library
-Version: 1.11.0
+Version: 1.11-dev
 Requires: libunwind-generic, libunwind
 Libs: -L${libdir} -lunwind-ptrace
 Cflags: -I${includedir}

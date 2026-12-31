@@ -62,7 +62,8 @@ impl RsCacheEntry {
 }
 
 /// Independently locked shard of [`RsCache`] entries so threads avoid lock contention
-/// and signal-handler re-entrancy stays non-blocking (`try_lock`).
+/// and signal-handler re-entrancy stays non-blocking (`try_lock`). Intentionally not
+/// reset across `fork()`; see `docs/intended-behaviour.md`.
 #[derive(Debug)]
 struct RsCacheShard {
     locked: AtomicBool,
@@ -967,5 +968,14 @@ mod tests {
             (RS_CACHE_ENTRIES - 1) as u32
         );
         assert!(cache.get(0x1010).is_none());
+    }
+
+    #[test]
+    fn locked_shard_fails_try_lock_without_blocking() {
+        let shard = RsCacheShard::new();
+        let guard = shard.try_lock().expect("unlocked shard");
+        assert!(shard.try_lock().is_none());
+        drop(guard);
+        assert!(shard.try_lock().is_some());
     }
 }

@@ -10,7 +10,12 @@ fn main() {
         // rustc automatically generates a version script for cdylib exporting all
         // `#[no_mangle]` symbols and hiding internal symbols. Do not pass a second
         // anonymous `--version-script`, which GNU ld.bfd rejects.
-        reunwind_cabi_build::linker_args(&["-soname=libunwind.so.11", "--no-undefined"]);
+        reunwind_cabi_build::linker_args(&[
+            "-soname=libunwind.so.11",
+            "--no-undefined",
+            "-z",
+            "now",
+        ]);
         println!("cargo::rustc-cdylib-link-arg=-lc");
         reunwind_cabi_build::link_arm_personality_routines();
     }

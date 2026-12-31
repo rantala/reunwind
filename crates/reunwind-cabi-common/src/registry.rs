@@ -24,8 +24,9 @@ unsafe impl Sync for SyncDynInfoList {}
 
 static NONEMPTY: AtomicBool = AtomicBool::new(false);
 
-// Readers may unwind concurrently. A writer needs exclusive access to unlink a
-// descriptor before its caller can free the associated storage.
+// Readers may unwind concurrently (nonblocking try-read). A writer needs exclusive access to
+// unlink a descriptor before its caller can free the associated storage. Intentionally not reset
+// across fork(); see docs/intended-behaviour.md.
 const WRITER: usize = usize::MAX;
 static DYN_INFO_LOCK: AtomicUsize = AtomicUsize::new(0);
 

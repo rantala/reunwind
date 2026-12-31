@@ -27,7 +27,8 @@ use crate::regs::reg_number;
 
 const RISCV_RA: u64 = 1; // RISC-V psABI v1.0 §11.
 /// Maximum CFI rows collected for one FDE on either side of an oracle comparison.
-const MAX_ORACLE_ROWS: usize = 4096;
+// Keep the row-cap test fast under Miri while exercising the same truncation paths.
+const MAX_ORACLE_ROWS: usize = if cfg!(miri) { 32 } else { 4096 };
 /// Maximum unmapped/unparsed diagnostics collected per FDE.
 const MAX_ORACLE_NOTES: usize = 64;
 

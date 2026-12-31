@@ -418,11 +418,21 @@ fn computes_standard_ieee_crc32() {
         .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
         .collect();
     for start in 0..8 {
-        for end in start..data.len() {
-            assert_eq!(
-                gnu_debuglink_crc32(&data[start..end]),
-                bitwise(&data[start..end])
-            );
+        if cfg!(miri) {
+            for len in (0..=24).chain([31, 32, 33, 64]) {
+                let end = start + len;
+                assert_eq!(
+                    gnu_debuglink_crc32(&data[start..end]),
+                    bitwise(&data[start..end])
+                );
+            }
+        } else {
+            for end in start..data.len() {
+                assert_eq!(
+                    gnu_debuglink_crc32(&data[start..end]),
+                    bitwise(&data[start..end])
+                );
+            }
         }
     }
 }

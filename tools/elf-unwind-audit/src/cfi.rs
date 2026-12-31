@@ -469,14 +469,16 @@ pub struct ProgCtx {
     pub prog_addr: u64,
 }
 
+// Rows saved deeper than this are not tracked. Producers stay below 8.
+// Use a smaller cap under Miri so the deep-nesting test exercises the same overflow path quickly.
+const MAX_SAVED: usize = if cfg!(miri) { 32 } else { 1 << 12 };
+
 /// Walk a CFA program, decoding operands per DWARF 5 §6.4.2 and §7.24.
 pub fn walk_ops(prog: &[u8], ctx: &ProgCtx) -> OpStats {
     let mut st = OpStats::default();
     let mut pos = 0usize;
     let mut loc = ctx.start_loc;
     let mut depth = 0usize;
-    // Rows saved deeper than this are not tracked. Producers stay below 8.
-    const MAX_SAVED: usize = 1 << 12;
     let mut cfa_reg = ctx.cfa_reg_defined;
     let mut cfa_expr = false;
     // CFA rule kinds saved by DW_CFA_remember_state (DWARF 5 §6.4.2.4).
@@ -866,9 +868,10 @@ mod tests {
     #[test]
     fn deep_remember_state_keeps_the_outer_rows() {
         // DWARF 5 §6.4.2.4: save an expression rule, nest deeply and return to it.
+        let extra = if cfg!(miri) { MAX_SAVED + 8 } else { 5000 };
         let mut prog = vec![0x0f, 0, 0x0a, 0x0c, 7, 8];
-        prog.extend([0x0a; 5000]);
-        prog.extend([0x0b; 5001]);
+        prog.resize(prog.len() + extra, 0x0a);
+        prog.resize(prog.len() + extra + 1, 0x0b);
         prog.extend([0x0e, 16]);
         let ctx = ProgCtx {
             endian: ByteOrder::Little,
@@ -883,7 +886,7 @@ mod tests {
             prog_addr: 0,
         };
         let st = walk_ops(&prog, &ctx);
-        assert_eq!((st.max_depth, st.depth_at_end), (5001, 0));
+        assert_eq!((st.max_depth, st.depth_at_end), (extra + 1, 0));
         assert_eq!(st.restore_underflow, None);
         assert_eq!(st.cfa_offset_after_expr, Some(prog.len() as u64 - 2));
     }

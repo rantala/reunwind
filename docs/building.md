@@ -442,7 +442,8 @@ denied.
 The [Linux targets workflow](../.github/workflows/targets.yml) runs
 [verify-target.sh](native-targets.md#all-checks-for-one-target) for AArch64,
 Armv7, i386, LoongArch64, RV64 and s390x under QEMU user mode, and for all but
-i386 and LoongArch64 on a real kernel in an emulated machine.
+i386 and LoongArch64 on a real kernel in an emulated machine. It runs 32-bit
+Arm on the `aarch64` kernel in a separate job.
 
 The [extended checks](../.github/workflows/checks.yml) run
 

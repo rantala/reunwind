@@ -84,8 +84,6 @@ jobs:
         shell: cpa.sh {0} --sync-files none
         run: |
           sudo mount -u -o async,noatime /
-          mkdir -p /tmp/target
-          sudo mount -t tmpfs tmpfs /tmp/target || true
           sudo pkg install -y bash rust
           freebsd-version -ku
           rustc -vV

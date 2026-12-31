@@ -116,7 +116,7 @@ jobs:
             sudo apt-get install -y clang libclang-rt-18-dev lld
           else
             rustup toolchain install stable --profile minimal
-            sudo apt-get install -y valgrind
+            sudo apt-get install -y lld valgrind
           fi
       - name: Run the C fixtures
         env:
@@ -158,7 +158,7 @@ jobs:
         run: cargo test --locked --bin eh_frame_hdr
       - name: Build the fuzz targets
         working-directory: fuzz
-        run: cargo fuzz build
+        run: cargo fuzz build --target x86_64-unknown-linux-gnu
       - name: Fuzz every target from its seeds
         working-directory: fuzz
         run: |
@@ -166,7 +166,7 @@ jobs:
           cp -r corpus/. "$corpus"
           # A finding ends up in the log, with the input in Base64.
           run() {
-              cargo fuzz run "$1" "$2/$1" -- "-max_total_time=$FUZZ_SECONDS" >"$2/$1.log" 2>&1 && status=0 || status=$?
+              cargo fuzz run --target x86_64-unknown-linux-gnu "$1" "$2/$1" -- "-max_total_time=$FUZZ_SECONDS" >"$2/$1.log" 2>&1 && status=0 || status=$?
               echo "::group::$1: status $status"
               if ((status)); then cat "$2/$1.log"; else tail -n 60 "$2/$1.log"; fi
               echo "::endgroup::"

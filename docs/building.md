@@ -478,8 +478,8 @@ On disposable Linux runners, CI runs
 [`scripts/ci-fast-io.sh`](../scripts/ci-fast-io.sh) to disable Git and dpkg
 fsyncs, skip apt Recommends and translations, relax root ext4 write barriers,
 and back `TMPDIR` and scratch build directories with `tmpfs`. The FreeBSD
-workflow calls it with `--no-tmpfs` before booting the VM, remounts `/` async
-inside each guest, and backs `/tmp/target` with `tmpfs` on amd64.
+workflow calls it with `--no-tmpfs` before booting the VM and remounts `/`
+async inside each guest.
 
 ### x86-64 musl signal cleanup
 

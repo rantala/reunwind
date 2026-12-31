@@ -208,6 +208,8 @@ check_soname "$LIBUNWIND_GENERIC" "libunwind-x86_64.so.11"
 # x86-64 namespaces omit _UIx86_64_debug_level. verify-phase0.sh projects
 # the debug-logging-enabled XML baseline onto this configuration.
 
+# Meson's debug_frame=enabled adds dwarf_find_debug_frame in both
+# namespaces. The XML was generated with auto, disabled on x86-64.
 check_exports "$LIBUNWIND" \
     "T _ULx86_64_apply_reg_state" \
     "T _ULx86_64_create_addr_space" \

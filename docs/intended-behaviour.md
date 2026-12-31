@@ -271,6 +271,16 @@ targets do define it, and their checks against libunwind filter it too.
 
 Code: [`DEBUG_LEVEL`](../crates/reunwind-native-debug/src/lib.rs)
 
+## The x86-64 libraries export `dwarf_find_debug_frame`
+
+The pinned Meson build used by [diff-test.sh](../scripts/diff-test.sh)
+enables `debug_frame`. This adds `_ULx86_64_dwarf_find_debug_frame` and
+`_Ux86_64_dwarf_find_debug_frame` to the local and generic libraries,
+respectively. The x86-64 XML baselines use the default `auto`, which
+disables this feature. [verify-phase0.sh](../scripts/verify-phase0.sh)
+adjusts the expected XML and checks the helper in both namespaces with
+[test_find_debug_frame.c](../tests/c-abi/test_find_debug_frame.c).
+
 ## `libunwind-setjmp` leaves the jump functions to glibc
 
 On glibc, `libunwind-setjmp.so.0` does not define `setjmp` or `longjmp`, although

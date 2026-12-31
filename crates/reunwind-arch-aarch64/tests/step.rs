@@ -933,7 +933,7 @@ fn signal_trampoline_wraps_cleanly_at_address_boundaries() {
 
 #[test]
 fn dw_op_aarch64_sign_delegates_through_frame_registers_or_fails_cleanly() {
-    use reunwind_dwarf::AArch64SignKey;
+    use reunwind_arch_aarch64::AArch64SignKey;
 
     struct MockSigner(Registers);
     impl RegisterReader for MockSigner {

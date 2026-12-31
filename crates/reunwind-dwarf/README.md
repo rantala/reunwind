@@ -58,6 +58,10 @@ A non-increasing `DW_CFA_set_loc` or an advance past the end returns
 `BadFrame`.
 A register location or `DW_OP_stack_value` must end the expression.
 Composite locations are unsupported.
+`DW_OP_AARCH64_operation` (`DW_SUB_OP_AARCH64_sign`, AADWARF64 §4.5)
+delegates pointer signing to `RegisterReader::aarch64_sign`. The default
+method returns `BadVersion`, so a reader that can sign must override it.
+Expressions with a 4-byte address size always reject the operation.
 
 Extended-length `.eh_frame` records have four-byte CIE identifiers and
 pointers. DWARF64 `.debug_frame` uses eight bytes for both fields.

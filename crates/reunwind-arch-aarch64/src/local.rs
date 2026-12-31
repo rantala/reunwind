@@ -4,7 +4,7 @@
 //! Native AArch64 unwinding from a public unwind context or signal context.
 
 use reunwind_core::{MemoryAccess, UnwindError};
-use reunwind_dwarf::{CfiRegState, RegisterLocation, RegisterReader};
+use reunwind_dwarf::{AArch64SignKey, CfiRegState, RegisterLocation, RegisterReader};
 pub use reunwind_os::local_dwarf::{
     LocalMemory, dwarf_row, find_proc_fde, find_proc_fde_with, find_proc_fde_with_bases,
     proc_fde_in_eh_frame_header, visit_dwarf_rows, with_proc_symbol,
@@ -470,12 +470,7 @@ impl RegisterReader for LocalCursor {
         }
     }
 
-    fn aarch64_sign(
-        &self,
-        key: reunwind_dwarf::AArch64SignKey,
-        addr: u64,
-        salt: u64,
-    ) -> Result<u64, UnwindError> {
+    fn aarch64_sign(&self, key: AArch64SignKey, addr: u64, salt: u64) -> Result<u64, UnwindError> {
         reunwind_os::local_dwarf::aarch64_sign(key, addr, salt)
     }
 }
@@ -510,12 +505,7 @@ impl RegisterReader for CapturedRegisters {
             .ok_or(UnwindError::BadReg)
     }
 
-    fn aarch64_sign(
-        &self,
-        key: reunwind_dwarf::AArch64SignKey,
-        addr: u64,
-        salt: u64,
-    ) -> Result<u64, UnwindError> {
+    fn aarch64_sign(&self, key: AArch64SignKey, addr: u64, salt: u64) -> Result<u64, UnwindError> {
         reunwind_os::local_dwarf::aarch64_sign(key, addr, salt)
     }
 }

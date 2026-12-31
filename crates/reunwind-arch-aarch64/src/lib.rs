@@ -6,7 +6,9 @@
 
 pub use reunwind_core::{ByteOrder, MemoryAccess, SliceMemory, UnwindError};
 use reunwind_dwarf::FrameRules;
-pub use reunwind_dwarf::{CfaRule, CfiRegState, RegRule, RegisterLocation, RegisterReader};
+pub use reunwind_dwarf::{
+    AArch64SignKey, CfaRule, CfiRegState, RegRule, RegisterLocation, RegisterReader,
+};
 
 #[cfg_attr(target_os = "freebsd", path = "context/freebsd.rs")]
 #[cfg_attr(not(target_os = "freebsd"), path = "context/linux.rs")]
@@ -488,12 +490,7 @@ impl RegisterReader for FrameRegisters<'_> {
         )
     }
 
-    fn aarch64_sign(
-        &self,
-        key: reunwind_dwarf::AArch64SignKey,
-        addr: u64,
-        salt: u64,
-    ) -> Result<u64, UnwindError> {
+    fn aarch64_sign(&self, key: AArch64SignKey, addr: u64, salt: u64) -> Result<u64, UnwindError> {
         self.registers.aarch64_sign(key, addr, salt)
     }
 }

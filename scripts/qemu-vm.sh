@@ -55,7 +55,7 @@ case "$guest" in
         user=qemu-arm
         triplets=(arm-linux-gnueabihf)
         # Without highmem=off, this kernel finds no PCI bus.
-        machine=(qemu-system-arm -M "virt,highmem=off" -cpu cortex-a15)
+        machine=(qemu-system-arm -M "virt,highmem=off,acpi=off" -cpu cortex-a15)
         ;;
     aarch64 | aarch64-64k | aarch64-max)
         deb=arm64
@@ -63,9 +63,9 @@ case "$guest" in
         triplets=(aarch64-linux-gnu arm-linux-gnueabihf)
         [[ $guest == aarch64-64k ]] && flavour=generic-64k
         # Cortex-A72 also runs AArch32 programs.
-        machine=(qemu-system-aarch64 -M virt -cpu cortex-a72)
+        machine=(qemu-system-aarch64 -M "virt,acpi=off" -cpu cortex-a72)
         if [[ $guest == aarch64-max ]]; then
-            machine=(qemu-system-aarch64 -M virt -cpu max)
+            machine=(qemu-system-aarch64 -M "virt,acpi=off" -cpu max)
             kernel_build=(arm64 aarch64-linux-gnu-gcc arch/arm64/boot/Image)
         fi
         ;;
@@ -84,7 +84,7 @@ case "$guest" in
         user=qemu-riscv64
         triplets=(riscv64-linux-gnu)
         console=ttyS0
-        machine=(qemu-system-riscv64 -M virt -cpu "rv64,v=true")
+        machine=(qemu-system-riscv64 -M "virt,acpi=off" -cpu "rv64,v=true")
         ;;
     s390x)
         deb=s390x
@@ -183,19 +183,19 @@ $b mount -t devpts pts /dev/pts
 $b mount -t tmpfs tmp /tmp
 $b ip link set lo up
 for module in /modules/*.ko; do $b insmod "$module" 2>/dev/null; done
-$b mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144 host /host
-$b mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144 jobs /jobs
+$b mount -t 9p -o ro,trans=virtio,version=9p2000.L,msize=524288,cache=loose host /host
+$b mount -t 9p -o trans=virtio,version=9p2000.L,msize=524288 jobs /jobs
 while read -r tag path; do
     $b mkdir -p "$path"
     case $tag in
         host) $b mount -o bind "/host$path" "$path" ;;
-        *) $b mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144 "$tag" "$path" ;;
+        *) $b mount -t 9p -o trans=virtio,version=9p2000.L,msize=524288 "$tag" "$path" ;;
     esac
 done </jobs/paths
 files='*'
 while read -r path; do
     # Of a sysroot that is not native, /lib needs only the program interpreter.
-    for file in "$path"/lib/$files; do $b ln -s "$file" /lib/; done
+    $b ln -s "$path"/lib/$files /lib/ 2>/dev/null || true
     $b ln -s "$path/lib" "/lib/${path##*/}"
     files='ld-linux*'
 done </jobs/sysroots
@@ -211,12 +211,12 @@ while :; do
             $b mv "$name.status" "$name.rc") &
     done
     [ -e /jobs/stop ] && $b poweroff -f
-    $b usleep 50000
+    $b usleep 10000
 done
 INIT
     chmod +x "$initrd/init"
-    (cd "$initrd" && find . | cpio -o -H newc --quiet | gzip -1) >"$dir/initrd.gz"
-    rm -rf "${dir:?}/root" "${dir:?}/initrd" "$dir/packages" "${dir:?}/build"
+    (cd "$initrd" && find . | cpio -o -H newc --quiet) >"$dir/initrd.cpio"
+    rm -rf "${dir:?}/root" "${dir:?}/initrd" "$dir/packages" "${dir:?}/build" "$dir/initrd.gz"
     echo "Prepared $guest with Linux $version in $dir"
 }
 
@@ -225,7 +225,7 @@ running() {
 }
 
 start() {
-    [[ -f $dir/initrd.gz ]] || die "run '$0 prepare $guest' first"
+    [[ -f $dir/initrd.cpio ]] || die "run '$0 prepare $guest' first"
     ! running || die "$guest is already running"
     rm -rf "${jobs:?}"
     mkdir -p "$jobs"
@@ -242,22 +242,22 @@ start() {
         echo "host /usr/$triplet" >>"$jobs/paths"
         echo "/usr/$triplet" >>"$jobs/sysroots"
     done
-    "${machine[@]}" -m 2G -smp 2 -display none -monitor none -no-reboot -nic none \
-        -serial "file:$dir/console" -kernel "$dir/kernel" -initrd "$dir/initrd.gz" \
-        -append "console=$console quiet panic=-1" \
+    "${machine[@]}" -m 1G -smp 2 -nodefaults -no-user-config -display none -no-reboot \
+        -serial "file:$dir/console" -kernel "$dir/kernel" -initrd "$dir/initrd.cpio" \
+        -append "console=$console quiet panic=-1 mitigations=off apparmor=0 audit=0 nokaslr cgroup_disable=memory rcupdate.rcu_expedited=1 nowatchdog" \
         -virtfs "local,path=/,mount_tag=host,security_model=none,readonly=on,multidevs=remap" \
         "${writable[@]}" \
         -virtfs "local,path=$jobs,mount_tag=jobs,security_model=none" \
         </dev/null >"$dir/qemu.log" 2>&1 &
     echo $! >"$dir/pid"
     disown
-    for ((i = 0; i < 1200; i++)); do
+    for ((i = 0; i < 6000; i++)); do
         if [[ -e $jobs/ready ]]; then
             echo "Started $guest"
             return
         fi
         running || break
-        sleep 0.1
+        sleep 0.02
     done
     cat "$dir/qemu.log" "$dir/console" >&2
     stop
@@ -267,9 +267,9 @@ start() {
 stop() {
     running || return 0
     : >"$jobs/stop"
-    for ((i = 0; i < 50; i++)); do
+    for ((i = 0; i < 250; i++)); do
         running || return 0
-        sleep 0.1
+        sleep 0.02
     done
     kill "$(<"$dir/pid")"
 }
@@ -304,7 +304,7 @@ run() {
     mv "$name.tmp" "$name.job"
     while [[ ! -e $name.rc ]]; do
         running || die "$guest stopped"
-        sleep 0.05
+        sleep 0.01
     done
     cat "$name.out"
     cat "$name.err" >&2

@@ -63,6 +63,8 @@ delegates pointer signing to `RegisterReader::aarch64_sign`. The default
 method returns `BadVersion`, so a reader that can sign must override it.
 Expressions with a 4-byte address size always reject the operation.
 
+Reserved initial lengths from `0xfffffff0` through `0xfffffffe` return
+`BadFrame`. The escape `0xffffffff` introduces a 64-bit length.
 Extended-length `.eh_frame` records have four-byte CIE identifiers and
 pointers. DWARF64 `.debug_frame` uses eight bytes for both fields.
 Header counts and FDE lengths retain their encoded width on ELF32.

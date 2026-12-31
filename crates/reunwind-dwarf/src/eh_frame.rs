@@ -883,6 +883,9 @@ fn read_initial_length<M: MemoryAccess + ?Sized>(
         let len64 = mem.read_u64(*addr)?;
         *addr = len_end;
         (len64, true)
+    } else if len32 >= 0xffff_fff0 {
+        // DWARF 5 §7.2.2 reserves the remaining initial lengths.
+        return Err(UnwindError::BadFrame);
     } else {
         (u64::from(len32), false)
     };
@@ -2239,6 +2242,19 @@ mod tests {
 
     /// A `.debug_frame` CIE as GNU as emits it for `.cfi_signal_frame` with
     /// `.cfi_sections .debug_frame`: augmentation `aug` and no augmentation data.
+    #[test]
+    fn reserved_initial_lengths_are_invalid_even_without_section_bounds() {
+        let (mut bytes, _) = debug_frame_cie_with_augmentation(b"");
+        for length in 0xffff_fff0u32..0xffff_ffff {
+            bytes[..4].copy_from_slice(&length.to_le_bytes());
+            let mem = SliceMemory::new(0, &bytes);
+            assert!(matches!(
+                parse_cie(&mem, 0, true, &PointerBases::new_64(None)),
+                Err(UnwindError::BadFrame)
+            ));
+        }
+    }
+
     fn debug_frame_cie_with_augmentation(aug: &[u8]) -> ([u8; 32], u64) {
         // CIE_id, version 1, aug, code_align 1, data_align -8, return address column 16,
         // then DW_CFA_def_cfa r7 8; DW_CFA_offset r16 1.

@@ -1695,6 +1695,12 @@ static void test_cie_address_size(unw_addr_space_t as) {
     assert(UNW_OBJ(dwarf_search_unwind_table)(as, 0xf0f, &di, &pi, 1, NULL) == 0);
     assert(pi.start_ip == 0xf00 && pi.end_ip == 0xf10 && pi.unwind_info == section + 16);
     assert(UNW_OBJ(dwarf_search_unwind_table)(as, 0xf10, &di, &pi, 0, NULL) == -UNW_ENOINFO);
+    /* DWARF 5 §7.2.2 reserves these initial lengths. */
+    for (uint32_t len = 0xfffffff0; len < 0xffffffff; ++len) {
+        memcpy(section, &len, sizeof(len));
+        assert(UNW_OBJ(dwarf_search_unwind_table)(as, 0xf0f, &di, &pi, 0, NULL) < 0);
+    }
+    memcpy(section, (uint8_t[]){12, 0, 0, 0}, 4);
     --di.u.ti.table_len;
     assert(UNW_OBJ(dwarf_search_unwind_table)(as, 0xf0f, &di, &pi, 0, NULL) == -UNW_ENOINFO);
 }

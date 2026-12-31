@@ -365,4 +365,61 @@ mod tests {
             assert_eq!(rc, UnwindError::Invalid.to_c_return(), "offset={offset}");
         }
     }
+
+    #[test]
+    fn rejects_malformed_register_rule_ordering_in_saved_state() {
+        let mut empty = CfiRegState::new(16, 8, false);
+        let mut empty_bytes = [0u8; size_of::<Header>()];
+        write_header(
+            &mut empty_bytes,
+            &empty,
+            UnwDynInfoFormat::Table as c_int,
+            0,
+        );
+
+        empty.set_reg_rule(10, RegRule::Offset(-8)).unwrap();
+        empty.set_reg_rule(20, RegRule::Offset(-16)).unwrap();
+        let mut pair_bytes = [0u8; size_of::<Header>()];
+        write_header(&mut pair_bytes, &empty, UnwDynInfoFormat::Table as c_int, 0);
+
+        // Locate the two 16-byte RuleEntry slots without relying on private field offsets.
+        let diffs: [usize; 2] = core::array::from_fn(|k| {
+            pair_bytes[..size_of::<CfiRegState>()]
+                .as_chunks::<16>()
+                .0
+                .iter()
+                .zip(
+                    empty_bytes[..size_of::<CfiRegState>()]
+                        .as_chunks::<16>()
+                        .0
+                        .iter(),
+                )
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .nth(k)
+                .unwrap()
+                .0
+                * 16
+        });
+        let [e0, e1] = diffs;
+
+        // Vacant entry before an active entry.
+        let mut vacant_before = empty_bytes;
+        vacant_before[e1..e1 + 16].copy_from_slice(&pair_bytes[e0..e0 + 16]);
+        // Unsorted columns (20 before 10).
+        let mut unsorted = pair_bytes;
+        for i in 0..16 {
+            unsorted.swap(e0 + i, e1 + i);
+        }
+        // Duplicate columns (10 then 10).
+        let mut duplicate = pair_bytes;
+        duplicate[e1..e1 + 16].copy_from_slice(&pair_bytes[e0..e0 + 16]);
+
+        for mut payload in [vacant_before, unsorted, duplicate] {
+            // SAFETY: `payload` is a complete initialized header buffer with corrupted rules.
+            let rc =
+                unsafe { apply_saved_state(payload.as_mut_ptr().cast(), |_, _, _| unreachable!()) };
+            assert_eq!(rc, UnwindError::Invalid.to_c_return());
+        }
+    }
 }

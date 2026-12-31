@@ -399,11 +399,27 @@ impl CfiRegState {
             }
             let entries_base = offset_of!(Self, regs) + offset_of!(RegisterRules, entries);
             let kind_off = offset_of!(RuleEntry, kind);
+            let col_off = offset_of!(RuleEntry, column);
             let stride = size_of::<RuleEntry>();
+            let mut seen_vacant = false;
+            let mut prev_col: Option<u32> = None;
             for i in 0..MAX_CFI_RULES {
-                let kind_tag = base.add(entries_base + i * stride + kind_off).read();
+                let entry = base.add(entries_base + i * stride);
+                let kind_tag = entry.add(kind_off).read();
                 if kind_tag > RuleKind::MAX_TAG {
                     return false;
+                }
+                if kind_tag == RuleKind::Vacant as u8 {
+                    seen_vacant = true;
+                } else {
+                    if seen_vacant {
+                        return false;
+                    }
+                    let col = entry.add(col_off).cast::<u32>().read_unaligned();
+                    if prev_col.is_some_and(|prev| col <= prev) {
+                        return false;
+                    }
+                    prev_col = Some(col);
                 }
             }
             true
@@ -1863,5 +1879,71 @@ mod tests {
                 assert_eq!(decoded, row);
             }
         }
+    }
+
+    #[test]
+    fn raw_field_validation_enforces_sorted_non_vacant_prefix() {
+        use core::mem::{offset_of, size_of};
+
+        let entries_base = offset_of!(CfiRegState, regs) + offset_of!(RegisterRules, entries);
+        let stride = size_of::<RuleEntry>();
+        let col_off = offset_of!(RuleEntry, column);
+
+        let check_unaligned = |bytes: &[u8; size_of::<CfiRegState>()]| {
+            let mut unaligned = [0u8; size_of::<CfiRegState>() + 1];
+            unaligned[1..].copy_from_slice(bytes);
+            // SAFETY: `unaligned[1..]` holds `size_of::<CfiRegState>()` initialized bytes.
+            unsafe { CfiRegState::has_valid_raw_fields(unaligned[1..].as_ptr()) }
+        };
+
+        // Valid: 0 rules.
+        let mut raw = [0u8; size_of::<CfiRegState>()];
+        CfiRegState::new(16, 8, false).write_raw_initialized(&mut raw);
+        assert!(check_unaligned(&raw));
+
+        // Valid: multiple sorted rules.
+        let mut sorted = CfiRegState::new(16, 8, false);
+        sorted.set_reg_rule(5, RegRule::Offset(-8)).unwrap();
+        sorted.set_reg_rule(10, RegRule::Offset(-16)).unwrap();
+        sorted.write_raw_initialized(&mut raw);
+        assert!(check_unaligned(&raw));
+
+        // Valid: full MAX_CFI_RULES sorted entries.
+        let mut full = CfiRegState::new(16, 8, false);
+        for col in 0..MAX_CFI_RULES as u64 {
+            full.set_reg_rule(col, RegRule::Offset(-8)).unwrap();
+        }
+        full.write_raw_initialized(&mut raw);
+        assert!(check_unaligned(&raw));
+
+        // Invalid: Vacant entry before an active entry.
+        let mut vacant_prefix = [0u8; size_of::<CfiRegState>()];
+        let mut one = CfiRegState::new(16, 8, false);
+        one.set_reg_rule(5, RegRule::Offset(-8)).unwrap();
+        one.write_raw_initialized(&mut vacant_prefix);
+        let entry0 = entries_base..entries_base + stride;
+        let entry1 = entries_base + stride..entries_base + 2 * stride;
+        vacant_prefix.copy_within(entry0.clone(), entry1.start);
+        vacant_prefix[entry0.clone()].fill(0);
+        assert!(!check_unaligned(&vacant_prefix));
+
+        // Invalid: unsorted columns (10 before 5).
+        let mut unsorted = [0u8; size_of::<CfiRegState>()];
+        sorted.write_raw_initialized(&mut unsorted);
+        for i in 0..stride {
+            unsorted.swap(entry0.start + i, entry1.start + i);
+        }
+        assert!(!check_unaligned(&unsorted));
+
+        // Invalid: duplicate columns (5 then 5).
+        let mut duplicate = [0u8; size_of::<CfiRegState>()];
+        sorted.write_raw_initialized(&mut duplicate);
+        let col0 = duplicate[entry0.start + col_off..entry0.start + col_off + 4]
+            .try_into()
+            .unwrap();
+        let col0 = u32::from_ne_bytes(col0);
+        duplicate[entry1.start + col_off..entry1.start + col_off + 4]
+            .copy_from_slice(&col0.to_ne_bytes());
+        assert!(!check_unaligned(&duplicate));
     }
 }

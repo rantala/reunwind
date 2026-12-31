@@ -26,8 +26,8 @@ To measure CPU and memory use see [Benchmark perf replay](perf-benchmark.md).
    `perf record --call-graph dwarf -- ./workload`. Keep the executable,
    shared libraries and separate debug files at their recorded paths under
    a common directory. Pass that directory as the symbol root (`--symfs`).
-2. On the x86-64 host, run `git submodule update --init --recursive` from
-   the reunwind checkout. For a foreign reference, build the pinned
+2. On the x86-64 host, run `git submodule update --init vendor/libunwind`
+   from the reunwind checkout. For a foreign reference, build the pinned
    libunwind with Meson's `host_machine` set to x86-64 Linux, an x86-64
    compiler and `target_machine` set to the recorded architecture. The
    s390x example uses a separate reference executable instead.

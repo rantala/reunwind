@@ -62,8 +62,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          submodules: recursive
           persist-credentials: false
+      - name: Initialize the libunwind submodule
+        run: git submodule update --init --depth 1 vendor/libunwind
       - name: Install Rust and the test tools
         run: |
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
@@ -96,8 +97,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          submodules: recursive
           persist-credentials: false
+      - name: Initialize the libunwind submodule
+        run: git submodule update --init --depth 1 vendor/libunwind
       - name: Install Rust, Clang and Valgrind
         run: |
           rustup toolchain install stable --profile minimal
@@ -184,8 +186,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          submodules: recursive
           persist-credentials: false
+      - name: Initialize the libunwind submodule
+        run: git submodule update --init --depth 1 vendor/libunwind
       - name: Install Rust and the build dependencies
         run: |
           rustup toolchain install stable --profile minimal
@@ -239,8 +242,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          submodules: recursive
           persist-credentials: false
+      - name: Initialize the libunwind submodule
+        run: git submodule update --init --depth 1 vendor/libunwind
       - name: Install Rust, cargo-llvm-cov and the test tools
         run: |
           rustup toolchain install stable --profile minimal --component clippy,rustfmt,llvm-tools-preview

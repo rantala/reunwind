@@ -531,7 +531,7 @@ for tool in docker readelf python3; do
     }
 done
 if [ ! -e "$PROGS/Makefile" ]; then
-    echo "ERROR: no test programs in $PROGS. Run git submodule update --init --recursive or set PROGS." >&2
+    echo "ERROR: no test programs in $PROGS. Run git submodule update --init vendor/perf-backtrace-test-progs or set PROGS." >&2
     exit 1
 fi
 for f in "$PERF" "$REF_LIB/libunwind.so.11" "$RUST_LIB/libunwind.so.11"; do

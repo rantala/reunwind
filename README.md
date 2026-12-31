@@ -57,7 +57,7 @@ With a C compiler and GNU binutils installed, build the local and generic
 libraries and run the C ABI smoke tests.
 
 ```sh
-git submodule update --init --recursive
+git submodule update --init vendor/libunwind
 ./scripts/verify-phase0.sh --smoke
 ```
 
@@ -94,9 +94,10 @@ gotos.
 - The [verification scripts](scripts/) stage the [public headers](include/)
   and [pkg-config files](pkgconfig/) and verify the ABI against the
   [pinned submodule](vendor/libunwind/).
-- [perf-backtrace-test-progs](https://github.com/rantala/perf-backtrace-test-progs),
-  a submodule in `vendor/`, holds the workloads for the perf comparisons.
-  Builds and tests do not need it.
+- [vendor/](vendor/README.md) pins optional submodules for differential
+  `perf` workloads ([perf-backtrace-test-progs](https://github.com/rantala/perf-backtrace-test-progs))
+  and primary DWARF, ELF and processor ABI specifications. Compiling and
+  testing the Rust workspace does not require any submodule.
 
 ## Documentation
 

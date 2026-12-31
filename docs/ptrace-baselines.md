@@ -14,7 +14,7 @@ Meson and Ninja and traces the parent with strace. You need a C compiler
 and permission to trace a child process.
 
 ```sh
-git submodule update --init --recursive
+git submodule update --init vendor/libunwind
 ./scripts/verify-ptrace-baseline.sh
 ```
 

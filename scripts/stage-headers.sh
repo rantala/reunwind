@@ -14,7 +14,7 @@ api="$upstream/include/api"
 out="$1"
 
 if [ ! -f "$upstream/meson.build" ] || [ ! -f "$api/libunwind-common.h.in" ]; then
-    printf '%s\n' 'The libunwind submodule is required. Run git submodule update --init --recursive.' >&2
+    printf '%s\n' 'The libunwind submodule is required. Run git submodule update --init vendor/libunwind.' >&2
     exit 1
 fi
 

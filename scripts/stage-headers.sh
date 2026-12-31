@@ -9,12 +9,16 @@ if [ "$#" -ne 1 ]; then
 fi
 
 root="$(CDPATH='' cd "$(dirname "$0")/.." && pwd)"
-upstream="$root/vendor/libunwind"
+upstream="${UPSTREAM_LIBUNWIND:-$root/vendor/libunwind}"
 api="$upstream/include/api"
 out="$1"
 
 if [ ! -f "$upstream/meson.build" ] || [ ! -f "$api/libunwind-common.h.in" ]; then
-    printf '%s\n' 'The libunwind submodule is required. Run git submodule update --init vendor/libunwind.' >&2
+    if [ -n "${UPSTREAM_LIBUNWIND:-}" ]; then
+        printf 'libunwind sources not found in UPSTREAM_LIBUNWIND=%s.\n' "$upstream" >&2
+    else
+        printf '%s\n' 'The libunwind submodule is required. Run git submodule update --init vendor/libunwind.' >&2
+    fi
     exit 1
 fi
 
@@ -39,9 +43,10 @@ extra="$(printf '%s' "${rest#"$minor"}" | tr -d '.-')"
 mkdir -p "$out"
 out_real="$(CDPATH='' cd "$out" && pwd -P)"
 root_real="$(CDPATH='' cd "$root" && pwd -P)"
-# Staging into the sources would overwrite the dispatcher header or the submodule.
+upstream_real="$(CDPATH='' cd "$upstream" && pwd -P)"
+# Staging into the sources would overwrite the dispatcher header or the upstream tree.
 case "$out_real/" in
-    "$root_real/include/" | "$root_real/crates/libunwind-cabi/include/" | "$root_real/vendor/libunwind/"*)
+    "$root_real/include/" | "$root_real/crates/libunwind-cabi/include/" | "$root_real/vendor/libunwind/"* | "$upstream_real/"*)
         printf 'Refusing to stage headers into the source tree: %s\n' "$out_real" >&2
         exit 1
         ;;

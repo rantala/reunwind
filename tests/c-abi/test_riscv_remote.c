@@ -218,7 +218,7 @@ static int access_mem(unw_addr_space_t as, unw_word_t addr, unw_word_t *value,
         }
         memcpy(value, f->code + (addr - CODE_START), sizeof(*value));
     } else if (addr >= CODE_START && addr <= CODE_END + 8)
-        /* Two RV64I NOPs (RISC-V Unprivileged ISA §2.4.3). */
+        /* Two RV64I NOPs (RISC-V Unprivileged ISA 20260120 §2.4.3). */
         *value = UINT64_C(0x0000001300000013);
     else
         return -UNW_EINVAL;
@@ -511,7 +511,7 @@ static void check_unmoved(unw_cursor_t *cursor, const struct fixture *f)
 
 static void check_prologue(unw_addr_space_t as, int pinned)
 {
-    /* RISC-V Unprivileged ISA §§2.4, 2.5.1, 4.3, 28.3.1, 28.4, 28.5.2,
+    /* RISC-V Unprivileged ISA 20260120 §§2.4, 2.5.1, 4.3, 28.3.1, 28.4, 28.5.2,
        28.8 and ch. 36. Same LP64D frame using ordinary and compressed instructions:
        addi sp,sp,-32; sd ra,24(sp); sd s0,16(sp); addi s0,sp,32; jalr a0;
        ld ra,24(sp); ld s0,16(sp); addi sp,sp,32; ret. */
@@ -570,14 +570,14 @@ static void check_prologue(unw_addr_space_t as, int pinned)
     assert(unw_step(&cursor) == 0);
 
     /* A branch makes even the preceding allocation and save uncertain.
-       C.BEQZ s0,0 (RISC-V Unprivileged ISA §§28.4, 28.8). */
+       C.BEQZ s0,0 (RISC-V Unprivileged ISA 20260120 §§28.4, 28.8). */
     const uint16_t branch = 0xc001;
     memcpy(f.code + 4, &branch, sizeof(branch));
     assert(unw_init_remote(&cursor, as, &f) == 0);
     assert(unw_step(&cursor) == 1 && reg_value(&cursor, UNW_REG_IP) == INCOMING_RA);
     assert(reg_value(&cursor, UNW_REG_SP) == STACK_ADDR);
 
-    /* Zcb ALU instructions (RISC-V Unprivileged ISA §29.5.4) must not cancel
+    /* Zcb ALU instructions (RISC-V Unprivileged ISA 20260120 §29.5.4) must not cancel
        the prologue scan: c.addi sp,-32; c.sdsp ra,24(sp); c.sdsp s0,16(sp);
        c.mul a0,a1; c.not a0. */
     static const uint16_t zcb[] = {0x1101, 0xec06, 0xe822, 0x9d4d, 0x9d75};

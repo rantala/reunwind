@@ -440,7 +440,7 @@ Keep captured FP sources for explicit rules and preserve unspilled fs0–fs11 ac
 
 Code: `crates/reunwind-arch-riscv/src/lib.rs`
 
-## `riscv-prologue-unknown-insn` (RISC-V Unprivileged ISA ch. 36)
+## `riscv-prologue-unknown-insn` (RISC-V Unprivileged ISA 20260120 ch. 36)
 
 Stop the scan at any instruction outside the RV64GCV subset modeled here, such as a custom or reserved opcode or one longer than 32 bits, whose effect on sp and the saved registers is unknown. libunwind skips such an instruction and applies the adjustments it recognized around it. Interop impact: here the fallback keeps the sampled SP and consumes the live ra, which holds the caller only until the procedure's first ordinary call; after it, the next frame repeats the procedure at the call's return site. libunwind continues with an SP that is wrong if the skipped instruction changed sp, and misses saves made by vendor instructions such as paired stores.
 
@@ -448,7 +448,7 @@ Stop the scan at any instruction outside the RV64GCV subset modeled here, such a
 
 Code: `crates/reunwind-arch-riscv/src/prologue.rs`
 
-## `riscv-prologue-store-tracking` (RISC-V Unprivileged ISA §2.6)
+## `riscv-prologue-store-tracking` (RISC-V Unprivileged ISA 20260120 §2.6)
 
 Record a save only for the first SP-relative SD of a register that still holds its value from procedure entry. Stop the scan when any later store overwrites or tears a save with another value, or stores below sp. A load ends a save only when it reloads the register from that save. libunwind takes the last SP-relative SD of ra or s0–s11 as its save, whatever the register then held, ends a save at any SP-relative LD of the register, and ignores other stores. Interop impact: where a procedure spills a modified s-register or a copy of ra to a local, loads a stack argument into an s-register, or overwrites a save slot, libunwind reports a local or the live register as the caller's value; here the original save stays or the walk falls back to the live ra.
 
@@ -456,7 +456,7 @@ Record a save only for the first SP-relative SD of a register that still holds i
 
 Code: `crates/reunwind-arch-riscv/src/prologue.rs`
 
-## `riscv-prologue-register-adjust` (RISC-V Unprivileged ISA §2.4.2)
+## `riscv-prologue-register-adjust` (RISC-V Unprivileged ISA 20260120 §2.4.2)
 
 Apply ADD, SUB and C.ADD of sp and a register that holds a constant built with LUI, ADDI, ADDIW, SLLI, ADD, SUB, C.LI, C.LUI, C.ADDI, C.ADDIW, C.SLLI, C.MV or C.ADD. Constants also pass into and out of a save routine, which builds them only with LUI, ADDI, SLLI, ADD and the compressed forms other than C.ADDIW, and adjusts sp by a register only with ADD and C.ADD. Clang allocates frames of 8 KiB or more with `lui a0, N; addi a0, a0, M; sub sp, sp, a0`, and GCC with `li t0, -N; add sp, sp, t0`. libunwind cancels the scan at these register adjustments of sp, keeps the sampled SP and consumes the live ra. Interop impact: in such a frame libunwind reports the callee's SP as the caller's, and after the procedure's first call the return site in the procedure itself as the caller; here the walk continues from the caller's frame.
 
@@ -464,7 +464,7 @@ Apply ADD, SUB and C.ADD of sp and a register that holds a constant built with L
 
 Code: `crates/reunwind-arch-riscv/src/prologue.rs`
 
-## `riscv-prologue-save-routine` (RISC-V Unprivileged ISA §2.5.1)
+## `riscv-prologue-save-routine` (RISC-V Unprivileged ISA 20260120 §2.5.1)
 
 Follow a routine called through the alternate link register t0 until it returns through t0, and apply its stack adjustments and saves to the caller's frame. With -msave-restore, GCC and LLVM open the prologue with `jal t0, __riscv_save_<n>` (or AUIPC t0 and JALR t0 when out of range, §2.5.1). libunwind cancels the scan there, keeps the sampled SP and takes the PC from the live ra. Interop impact: libunwind leaves the caller's SP and s0–s11 at the callee's values, and after the procedure's first ordinary call it also reports the return site in the procedure itself as the caller. Here the walk continues from the caller's frame.
 

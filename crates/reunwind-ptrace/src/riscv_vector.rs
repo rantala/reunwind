@@ -16,13 +16,13 @@ pub const HEADER_SIZE: usize = 5 * size_of::<u64>();
 /// GETREGSET can return just the requested prefix of the vector state.
 pub fn vlenb(order: ByteOrder, header: &[u8]) -> Option<u64> {
     let len = order.u64(header, HEADER_SIZE - size_of::<u64>())?;
-    // RISC-V ISA §§31.1 and 31.18.2 and Linux UAPI RISCV_MAX_VLENB.
+    // RISC-V ISA 20260120 §§31.1 and 31.18.2 and Linux UAPI RISCV_MAX_VLENB.
     // Linux supports Zve32x as well as the full V extension.
     ((4..=8192).contains(&len) && len.is_power_of_two()).then_some(len)
 }
 
 /// A core note, unlike a short GETREGSET request, must include the
-/// advertised bank of 32 vector registers (RISC-V ISA §31.3).
+/// advertised bank of 32 vector registers (RISC-V ISA 20260120 §31.3).
 pub fn core_vlenb(order: ByteOrder, note: &[u8]) -> Option<u64> {
     let len = vlenb(order, note)?;
     (note.len() >= HEADER_SIZE + 32 * len as usize).then_some(len)

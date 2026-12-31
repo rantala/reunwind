@@ -533,7 +533,7 @@ fn remote_step_without_a_readable_link_register_does_not_retry_it() {
 
 #[test]
 fn misaligned_ordinary_callers_are_rejected() {
-    // misaligned-ip: instructions may start at any halfword (Unprivileged ISA §1.5).
+    // misaligned-ip: instructions may start at any halfword (Unprivileged ISA 20260120 §1.5).
     let memory = SliceMemory::new(0, &[]);
     for (pc, signal, expected) in [
         (0x2202, false, Ok(true)),

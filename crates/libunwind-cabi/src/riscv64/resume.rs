@@ -37,7 +37,7 @@ impl Context {
 // permits unw_resume to abandon intervening frames.
 pub(super) unsafe fn resume(cursor: &LocalCursor) -> Result<c_int, UnwindError> {
     let pc = cursor.pc();
-    // Unprivileged ISA §1.5: RV64GC instructions may start on a halfword boundary.
+    // Unprivileged ISA 20260120 §1.5: RV64GC instructions may start on a halfword boundary.
     if pc == 0 || !pc.is_multiple_of(2) {
         return Err(UnwindError::InvalidIp);
     }

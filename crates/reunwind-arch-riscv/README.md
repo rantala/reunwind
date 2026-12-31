@@ -79,7 +79,7 @@ regs[PC as usize] = 0x1002;
 regs[SP as usize] = 0x8000;
 regs[RA as usize] = 0x2040;
 let mut cursor = Cursor::new(&regs).unwrap();
-// C.ADDI sp,-16 (RISC-V Unprivileged ISA §§28.5.2 and 28.8).
+// C.ADDI sp,-16 (RISC-V Unprivileged ISA 20260120 §§28.5.2 and 28.8).
 let memory = SliceMemory::new(0x1000, &[0x41, 0x11]);
 assert!(cursor.step_without_info(Some(0x1000), &memory, &regs).unwrap());
 assert_eq!(cursor.pc(), 0x2040);

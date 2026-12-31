@@ -13,7 +13,7 @@
 
 use crate::{PC, WORD_SIZE};
 
-/// `li a7, 139`: `addi x17, x0, __NR_rt_sigreturn` (RISC-V Unprivileged ISA §2.4 ADDI, an
+/// `li a7, 139`: `addi x17, x0, __NR_rt_sigreturn` (RISC-V Unprivileged ISA 20260120 §2.4 ADDI, an
 /// I-type OP-IMM instruction; __NR_rt_sigreturn is 139 in include/uapi/asm-generic/unistd.h).
 /// 139 does not fit the 6-bit signed immediate of `c.li` (§28.5.1), so there is no compressed
 /// form. Then `ecall` (§2.8), which has no compressed form either.

@@ -44,7 +44,7 @@ pub const SP: u64 = 2;
 pub const GP: u64 = 3;
 /// Thread pointer `tp` (x4, RISC-V psABI v1.0 §1.1).
 pub const TP: u64 = 4;
-/// `t0` (x5), the alternate link register (RISC-V Unprivileged ISA §2.5.1).
+/// `t0` (x5), the alternate link register (RISC-V Unprivileged ISA 20260120 §2.5.1).
 const T0: u64 = 5;
 /// Frame pointer `s0`/`fp` (x8, RISC-V psABI v1.0 §1.1).
 pub const FP: u64 = 8;
@@ -150,7 +150,7 @@ impl Cursor {
     /// An activation (the captured frame, or code a signal interrupted) resumes at its PC, so
     /// the PC itself is looked up. Any other frame's PC is a return address, which follows the
     /// call that created the next frame: `jal` and `jalr` are 4 bytes long and `c.jalr`
-    /// is 2 bytes (RISC-V Unprivileged ISA §§2.5.1 and 28.4). The return address minus 1
+    /// is 2 bytes (RISC-V Unprivileged ISA 20260120 §§2.5.1 and 28.4). The return address minus 1
     /// lies inside the call whichever its length, so the lookup finds the call's own FDE and CFI
     /// row even when the call ends its function, as a call to a function that does not return
     /// can, and the return address belongs to the next function (DWARF 5 §6.4.4). Subtracting 4
@@ -454,7 +454,7 @@ impl Cursor {
     }
 }
 
-// DEVIATION(misaligned-ip, unw_step man page): Unprivileged ISA §1.5 aligns
+// DEVIATION(misaligned-ip, unw_step man page): Unprivileged ISA 20260120 §1.5 aligns
 // RV64GC instructions to halfwords.
 fn check_return_address(pc: u64) -> Result<(), UnwindError> {
     if pc.is_multiple_of(2) {

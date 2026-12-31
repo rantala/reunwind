@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
 
-//! RV64GC instruction parcels (RISC-V Unprivileged ISA §§1.5, 28.8 and ch. 36).
+//! RV64GC instruction parcels (RISC-V Unprivileged ISA 20260120 §§1.5, 28.8 and ch. 36).
 //! Register numbers follow RISC-V psABI §1.1.
 
 use reunwind_arch_riscv::{Cursor, FP, PC, RA, RegisterLocation, SP, SliceMemory, UnwindError};
@@ -418,7 +418,7 @@ fn own_return_address_save_allows_recursion() {
 }
 
 // Saves through t0-linked millicode (riscv-prologue-save-routine, RISC-V
-// Unprivileged ISA §§2.5.1 and 29.13.2). The caller's return address and
+// Unprivileged ISA 20260120 §§2.5.1 and 29.13.2). The caller's return address and
 // saved registers lie in the frame the routine allocates.
 const RETURN: u64 = 0x7776;
 

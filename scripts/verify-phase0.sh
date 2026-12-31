@@ -535,6 +535,11 @@ embed_debuginfo() {
 }
 embed_debuginfo "$fixture.debug" "$fixture.stripped" "$fixture.mini"
 "$fixture.mini"
+# An intact final index of the expected size must not hide an earlier
+# end of stream or invalid bytes between streams (XZ format §2).
+{ cat "$fixture.debug.xz"; printf junk; cat "$fixture.debug.xz"; } >"$fixture.extra.xz"
+objcopy --add-section .gnu_debugdata="$fixture.extra.xz" "$fixture.stripped" "$fixture.extra"
+"$fixture.extra" --missing
 python3 - "$fixture.zlib-gnu" "$fixture.damaged" "$fixture.trailing" <<'EOF'
 import sys
 data = bytearray(open(sys.argv[1], "rb").read())

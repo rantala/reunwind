@@ -980,6 +980,14 @@ pub unsafe extern "C" fn _UCD_find_proc_info(
     {
         return NO_INFO;
     }
+    // The exported ELF64 descriptor retains the link-time DT_PLTGOT.
+    // Supply the relocated GOT for the companion's private lookup.
+    #[cfg(target_pointer_width = "64")]
+    if let Some(bias) = module.elf.load_offset(module.start, module.offset, ip)
+        && let Some(got) = reunwind_os::local_dwarf::elf_pointer_bases(&module.elf, bias).data_base
+    {
+        edi.di_cache.gp = got;
+    }
     #[cfg(target_arch = "arm")]
     {
         // A sparse GDB core can describe a file mapping only in NT_FILE.

@@ -490,6 +490,15 @@ unsafe fn find_in_image(
     if unsafe { dwarf_find_unwind_table(&mut edi, space.cast(), name, base, offset, ip) } < 0 {
         return (NO_INFO, None);
     }
+    // The exported ELF64 descriptor retains the link-time DT_PLTGOT.
+    // Supply the relocated GOT for the companion's private lookup.
+    #[cfg(target_pointer_width = "64")]
+    if let Some(elf) = file.elf()
+        && let Some(bias) = elf.load_offset(base, offset, ip)
+        && let Some(got) = reunwind_os::local_dwarf::elf_pointer_bases(&elf, bias).data_base
+    {
+        edi.di_cache.gp = got;
+    }
     // Bound the last EHABI entry to this mapping. Rediscover the table on
     // every callback so a flushed address space cannot reuse an old segment.
     #[cfg(target_arch = "arm")]

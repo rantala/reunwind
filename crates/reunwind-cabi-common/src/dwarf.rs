@@ -363,13 +363,14 @@ unsafe fn lookup_table_fde_ordered<W: CAbiWord, M: MemoryAccess>(
 
         let word_bytes = size_of::<W>() as u64;
         let entry_count = rti.table_len.into() / (entry_bytes / word_bytes);
-        // Intel386 psABI §2.5 and LSB Core 5.0 §§10.5.1, 10.6.2.
-        // On ELF32 only the index uses the header base. The FDE and
-        // subsequent row evaluation use the relocated GOT in di.gp.
-        let data_base = if word_bytes == 4 {
-            di_ref.gp.into()
-        } else {
+        // LSB Core 5.0 §§10.5.1, 10.6.2. The index and record have
+        // different origins. Retain the ELF64 header fallback when the
+        // provider supplies only a table (no GOT).
+        let gp = di_ref.gp.into();
+        let data_base = if word_bytes == 8 && gp == 0 {
             rti.segbase.into()
+        } else {
+            gp
         };
         search_and_parse_fde(
             &mem,
@@ -459,8 +460,12 @@ unsafe fn search_local_table<W: CAbiWord>(
         .ok_or(UnwindError::Invalid)?;
     // SAFETY: As above. A binary search table measures its length in words.
     let table = unsafe { HostMemory::table(table_addr, table_bytes, byte_order, local)? };
-    // As with a remote index, the ELF32 record data base is the GOT.
-    let data_base = if addr_size == 4 { gp } else { segbase };
+    // Use the same GOT convention as a remote index.
+    let data_base = if addr_size == 8 && gp == 0 {
+        segbase
+    } else {
+        gp
+    };
     let fde = search_and_parse_fde(
         &table,
         &HostMemory::new(byte_order),

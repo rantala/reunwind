@@ -199,16 +199,15 @@ impl<'a> Frames<'a> {
     fn new(elf: &NativeElf<'a>, bias: NativeWord) -> Option<Self> {
         let range = elf.eh_frame_range()?;
         let (memory, start) = memory_at(elf, &range, bias)?;
-        // LSB Core 5.0 §10.5.1 and Intel386 psABI §2.5. As for an indexed record, the data base
-        // is the header on 64-bit targets and the relocated GOT on 32-bit ones.
         #[cfg(target_pointer_width = "64")]
-        let data_base = elf
-            .eh_frame_hdr_range()
-            .map(|hdr| hdr.vaddr.wrapping_add(bias));
+        let bases = reunwind_os::local_dwarf::elf_pointer_bases(elf, bias);
         #[cfg(target_pointer_width = "32")]
-        let data_base = Some(u64::from(
-            elf.pltgot().map_or(0, |got| got.wrapping_add(bias)),
-        ));
+        let bases = PointerBases {
+            addr_size: 4,
+            ..PointerBases::new_64(Some(u64::from(
+                elf.pltgot().map_or(0, |got| got.wrapping_add(bias)),
+            )))
+        };
         Some(Self {
             memory: SectionMemory {
                 section: memory,
@@ -216,10 +215,7 @@ impl<'a> Frames<'a> {
             },
             start,
             size: range.size,
-            bases: PointerBases {
-                addr_size: size_of::<NativeWord>() as u8,
-                ..PointerBases::new_64(data_base)
-            },
+            bases,
         })
     }
 }
@@ -469,7 +465,8 @@ mod tests {
                 (fde.start_ip + bias, fde.end_ip + bias, fde.fde_addr + bias)
             );
             assert_eq!(info.handler, 0x1234);
-            assert_eq!(info.gp, range.vaddr + bias);
+            let got = elf.find_section_by_name(b".got").unwrap();
+            assert_eq!(info.gp, got.sh_addr + bias);
         }
     }
 

@@ -364,6 +364,10 @@ Code: [`step_without_info_remote`](../crates/reunwind-arch-s390x/src/lib.rs)
 On ELF64 images, `dwarf_find_unwind_table` copies `DT_PLTGOT` from the file's
 dynamic segment into `edi->di_cache.gp` without adding the runtime load offset.
 libunwind does the same on PIE binaries and shared objects (verified on x86-64).
+For a GOT-relative FDE, the search needs a runtime address. The ptrace and
+core readers supply it in their private copies of the descriptor. Callers
+that construct a table directly should put the runtime GOT in `gp`. The
+index itself remains relative to `segbase` (LSB Core 5.0 §§10.5.1, 10.6.2).
 
 Code: [`dwarf_find_unwind_table`](../crates/reunwind-cabi-common/src/dwarf.rs)
 

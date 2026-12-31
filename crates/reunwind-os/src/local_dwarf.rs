@@ -21,6 +21,26 @@ struct ObjectFrameHeader {
     end: u64,
     object: (u64, u64),
     gp: u64,
+    bases: PointerBases,
+}
+
+/// Relocated bases for .eh_frame records (LSB Core 5.0 §10.5.1).
+/// DT_PLTGOT can identify the GOT when section headers are unavailable.
+/// Keep these separate from the public, target-specific procedure GP.
+pub fn elf_pointer_bases(elf: &Elf64File<'_>, bias: u64) -> PointerBases {
+    let section = |name: &[u8]| {
+        elf.sections_named(name).find_map(|sh| {
+            elf.loaded_section_bytes(&sh)?;
+            sh.sh_addr.checked_add_signed(bias as i64)
+        })
+    };
+    let got = section(b".got").or_else(|| elf.pltgot()?.checked_add_signed(bias as i64));
+    PointerBases::new_64(got)
+}
+
+/// Look up record bases on demand for a local FDE that uses a relative encoding.
+pub fn mapped_pointer_bases(ip: u64) -> Result<PointerBases, UnwindError> {
+    with_mapped_elf(ip, |_, elf, bias| Some(elf_pointer_bases(&elf, bias)))
 }
 
 fn with_mapped_elf<R>(
@@ -136,6 +156,7 @@ unsafe fn find_frame_header(
             start,
             end,
             object: (object_start, object_end),
+            bases: elf_pointer_bases(&elf, bias),
             gp: elf
                 .pltgot()
                 .and_then(|got| procedure_gp(got, bias, false))
@@ -155,17 +176,26 @@ fn live_frame_header(
     if segment.vaddr < segment.start_ip || end > segment.end_ip {
         return Err(UnwindError::BadFrame);
     }
-    let gp = segment.dynamic.and_then(|(start, size)| {
+    let got = segment.dynamic.and_then(|(start, size)| {
         let ptr = dynamic_pltgot(size, |off| {
             LocalMemory.read_u64(start.checked_add(off)?).ok()
         })?;
-        procedure_gp(ptr, segment.load_bias, segment.pltgot_is_relocated(ptr))
+        Some((ptr, segment.pltgot_is_relocated(ptr)))
     });
     Ok(ObjectFrameHeader {
         start: segment.vaddr,
         end,
         object: (segment.start_ip, segment.end_ip),
-        gp: gp.unwrap_or(0),
+        gp: got
+            .and_then(|(ptr, relocated)| procedure_gp(ptr, segment.load_bias, relocated))
+            .unwrap_or(0),
+        bases: PointerBases::new_64(got.and_then(|(ptr, relocated)| {
+            if relocated {
+                Some(ptr)
+            } else {
+                ptr.checked_add_signed(segment.load_bias as i64)
+            }
+        })),
     })
 }
 
@@ -226,13 +256,12 @@ pub unsafe fn find_proc_fde_with_bases(
     // SAFETY: Forward the iterator contract.
     match unsafe { find_frame_header(ip, hook) } {
         Ok(header) => {
-            let bases = PointerBases::new_64(Some(header.start));
+            let bases = header.bases;
             Ok((find_local_fde(ip, &header, &bases)?, header.gp, bases))
         }
         Err(UnwindError::NoInfo) => {
             // SAFETY: Forward the iterator contract.
-            let (fde, gp) = unsafe { find_unindexed_fde(ip, hook) }?;
-            Ok((fde, gp, PointerBases::new_64(None)))
+            unsafe { find_unindexed_fde_with_bases(ip, hook) }
         }
         Err(error) => Err(error),
     }
@@ -254,7 +283,12 @@ fn find_local_fde(
     header: &ObjectFrameHeader,
     bases: &PointerBases,
 ) -> Result<FdeInfo, UnwindError> {
-    match parse_eh_frame_hdr_if_supported(&LocalMemory, header.start, header.end, bases)? {
+    // LSB Core 5.0 §10.6.2. Only the header and its pairs use this origin.
+    let header_bases = PointerBases {
+        data_base: Some(header.start),
+        ..*bases
+    };
+    match parse_eh_frame_hdr_if_supported(&LocalMemory, header.start, header.end, &header_bases)? {
         Some(parsed) => parsed.find_fde(&LocalMemory, Some(header.object), bases, ip),
         None => scan_mapped_eh_frame(ip, header.start, None),
     }
@@ -271,6 +305,18 @@ pub unsafe fn find_unindexed_fde(
     ip: u64,
     hook: Option<RawIteratePhdrFunc>,
 ) -> Result<(FdeInfo, u64), UnwindError> {
+    // SAFETY: Forward the iterator contract.
+    unsafe { find_unindexed_fde_with_bases(ip, hook) }.map(|(fde, gp, _)| (fde, gp))
+}
+
+/// Find an unindexed FDE together with the bases needed to evaluate it.
+///
+/// # Safety
+/// SAFETY: A supplied iterator must honor dl_iterate_phdr(3)'s callback and lifetime contract.
+pub unsafe fn find_unindexed_fde_with_bases(
+    ip: u64,
+    hook: Option<RawIteratePhdrFunc>,
+) -> Result<(FdeInfo, u64, PointerBases), UnwindError> {
     if hook.is_some()
         // SAFETY: Forwards the caller's iterator.
         && unsafe { find_segment_for_ip_with(ip, PT_LOAD, hook) }.is_none()
@@ -278,12 +324,13 @@ pub unsafe fn find_unindexed_fde(
         return Err(UnwindError::NoInfo);
     }
     with_mapped_elf(ip, |_, elf, bias| {
-        let fde = scan_eh_frame(&elf, bias, ip, &PointerBases::new_64(None), None)?;
+        let bases = elf_pointer_bases(&elf, bias);
+        let fde = scan_eh_frame(&elf, bias, ip, &bases, None)?;
         let gp = elf
             .pltgot()
             .and_then(|got| procedure_gp(got, bias, false))
             .unwrap_or(0);
-        Some((fde, gp))
+        Some((fde, gp, bases))
     })
     .map_err(|_| UnwindError::NoInfo)
 }
@@ -307,7 +354,7 @@ pub fn scan_mapped_eh_frame(
                 return None;
             }
         }
-        let bases = PointerBases::new_64(Some(hdr_addr));
+        let bases = elf_pointer_bases(&elf, bias);
         scan_eh_frame(&elf, bias, ip, &bases, enclosing)
     })
 }

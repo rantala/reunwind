@@ -73,7 +73,7 @@ pub struct PointerBases {
     pub addr_size: u8,
     /// Base for `DW_EH_PE_textrel`.
     pub text_base: Option<u64>,
-    /// Base for `DW_EH_PE_datarel` (typically `.eh_frame_hdr` start address / `segbase`).
+    /// Base for `DW_EH_PE_datarel` (GOT in records, header start in `.eh_frame_hdr`).
     pub data_base: Option<u64>,
     /// Base for `DW_EH_PE_funcrel` (FDE `start_ip`).
     pub func_base: Option<u64>,

@@ -42,7 +42,7 @@ pub(super) unsafe fn resume(cursor: &LocalCursor) -> Result<c_int, UnwindError> 
         return Err(UnwindError::InvalidIp);
     }
     let sp = cursor.read_register(SP)?;
-    // RISC-V psABI v1.0 §2.1 requires 128-bit stack alignment.
+    // RISC-V psABI, Integer Calling Convention, requires 128-bit stack alignment.
     if sp == 0 || !sp.is_multiple_of(16) {
         return Err(UnwindError::BadFrame);
     }

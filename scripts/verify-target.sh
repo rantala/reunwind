@@ -43,6 +43,10 @@ for tool in "$cc" "$qemu" rg abidw llvm-objcopy meson ninja; do
         exit 1
     }
 done
+if [[ ! -f vendor/libunwind/meson.build ]] || [[ $arch != loongarch64 && ! -e vendor/libunwind/.git ]]; then
+    echo "The libunwind submodule is required. Run git submodule update --init vendor/libunwind." >&2
+    exit 1
+fi
 export DEBUGINFOD_URLS=
 name=${target//-/_}
 export "CARGO_TARGET_${name^^}_LINKER=$cc" "CC_$name=$cc"

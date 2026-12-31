@@ -45,6 +45,10 @@ case "$#:${1:-}" in
         echo "Usage: $0 [--batch|--regsets|--procmaps|--assisted]" >&2; exit 1
         ;;
 esac
+if [[ ! -f vendor/libunwind/meson.build ]]; then
+    echo "The libunwind submodule is required. Run git submodule update --init vendor/libunwind." >&2
+    exit 1
+fi
 mkdir -p "$out"
 out=$(realpath "$out")
 ref="$out/reference"

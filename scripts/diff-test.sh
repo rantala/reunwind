@@ -55,6 +55,10 @@ fi
 # Build the pinned upstream libunwind outside the submodule so its checkout stays clean.
 build_pinned_reference() {
     command -v meson >/dev/null 2>&1 && command -v ninja >/dev/null 2>&1 || return 1
+    if [ ! -f "$ROOT/vendor/libunwind/meson.build" ]; then
+        echo "The libunwind submodule is required. Run git submodule update --init vendor/libunwind." >&2
+        exit 1
+    fi
     local log="$TARGET_DIR/libunwind-ref.log"
     if [ ! -f "$REF_BUILD/build.ninja" ]; then
         rm -rf "$REF_BUILD"

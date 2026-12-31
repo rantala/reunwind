@@ -7,7 +7,7 @@ description = "Shared loongarch64 libunwind C ABI types and entry points"
 version.workspace = true
 edition.workspace = true
 repository.workspace = true
-license = "MIT OR Apache-2.0"
+license.workspace = true
 rust-version.workspace = true
 
 [dependencies]

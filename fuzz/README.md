@@ -19,7 +19,7 @@ bytes per record.
 | `eh_frame_hdr` | `parse_eh_frame_hdr`, `EhFrameHdr::find_fde`, `search_eh_frame_table`, `search_unwind_table`, `search_unwind_table_sized` (LSB Core 5.0 section 10.6.2) |
 | `cie_fde` | `parse_cie`, `parse_fde`, `scan_section_for_fde`, `visit_section_fdes` |
 | `cfi_eval` | `evaluate_cfi`, `evaluate_cfi_ranges` for the FDEs of a section, plus raw CFI bytecode under a synthetic CIE |
-| `expr_eval` | `eval_expression` (DWARF 5 section 2.5) |
+| `expr_eval` | `eval_expression` (DWARF 5 section 2.5 and AADWARF64 section 4.5) |
 | `elf_parse` | `Elf64File`, `Elf32File`, `CoreFile` and `FileMappings` parsing, symbol and load lookups, note iteration and core memory reads. The last 16 bytes of the input select the address and the load bias |
 
 ## Running

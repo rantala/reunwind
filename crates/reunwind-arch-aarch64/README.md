@@ -33,6 +33,11 @@ assert_eq!(cursor.lookup_ip(), 0x500f);
 Use `lookup_ip` to find each row. When a row marks its return address as
 signed, pass the target's instruction PAC mask to `step_dwarf`. For remote
 walks without CFI, pass the target mask to `step_frame_pointer_masked`.
+`DW_OP_AARCH64_operation` (`DW_SUB_OP_AARCH64_sign`, AADWARF64 §4.5)
+forwards to `RegisterReader::aarch64_sign`. `local::LocalCursor` signs with
+the calling thread's PAC keys. The IA, IB, DA and DB keys need `HWCAP_PACA`
+in `AT_HWCAP` and the generic key needs `HWCAP_PACG`. Without the matching
+capability, and by default in remote readers, it returns `BadVersion`.
 `Cursor::new_remote` selects libunwind's register-location defaults.
 
 `step_signal` crosses the kernel's signal frame and recovers the interrupted

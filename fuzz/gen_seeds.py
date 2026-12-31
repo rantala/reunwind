@@ -174,6 +174,10 @@ def main():
     write("expr_eval", "deref-size-3", [0, 0x38, 0x94, 0x03])
     write("expr_eval", "ocaml-breg-expression", [0, 0x77, 0x08, 0x06, 0x23, 0x08])
     write("expr_eval", "truncated-const", [0, 0x0A, 0x01])
+    # AADWARF64 section 4.5: breg20 0 (salt), breg21 0 (addr),
+    # DW_OP_AARCH64_operation (0xea), DW_SUB_OP_AARCH64_sign (0), Key IA (0),
+    # lit1, plus, stack_value, with selector bit 3 enabling mock signing.
+    write("expr_eval", "aarch64-sign-plus", [8, 0x84, 0x00, 0x85, 0x00, 0xEA, 0x00, 0x00, 0x31, 0x22, 0x9F])
 
     # --- ELF parser ---
     def elf64():

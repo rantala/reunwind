@@ -11,10 +11,11 @@
 use core::ffi::c_void;
 
 use reunwind_arch_aarch64::{
-    CONTEXT_GPRS, CfaRule, CfiRegState, FP, LR, PC, PSTATE, RegRule, RegisterLocation, SP, VG,
-    local::LocalCursor,
+    AArch64SignKey, CONTEXT_GPRS, CfaRule, CfiRegState, FP, LR, PC, PSTATE, RegRule,
+    RegisterLocation, RegisterReader, SP, SliceMemory, VG, local::LocalCursor,
 };
 use reunwind_core::UnwindError;
+use reunwind_dwarf::{ExprResult, eval_expression};
 
 /// The compact Linux `unw_tdep_context_t` of libunwind-aarch64.h or FreeBSD's `ucontext_t`.
 #[repr(C, align(16))]
@@ -132,6 +133,7 @@ fn unwinds_native_contexts() {
     reads_processor_state_only_for_signal_contexts();
     generic_save_location_tracks_pstate_and_vectors_and_narrow_fp_slot();
     restores_vg_without_a_live_vector_length();
+    signs_pointers_through_local_cursor_and_dwarf_row();
 }
 
 fn restores_vg_without_a_live_vector_length() {
@@ -375,4 +377,184 @@ fn generic_save_location_tracks_pstate_and_vectors_and_narrow_fp_slot() {
             0xff, 0x01
         ]
     );
+}
+
+#[cfg(target_os = "linux")]
+fn hardware_capabilities() -> core::ffi::c_ulong {
+    // Linux uapi/linux/auxvec.h.
+    const AT_HWCAP: core::ffi::c_ulong = 16;
+    unsafe extern "C" {
+        fn getauxval(kind: core::ffi::c_ulong) -> core::ffi::c_ulong;
+    }
+    // SAFETY: getauxval(3) reads the process's immutable auxiliary vector.
+    unsafe { getauxval(AT_HWCAP) }
+}
+
+#[cfg(target_os = "freebsd")]
+fn hardware_capabilities() -> core::ffi::c_ulong {
+    let mut bits: core::ffi::c_ulong = 0;
+    // SAFETY: elf_aux_info(3) stores an `unsigned long` for `AT_HWCAP`, or nothing.
+    unsafe {
+        libc::elf_aux_info(
+            libc::AT_HWCAP,
+            (&raw mut bits).cast(),
+            size_of_val(&bits) as core::ffi::c_int,
+        )
+    };
+    bits
+}
+
+/// Sign `addr` directly with the calling thread's `key`.
+///
+/// # Safety
+///
+/// `AT_HWCAP` must advertise `HWCAP_PACG` for `Generic` and `HWCAP_PACA` for the
+/// other keys. The instructions are undefined without them.
+unsafe fn hw_sign(key: AArch64SignKey, mut addr: u64, salt: u64) -> u64 {
+    match key {
+        AArch64SignKey::InstructionA => {
+            // SAFETY: The caller guarantees HWCAP_PACA; PACIA modifies only `addr`.
+            unsafe {
+                core::arch::asm!(
+                    ".arch_extension pauth",
+                    "pacia {addr}, {salt}",
+                    addr = inout(reg) addr,
+                    salt = in(reg) salt,
+                    options(nomem, nostack, preserves_flags),
+                );
+            }
+        }
+        AArch64SignKey::InstructionB => {
+            // SAFETY: The caller guarantees HWCAP_PACA; PACIB modifies only `addr`.
+            unsafe {
+                core::arch::asm!(
+                    ".arch_extension pauth",
+                    "pacib {addr}, {salt}",
+                    addr = inout(reg) addr,
+                    salt = in(reg) salt,
+                    options(nomem, nostack, preserves_flags),
+                );
+            }
+        }
+        AArch64SignKey::DataA => {
+            // SAFETY: The caller guarantees HWCAP_PACA; PACDA modifies only `addr`.
+            unsafe {
+                core::arch::asm!(
+                    ".arch_extension pauth",
+                    "pacda {addr}, {salt}",
+                    addr = inout(reg) addr,
+                    salt = in(reg) salt,
+                    options(nomem, nostack, preserves_flags),
+                );
+            }
+        }
+        AArch64SignKey::DataB => {
+            // SAFETY: The caller guarantees HWCAP_PACA; PACDB modifies only `addr`.
+            unsafe {
+                core::arch::asm!(
+                    ".arch_extension pauth",
+                    "pacdb {addr}, {salt}",
+                    addr = inout(reg) addr,
+                    salt = in(reg) salt,
+                    options(nomem, nostack, preserves_flags),
+                );
+            }
+        }
+        AArch64SignKey::Generic => {
+            // SAFETY: The caller guarantees HWCAP_PACG; PACGA modifies only `addr`.
+            unsafe {
+                core::arch::asm!(
+                    ".arch_extension pauth",
+                    "pacga {addr}, {addr}, {salt}",
+                    addr = inout(reg) addr,
+                    salt = in(reg) salt,
+                    options(nomem, nostack, preserves_flags),
+                );
+            }
+        }
+    }
+    addr
+}
+
+fn signs_pointers_through_local_cursor_and_dwarf_row() {
+    // Linux arm64 uapi/asm/hwcap.h and FreeBSD arm64 <machine/elf.h>.
+    const HWCAP_PACA: core::ffi::c_ulong = 1 << 30;
+    const HWCAP_PACG: core::ffi::c_ulong = 1 << 31;
+    let addr = 0x0000_1234_5678_9abcu64;
+    let salt = 0x0000_fedc_ba98_7650u64;
+    let caps = hardware_capabilities();
+
+    for (code, key, mask) in [
+        (0x00, AArch64SignKey::InstructionA, HWCAP_PACA),
+        (0x01, AArch64SignKey::InstructionB, HWCAP_PACA),
+        (0x02, AArch64SignKey::DataA, HWCAP_PACA),
+        (0x03, AArch64SignKey::DataB, HWCAP_PACA),
+        (0x04, AArch64SignKey::Generic, HWCAP_PACG),
+    ] {
+        let mut context = Context([0; SIZE]);
+        set(&mut context.0, 20, salt);
+        set(&mut context.0, 21, addr);
+        set(&mut context.0, LR, 0x2004);
+        set(&mut context.0, SP, 0x8000);
+        set(&mut context.0, PC, 0x1000);
+        let mut cursor = LocalCursor::from_ucontext(context.0.as_ptr() as u64, false).unwrap();
+
+        // DWARF 5 §7.7.1 + AADWARF64 §4.5: DW_OP_breg20 0 (salt),
+        // DW_OP_breg21 0 (addr), DW_OP_AARCH64_operation (0xea),
+        // DW_SUB_OP_AARCH64_sign (0x00), key operand.
+        let expr = [0x84, 0x00, 0x85, 0x00, 0xea, 0x00, code];
+        let expr_mem = SliceMemory::new(0x400, &expr);
+        let mut row = CfiRegState::new(LR, 8, false);
+        row.cfa = CfaRule::RegisterOffset { reg: SP, offset: 0 };
+        row.set_reg_rule(
+            19,
+            RegRule::ValExpression {
+                addr: 0x400,
+                len: expr.len() as u64,
+            },
+        )
+        .unwrap();
+
+        if caps & mask != 0 {
+            // SAFETY: `mask` is the capability `key` needs, and `caps` has it.
+            let expected = unsafe { hw_sign(key, addr, salt) };
+            assert_eq!(cursor.aarch64_sign(key, addr, salt), Ok(expected));
+            assert_eq!(
+                eval_expression(
+                    &expr_mem,
+                    &expr_mem,
+                    &cursor,
+                    8,
+                    0x400,
+                    expr.len() as u64,
+                    None
+                ),
+                Ok(ExprResult::Address(expected))
+            );
+            assert_eq!(cursor.apply_dwarf_row_with_expr(&row, &expr_mem), Ok(true));
+            assert_eq!(cursor.read_reg(19), Ok(expected));
+        } else {
+            assert_eq!(
+                cursor.aarch64_sign(key, addr, salt),
+                Err(UnwindError::BadVersion)
+            );
+            assert_eq!(
+                eval_expression(
+                    &expr_mem,
+                    &expr_mem,
+                    &cursor,
+                    8,
+                    0x400,
+                    expr.len() as u64,
+                    None
+                ),
+                Err(UnwindError::BadVersion)
+            );
+            assert_eq!(
+                cursor.apply_dwarf_row_with_expr(&row, &expr_mem),
+                Err(UnwindError::BadVersion)
+            );
+            assert_eq!(cursor.pc(), 0x1000);
+        }
+    }
 }

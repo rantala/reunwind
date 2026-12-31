@@ -11,6 +11,7 @@ on:
       - 'Cargo.lock'
       - 'Cargo.toml'
       - 'crates/**'
+      - 'scripts/ci-fast-io.sh'
       - 'scripts/verify-miri.sh'
       - 'tools/**'
   pull_request:

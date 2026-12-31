@@ -93,7 +93,7 @@ pub struct Cursor {
     returned_via_t0: bool,
     // Captured floating-point sources are available to explicit DWARF
     // rules even when the public cursor starts with GPRs alone.
-    initial: bool,
+    captured_fp: u32,
 }
 
 impl Cursor {
@@ -115,7 +115,7 @@ impl Cursor {
             sp,
             activation: true,
             returned_via_t0: false,
-            initial: true,
+            captured_fp: u32::MAX,
         })
     }
 
@@ -270,7 +270,7 @@ impl Cursor {
         self.locations[RA as usize] = RegisterLocation::Null;
         self.pc_location = location;
         self.pc = pc;
-        self.initial = false;
+        self.captured_fp = 0;
         self.activation = false;
         self.returned_via_t0 = false;
         Ok(pc != 0)
@@ -355,6 +355,7 @@ impl Cursor {
         };
         let rules = FrameRules::new(row, unwind_data, memory, &current, &self.locations)?;
         let mut locations = [RegisterLocation::Null; NUM_REGS];
+        let mut captured_fp = 0;
         // x0 is never restored: it reads as zero in every frame.
         for (index, location) in locations.iter_mut().enumerate().skip(1) {
             let reg = index as u64;
@@ -364,6 +365,14 @@ impl Cursor {
             // values. A return column can use its current value until a step consumes it.
             // A helper reached through the alternate link in t0 leaves ra available until
             // its CFI describes a spill.
+            // DEVIATION(riscv-fp-register-source, DWARF 5 §6.4.1): Keep
+            // captured FP sources for explicit rules and preserve unspilled
+            // fs0–fs11 across calls without publishing new save locations.
+            // Why: libunwind (commit 80cf9885) loses returns saved in FP
+            // registers. LP64D preserves fs0–fs11 (RISC-V psABI §§1.3, 2.2).
+            if matches!(reg, FS0 | FS1 | FS2..=FS11) && row.reg_rule(reg) == RegRule::Default {
+                captured_fp |= self.captured_fp & (1 << (reg - F0));
+            }
             let default = match reg {
                 SP => RegisterLocation::Val(rules.cfa()),
                 GP | TP | FP | S1 | S2..=S11 | FS0 | FS1 | FS2..=FS11 => self.locations[index],
@@ -411,6 +420,7 @@ impl Cursor {
             locations[return_column as usize] = RegisterLocation::Null;
         }
         let stepped = self.finish_step(locations, pc, pc_location, sp, row.is_signal_frame)?;
+        self.captured_fp = captured_fp;
         self.returned_via_t0 = return_column == T0 && !row.is_signal_frame;
         Ok(stepped)
     }
@@ -438,7 +448,7 @@ impl Cursor {
             sp,
             activation,
             returned_via_t0: false,
-            initial: false,
+            captured_fp: 0,
         };
         Ok(pc != 0 || activation)
     }
@@ -467,7 +477,8 @@ impl FrameRegisters<'_> {
         // captured f0–f31 for explicit rules in the initial frame.
         // Why: libunwind (commit 80cf9885) loses a return address saved
         // in ft0. RISC-V psABI §11 defines these source columns.
-        if self.cursor.initial && (F0..NUM_REGS as u64).contains(&reg) {
+        if (F0..NUM_REGS as u64).contains(&reg) && self.cursor.captured_fp & (1 << (reg - F0)) != 0
+        {
             RegisterLocation::Reg(reg as UnwRegnum)
         } else {
             register_location(&self.cursor.locations, reg)

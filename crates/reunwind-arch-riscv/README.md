@@ -89,7 +89,9 @@ assert!(!cursor.step_without_info_remote(&memory, &regs).unwrap());
 
 The `RegisterReader` supplies x1–x31 by number and the PC as `PC`. Register x0 always
 reads as zero. For LP64D, f0–f31 use numbers 32–63 and hold raw floating-point
-bits. The public PC register and the DWARF alternate return-address column
+bits. An explicit DWARF rule can use captured fs0–fs11 across frames
+that leave those registers untouched. This does not create public save
+locations for the captured values. The public PC register and the DWARF alternate return-address column
 both have number 64. In CFI this number designates a rule for recovering a
 return address. The `regnum` module maps register numbers between the two
 interfaces (RISC-V psABI §11).

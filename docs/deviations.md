@@ -434,9 +434,9 @@ Code: `crates/reunwind-arch-riscv/src/lib.rs`
 
 ## `riscv-fp-register-source` (DWARF 5 §6.4.1)
 
-Use captured f0–f31 for explicit rules in the initial frame.
+Keep captured FP sources for explicit rules and preserve unspilled fs0–fs11 across calls without publishing new save locations.
 
-**Why:** libunwind ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) loses a return address saved in ft0. RISC-V psABI §11 defines these source columns.
+**Why:** libunwind ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) loses returns saved in FP registers. LP64D preserves fs0–fs11 (RISC-V psABI §§1.3, 2.2).
 
 Code: `crates/reunwind-arch-riscv/src/lib.rs`
 

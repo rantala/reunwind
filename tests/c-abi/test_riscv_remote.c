@@ -29,6 +29,7 @@
      (test_remote_dynamic.h, `remote-dyn-cursor-proc-info`).
    - Only a zero accessor status is a success, and an unreadable or rejected
      register prevents resume (test_remote_access.h, `remote-resume-errors`).
+   A second frame uses captured fs0 (`riscv-fp-register-source`).
    `--pinned` skips the vector CFA, the stricter short-read checks, the stop and the
    resume errors, and maps Zicfiss column 4113 to hardwired-zero `x0`. */
 
@@ -965,6 +966,25 @@ int main(int argc, char **argv)
         check_remote_resume(UNW_RISCV_PC);
     }
     check_unwind(as, pinned);
+    if (!pinned) {
+        /* RISC-V psABI §1.3, DWARF 5 §6.4.2.3. After the advance
+           replace the final two rules with DW_CFA_register ra,fs0. */
+        struct fixture f = normal_frame();
+        unsigned char frame[sizeof(eh_frame)];
+        memcpy(frame, eh_frame, sizeof(frame));
+        memcpy(frame + 42, (unsigned char[]){0x09, 1, 40, 0}, 4);
+        f.cfi = frame;
+        f.regs[UNW_RISCV_PC] = CODE_START;
+        f.stack[1] = STOPPED_PC + 4;
+        unw_word_t saved = CODE_END;
+        memcpy(&f.fpreg, &saved, sizeof(saved));
+        unw_cursor_t c;
+        unw_flush_cache(as, 0, 0);
+        assert(unw_init_remote(&c, as, &f) == 0);
+        assert(unw_step(&c) == 1 && reg_value(&c, UNW_REG_IP) == STOPPED_PC + 4);
+        assert(unw_step(&c) == 1 && reg_value(&c, UNW_REG_IP) == saved);
+        unw_flush_cache(as, 0, 0);
+    }
     unw_flush_cache(as, 0, 0);
     check_signal_return_column(as, pinned);
     unw_flush_cache(as, 0, 0);

@@ -40,6 +40,37 @@ fn row(cfa_reg: u64, offset: i64) -> CfiRegState {
     row
 }
 
+#[test]
+fn captured_fp_sources_follow_lp64d_preservation() {
+    // riscv-fp-register-source, RISC-V psABI §1.3 and §2.2.
+    for (source, rule, preserved) in [
+        (40, RegRule::Default, true),
+        (59, RegRule::Default, true),
+        (40, RegRule::Undefined, false),
+        (32, RegRule::Default, false),
+    ] {
+        let mut regs = captured(0x1000, 0x8000, 0x2004);
+        regs.0[source as usize] = 0x3008;
+        let mut cursor = Cursor::new(&regs).unwrap();
+        let mem = SliceMemory::new(0, &[]);
+        let mut first = row(SP, 16);
+        first.set_reg_rule(source, rule).unwrap();
+        assert_eq!(
+            cursor.step_dwarf_remote(&first, &mem, &mem, &regs),
+            Ok(true)
+        );
+        let mut next = row(SP, 16);
+        next.set_reg_rule(RA, RegRule::Register(source)).unwrap();
+        assert_eq!(
+            cursor.step_dwarf_remote(&next, &mem, &mem, &regs),
+            Ok(preserved)
+        );
+        if preserved {
+            assert_eq!(cursor.pc(), 0x3008);
+        }
+    }
+}
+
 fn words(values: &[u64]) -> Vec<u8> {
     values
         .iter()

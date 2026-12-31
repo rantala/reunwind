@@ -828,6 +828,13 @@ fn zstd_decompress(mut payload: &[u8], expected: u64) -> Result<Vec<u8>, String>
     let mut out = Vec::new();
     // RFC 8878 §3.1 allows multiple ordinary and skippable frames in one stream.
     while !payload.is_empty() {
+        // RFC 8878 §§3.1.1 and 3.1.1.1.1. Skippable frames have a
+        // length here instead of a Frame_Header_Descriptor.
+        if let [0x28, 0xb5, 0x2f, 0xfd, descriptor, ..] = payload
+            && descriptor & 0x08 != 0
+        {
+            return Err("zstd: reserved frame header bit set".into());
+        }
         let has_size = zstd_has_content_size(payload);
         let mut decoder = match StreamingDecoder::new_with_decoder(&mut payload, &mut frame) {
             Ok(decoder) => decoder,
@@ -958,6 +965,18 @@ mod tests {
         let skippable = b"\x50\x2a\x4d\x18\x01\x00\x00\x00x";
         let payload = [ZSTD_ABC, skippable, ZSTD_ABC].concat();
         assert_eq!(zstd_decompress(&payload, 6).unwrap(), b"abcabc");
+    }
+
+    #[test]
+    fn zstd_checks_the_reserved_bit_on_each_ordinary_frame() {
+        let mut bad = ZSTD_ABC.to_vec();
+        bad[4] |= 8; // RFC 8878 §3.1.1.1.1 Reserved_bit
+        assert!(zstd_decompress(&[ZSTD_ABC, &bad].concat(), 6).is_err());
+        let skip = b"\x50\x2a\x4d\x18\x08\0\0\0metadata";
+        assert_eq!(
+            zstd_decompress(&[skip.as_slice(), ZSTD_ABC].concat(), 3).unwrap(),
+            b"abc"
+        );
     }
 
     #[test]

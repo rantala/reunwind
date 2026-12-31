@@ -60,4 +60,5 @@ to keep the previous directory. The summary heading now starts with
 The CLI decodes legacy GNU `.zdebug_frame` and ELF `SHF_COMPRESSED`
 `.debug_frame` in-process using `miniz_oxide` for zlib and `ruzstd` for
 Zstandard. It checks the declared uncompressed size and the checksums in the
-compressed stream. The decoder crates are dependencies of `elf-unwind-audit` only.
+compressed stream. It also checks the reserved bit in every Zstandard data
+frame, including those after a skippable frame.

@@ -411,6 +411,7 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "reads the test executable")]
+    /// Covers `eh-frame-hdr-section-scan` after a missed index lookup.
     fn scans_only_for_a_missing_or_damaged_index() {
         let image = std::fs::read(std::env::current_exe().unwrap()).unwrap();
         let elf = NativeElf::parse(&image).unwrap();

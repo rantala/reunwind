@@ -9,6 +9,7 @@
  * without a "z" augmentation. The split build also checks that a stripped
  * image recovers the FDE via .gnu_debuglink, including ptrace and core
  * lookups with two simultaneously live results. The script also runs copies whose
+ * only CFI comes from .gnu_debugdata (`minidebuginfo-cfi`) or whose
  * .debug_frame is compressed (`compressed-debug-frame`), and --missing with
  * a damaged checksum or trailing data after the zlib stream. */
 

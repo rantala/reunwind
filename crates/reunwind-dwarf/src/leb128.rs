@@ -106,7 +106,7 @@ mod tests {
 
     #[test]
     fn uleb128_vectors() {
-        // DWARF 5 §7.6 Table 7.8 examples + boundary values
+        // DWARF 5 §7.6 Table 7.7 examples + boundary values
         let cases: &[(&[u8], u64)] = &[
             (&[0x00], 0),
             (&[0x02], 2),
@@ -159,7 +159,7 @@ mod tests {
 
     #[test]
     fn sleb128_vectors() {
-        // DWARF 5 §7.6 Table 7.9 examples + min/max boundaries
+        // DWARF 5 §7.6 Table 7.8 examples + min/max boundaries
         let cases: &[(&[u8], i64)] = &[
             (&[0x00], 0),
             (&[0x02], 2),

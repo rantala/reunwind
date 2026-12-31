@@ -92,3 +92,35 @@ callchain. Set `EVENT=cpu-clock:u` on machines without hardware counters. Run it
 capture with `perf script --ns -F tid,time,ip,sym,symoff,dso`. Compare
 the ordered frames for each TID and timestamp, preserving the order of
 samples that share both. The table counts user-space frames.
+
+Use a perf binary linked against `libunwind.so.11` and
+`libunwind-x86_64.so.11`. Before recording or comparing, the runner
+checks that the loader resolves both libraries to the files in `REF_LIB`
+and `RUST_LIB` respectively. The two directories must supply distinct files.
+
+### Stack dump controls
+
+`cfi-edge:stack_dump` uses `STACK` (65,528 bytes by default) and must
+recover the caller. `cfi-edge:stack_dump_short` records 4,088 bytes and
+must stop at the leaf. The saved return address starts at byte 4,088.
+The runner checks the short size with `perf evlist -v` on replay, so
+record that case again if the capture predates this check.
+
+The matrix requires both controls by default. Set `PROGRAMS` to select
+a subset. A failed build, missing rootfs for recording, or missing or
+failed selected control makes the run exit nonzero. Skipped releases
+contribute no samples to the summary. Other differences remain available
+for inspection. Each checker includes libdw even with `LIBDW=0`, which
+skips only the separate libdw report.
+
+Pruning happens after comparison. An empty report, differing samples or
+a failed scenario check retains the recording. A failed recording keeps
+the rootfs even if perf produced no data. Use `STEPS=compare` to retry
+retained recordings. The runner lists previously pruned successes separately
+and preserves their reports. A new recording invalidates the prior result.
+
+On an x86-64 glibc host, set `PERF`, `REF_LIB` and `RUST_LIB` as for the
+matrix and run [verify-perf-stack.sh](../scripts/verify-perf-stack.sh).
+CI runs this check without Docker. It records both controls, checks rejection
+of a 4,080-byte dump and a leaf-only full control, and tests replay after
+pruning and recovery from missing inputs.

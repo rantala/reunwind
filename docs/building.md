@@ -443,14 +443,22 @@ The [extended checks](../.github/workflows/checks.yml) run
 
 - the full C ABI verifier with release libraries, with GNU ld and on Ubuntu 26.04
 - `verify-memory.sh` with ASan and with Memcheck
-- every fuzz target for one minute, and for 25 minutes in the weekly run
+- the `.eh_frame_hdr` seed lookups, then every fuzz target for one minute
+  and for 25 minutes in the weekly run
 - the property tests with a million cases
-- strace and perf built against the libraries, and `verify-go.sh`
+- strace and perf built against the libraries, the two
+  [perf stack dump controls](perf-ubuntu-replay.md#stack-dump-controls)
+  against pinned libunwind, and `verify-go.sh`
 - `elf-unwind-audit` on the runner's own programs and libraries
 - line coverage of the Rust tests and C fixtures, shown in the job summary
 - shfmt, ShellCheck at its error level, and actionlint
 
-CI does not run `verify-perf-container.sh` or `perf-ubuntu-matrix.sh`. Their
+The perf job uses `cpu-clock:u` and skips generating PMU event tables.
+Linux v7.3 perf implicitly converts a `.debug_frame` table pointer to an
+integer. The job passes `-Wno-error=int-conversion` to perf so GCC 15
+reports the conversion as a warning.
+
+CI skips `verify-perf-container.sh` and the full Ubuntu Docker matrix. Their
 results depend on timing or need a person to judge the differences. The
 LoongArch64 and SME guests of `qemu-vm.sh` need a kernel build and are not
 in CI either.

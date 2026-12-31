@@ -32,6 +32,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Speed up scratch I/O
+        run: ./scripts/ci-fast-io.sh
       - name: Install shfmt and actionlint
         run: |
           go install mvdan.cc/sh/v3/cmd/shfmt@v3.15.0
@@ -63,6 +65,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Speed up scratch I/O
+        run: ./scripts/ci-fast-io.sh target
       - name: Initialize the libunwind submodule
         run: git submodule update --init --depth 1 vendor/libunwind
       - name: Install Rust and the test tools
@@ -98,6 +102,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Speed up scratch I/O
+        run: ./scripts/ci-fast-io.sh target
       - name: Initialize the libunwind submodule
         run: git submodule update --init --depth 1 vendor/libunwind
       - name: Install Rust and the check tools
@@ -135,6 +141,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Speed up scratch I/O
+        run: ./scripts/ci-fast-io.sh fuzz/target
       - name: Install nightly Rust and cargo-fuzz
         run: |
           rustup toolchain install nightly --profile minimal
@@ -178,6 +186,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Speed up scratch I/O
+        run: ./scripts/ci-fast-io.sh target
       - run: rustup toolchain install stable --profile minimal
       - run: cargo test --release --locked -p reunwind-core -p reunwind-dwarf -p reunwind-elf --test properties
 
@@ -189,6 +199,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Speed up scratch I/O
+        run: ./scripts/ci-fast-io.sh target
       - run: rustup toolchain install stable --profile minimal
       # Findings do not fail the scan. A panic, a crash or a timeout does.
       - name: Scan the programs and libraries of the runner
@@ -210,6 +222,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Speed up scratch I/O
+        run: ./scripts/ci-fast-io.sh target "$RUNNER_TEMP/consumers"
       - name: Initialize libunwind and the perf workloads
         run: git submodule update --init --depth 1 vendor/libunwind vendor/perf-backtrace-test-progs
       - name: Install Rust and the build dependencies
@@ -233,19 +247,19 @@ jobs:
       - name: Walk the threads of a Go program
         run: ./scripts/verify-go.sh
       - name: Build strace
-        working-directory: ${{ runner.temp }}
+        working-directory: ${{ runner.temp }}/consumers
         run: |
           curl -fsSLO --retry 3 "https://github.com/strace/strace/releases/download/v$STRACE_VERSION/strace-$STRACE_VERSION.tar.xz"
           echo "$STRACE_SHA256  strace-$STRACE_VERSION.tar.xz" | sha256sum -c
           tar xf "strace-$STRACE_VERSION.tar.xz"
-          cd "strace-$STRACE_VERSION"
+          cd "strace-$STRACE_VERSION" || exit
           LD_LIBRARY_PATH="$STAGE/lib" ./configure --with-libunwind="$STAGE" --without-libdw \
               --enable-mpers=no LDFLAGS="-L$STAGE/lib"
           make -j"$(nproc)"
       - name: Check the stacks that strace prints
-        run: ./scripts/verify-strace.sh "$RUNNER_TEMP/strace-$STRACE_VERSION/src/strace" "$STAGE/lib"
+        run: ./scripts/verify-strace.sh "$RUNNER_TEMP/consumers/strace-$STRACE_VERSION/src/strace" "$STAGE/lib"
       - name: Build perf
-        working-directory: ${{ runner.temp }}
+        working-directory: ${{ runner.temp }}/consumers
         run: |
           git init -q linux
           git -C linux sparse-checkout set tools scripts include/uapi include/linux arch lib kernel/bpf
@@ -260,7 +274,7 @@ jobs:
       - name: Check perf callchains
         run: |
           sudo sysctl kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
-          perf="$RUNNER_TEMP/perf/perf"
+          perf="$RUNNER_TEMP/consumers/perf/perf"
           LD_LIBRARY_PATH="$STAGE/lib" "$perf" test -v dwarf 2>&1 | tee perf-test.log
           grep -Eq 'dwarf unwind +: Ok' perf-test.log
           ./scripts/verify-perf-fp.sh "$perf" "$STAGE/lib"
@@ -277,6 +291,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Speed up scratch I/O
+        run: ./scripts/ci-fast-io.sh target
       - name: Initialize the libunwind submodule
         run: git submodule update --init --depth 1 vendor/libunwind
       - name: Install Rust, cargo-llvm-cov and the test tools

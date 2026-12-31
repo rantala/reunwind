@@ -36,6 +36,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Speed up scratch I/O
+        run: ./scripts/ci-fast-io.sh target
       - name: Initialize the libunwind submodule
         run: git submodule update --init --depth 1 vendor/libunwind
       - name: Install Rust 1.88.0 and current stable Rust
@@ -65,6 +67,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Speed up scratch I/O
+        run: ./scripts/ci-fast-io.sh target
       - name: Initialize the libunwind submodule
         run: git submodule update --init --depth 1 vendor/libunwind
       - name: Install current stable Rust and the test tools

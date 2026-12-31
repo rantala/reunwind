@@ -474,6 +474,13 @@ in CI either.
 [Dependabot](../.github/dependabot.yml) opens weekly pull requests for the
 pinned actions in the workflows, once a release is a week old.
 
+On disposable Linux runners, CI runs
+[`scripts/ci-fast-io.sh`](../scripts/ci-fast-io.sh) to disable Git and dpkg
+fsyncs, skip apt Recommends and translations, relax root ext4 write barriers,
+and back `TMPDIR` and scratch build directories with `tmpfs`. The FreeBSD
+workflow calls it with `--no-tmpfs` before booting the VM, remounts `/` async
+inside each guest, and backs `/tmp/target` with `tmpfs` on amd64.
+
 ### x86-64 musl signal cleanup
 
 Run `./scripts/verify-musl-signal.sh` with musl-gcc and the Rust

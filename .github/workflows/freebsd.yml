@@ -68,6 +68,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Speed up host scratch I/O
+        run: ./scripts/ci-fast-io.sh --no-tmpfs
       - name: Initialize the libunwind submodule
         run: git submodule update --init --depth 1 vendor/libunwind
       - name: Start the VM
@@ -81,6 +83,9 @@ jobs:
         if: matrix.architecture == 'x86-64'
         shell: cpa.sh {0} --sync-files none
         run: |
+          sudo mount -u -o async,noatime /
+          mkdir -p /tmp/target
+          sudo mount -t tmpfs tmpfs /tmp/target || true
           sudo pkg install -y bash rust
           freebsd-version -ku
           rustc -vV
@@ -99,6 +104,9 @@ jobs:
           export CARGO_TARGET_DIR=/tmp/target
           cargo test --locked --lib -p reunwind-arch-x86_64 -p reunwind-cabi-common -p reunwind-ptrace
           ./scripts/verify-freebsd.sh
+      - name: Mount tmpfs for the cross-build
+        if: matrix.architecture == 'arm64'
+        run: ./scripts/ci-fast-io.sh target
       - name: Prepare the cross-compilation toolchain and sysroot
         if: matrix.architecture == 'arm64'
         env:
@@ -107,10 +115,10 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup target add aarch64-unknown-freebsd
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang lld
-          ssh -n runner@cross_platform_actions_host 'freebsd-version -ku'
+          sudo apt-get install -y clang lld
+          ssh -n runner@cross_platform_actions_host 'sudo mount -u -o async,noatime / && freebsd-version -ku'
           rustc -vV
-          sysroot="$RUNNER_TEMP/freebsd-sysroot"
+          sysroot="${TMPDIR:-$RUNNER_TEMP}/freebsd-sysroot"
           rm -rf "$sysroot"
           mkdir -p "$sysroot"
           ssh -n runner@cross_platform_actions_host \

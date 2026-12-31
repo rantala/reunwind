@@ -42,6 +42,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Speed up scratch I/O
+        run: |
+          ./scripts/ci-fast-io.sh target
+          mkdir -p /tmp/ci-tmpfs/tmp/cache
+          echo "XDG_CACHE_HOME=/tmp/ci-tmpfs/tmp/cache" >>"$GITHUB_ENV"
       - name: Install nightly Rust with Miri
         run: rustup toolchain install nightly --profile minimal --component miri,rust-src
       - name: Prepare the Miri sysroot

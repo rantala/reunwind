@@ -414,3 +414,16 @@ the initial value as a fallback could put a signed address in the PC.
 [The cursor](../crates/reunwind-arch-aarch64/src/lib.rs) reports
 `-UNW_EBADFRAME` without advancing. A missing or zero return address
 still ends the walk without requiring the signing state.
+
+## Full ELF parsers require section header 0 for extended numbering
+
+`Elf64File::parse` and `Elf32File::parse` require a readable section header 0
+when `e_phnum == PN_XNUM`, `e_shnum == 0 && e_shoff != 0`, or
+`e_shstrndx == SHN_XINDEX` (System V gABI Ch. 4–5), because section header 0
+holds the authoritative extended count or index. Live memory headers without
+section tables use `Elf64Header::parse_live`, which handles `SHN_XINDEX`
+without section headers. Truncated images without extended numbering still
+parse, with individual header reads failing when out of bounds.
+
+Code: [`Elf64File::parse`](../crates/reunwind-elf/src/lib.rs),
+[`Elf32File::parse`](../crates/reunwind-elf/src/elf32.rs)

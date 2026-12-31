@@ -93,7 +93,6 @@ pub struct Section {
     pub offset: u64,
     pub size: u64,
     pub link: u32,
-    pub info: u32,
     pub addralign: u64,
     pub entsize: u64,
 }
@@ -240,14 +239,17 @@ impl Elf {
             phdrs: Vec::new(),
             header_problems: Vec::new(),
         };
-        elf.load_sections(shoff, shentsize, shnum, shstrndx);
+        let sec0_info = elf.load_sections(shoff, shentsize, shnum, shstrndx);
         let phnum = if phnum == 0xffff {
             // PN_XNUM: the real count is in sh_info of section 0 (gABI §4, Figure 4-7).
-            if elf.sections.is_empty() {
-                elf.header_problems
-                    .push("PN_XNUM without section header 0".into());
+            match sec0_info {
+                Some(info) => u64::from(info),
+                None => {
+                    elf.header_problems
+                        .push("PN_XNUM without section header 0".into());
+                    0
+                }
             }
-            elf.sections.first().map_or(0, |s| u64::from(s.info))
         } else {
             u64::from(phnum)
         };
@@ -265,29 +267,36 @@ impl Elf {
         Some(buf)
     }
 
-    fn load_sections(&mut self, shoff: u64, shentsize: u16, shnum: u16, shstrndx: u16) {
+    fn load_sections(
+        &mut self,
+        shoff: u64,
+        shentsize: u16,
+        shnum: u16,
+        shstrndx: u16,
+    ) -> Option<u32> {
         if shoff == 0 {
             if shnum != 0 {
                 self.header_problems
                     .push(format!("{shnum} section headers without a table"));
             }
-            return;
+            return None;
         }
         let want = if self.is64 { 64 } else { 40 };
         if usize::from(shentsize) < want {
             self.header_problems
                 .push(format!("e_shentsize {shentsize} < {want}"));
-            return;
+            return None;
         }
         let e = self.endian;
         let ent = u64::from(shentsize);
         let Some(first) = self.read(shoff, ent) else {
             self.header_problems
                 .push("section header table out of file".into());
-            return;
+            return None;
         };
         let first_size = self.sh_field_size(&first);
         let first_link = e.u32(&first, if self.is64 { 40 } else { 24 }).unwrap_or(0);
+        let first_info = e.u32(&first, if self.is64 { 44 } else { 28 }).unwrap_or(0);
         // Extended numbering: e_shnum == 0 puts the count in sh_size of section 0, and
         // SHN_XINDEX in e_shstrndx puts the index in its sh_link (gABI §4, Figure 4-7).
         let count = if shnum == 0 {
@@ -303,12 +312,12 @@ impl Elf {
         if count > MAX_ENTRIES {
             self.header_problems
                 .push(format!("absurd section count {count}"));
-            return;
+            return Some(first_info);
         }
         let Some(table) = count.checked_mul(ent).and_then(|len| self.read(shoff, len)) else {
             self.header_problems
                 .push("section header table truncated".into());
-            return;
+            return Some(first_info);
         };
         let mut sections = Vec::new();
         for i in 0..count {
@@ -326,7 +335,6 @@ impl Elf {
                     offset: e.u64(b, 24).unwrap_or(0),
                     size: e.u64(b, 32).unwrap_or(0),
                     link: e.u32(b, 40).unwrap_or(0),
-                    info: e.u32(b, 44).unwrap_or(0),
                     addralign: e.u64(b, 48).unwrap_or(0),
                     entsize: e.u64(b, 56).unwrap_or(0),
                 }
@@ -340,7 +348,6 @@ impl Elf {
                     offset: u64::from(e.u32(b, 16).unwrap_or(0)),
                     size: u64::from(e.u32(b, 20).unwrap_or(0)),
                     link: e.u32(b, 24).unwrap_or(0),
-                    info: e.u32(b, 28).unwrap_or(0),
                     addralign: u64::from(e.u32(b, 32).unwrap_or(0)),
                     entsize: u64::from(e.u32(b, 36).unwrap_or(0)),
                 }
@@ -382,6 +389,7 @@ impl Elf {
                 s
             })
             .collect();
+        Some(first_info)
     }
 
     fn sh_field_size(&self, b: &[u8]) -> u64 {
@@ -984,5 +992,87 @@ mod tests {
         let mut payload = ZSTD_ABC.to_vec();
         *payload.last_mut().unwrap() ^= 1;
         assert!(zstd_decompress(&payload, 3).is_err());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "writes a temporary file")]
+    fn pn_xnum_reads_section_zero_even_when_sh_size_is_zero() {
+        for is64 in [true, false] {
+            let (eh_size, ph_size, sh_size) = if is64 { (64, 56, 64) } else { (52, 32, 40) };
+            let phoff = eh_size;
+            let shoff = phoff + 2 * ph_size;
+            let mut img = vec![0u8; shoff + sh_size];
+            img[..4].copy_from_slice(b"\x7fELF");
+            img[4] = if is64 { 2 } else { 1 };
+            img[5] = 1; // ELFDATA2LSB
+            img[6] = 1; // EV_CURRENT
+            img[16..18].copy_from_slice(&ET_CORE.to_le_bytes());
+            img[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+            img[20..24].copy_from_slice(&1u32.to_le_bytes());
+            if is64 {
+                img[32..40].copy_from_slice(&(phoff as u64).to_le_bytes());
+                img[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+                img[52..54].copy_from_slice(&(eh_size as u16).to_le_bytes());
+                img[54..56].copy_from_slice(&(ph_size as u16).to_le_bytes());
+                img[56..58].copy_from_slice(&0xffffu16.to_le_bytes()); // PN_XNUM
+                img[58..60].copy_from_slice(&(sh_size as u16).to_le_bytes());
+                img[60..62].copy_from_slice(&0u16.to_le_bytes()); // e_shnum == 0
+                img[shoff + 44..shoff + 48].copy_from_slice(&2u32.to_le_bytes()); // sh_info = 2
+            } else {
+                img[28..32].copy_from_slice(&(phoff as u32).to_le_bytes());
+                img[32..36].copy_from_slice(&(shoff as u32).to_le_bytes());
+                img[40..42].copy_from_slice(&(eh_size as u16).to_le_bytes());
+                img[42..44].copy_from_slice(&(ph_size as u16).to_le_bytes());
+                img[44..46].copy_from_slice(&0xffffu16.to_le_bytes()); // PN_XNUM
+                img[46..48].copy_from_slice(&(sh_size as u16).to_le_bytes());
+                img[48..50].copy_from_slice(&0u16.to_le_bytes()); // e_shnum == 0
+                img[shoff + 28..shoff + 32].copy_from_slice(&2u32.to_le_bytes()); // sh_info = 2
+            }
+            // Populate 2 valid PT_LOAD headers.
+            for i in 0..2 {
+                let p = phoff + i * ph_size;
+                img[p..p + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+            }
+
+            let path = std::env::temp_dir().join(format!(
+                "reunwind-audit-pnxnum-{}-{}.elf",
+                if is64 { 64 } else { 32 },
+                std::process::id()
+            ));
+            std::fs::write(&path, &img).unwrap();
+            let elf = Elf::open(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+            assert_eq!(elf.phdrs.len(), 2, "is64={is64}");
+            assert!(elf.sections.is_empty(), "is64={is64}");
+            assert!(elf.header_problems.is_empty(), "{:?}", elf.header_problems);
+        }
+
+        // Without section header 0 (e_shoff == 0), PN_XNUM still records the problem.
+        let mut img = vec![0u8; 64];
+        img[..4].copy_from_slice(b"\x7fELF");
+        img[4] = 2;
+        img[5] = 1;
+        img[6] = 1;
+        img[16..18].copy_from_slice(&ET_CORE.to_le_bytes());
+        img[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+        img[20..24].copy_from_slice(&1u32.to_le_bytes());
+        img[52..54].copy_from_slice(&64u16.to_le_bytes());
+        img[54..56].copy_from_slice(&56u16.to_le_bytes());
+        img[56..58].copy_from_slice(&0xffffu16.to_le_bytes());
+        let path = std::env::temp_dir().join(format!(
+            "reunwind-audit-pnxnum-missing-{}.elf",
+            std::process::id()
+        ));
+        std::fs::write(&path, &img).unwrap();
+        let elf = Elf::open(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(elf.phdrs.is_empty());
+        assert!(
+            elf.header_problems
+                .iter()
+                .any(|p| p == "PN_XNUM without section header 0"),
+            "{:?}",
+            elf.header_problems
+        );
     }
 }

@@ -34,10 +34,6 @@ pub struct Opts {
     pub oracle_max_size: u64,
 }
 
-/// Where `.debug_frame` contents are placed in the separate debug image: far above any
-/// link-time address, so that reads can never alias loaded segments.
-const DEBUG_BASE: u64 = 0x7f00_0000_0000_0000;
-
 /// Detailed anomaly records kept per class and file; the rest are only counted.
 const DETAILS_PER_CLASS: u32 = 6;
 
@@ -426,10 +422,13 @@ fn audit_elf(ctx: &mut Ctx, path: &Path, elf: &Elf, opts: &Opts) {
             Ok((bytes, how)) => {
                 ctx.count(format!("debug_frame:compression:{how}"), 1);
                 let size = bytes.len() as u64;
-                debug_img.add(DEBUG_BASE, bytes);
-                let bytes = debug_img.slice(DEBUG_BASE, size).unwrap_or(&[]);
+                // Place `.debug_frame` at its own section address (0 for normal non-SHF_ALLOC
+                // sections) so PC-relative FDE encodings resolve against the real base.
+                let debug_base = s.addr;
+                debug_img.add(debug_base, bytes);
+                let bytes = debug_img.slice(debug_base, size).unwrap_or(&[]);
                 let dbg = DebugFrameSection {
-                    start: DEBUG_BASE,
+                    start: debug_base,
                     len: size,
                 };
                 let dbases = PointerBases {
@@ -443,7 +442,7 @@ fn audit_elf(ctx: &mut Ctx, path: &Path, elf: &Elf, opts: &Opts) {
                     elf,
                     &debug_img,
                     Kind::Debug,
-                    DEBUG_BASE,
+                    debug_base,
                     bytes,
                     dbases,
                     Some(dbg),
@@ -1858,5 +1857,103 @@ fn debuginfo_checks(ctx: &mut Ctx, path: &Path, elf: &Elf, build_id: Option<&[u8
             Err(e) => ctx.error(format!("read {}: {e}", found.display())),
         },
         Err(e) => ctx.error(format!("stat {}: {e}", found.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg_attr(miri, ignore = "writes a temporary file")]
+    fn debug_frame_pcrel_fde_decodes_relative_to_section_address() {
+        // Minimal ELF64 DYN with one executable PT_LOAD at [0x1000, 0x1100) and a
+        // non-alloc .debug_frame (sh_addr = 0) containing a 'zR' CIE with pcrel|sdata4
+        // (0x1b) FDE encoding pointing to 0x1000.
+        let mut df = Vec::new();
+        // CIE at offset 0: length 16, CIE ID 0xffff_ffff, v3, "zR\0", caf=1, daf=-8, ra=16, auglen=1, R=0x1b.
+        df.extend_from_slice(&16u32.to_le_bytes());
+        df.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        df.extend_from_slice(&[3, b'z', b'R', 0, 1, 0x78, 16, 1, 0x1b, 0, 0, 0]);
+        let fde_off = df.len();
+        assert_eq!(fde_off, 20);
+        // FDE at offset 20: length 16, CIE ptr 0, initial_location at offset 28 (pcrel -> 0x1000),
+        // range 0x40, auglen 0, pad.
+        df.extend_from_slice(&16u32.to_le_bytes());
+        df.extend_from_slice(&0u32.to_le_bytes());
+        let rel = 0x1000i32 - (fde_off as i32 + 8);
+        df.extend_from_slice(&rel.to_le_bytes());
+        df.extend_from_slice(&0x40u32.to_le_bytes());
+        df.extend_from_slice(&[0, 0, 0, 0]);
+
+        let strtab = b"\0.shstrtab\0.debug_frame\0";
+        let phoff = 64u64;
+        let df_off = 120u64;
+        let str_off = df_off + df.len() as u64;
+        let shoff = (str_off + strtab.len() as u64 + 7) & !7;
+        let total = shoff as usize + 3 * 64;
+        let mut img = vec![0u8; total];
+
+        // ELF64 header.
+        img[..4].copy_from_slice(b"\x7fELF");
+        img[4] = 2; // ELFCLASS64
+        img[5] = 1; // ELFDATA2LSB
+        img[6] = 1; // EV_CURRENT
+        img[16..18].copy_from_slice(&elf::ET_DYN.to_le_bytes());
+        img[18..20].copy_from_slice(&elf::EM_X86_64.to_le_bytes());
+        img[20..24].copy_from_slice(&1u32.to_le_bytes());
+        img[32..40].copy_from_slice(&phoff.to_le_bytes());
+        img[40..48].copy_from_slice(&shoff.to_le_bytes());
+        img[52..54].copy_from_slice(&64u16.to_le_bytes());
+        img[54..56].copy_from_slice(&56u16.to_le_bytes());
+        img[56..58].copy_from_slice(&1u16.to_le_bytes());
+        img[58..60].copy_from_slice(&64u16.to_le_bytes());
+        img[60..62].copy_from_slice(&3u16.to_le_bytes());
+        img[62..64].copy_from_slice(&1u16.to_le_bytes());
+
+        // PT_LOAD covering [0x1000, 0x1100), PF_X | PF_R (System V gABI Ch. 5: PF_R = 4).
+        let ph = phoff as usize;
+        img[ph..ph + 4].copy_from_slice(&elf::PT_LOAD.to_le_bytes());
+        img[ph + 4..ph + 8].copy_from_slice(&(elf::PF_X | 4u32).to_le_bytes());
+        img[ph + 8..ph + 16].copy_from_slice(&0u64.to_le_bytes());
+        img[ph + 16..ph + 24].copy_from_slice(&0x1000u64.to_le_bytes());
+        img[ph + 24..ph + 32].copy_from_slice(&0x1000u64.to_le_bytes());
+        img[ph + 32..ph + 40].copy_from_slice(&0x100u64.to_le_bytes());
+        img[ph + 40..ph + 48].copy_from_slice(&0x100u64.to_le_bytes());
+
+        img[df_off as usize..df_off as usize + df.len()].copy_from_slice(&df);
+        img[str_off as usize..str_off as usize + strtab.len()].copy_from_slice(strtab);
+
+        // Section 1: .shstrtab (SHT_STRTAB = 3).
+        let sh1 = shoff as usize + 64;
+        img[sh1..sh1 + 4].copy_from_slice(&1u32.to_le_bytes());
+        img[sh1 + 4..sh1 + 8].copy_from_slice(&3u32.to_le_bytes());
+        img[sh1 + 24..sh1 + 32].copy_from_slice(&str_off.to_le_bytes());
+        img[sh1 + 32..sh1 + 40].copy_from_slice(&(strtab.len() as u64).to_le_bytes());
+
+        // Section 2: .debug_frame (SHT_PROGBITS = 1, non-alloc, sh_addr = 0).
+        let sh2 = shoff as usize + 128;
+        img[sh2..sh2 + 4].copy_from_slice(&11u32.to_le_bytes());
+        img[sh2 + 4..sh2 + 8].copy_from_slice(&1u32.to_le_bytes());
+        img[sh2 + 24..sh2 + 32].copy_from_slice(&df_off.to_le_bytes());
+        img[sh2 + 32..sh2 + 40].copy_from_slice(&(df.len() as u64).to_le_bytes());
+
+        let path =
+            std::env::temp_dir().join(format!("reunwind-audit-dbgbase-{}.elf", std::process::id()));
+        std::fs::write(&path, &img).unwrap();
+        let recs = analyze_file(&path, &Opts::default());
+        let _ = std::fs::remove_file(&path);
+
+        let fde_count = recs.iter().find_map(|r| match r {
+            Rec::Count { key, value } if key == "n:fde:debug" => Some(*value),
+            _ => None,
+        });
+        assert_eq!(fde_count, Some(1));
+        assert!(
+            !recs
+                .iter()
+                .any(|r| matches!(r, Rec::Anom { class, .. } if class == "debug_frame-fde-outside-exec-segment")),
+            "unexpected anomaly in {recs:?}"
+        );
     }
 }

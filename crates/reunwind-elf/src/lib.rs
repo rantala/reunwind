@@ -962,6 +962,9 @@ impl<'a> Elf64File<'a> {
         // the section count, string table index and program header count.
         // Section 0 is probed best-effort: a truncated image without extended
         // numbering must still parse (its header reads fail individually).
+        // When extended numbering is declared, section 0 is required; live
+        // headers without section tables use `Elf64Header::parse_live`.
+        // See docs/intended-behaviour.md.
         let sec0 = (hdr.e_shoff != 0 && usize::from(hdr.e_shentsize) >= ELF64_SHDR_SIZE)
             .then(|| {
                 let base = usize::try_from(hdr.e_shoff).ok()?;

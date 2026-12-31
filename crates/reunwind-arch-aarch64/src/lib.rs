@@ -40,6 +40,8 @@ pub const SP: u64 = 31;
 pub const PC: u64 = 32;
 /// Saved processor state (libunwind-aarch64.h, UNW_AARCH64_PSTATE).
 pub const PSTATE: u64 = 33;
+// AADWARF64 §4.1 Note 8, initialized to DW_AARCH64_RA_NOT_SIGNED.
+const RA_SIGN_STATE: u64 = 34;
 /// SVE vector granule (AADWARF64 §4.1).
 pub const VG: u64 = 46;
 
@@ -162,6 +164,9 @@ impl Cursor {
     // when an interrupted function saves LR in D0. Note 5 specifies the
     // least significant 64 bits for a save without other size information.
     fn dwarf_location(&self, reg: u64) -> Result<RegisterLocation, UnwindError> {
+        if reg == RA_SIGN_STATE {
+            return Ok(RegisterLocation::Val(0));
+        }
         if reg == ELR_MODE {
             return Err(UnwindError::BadReg);
         }
@@ -211,7 +216,8 @@ impl Cursor {
         })
     }
 
-    fn step_dwarf_with(
+    /// Like [Self::step_dwarf], calling `strip_pac` only for a signed, nonzero return.
+    pub fn step_dwarf_with(
         &mut self,
         row: &CfiRegState,
         unwind_data: &dyn MemoryAccess,
@@ -326,8 +332,31 @@ impl Cursor {
             return Ok(stepped);
         }
         let mut pc = read_location(ra, memory, registers)?;
-        if pc != 0 && row.ra_sign_state.is_signed() {
-            pc = strip_pac(pc)?;
+        if pc != 0 {
+            // DEVIATION(aarch64-pac-ret-pc, AADWARF64 §4.4): Accept ordinary
+            // rules for the signing state and the SP+PC instructions used by
+            // `-mbranch-protection=pac-ret+pc`, which the pin rejects.
+            // Why: libunwind's SP toggle (commit f67ef286) alone cannot describe
+            // a saved signing state. Leaving PAC bits in PC breaks the next lookup.
+            let signed = if row.reg_rule(RA_SIGN_STATE) == RegRule::Default {
+                row.ra_sign_state.is_signed()
+            } else {
+                let state = recover(RA_SIGN_STATE, RegisterLocation::Val(0))?;
+                // DWARF 5 §6.4.2.3. An explicit undefined rule removes
+                // the initial signing state. Never guess whether to strip PAC.
+                if state == RegisterLocation::Null {
+                    return Err(UnwindError::BadFrame);
+                }
+                // AADWARF64 §4.1 Note 8 defines only the low four bits.
+                match read_location(state, memory, registers)? & 0xf {
+                    0 => false,
+                    1 | 2 => true,
+                    _ => return Err(UnwindError::BadVersion),
+                }
+            };
+            if signed {
+                pc = strip_pac(pc)?;
+            }
         }
         let sp = read_location(locations[SP as usize], memory, registers)?;
 

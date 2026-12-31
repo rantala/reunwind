@@ -271,6 +271,49 @@ fn register_overrides_feed_pc_lookup_and_the_next_cfa() {
 }
 
 #[test]
+fn undefined_sign_state_is_an_incomplete_frame_only_for_a_live_return() {
+    // aarch64-pac-ret-pc. DWARF 5 §6.4.2.3 and AADWARF64 §4.1 Note 8.
+    let mut row = row(SP, 16);
+    row.set_reg_rule(34, RegRule::Undefined).unwrap();
+    let mem = SliceMemory::new(0, &[]);
+    for lr in [0x2004, 0x007f_0000_0000_2004, 0] {
+        let regs = captured(0x1000, 0x8000, lr);
+        let mut cursor = Cursor::new(&regs).unwrap();
+        let result = cursor.step_dwarf_with(&row, &mem, &mem, &regs, |_| panic!());
+        if lr == 0 {
+            assert_eq!(result, Ok(false));
+        } else {
+            assert_eq!(result, Err(UnwindError::BadFrame));
+            assert_eq!(cursor.pc(), 0x1000);
+            assert_eq!(cursor.read_reg(SP, &mem, &regs), Ok(0x8000));
+        }
+    }
+}
+
+#[test]
+fn pac_ordinary_rule_uses_low_four_bits() {
+    // aarch64-pac-ret-pc, AADWARF64 §4.1 Note 8 and §4.4.
+    let mask = 0x007f_0000_0000_0000;
+    let registers = captured(0x1000, 0x8000, mask | 0x2004);
+    let mut row = row(SP, 0);
+    row.set_reg_rule(34, RegRule::ValExpression { addr: 0, len: 1 })
+        .unwrap();
+    for state in [0, 1, 2, 3, 15, 17] {
+        let expr = [0x30 + state]; // DW_OP_litN, DWARF 5 §2.5.1.1
+        let mem = SliceMemory::new(0, &expr);
+        let mut cursor = Cursor::new(&registers).unwrap();
+        let result = cursor.step_dwarf(&row, &mem, &mem, &registers, Some(mask));
+        if matches!(state, 3 | 15) {
+            assert_eq!(result, Err(UnwindError::BadVersion));
+            assert_eq!(cursor.pc(), 0x1000);
+        } else {
+            assert_eq!(result, Ok(true));
+            assert_eq!(cursor.pc(), if state == 0 { mask | 0x2004 } else { 0x2004 });
+        }
+    }
+}
+
+#[test]
 fn pac_uses_target_mask_only_for_signed_return_addresses() {
     let pc = 0x2004;
     let mask = 0x007f_0000_0000_0000;

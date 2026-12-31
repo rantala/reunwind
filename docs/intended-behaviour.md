@@ -378,3 +378,12 @@ bit 0, so it still rejects `pc & 3 == 2` as an unaligned Arm address, as
 
 Code: [`RemoteCursor::install_registers`](../crates/reunwind-common-arm/src/remote.rs),
 [`PcWrite::select_instruction_set`](../crates/reunwind-ptrace/src/native/arm.rs)
+
+## AArch64 requires a known signing state for a nonzero return
+
+AADWARF64 §4.1 Note 8 initializes column 34 to unsigned. An explicit
+`DW_CFA_undefined` removes that information (DWARF 5 §6.4.2.3). Treating
+the initial value as a fallback could put a signed address in the PC.
+[The cursor](../crates/reunwind-arch-aarch64/src/lib.rs) reports
+`-UNW_EBADFRAME` without advancing. A missing or zero return address
+still ends the walk without requiring the signing state.

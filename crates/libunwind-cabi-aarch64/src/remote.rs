@@ -202,13 +202,10 @@ impl RemoteCursor {
         let target = self.target;
         let memory = target.memory()?;
         let cfi_memory = expressions.unwrap_or(&memory);
-        let mask = if row.ra_sign_state.is_signed() {
-            target.instruction_mask()
-        } else {
-            0
-        };
         self.frame
-            .step_dwarf(row, cfi_memory, &memory, &target, Some(mask))
+            .step_dwarf_with(row, cfi_memory, &memory, &target, |pc| {
+                Ok(pc & !target.instruction_mask())
+            })
     }
 
     fn try_step(&mut self) -> Result<bool, UnwindError> {

@@ -256,6 +256,14 @@ Apply VG save rules and retain the location across rows with no rule. Pinned loc
 
 Code: `crates/reunwind-arch-aarch64/src/lib.rs`, `crates/reunwind-arch-aarch64/src/local.rs`
 
+## `aarch64-pac-ret-pc` (AADWARF64 §4.4)
+
+Accept ordinary rules for the signing state and the SP+PC instructions used by `-mbranch-protection=pac-ret+pc`, which the pin rejects.
+
+**Why:** libunwind's SP toggle ([commit f67ef286](https://github.com/libunwind/libunwind/commit/f67ef286)) alone cannot describe a saved signing state. Leaving PAC bits in PC breaks the next lookup.
+
+Code: `crates/reunwind-arch-aarch64/src/lib.rs`, `crates/reunwind-dwarf/src/cfi.rs`
+
 ## `aarch64-fallback-pac` (AAPCS64 §6.4.6)
 
 Strip the reported instruction PAC bits from both LR and frame records.
@@ -887,14 +895,6 @@ Both value-offset instructions restore a register to CFA plus the factored offse
 **Why:** libunwind added DW_CFA_val_expression in [commit 4eb880e1](https://github.com/libunwind/libunwind/commit/4eb880e1) without adding either value-offset instruction to its CFI dispatcher.
 
 Code: `crates/reunwind-dwarf/src/cfi.rs`, `crates/reunwind-dwarf/src/frame.rs`
-
-## `aarch64-pac-ret-pc` (AADWARF64 §4.4)
-
-Accept the opcodes that describe signing with SP and PC. Interop impact: frames compiled with `-mbranch-protection=pac-ret+pc` unwind, where pinned libunwind rejects the FDE.
-
-**Why:** libunwind added the SP-only toggle ([commit f67ef286](https://github.com/libunwind/libunwind/commit/f67ef286)) before AADWARF64 defined these opcodes in 2024Q3 and 2025Q4.
-
-Code: `crates/reunwind-dwarf/src/cfi.rs`
 
 ## `eh-frame-hdr-scan-fallback` (LSB 5.0 §10.6.2)
 

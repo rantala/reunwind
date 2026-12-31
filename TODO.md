@@ -70,6 +70,12 @@ Confirm the runtime effects on glibc and musl. The December 2026 x86-64
 probes ran on Linux `7.0.0-48-generic`. Test newer interfaces on supporting
 kernels and retain the existing paths where the interfaces are unavailable.
 
+- [ ] **Look up unlinked DSOs on FreeBSD `tmpfs`.** `unw_get_proc_info_by_ip`
+      fails after a loaded library is unlinked there, but works on UFS.
+      `test_sigprof.c` shows it when `unlinked.so` is on `tmpfs`. The kernel
+      source suggests that `tmpfs` drops the vnode, so `KERN_PROC_VMMAP`
+      reports no file ID or path. Confirm this on FreeBSD first.
+
 ## Perf compatibility
 
 - [ ] **Record the remaining `perf-backtrace-test-progs` fixtures.**

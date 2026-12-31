@@ -29,6 +29,22 @@ they reach.
 - Keep stack storage where frame layout matters. Allocate and free outside
   signal handlers and allocator checks.
 - Test malformed and truncated inputs alongside the valid case.
+- Do not use `raise()` in fixtures that unwind or `longjmp` through its frame
+  and can run on musl: older `musl` (such as Ubuntu 24.04's 1.2.4) omits CFI
+  and frame pointers in `raise()`. Use an instruction trap or an unwindable
+  helper instead.
+- Resolve imported library symbols with `dlsym(RTLD_NEXT, ...)` (falling back
+  to the direct symbol for static builds) rather than comparing `&fn`, which
+  yields a canonical PLT stub in non-PIE builds (`-fno-pie -no-pie`).
+- Annotate hand-written assembly helpers with `.cfi_startproc` and
+  `.cfi_endproc` so fixtures pass under `-O2 -fomit-frame-pointer`.
+- Guard variables used only outside sanitizer builds with `#ifndef RU_TEST_ASAN`
+  to avoid `-Werror=unused-variable` under ASan.
+- Avoid architecture- and OS-specific flakes: check whether a PAC signature
+  actually modified the saved return address (a 7-bit signature on 48-bit VA is
+  zero in 1 of 128 runs), and on FreeBSD x86-64 compare only the loaded vDSO
+  segment rather than the whole shared page, which carries live kernel clock
+  data.
 
 ### Helpers
 

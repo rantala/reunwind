@@ -57,9 +57,14 @@ optional, see [vendor/README.md](vendor/README.md). After upstream header change
 ## Standards precedence and deviation tracking
 
 Cite the primary specification and section in code comments for every
-constant, opcode, flag, enum value and ABI magic number. Use the libunwind
-man page or ABI baseline for library contracts. Prefer standards over upstream
-behavior unless binary compatibility requires an explicitly documented exception.
+constant, opcode, flag, enum value and ABI magic number. Cite RISC-V psABI
+sections by name, not number (`verify-phase0.sh` rejects numeric citations).
+Use the libunwind man page or ABI baseline for library contracts. Prefer
+standards over upstream behavior unless binary compatibility requires an
+explicitly documented exception. Before tightening a parser or validator
+against a specification, verify how GNU binutils, GDB, Linux and libunwind
+behave on real inputs (for example, small ELF note alignments, Thumb
+`NT_PRSTATUS` PCs, or valid MiniDebugInfo without `.debug_frame`).
 
 Mark each intentional difference at every implementation site. Use the same
 kebab-case ID and citation throughout, and reference the ID in differential tests.
@@ -89,8 +94,15 @@ Regenerate [docs/deviations.md](docs/deviations.md) with
   async-signal-safe, with no stdio or blocking locks.
   Use nonblocking `try_lock` for all read-path locks, including caches and
   dynamic registration. Probe potentially invalid memory without faulting.
-- Release private unwind mappings with the raw `munmap` syscall and preserve
-  `errno`. musl's `munmap` can wait on a lock held by the interrupted thread.
+- Issue I/O on the local unwind and memory-probe paths (`open`, `read`,
+  `write`, `close`, `munmap`) via raw syscalls and preserve `errno`. Libc
+  wrappers can act as `pthread_cancel` cancellation points, and musl's
+  `munmap` can wait on a lock held by the interrupted thread.
+- Keep `unw_step`, `unw_apply_reg_state`, `unw_resume` and error retries
+  consistent. Do not mutate cursor state before a fallible memory read
+  (`-UNW_ESTOPUNWIND`), reset one-shot frame state (such as signal flags or
+  captured shadow-stack pointers) when advancing, and keep strict validation
+  on `unw_resume`.
 - Watch stack use on the unwind path. In release builds, seven uncached x86-64
   local steps must fit in 28 KiB of signal stack, including the kernel's
   signal frame. `test_local_stack.c` enforces this.
@@ -119,7 +131,9 @@ Regenerate [docs/deviations.md](docs/deviations.md) with
   A second anonymous version script breaks GNU ld.
 - Keep shared exports and the panic handler in dedicated rlibs so static
   archives link together. Keep LTO disabled and avoid `codegen-units = 1`
-  in the release profile.
+  in the release profile. When adding `_UL*` or `_U*` imports to a companion
+  library, update the link-interface stubs in `reunwind-cabi-build` and any
+  native unit-test stubs, then verify musl and FreeBSD linkage.
 - For new backends, extend header staging, symbol checks, abidw/abidiff
   comparisons, C layout and calling-convention tests, and native or QEMU runs.
 
@@ -149,8 +163,9 @@ Update the guide that owns a topic in the same commit as the change.
 - Package READMEs are crate documentation. Keep their examples compiling.
 
 Call the reference C library libunwind. Cite only published commits, issues
-and branches; describe unpublished fixes by their behavior. Remove a
-[TODO.md](TODO.md) entry in the commit that completes it.
+and branches; describe unpublished fixes by their behavior. Delete completed
+[TODO.md](TODO.md) entries in the commit that completes them; do not leave
+`[x]` items behind.
 
 ## Git commits
 
@@ -169,6 +184,10 @@ REUNWIND_PROFILE=release CARGO_TARGET_DIR=/tmp/ru-rel ./scripts/verify-phase0.sh
 RUSTFLAGS=-Clink-arg=-fuse-ld=bfd CARGO_TARGET_DIR=/tmp/ru-bfd ./scripts/verify-phase0.sh
 ```
 
+In git worktrees, use per-worktree `CARGO_TARGET_DIR` paths (for example with
+`mktemp -d`). Sharing `/tmp/ru-rel` or `/tmp/ru-bfd` across checkouts can
+reuse stale `.rmeta` files or out-of-tree Meson build directories.
+
 Run the workspace checks directly for a faster loop while developing.
 
 ```sh
@@ -184,18 +203,32 @@ skip checks without failing the run.
 
 Add the checks that match the change.
 
+- Shell scripts or workflows (`scripts/*.sh`, `.github/workflows/*.yml`):
+  `shfmt -i 4 -ci -d scripts/*.sh`, `shellcheck --severity=error scripts/*.sh`,
+  and `actionlint`. Avoid shell helper names that shadow system tools (such as
+  `cc`). Update `paths:` filters in path-gated workflows (like `freebsd.yml`
+  and `miri.yml`) whenever a new script, crate or test input is wired into them.
+- Public rustdoc or crate READMEs:
+  `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --locked --no-deps`.
+- FreeBSD-built crates or companion link stubs: `./scripts/check-freebsd.sh`
+  (and with `FREEBSD_TARGET=aarch64-unknown-freebsd`).
 - Code gated on another `target_arch`: Clippy with `--target`, as shown in
   [Clippy by target](docs/building.md#clippy-by-target). The host run skips it.
 - Unsafe code, FFI or memory handling: `./scripts/verify-memory.sh asan` and
   `./scripts/verify-memory.sh memcheck`, plus `./scripts/verify-aarch64-asan.sh`
   for native AArch64 code.
 - Parsers, caches and other code Miri can run: `./scripts/verify-miri.sh`.
-- Public APIs of `reunwind-core`, `reunwind-dwarf` or `reunwind-elf`:
-  `cargo check --locked --manifest-path fuzz/Cargo.toml`. The fuzz crate is
-  outside the workspace.
+  Wrap mock callback state in `UnsafeCell` for Stacked Borrows, bound large
+  loops under `#[cfg(miri)]`, and reuse large constant test buffers with
+  `OnceLock`.
+- Public APIs of `reunwind-core`, `reunwind-dwarf` or `reunwind-elf`, or fuzz
+  corpus seeds: `cargo check --locked --manifest-path fuzz/Cargo.toml` (outside
+  the workspace) and confirm with deterministic tests that every seed reaches
+  its intended parser branch.
 - Local lookup, live ELF headers, private mappings or signal safety:
   `./scripts/verify-musl-signal.sh` and `./scripts/verify-extended-elf.sh`.
-- Shared libraries on x86-64 musl: `./scripts/verify-musl-shared.sh`.
+- Shared libraries on x86-64 musl: unset any glibc `REF_*` variables first,
+  then run `./scripts/verify-musl-shared.sh`.
 - Step trace: `./scripts/verify-step-trace.sh`. Call `FrameSource::note()`
   where a new unwind method is applied.
 - Remote lookup that perf uses in containers:
@@ -209,7 +242,8 @@ Add the checks that match the change.
 - Cargo manifests, package contents or public headers:
   `./scripts/verify-packages.sh`.
 
-For library changes, add or extend an external C fixture and test malformed
+For library changes, add or extend an external C fixture following
+[Writing fixtures](docs/test-fixtures.md#writing-fixtures) and test malformed
 and truncated inputs. Compare identical workloads against libunwind,
 including registers, signal frames and companion walks.
 

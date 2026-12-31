@@ -63,6 +63,12 @@ REUNWIND_PROFILE=release CARGO_TARGET_DIR=/tmp/ru-rel ./scripts/verify-phase0.sh
 RUSTFLAGS=-Clink-arg=-fuse-ld=bfd CARGO_TARGET_DIR=/tmp/ru-bfd ./scripts/verify-phase0.sh
 ```
 
+Do not share a `CARGO_TARGET_DIR` across git worktrees: both Cargo `.rmeta`
+files and out-of-tree Meson reference directories can reuse stale paths from
+another checkout. Use a fresh directory (such as `mktemp -d`) per worktree.
+When removing a worktree that has initialized submodules, pass
+`git worktree remove --force`.
+
 ## Run workspace checks separately
 
 The full verifier already runs these checks. During development you can
@@ -82,14 +88,21 @@ so that references survive changes to the chapter numbering.
 See [Test coverage](test-coverage.md) for collecting and comparing
 coverage from the Rust tests and the [external C fixtures](test-fixtures.md).
 
-### Format shell scripts
+### Format and lint shell scripts and workflows
 
-Format the scripts with [shfmt](https://github.com/mvdan/sh). Four spaces
-are one level, and `case` patterns are indented:
+Format shell scripts with [shfmt](https://github.com/mvdan/sh) (four-space
+indentation, indented `case` patterns) and run ShellCheck and actionlint before
+pushing, matching CI:
 
 ```sh
 shfmt -i 4 -ci -w scripts/*.sh
+shfmt -i 4 -ci -d scripts/*.sh
+shellcheck --severity=error scripts/*.sh
+actionlint
 ```
+
+Avoid naming shell helper functions after system tools (such as `cc`); when
+`$CC` defaults to `cc` on FreeBSD, a `cc()` helper calls itself recursively.
 
 ### Clippy by target
 
@@ -236,6 +249,13 @@ concurrent cache access, and reads of partially initialized buffers.
 Only the build helper and property tests run with isolation disabled for
 filesystem access. Tests that require inline assembly, live process memory
 or external tools still run through the native checks.
+
+When adding Miri-covered tests, wrap mock target state passed through raw
+callback pointers in `UnsafeCell` to satisfy Stacked Borrows, mark tests that
+need inline assembly, `process_vm_readv`, or subprocesses with
+`#[cfg_attr(miri, ignore = "...")]`, bound large iteration counts under
+`#[cfg(miri)]`, and cache large constant test buffers with `OnceLock` so Miri
+CI stays fast.
 
 ## Memory checks
 
@@ -485,6 +505,25 @@ and back `TMPDIR` and scratch build directories with `tmpfs`. The FreeBSD
 workflow calls it with `--no-tmpfs` before booting the VM and remounts `/`
 async inside each guest.
 
+Keep these CI runner constraints in mind when changing workflows or helper
+scripts:
+
+- Prebuilt `cargo-fuzz` tarballs are musl-linked and default `--target` to
+  `x86_64-unknown-linux-musl`; pass `--target x86_64-unknown-linux-gnu` so
+  ASan builds succeed.
+- `verify-memory.sh memcheck` still requires `lld` because
+  `build-name-fixtures.sh` links fixtures with `-fuse-ld=lld`.
+- FreeBSD x86-64 CI must keep `target/` on UFS rather than `tmpfs`. Lookup in
+  the unlinked `unlinked.so` fails on `tmpfs`, apparently because the kernel
+  drops the vnode and `KERN_PROC_VMMAP` then has no file ID or path. See
+  [TODO.md](../TODO.md#reunwind-os).
+- Path-filtered workflows (such as `freebsd.yml` and `miri.yml`) must list
+  every shared helper script (like `scripts/ci-fast-io.sh`), crate, header
+  and fixture directory they depend on.
+- Weekly or rolling CI outputs should use workflow artifacts (90-day
+  retention) rather than `actions/cache`, which evicts entries unused for
+  7 days and expires under cron jitter.
+
 ### x86-64 musl signal cleanup
 
 Run `./scripts/verify-musl-signal.sh` with musl-gcc and the Rust
@@ -497,7 +536,9 @@ the Linux munmap syscall directly so cleanup cannot wait on that lock.
 ### Shared libraries on x86-64 musl
 
 Run `./scripts/verify-musl-shared.sh` with musl-gcc and the Rust
-`x86_64-unknown-linux-musl` target. It links shared libunwind,
+`x86_64-unknown-linux-musl` target. Unset glibc `REF_PTRACE_LIBDIR` and other
+`REF_*` variables first, because musl's loader cannot load glibc-built
+reference libraries. It links shared libunwind,
 libunwind-x86_64 and libunwind-ptrace against dynamic musl, runs the ptrace
 walks, and walks from a signal handler through a shared library.
 `MUSL_RUNNER` names a program that runs a test elsewhere, for example in an

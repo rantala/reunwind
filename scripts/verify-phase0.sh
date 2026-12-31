@@ -91,6 +91,13 @@ cc -std=c11 -Wall -Wextra -Werror -fno-optimize-sibling-calls -DUNW_LOCAL_ONLY \
     -ldl -o "$STAGE/bin/test-local"
 "$STAGE/bin/test-local"
 
+cc -std=c11 -Wall -Wextra -Werror -fno-optimize-sibling-calls -fno-pie -no-pie -DUNW_LOCAL_ONLY \
+    -I"$STAGE/include" \
+    "$ROOT/tests/c-abi/test_layout_and_symbols.c" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind \
+    -ldl -o "$STAGE/bin/test-local-nopie"
+"$STAGE/bin/test-local-nopie"
+
 cc -std=c11 -Wall -Wextra -Werror -fno-optimize-sibling-calls \
     -I"$STAGE/include" \
     "$ROOT/tests/c-abi/test_layout_and_symbols.c" \
@@ -303,6 +310,20 @@ cc -std=c11 -g -Wall -Wextra -Werror -fno-optimize-sibling-calls \
     -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind-x86_64 -lunwind \
     -o "$STAGE/bin/test-resume-signal-generic"
 "$STAGE/bin/test-resume-signal-generic"
+
+cc -std=c11 -O2 -fomit-frame-pointer -g -Wall -Wextra -Werror -fno-optimize-sibling-calls \
+    -DUNW_LOCAL_ONLY -I"$STAGE/include" \
+    "$ROOT/tests/c-abi/test_resume_signal.c" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind \
+    -o "$STAGE/bin/test-resume-signal-local-opt"
+"$STAGE/bin/test-resume-signal-local-opt"
+
+cc -std=c11 -O2 -fomit-frame-pointer -g -Wall -Wextra -Werror -fno-optimize-sibling-calls \
+    -I"$STAGE/include" \
+    "$ROOT/tests/c-abi/test_resume_signal.c" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind-x86_64 -lunwind \
+    -o "$STAGE/bin/test-resume-signal-generic-opt"
+"$STAGE/bin/test-resume-signal-generic-opt"
 
 for variant in local generic; do
     flags=(-DUNW_LOCAL_ONLY) libs=(-lunwind)

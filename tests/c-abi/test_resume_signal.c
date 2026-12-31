@@ -355,7 +355,9 @@ static __attribute__((noinline)) void check_fp_controls(int resume) {
 extern void call_zero(void);
 extern const char after_zero[];
 __asm__(".text\n.type call_zero,@function\ncall_zero:\n"
+        ".cfi_startproc\n"
         "xor %eax,%eax\ncall *%rax\nafter_zero:\nret\n"
+        ".cfi_endproc\n"
         ".size call_zero,.-call_zero\n");
 
 static volatile sig_atomic_t saw_zero;

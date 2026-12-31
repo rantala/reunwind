@@ -32,15 +32,18 @@ contracts, edge-case checks, differential testing and upstream assets
 
 License every Cargo package as `MIT OR Apache-2.0`. Workspace members inherit
 it with `license.workspace = true`. Packages that ship the libunwind headers
-in `include/` declare `(MIT OR Apache-2.0) AND MIT` instead. Keep `LICENSE-MIT` and `LICENSE-APACHE` at
-the root and symlink both into each member. Include both lines below as
-comments in all original source files, including scripts, C fixtures,
-pkg-config templates, Cargo manifests and Markdown documents, where they
-are HTML comments.
+in `include/` declare `(MIT OR Apache-2.0) AND MIT` instead. Keep `LICENSE-MIT`
+and `LICENSE-APACHE` at the root and symlink both into each member.
+
+Preserve existing copyright notices. In each new original source file,
+include both lines below as comments. Replace the placeholders with the
+year and the name of the copyright holder. An email address is optional.
+This applies to scripts, C fixtures, pkg-config templates, Cargo manifests
+and Markdown documents too. Use HTML comments in Markdown.
 
 ```text
 SPDX-License-Identifier: MIT OR Apache-2.0
-Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+Copyright (c) <year> <copyright holder>
 ```
 
 Preserve upstream MIT notices verbatim. Keep adaptations outside the submodule

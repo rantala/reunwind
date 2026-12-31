@@ -218,7 +218,8 @@ unsafe extern "C" fn access_reg(
         Ok(cursor) => cursor,
         Err(e) => return e.to_c_return(),
     };
-    // RISC-V psABI §1.1 makes x0 immutable. Linux's slot zero stores the PC.
+    // Linux stores the PC in slot zero. x0 is immutable
+    // (RISC-V psABI, Integer Register Convention).
     #[cfg(target_arch = "riscv64")]
     if reg == reunwind_arch_riscv::regnum::UNW_RISCV_X0 {
         if value.is_null() {

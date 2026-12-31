@@ -42,7 +42,7 @@ fn row(cfa_reg: u64, offset: i64) -> CfiRegState {
 
 #[test]
 fn captured_fp_sources_follow_lp64d_preservation() {
-    // riscv-fp-register-source, RISC-V psABI §1.3 and §2.2.
+    // riscv-fp-register-source, RISC-V psABI, Floating-Point Register Convention.
     for (source, rule, preserved) in [
         (40, RegRule::Default, true),
         (59, RegRule::Default, true),

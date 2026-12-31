@@ -41,8 +41,8 @@ impl JumpBuffer {
 }
 
 /// Define a function that saves its caller's registers and ends with the given instructions. A
-/// call preserves s0 to s11, the stack pointer and fs0 to fs11 (RISC-V psABI §1.1 and §1.2). It
-/// never changes the stack pointer, so it needs no unwind information.
+/// call preserves s0 to s11, sp and fs0 to fs11 (RISC-V psABI, Register Convention).
+/// This function leaves sp unchanged, so it needs no unwind information.
 macro_rules! setjmp_function {
     ($(#[$doc:meta])* $name:ident, $magic:expr, $($last:literal),+ $(, $operand:ident = sym $value:path)?) => {
         $(#[$doc])*
@@ -130,7 +130,7 @@ pub unsafe extern "C" fn sigsetjmp(env: *mut JumpBuffer, save: c_int) -> c_int {
 /// `env` must be a buffer that `setjmp` or `_setjmp` filled in, and its frame must be active.
 #[unsafe(naked)]
 pub unsafe extern "C" fn restore(env: *const JumpBuffer, value: c_int) -> ! {
-    // The arguments are in a0 and a1, and a0 holds the result (RISC-V psABI §2.1).
+    // a0 and a1 hold arguments. a0 returns the result (RISC-V psABI, Integer Calling Convention).
     core::arch::naked_asm!(
         "ld s0, {general} + 0(a0)",
         "ld s1, {general} + 8(a0)",

@@ -82,14 +82,14 @@ pub(super) unsafe fn resume(cursor: &LocalCursor) -> Result<c_int, UnwindError> 
         let value = match cursor.read_register(reg) {
             Ok(bits) => bits,
             Err(UnwindError::BadReg) if reg == RA => pc,
-            // psABI §1.1: s0–s1 and s2–s11 must be available to the caller.
+            // Preserve s0–s11 for the caller (psABI, Integer Register Convention).
             Err(UnwindError::BadReg) if !matches!(reg, FP | 9 | 18..=27) => 0,
             Err(error) => return Err(error),
         };
         context.set_register(reg, value)?;
     }
 
-    // psABI v1.0 §§1.3 and 2.2: fs0–fs11 keep their double-width values
+    // Under the psABI Floating-Point Register Convention, fs0–fs11 keep their LP64D values
     // when there is no intervening DWARF save. The original captured FP
     // image also supplies FCSR, with thread storage duration under the ABI.
     for index in 0..32 {

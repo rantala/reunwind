@@ -20,8 +20,8 @@ extern int _Uriscv_setcontext(unw_context_t *);
 static volatile int restarted;
 
 /* Deliberately omit CFI. Pass the caller's SP, RA and s0 to the probe before
-   repurposing s0 and overwriting RA (RISC-V psABI §§1.1, 2.1, Unprivileged
-   ISA 20260120 §§2.4, 2.5.1, 4.3, 28.3.1, 28.5). */
+   repurposing s0 and overwriting RA (RISC-V psABI, Integer Register Convention
+   and Integer Calling Convention, Unprivileged ISA 20260120 §§2.4, 2.5.1, 4.3, 28.3.1, 28.5). */
 extern void no_cfi_frame(void);
 __asm__(".pushsection .text\n"
         ".balign 4\n"
@@ -70,7 +70,8 @@ static void check_context_round_trip(void)
 }
 
 /* unw_resume(3) transfers control to a stepped frame. a0 carries the return
-   value and fs0 is callee-saved in the LP64D psABI (§§1.3 and 2.2). */
+   value and fs0 is callee-saved in the LP64D ABI (RISC-V psABI,
+   Integer Calling Convention and Floating-Point Register Convention). */
 static __attribute__((noinline)) unw_word_t resume_caller(void)
 {
     register double fs0 __asm__("fs0") = 2.75;

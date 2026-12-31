@@ -143,7 +143,7 @@ extern int UNW_OBJ(dwarf_search_unwind_table)(unw_addr_space_t, unw_word_t, unw_
 
 /* DWARF 5 §6.4 and LSB Core 5.0 §10.5. The CIE uses pcrel/sdata4 FDE
    addresses and CFA = sp + 32. The FDE saves x8 at CFA - 32, x1 (the
-   return address) at CFA - 24 (RISC-V psABI v1.0 §1.1–1.2). At STOPPED_PC,
+   return address) at CFA - 24 (RISC-V psABI, Register Convention). At STOPPED_PC,
    it saves f8 (fs0) at CFA - 16 and marks a1 undefined. It leaves a0 alone. */
 static const unsigned char eh_frame[] = {
     0x10, 0, 0, 0,  0, 0, 0, 0,  1, 'z', 'R', 0,
@@ -978,7 +978,7 @@ int main(int argc, char **argv)
     }
     check_unwind(as, pinned);
     if (!pinned) {
-        /* RISC-V psABI §1.3, DWARF 5 §6.4.2.3. After the advance
+        /* RISC-V psABI, Floating-Point Register Convention, DWARF 5 §6.4.2.3. After the advance
            replace the final two rules with DW_CFA_register ra,fs0. */
         struct fixture f = normal_frame();
         unsigned char frame[sizeof(eh_frame)];

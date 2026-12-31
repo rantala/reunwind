@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
 
 //! RV64GC instruction parcels (RISC-V Unprivileged ISA 20260120 §§1.5, 28.8 and ch. 36).
-//! Register numbers follow RISC-V psABI §1.1.
+//! Register numbers follow RISC-V psABI, Integer Register Convention.
 
 use reunwind_arch_riscv::{Cursor, FP, PC, RA, RegisterLocation, SP, SliceMemory, UnwindError};
 
@@ -862,7 +862,7 @@ fn clang_o0_frame() {
 #[test]
 fn call_results_may_hold_passed_frame_addresses() {
     // C.ADDI sp,-32; C.SDSP ra,24(sp); C.SDSP s0,16(sp), then JAL ra,0 and
-    // C.SD a2,0(a0). RISC-V psABI §2.1: a0 returns the callee's result.
+    // C.SD a2,0(a0). a0 returns the result (RISC-V psABI, Integer Calling Convention).
     let save = [0x1101, 0xec06, 0xe822];
     let call = [0x00ef, 0x0000, 0xe110];
     let cases: [&[u16]; 6] = [

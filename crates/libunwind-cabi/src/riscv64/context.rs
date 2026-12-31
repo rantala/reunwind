@@ -51,8 +51,8 @@ pub unsafe extern "C" fn _Uriscv_getcontext(_context: *mut c_void) -> c_int {
 // SAFETY: The caller provides aligned storage through the LP64D FCSR slot.
 #[unsafe(naked)]
 pub(super) unsafe extern "C" fn capture(_context: *mut c_void) -> c_int {
-    // RISC-V psABI v1.0 §§1.1, 1.3, 2.2: the caller's PC is ra, its SP
-    // is unchanged in this leaf, and an LP64D FP register holds 64 bits.
+    // RISC-V psABI, Register Convention and Hardware Floating-Point Calling Convention.
+    // The caller's PC is ra, sp is unchanged in this leaf, and LP64D has 64-bit FP registers.
     naked_asm!(
         "beqz a0, 2f",
         "sd ra, {pc}(a0)",
@@ -116,7 +116,7 @@ pub unsafe extern "C" fn _Uriscv_setcontext(_context: *const c_void) -> c_int {
 // SAFETY: The context must describe a live ABI continuation on the calling thread.
 #[unsafe(naked)]
 pub(super) unsafe extern "C" fn restore_registers(_context: *const c_void) -> ! {
-    // psABI v1.0 §1.1: leave the current thread's gp/tp in place and use
+    // Under the psABI Integer Register Convention, leave the current thread's gp/tp in place and use
     // scratch registers t0/t1 for PC/SP. Finish reading the context before
     // releasing its stack so an asynchronous signal cannot overwrite it.
     naked_asm!(

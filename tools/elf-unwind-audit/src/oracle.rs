@@ -25,7 +25,9 @@ use crate::elf::{EM_RISCV, Elf};
 use crate::image::Image;
 use crate::regs::reg_number;
 
-const RISCV_RA: u64 = 1; // RISC-V psABI v1.0 §11.
+// RISC-V psABI, Integer Register Convention and DWARF Register Numbers.
+// The usual link register is x1, DWARF column 1.
+const RISCV_RA: u64 = 1;
 /// Maximum CFI rows collected for one FDE on either side of an oracle comparison.
 const MAX_ORACLE_ROWS: usize = 4096;
 /// Maximum unmapped/unparsed diagnostics collected per FDE.

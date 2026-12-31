@@ -22,6 +22,15 @@ if [[ $# == 0 ]]; then
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets -- -D warnings
     "$ROOT/scripts/list-deviations.sh" --check
+    # The RISC-V psABI renumbers sections between editions (vendor/README.md).
+    find crates tools tests/c-abi -type f \( -name '*.rs' -o -name '*.[ch]' \) -exec awk '
+        /RISC-V (ELF )?psABI (v[0-9.]+ )?§/ ||
+        (FILENAME ~ /riscv/ && /(^|[/*(] *|LP64D )psABI (v[0-9.]+ )?[(]?§/) {
+            print FILENAME ":" FNR ": cite the RISC-V psABI section by name: " $0
+            bad = 1
+        }
+        END { exit bad }
+    ' {} +
 
     echo "==> 2. Rust unit tests"
     cargo test --workspace

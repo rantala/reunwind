@@ -75,6 +75,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+The full `verify-phase0.sh` run also checks Rust and C sources for numeric
+RISC-V psABI citations. Use the [section names](../vendor/README.md)
+so that references survive changes to the chapter numbering.
+
 See [Test coverage](test-coverage.md) for collecting and comparing
 coverage from the Rust tests and the [external C fixtures](test-fixtures.md).
 

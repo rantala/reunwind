@@ -426,7 +426,7 @@ Code: `crates/reunwind-arch-loongarch64/src/prologue.rs`
 
 ## `riscv-consumed-ra` (unw_step man page)
 
-End the walk when a frame without CFI inherits the link register that already supplied its own PC. A call sets ra to the address after it (RISC-V psABI v1.0 §1.1), so ra holds no other caller here. libunwind reports the same frame a second time and then ends the walk.
+End the walk when a frame without CFI inherits the link register that already supplied its own PC. A call sets ra to the address after it (RISC-V psABI, Integer Register Convention and Unprivileged ISA 20260120 §2.5.1), so ra holds no other caller here. libunwind reports the same frame a second time and then ends the walk.
 
 **Why:** libunwind ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) keeps the RA location after a CFI step. A save found in this frame's own prologue still allows recursion from one call site.
 
@@ -436,7 +436,7 @@ Code: `crates/reunwind-arch-riscv/src/lib.rs`
 
 Keep captured FP sources for explicit rules and preserve unspilled fs0–fs11 across calls without publishing new save locations.
 
-**Why:** libunwind ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) loses returns saved in FP registers. LP64D preserves fs0–fs11 (RISC-V psABI §§1.3, 2.2).
+**Why:** libunwind ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) loses returns saved in FP registers. LP64D preserves fs0–fs11 (RISC-V psABI, Floating-Point Register Convention).
 
 Code: `crates/reunwind-arch-riscv/src/lib.rs`
 
@@ -452,7 +452,7 @@ Code: `crates/reunwind-arch-riscv/src/prologue.rs`
 
 Record a save only for the first SP-relative SD of a register that still holds its value from procedure entry. Stop the scan when any later store overwrites or tears a save with another value, or stores below sp. A load ends a save only when it reloads the register from that save. libunwind takes the last SP-relative SD of ra or s0–s11 as its save, whatever the register then held, ends a save at any SP-relative LD of the register, and ignores other stores. Interop impact: where a procedure spills a modified s-register or a copy of ra to a local, loads a stack argument into an s-register, or overwrites a save slot, libunwind reports a local or the live register as the caller's value; here the original save stays or the walk falls back to the live ra.
 
-**Why:** the scan added in [commit 85558977](https://github.com/libunwind/libunwind/commit/85558977) tracks only SD and LD of the saved registers. RISC-V psABI §2.1: data below sp does not persist.
+**Why:** the scan added in [commit 85558977](https://github.com/libunwind/libunwind/commit/85558977) tracks only SD and LD of the saved registers. RISC-V psABI, Integer Calling Convention. Code cannot rely on data below sp surviving.
 
 Code: `crates/reunwind-arch-riscv/src/prologue.rs`
 

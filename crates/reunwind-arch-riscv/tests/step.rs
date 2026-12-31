@@ -625,3 +625,37 @@ fn remote_row_keeps_caller_saved_locations_local_row_drops_them() {
     );
     assert_eq!(local.location(A0), RegisterLocation::Null);
 }
+
+#[test]
+fn zicfiss_missing_ssp_stops_cleanly_without_falling_back_to_ra() {
+    // Mirrors perf-backtrace-test-progs src/riscv64/zicfiss.S:
+    // DW_CFA_expression ra: DW_OP_bregx 4113 (ssp, CSR 0x011 + 4096), 0.
+    const SSP_EXPR: [u8; 4] = [0x92, 0x91, 0x20, 0x00];
+    let registers = captured(0x1000, 0x8000, 0x2004);
+    let expr_mem = SliceMemory::new(0x400, &SSP_EXPR);
+    let stack = words(&[0, 0x9998]);
+    let stack_mem = SliceMemory::new(0x8000, &stack);
+
+    let mut frame_row = row(SP, 16);
+    frame_row.set_reg_rule(FP, RegRule::Offset(-16)).unwrap();
+    frame_row
+        .set_reg_rule(
+            RA,
+            RegRule::Expression {
+                addr: 0x400,
+                len: SSP_EXPR.len() as u64,
+            },
+        )
+        .unwrap();
+
+    for is_remote in [false, true] {
+        let mut cursor = Cursor::new(&registers).unwrap();
+        let res = if is_remote {
+            cursor.step_dwarf_remote(&frame_row, &expr_mem, &stack_mem, &registers)
+        } else {
+            cursor.step_dwarf(&frame_row, &expr_mem, &stack_mem, &registers)
+        };
+        assert_eq!(res, Err(UnwindError::BadReg));
+        assert_eq!((cursor.pc(), cursor.sp()), (0x1000, 0x8000));
+    }
+}

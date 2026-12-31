@@ -36,12 +36,14 @@ run() {
         LD_LIBRARY_PATH="$libdir" "$@"
     fi
 }
-# usage: run_cpu <QEMU CPU model> <program>
+# usage: run_cpu <QEMU CPU model> <program> [library directory] [arguments...]
 run_cpu() {
+    local cpu="$1" prog="$2" libdir="${3:-$stage/lib}"
+    shift $(($# >= 3 ? 3 : 2))
     if command -v "$qemu" >/dev/null; then
-        "$qemu" -cpu "$1" -L "$sysroot" -E LD_LIBRARY_PATH="$stage/lib" "$2"
+        "$qemu" -cpu "$cpu" -L "$sysroot" -E LD_LIBRARY_PATH="$libdir" "$prog" "$@"
     elif [[ ${#runner[@]} -eq 0 ]]; then
-        echo "SKIP: $(basename "$2") on $1 (needs $qemu)"
+        echo "SKIP: $(basename "$prog") on $cpu (needs $qemu)"
     else
         echo "ERROR: $qemu not found" >&2
         exit 1
@@ -213,11 +215,20 @@ for cpu in max cortex-a53; do
     run_cpu "$cpu" "$fixture"
 done
 
-# Cortex-A53 has FPSIMD only. The max CPU has 256-byte SVE vectors, which move
-# the scalable record from the inline area to the extended signal frame. The
-# run above covers only the vector lengths of the host or the guest.
+# Cortex-A53 has FPSIMD only (no SVE or PAC). The max CPU has pointer
+# authentication and 256-byte SVE vectors, which move the scalable record
+# from the inline area to the extended signal frame. The runs above cover
+# only the features and vector lengths of the host or the guest.
 for cpu in max cortex-a53; do
     run_cpu "$cpu" "$stage/bin/test-aarch64-signal_fpreg"
+    run_cpu "$cpu" "$stage/bin/test-aarch64-pac"
+    run_cpu "$cpu" "$stage/bin/test-aarch64-pac-generic"
+    if [[ -n "${REF_AARCH64_NATIVE_LIBDIR:-}" ]]; then
+        run_cpu "$cpu" "$stage/bin/test-aarch64-pac" "$REF_AARCH64_NATIVE_LIBDIR" --pinned
+        if [[ -f "$REF_AARCH64_NATIVE_LIBDIR/libunwind-aarch64.so.11" ]]; then
+            run_cpu "$cpu" "$stage/bin/test-aarch64-pac-generic" "$REF_AARCH64_NATIVE_LIBDIR" --pinned
+        fi
+    fi
 done
 
 fixture="$stage/bin/test-aarch64-backtrace"

@@ -67,6 +67,39 @@ const DW_OP_STACK_VALUE: u8 = 0x9f;
 // A GNU extension in the vendor range. GNU as emits it for `.cfi_val_encoded_addr`
 // (GNU as manual, "CFI directives"): one LSB Core 5.0 §10.5.1 encoding byte and a pointer.
 const DW_OP_GNU_ENCODED_ADDR: u8 = 0xf1;
+// AArch64 vendor expression opcode and pointer-signing sub-operation (AADWARF64 §4.5, 2025Q4/2026Q3).
+const DW_OP_AARCH64_OPERATION: u8 = 0xea;
+const DW_SUB_OP_AARCH64_SIGN: u64 = 0x00;
+
+/// Pointer key signing operation for `DW_OP_AARCH64_operation` (`0xea`) sub-operation
+/// `DW_SUB_OP_AARCH64_sign` (`0x00`, AADWARF64 §4.5).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum AArch64SignKey {
+    /// Sign instruction address with Key A (`0x00`, `pacia`).
+    InstructionA = 0x00,
+    /// Sign instruction address with Key B (`0x01`, `pacib`).
+    InstructionB = 0x01,
+    /// Sign data address with Key A (`0x02`, `pacda`).
+    DataA = 0x02,
+    /// Sign data address with Key B (`0x03`, `pacdb`).
+    DataB = 0x03,
+    /// Sign address with the generic key (`0x04`, `pacga`).
+    Generic = 0x04,
+}
+
+impl AArch64SignKey {
+    /// Map the unsigned LEB128 operand of `DW_SUB_OP_AARCH64_sign` to a signing key.
+    pub const fn from_operand(code: u64) -> Option<Self> {
+        match code {
+            0x00 => Some(Self::InstructionA),
+            0x01 => Some(Self::InstructionB),
+            0x02 => Some(Self::DataA),
+            0x03 => Some(Self::DataB),
+            0x04 => Some(Self::Generic),
+            _ => None,
+        }
+    }
+}
 
 // DEVIATION(dwarf-expression-stack, DWARF 5 §2.5.1): Allow 128 slots
 // on the expression stack. The pinned 64-slot stack rejects the 70-slot
@@ -88,6 +121,21 @@ const MAX_EXPR_STEPS: usize = 8192;
 pub trait RegisterReader {
     /// Read the current value of DWARF register number `dwarf_reg`.
     fn read_dwarf_reg(&self, dwarf_reg: u64) -> Result<u64, UnwindError>;
+
+    /// Execute `DW_OP_AARCH64_operation` (`0xea`) sub-operation
+    /// `DW_SUB_OP_AARCH64_sign` (`0x00`, AADWARF64 §4.5).
+    ///
+    /// Returns `Err(UnwindError::BadVersion)` by default so non-AArch64 targets
+    /// and remote hosts without access to the target's privileged PAC keys reject
+    /// pointer signing without guessing.
+    fn aarch64_sign(
+        &self,
+        _key: AArch64SignKey,
+        _addr: u64,
+        _salt: u64,
+    ) -> Result<u64, UnwindError> {
+        Err(UnwindError::BadVersion)
+    }
 }
 
 /// A dense register capture indexed by register number. Each slot contains a
@@ -590,6 +638,30 @@ where
                 };
                 push(&mut stack, &mut sp, v)?;
             }
+            DW_OP_AARCH64_OPERATION => {
+                // DEVIATION(aarch64-dw-op-operation, AADWARF64 §4.5): Decode
+                // `DW_OP_AARCH64_operation` (`0xea`) for 8-byte DWARF address sizes and
+                // delegate sub-operation `DW_SUB_OP_AARCH64_sign` (`0x00`, bits `[6:0]`)
+                // to `RegisterReader::aarch64_sign`. Local AArch64 executes the matching
+                // PAC instruction when the CPU advertises `HWCAP_PACA` or `HWCAP_PACG`;
+                // 4-byte expressions, unknown sub-operations or keys, missing HWCAPs,
+                // remote cursors and non-AArch64 targets return `-UNW_EBADVERSION`,
+                // whereas libunwind rejects opcode `0xea` with `-UNW_EINVAL`.
+                // Why: libunwind (commit 80cf9885) does not implement `DW_OP_AARCH64_operation`.
+                if addr_size != 8 {
+                    return Err(UnwindError::BadVersion);
+                }
+                let sub_op = read_uleb128(expr_mem, &mut cur, Some(end))?;
+                if sub_op & 0x7f != DW_SUB_OP_AARCH64_SIGN {
+                    return Err(UnwindError::BadVersion);
+                }
+                let key_code = read_uleb128(expr_mem, &mut cur, Some(end))?;
+                let key = AArch64SignKey::from_operand(key_code).ok_or(UnwindError::BadVersion)?;
+                let addr = pop(&stack, &mut sp)?;
+                let salt = pop(&stack, &mut sp)?;
+                let signed = regs.aarch64_sign(key, addr, salt)?;
+                push(&mut stack, &mut sp, signed)?;
+            }
             DW_OP_NOP => {}
             _ => return Err(UnwindError::BadVersion),
         }
@@ -1014,5 +1086,155 @@ mod tests {
             0x1000,
         );
         assert_eq!(got, Ok(ExprResult::Address(0x1200)));
+    }
+
+    #[test]
+    fn aarch64_sign_operation_checks_operands_stack_and_delegates() {
+        struct MockSigner;
+
+        impl RegisterReader for MockSigner {
+            fn read_dwarf_reg(&self, _dwarf_reg: u64) -> Result<u64, UnwindError> {
+                Err(UnwindError::BadReg)
+            }
+
+            fn aarch64_sign(
+                &self,
+                key: AArch64SignKey,
+                addr: u64,
+                salt: u64,
+            ) -> Result<u64, UnwindError> {
+                Ok(((key as u64) << 56) ^ addr.rotate_left(1) ^ salt)
+            }
+        }
+
+        let eval_with = |regs: &dyn RegisterReader, addr_size: u8, bytes: &[u8]| {
+            let mem = SliceMemory::new(0, bytes);
+            eval_expression(&mem, &mem, regs, addr_size, 0, bytes.len() as u64, None)
+        };
+
+        let signer = MockSigner;
+        let default_regs = DummyRegs([0; 17]);
+        // Push salt (0x12) first, then addr (0x34), matching AADWARF64 §4.5:
+        // top of stack is addr (popped first), second entry is salt (popped second).
+        for (code, key) in [
+            (0x00, AArch64SignKey::InstructionA),
+            (0x01, AArch64SignKey::InstructionB),
+            (0x02, AArch64SignKey::DataA),
+            (0x03, AArch64SignKey::DataB),
+            (0x04, AArch64SignKey::Generic),
+        ] {
+            let expr = [
+                DW_OP_CONST1U,
+                0x12,
+                DW_OP_CONST1U,
+                0x34,
+                DW_OP_AARCH64_OPERATION,
+                DW_SUB_OP_AARCH64_SIGN as u8,
+                code,
+            ];
+            let expected = ((key as u64) << 56) ^ 0x34u64.rotate_left(1) ^ 0x12;
+            assert_eq!(
+                eval_with(&signer, 8, &expr),
+                Ok(ExprResult::Address(expected))
+            );
+            assert_eq!(
+                eval_with(&default_regs, 8, &expr),
+                Err(UnwindError::BadVersion)
+            );
+            assert_eq!(eval_with(&signer, 4, &expr), Err(UnwindError::BadVersion));
+        }
+
+        // Truncated sub-op and key operands.
+        assert_eq!(
+            eval_with(&signer, 8, &[DW_OP_AARCH64_OPERATION]),
+            Err(UnwindError::BadFrame)
+        );
+        assert_eq!(
+            eval_with(&signer, 8, &[DW_OP_AARCH64_OPERATION, 0x00]),
+            Err(UnwindError::BadFrame)
+        );
+        // Bits [6:0] select the sub-op: 128 (`0x80, 0x01`) still selects sign (0).
+        let expected_ia =
+            ((AArch64SignKey::InstructionA as u64) << 56) ^ 0x34u64.rotate_left(1) ^ 0x12;
+        assert_eq!(
+            eval_with(
+                &signer,
+                8,
+                &[
+                    DW_OP_CONST1U,
+                    0x12,
+                    DW_OP_CONST1U,
+                    0x34,
+                    DW_OP_AARCH64_OPERATION,
+                    0x80,
+                    0x01,
+                    0x00
+                ]
+            ),
+            Ok(ExprResult::Address(expected_ia))
+        );
+        // Unknown low-7-bit sub-ops (0x01 and 0x81, 0x01 = 129) and unknown key (0x05).
+        assert_eq!(
+            eval_with(
+                &signer,
+                8,
+                &[
+                    DW_OP_CONST1U,
+                    1,
+                    DW_OP_CONST1U,
+                    2,
+                    DW_OP_AARCH64_OPERATION,
+                    0x01,
+                    0x00
+                ]
+            ),
+            Err(UnwindError::BadVersion)
+        );
+        assert_eq!(
+            eval_with(
+                &signer,
+                8,
+                &[
+                    DW_OP_CONST1U,
+                    1,
+                    DW_OP_CONST1U,
+                    2,
+                    DW_OP_AARCH64_OPERATION,
+                    0x81,
+                    0x01,
+                    0x00
+                ]
+            ),
+            Err(UnwindError::BadVersion)
+        );
+        assert_eq!(
+            eval_with(
+                &signer,
+                8,
+                &[
+                    DW_OP_CONST1U,
+                    1,
+                    DW_OP_CONST1U,
+                    2,
+                    DW_OP_AARCH64_OPERATION,
+                    0x00,
+                    0x05
+                ]
+            ),
+            Err(UnwindError::BadVersion)
+        );
+        // Stack underflow with 0 or 1 items.
+        assert_eq!(
+            eval_with(&signer, 8, &[DW_OP_AARCH64_OPERATION, 0x00, 0x00]),
+            Err(UnwindError::BadFrame)
+        );
+        assert_eq!(
+            eval_with(
+                &signer,
+                8,
+                &[DW_OP_CONST1U, 1, DW_OP_AARCH64_OPERATION, 0x00, 0x00]
+            ),
+            Err(UnwindError::BadFrame)
+        );
     }
 }

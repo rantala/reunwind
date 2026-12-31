@@ -960,6 +960,14 @@ Fail when DW_OP_breg0..31 or DW_OP_bregx reads a register that the target does n
 
 Code: `crates/reunwind-dwarf/src/expr.rs`
 
+## `aarch64-dw-op-operation` (AADWARF64 §4.5)
+
+Decode `DW_OP_AARCH64_operation` (`0xea`) for 8-byte DWARF address sizes and delegate sub-operation `DW_SUB_OP_AARCH64_sign` (`0x00`, bits `[6:0]`) to `RegisterReader::aarch64_sign`. Local AArch64 executes the matching PAC instruction when the CPU advertises `HWCAP_PACA` or `HWCAP_PACG`; 4-byte expressions, unknown sub-operations or keys, missing HWCAPs, remote cursors and non-AArch64 targets return `-UNW_EBADVERSION`, whereas libunwind rejects opcode `0xea` with `-UNW_EINVAL`.
+
+**Why:** libunwind ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) does not implement `DW_OP_AARCH64_operation`.
+
+Code: `crates/reunwind-dwarf/src/expr.rs`, `crates/reunwind-os/src/local_dwarf.rs`
+
 ## `missing-cfa-rule` (DWARF 5 §6.4.1)
 
 Return UNW_EBADFRAME when CFI never defines a CFA. The pinned libunwind asserts in builds with assertions enabled and tries to evaluate a missing rule otherwise.

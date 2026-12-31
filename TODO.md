@@ -25,41 +25,6 @@ systems disappear.
 
 See [target scope](AGENTS.md#target-scope) for exclusions.
 
-## December 2026 crate review
-
-The initial reviews covered all 23 `unwind-*` crates plus `libunwind-cabi`,
-`libunwind-cabi-aarch64` and `libunwind-cabi-arm` on December 19. Follow-up
-reviews covered the seven `reunwind-common-*` crates, the AArch64, Arm and
-LoongArch64 backends, the five remaining per-architecture `libunwind-cabi-*`
-crates, `libunwind-coredump-cabi`, `libunwind-ptrace-cabi` and
-`tools/elf-unwind-audit` on December 25. Differential checks used libunwind
-`9bec6eea`. Some failures also occur in the pin, so check the public
-contract and [document intentional differences](AGENTS.md#standards-precedence-and-deviation-tracking).
-
-On December 29, Muse Code Ember (high) reviewed all 35 workspace crates.
-Gemini Neon (xhigh) supplied a second review for 22 crates.
-The 13 crates with only a Muse report were `reunwind-arch-s390x`,
-`reunwind-cabi-build`, `reunwind-native-debug`, `reunwind-panic`,
-`libunwind-cabi-{arm,s390x,x86,x86_64}` and
-`reunwind-common-{aarch64,loongarch64,riscv,s390x,x86_64}`.
-
-**Reproduced** marks a failing check. **Verify** means the trigger or
-expected behaviour still needs checking. The other December 29 findings
-come from source review. Compare with the
-[documented behaviours](docs/intended-behaviour.md) and add a regression
-test for each fix.
-
-The review found no new work for `reunwind-core`, `reunwind-panic`,
-`reunwind-native-debug`, `reunwind-common-loongarch64` or
-`libunwind-cabi-{arm,s390x,x86,x86_64}`.
-
-| Area | Start with |
-| --- | --- |
-| [Cursor and architecture reviews](#cursor-and-architecture-reviews) | Local x86-64 resume and unaligned remote saves |
-| [Ptrace and coredump](#reunwind-ptrace) | Register transfers and unindexed images |
-| [Shared C ABI](#shared-c-abi) | Saved expressions and foreign address spaces |
-| [DWARF](#reunwind-dwarf) | Padded indexes and explicit accessor stops |
-
 ## Linux ptrace and coredump backends
 
 ### Verified native ports
@@ -79,14 +44,6 @@ access, three recovered frames and a second stop after resume.
 
 ## reunwind-dwarf
 
-- [ ] **AArch64 `DW_OP_AARCH64_operation` (`0xea`).** AADWARF64
-      (2025Q4/2026Q3 §4.5) defines `DW_OP_AARCH64_operation`
-      (`0xea`, sub-op `DW_SUB_OP_AARCH64_sign = 0x00`), which is currently
-      unrecognized in [expr.rs](crates/reunwind-dwarf/src/expr.rs) (while
-      the `'B'`, `'G'`, `'N'` CIE augmentations and
-      `DW_CFA_AARCH64_set_ra_state` `0x2b` are already handled). Track
-      producer adoption; PAC signing sub-operations cannot execute on
-      foreign-arch remote hosts because PAC keys are privileged.
 - Address-indexed rule caches must never cache walk-dependent evaluation
   failures (short sampled stack reads, unknown register values, or
   arithmetic overflow on corrupt stack values). Any future x86-64
@@ -162,7 +119,7 @@ kernels and retain the existing paths where the interfaces are unavailable.
   `-UNW_ENOINFO` from `get_proc_name`, leaving only the link register.
   A cancelled scan does the same and keeps the sampled SP. Unrecognized
   opcodes cancel it; `jal t0, __riscv_save_*` routines are followed. A perf short read ends
-  the walk only when the saved PC comes from a DWARF row.
+  the walk when the saved PC comes from a DWARF row or a scanned prologue.
 - Go binaries have no `.eh_frame` for Go code, but the Go linker emits DWARF
   CFI in a zlib-compressed (`SHF_COMPRESSED`) `.debug_frame` section
   (covering `runtime.main`, `runtime.goexit.abi0` and `main.stackGrow`)

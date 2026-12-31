@@ -469,6 +469,15 @@ impl RegisterReader for LocalCursor {
             None => self.read_reg(reg),
         }
     }
+
+    fn aarch64_sign(
+        &self,
+        key: reunwind_dwarf::AArch64SignKey,
+        addr: u64,
+        salt: u64,
+    ) -> Result<u64, UnwindError> {
+        reunwind_os::local_dwarf::aarch64_sign(key, addr, salt)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -499,6 +508,15 @@ impl RegisterReader for CapturedRegisters {
             .get(reg as usize)
             .copied()
             .ok_or(UnwindError::BadReg)
+    }
+
+    fn aarch64_sign(
+        &self,
+        key: reunwind_dwarf::AArch64SignKey,
+        addr: u64,
+        salt: u64,
+    ) -> Result<u64, UnwindError> {
+        reunwind_os::local_dwarf::aarch64_sign(key, addr, salt)
     }
 }
 

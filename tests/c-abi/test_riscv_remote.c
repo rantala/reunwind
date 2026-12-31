@@ -22,11 +22,15 @@
    - A caller without CFI does not reuse the RA slot that supplied its own PC
      (`riscv-consumed-ra`). The pin reports that frame twice.
    - Also covers the zRS return column, register-state replay, resume and name lookups.
+   - Mirrors RV64 Zicfiss (`DW_CFA_expression ra: DW_OP_bregx 4113, 0`) to confirm
+     the walk stops with `-UNW_EBADREG` instead of fabricating a caller from `x1`
+     (`expression-unknown-register`).
    - A registered DYNAMIC procedure is reported by IP and for a cursor
      (test_remote_dynamic.h, `remote-dyn-cursor-proc-info`).
    - Only a zero accessor status is a success, and an unreadable or rejected
      register prevents resume (test_remote_access.h, `remote-resume-errors`).
-   `--pinned` skips the vector CFA, the stricter short-read checks, the stop and the resume errors. */
+   `--pinned` skips the vector CFA, the stricter short-read checks, the stop and the
+   resume errors, and maps Zicfiss column 4113 to hardwired-zero `x0`. */
 
 #define _GNU_SOURCE
 #include <assert.h>
@@ -743,6 +747,39 @@ static void check_signal_return_column(unw_addr_space_t as, int pinned)
     assert(reg_value(&cursor, UNW_REG_IP) == STOPPED_PC);
 }
 
+static void check_zicfiss_stop(unw_addr_space_t as, int pinned)
+{
+    /* Mirrors perf-backtrace-test-progs src/riscv64/zicfiss.S:
+       CFA = sp + 16, DW_CFA_expression ra: DW_OP_bregx 4113 (ssp, CSR 0x011 + 4096), 0. */
+    static const unsigned char zicfiss_eh_frame[] = {
+        0x10, 0, 0, 0,  0, 0, 0, 0,  1, 'z', 'R', 0,
+        1, 0x78, 1, 1, 0x1b,  0x0c, 2, 16,
+        0x18, 0, 0, 0,  0x18, 0, 0, 0,  0xe4, 0xcf, 0xff, 0xff,
+        0, 1, 0, 0,  0,  0x10, 0x01, 0x04, 0x92, 0x91, 0x20, 0x00,  0, 0, 0, 0,
+        0, 0, 0, 0,  0, 0, 0, 0,
+    };
+    struct fixture f = {
+        .regs = {
+            [UNW_RISCV_PC] = STOPPED_PC,
+            [UNW_RISCV_X1] = INCOMING_RA,
+            [UNW_RISCV_X2] = STACK_ADDR,
+            [UNW_RISCV_X8] = 0,
+        },
+        .stack = {0, CODE_END},
+        .cfi = zicfiss_eh_frame,
+        .cfi_size = sizeof(zicfiss_eh_frame),
+        .fde_offset = 20,
+    };
+    unw_cursor_t cursor;
+    assert(unw_init_remote(&cursor, as, &f) == 0);
+    /* expression-unknown-register: libunwind maps column 4113 to X0 (hardwired
+       0), turning DWARF_MEM_LOC(0) into DWARF_NULL_LOC (end-of-stack IP = 0). */
+    int rc = unw_step(&cursor);
+    assert(rc == (pinned ? 0 : -UNW_EBADREG));
+    assert(reg_value(&cursor, UNW_REG_IP) == (pinned ? 0 : STOPPED_PC));
+    assert(reg_value(&cursor, UNW_REG_SP) == (pinned ? STACK_ADDR + 16 : STACK_ADDR));
+}
+
 struct captured_state {
     void *data;
     int rows;
@@ -930,6 +967,9 @@ int main(int argc, char **argv)
     check_unwind(as, pinned);
     unw_flush_cache(as, 0, 0);
     check_signal_return_column(as, pinned);
+    unw_flush_cache(as, 0, 0);
+    check_zicfiss_stop(as, pinned);
+    unw_flush_cache(as, 0, 0);
     check_reg_state_and_resume(as, pinned);
     check_metadata(as, pinned);
     if (!pinned) {

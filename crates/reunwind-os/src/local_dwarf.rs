@@ -369,6 +369,104 @@ pub fn live_vector_granule() -> Option<u64> {
     Some(bytes / 8)
 }
 
+/// Execute `DW_OP_AARCH64_operation` (`0xea`) sub-operation
+/// `DW_SUB_OP_AARCH64_sign` (`0x00`, AADWARF64 §4.5) using the calling
+/// thread's pointer authentication keys when the CPU advertises support.
+#[cfg(target_arch = "aarch64")]
+pub fn aarch64_sign(
+    key: reunwind_dwarf::AArch64SignKey,
+    mut addr: u64,
+    salt: u64,
+) -> Result<u64, UnwindError> {
+    use reunwind_dwarf::AArch64SignKey;
+
+    // DEVIATION(aarch64-dw-op-operation, AADWARF64 §4.5): Sign with the
+    // calling thread's PAC keys only when `HWCAP_PACA` or `HWCAP_PACG` is set.
+    // Linux arm64 uapi/asm/hwcap.h and FreeBSD arm64 <machine/elf.h> agree on these bits.
+    const HWCAP_PACA: core::ffi::c_ulong = 1 << 30;
+    const HWCAP_PACG: core::ffi::c_ulong = 1 << 31;
+
+    let caps = crate::sys::hwcap();
+    match key {
+        AArch64SignKey::InstructionA => {
+            if caps & HWCAP_PACA == 0 {
+                return Err(UnwindError::BadVersion);
+            }
+            // SAFETY: HWCAP_PACA permits PACIA; the instruction modifies only `addr`.
+            unsafe {
+                core::arch::asm!(
+                    ".arch_extension pauth",
+                    "pacia {addr}, {salt}",
+                    addr = inout(reg) addr,
+                    salt = in(reg) salt,
+                    options(nomem, nostack, preserves_flags),
+                );
+            }
+        }
+        AArch64SignKey::InstructionB => {
+            if caps & HWCAP_PACA == 0 {
+                return Err(UnwindError::BadVersion);
+            }
+            // SAFETY: HWCAP_PACA permits PACIB; the instruction modifies only `addr`.
+            unsafe {
+                core::arch::asm!(
+                    ".arch_extension pauth",
+                    "pacib {addr}, {salt}",
+                    addr = inout(reg) addr,
+                    salt = in(reg) salt,
+                    options(nomem, nostack, preserves_flags),
+                );
+            }
+        }
+        AArch64SignKey::DataA => {
+            if caps & HWCAP_PACA == 0 {
+                return Err(UnwindError::BadVersion);
+            }
+            // SAFETY: HWCAP_PACA permits PACDA; the instruction modifies only `addr`.
+            unsafe {
+                core::arch::asm!(
+                    ".arch_extension pauth",
+                    "pacda {addr}, {salt}",
+                    addr = inout(reg) addr,
+                    salt = in(reg) salt,
+                    options(nomem, nostack, preserves_flags),
+                );
+            }
+        }
+        AArch64SignKey::DataB => {
+            if caps & HWCAP_PACA == 0 {
+                return Err(UnwindError::BadVersion);
+            }
+            // SAFETY: HWCAP_PACA permits PACDB; the instruction modifies only `addr`.
+            unsafe {
+                core::arch::asm!(
+                    ".arch_extension pauth",
+                    "pacdb {addr}, {salt}",
+                    addr = inout(reg) addr,
+                    salt = in(reg) salt,
+                    options(nomem, nostack, preserves_flags),
+                );
+            }
+        }
+        AArch64SignKey::Generic => {
+            if caps & HWCAP_PACG == 0 {
+                return Err(UnwindError::BadVersion);
+            }
+            // SAFETY: HWCAP_PACG permits PACGA; the instruction modifies only `addr`.
+            unsafe {
+                core::arch::asm!(
+                    ".arch_extension pauth",
+                    "pacga {addr}, {addr}, {salt}",
+                    addr = inout(reg) addr,
+                    salt = in(reg) salt,
+                    options(nomem, nostack, preserves_flags),
+                );
+            }
+        }
+    }
+    Ok(addr)
+}
+
 #[cfg(test)]
 mod eh_hdr_tests {
     use super::*;

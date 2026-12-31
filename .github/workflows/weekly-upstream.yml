@@ -1,0 +1,806 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+
+name: Weekly upstream watch
+
+# Early-warning runs against moving external projects (Linux master, perf HEAD,
+# upstream libunwind, Rust beta/nightly, rolling distros, latest strace/Go, and
+# unlocked crate updates). PR and push CI stay pinned and deterministic.
+on:
+  schedule:
+    - cron: '23 21 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+env:
+  RUSTUP_TOOLCHAIN: stable
+  DEBUGINFOD_URLS: ''
+
+jobs:
+  perf-x86_64:
+    name: Linux HEAD perf (x86-64)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Initialize libunwind and the perf workloads
+        run: git submodule update --init --depth 1 vendor/libunwind vendor/perf-backtrace-test-progs
+      - name: Install Rust and build dependencies
+        run: |
+          rustup toolchain install stable --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y bison flex libdw-dev libelf-dev libtraceevent-dev lld meson ninja-build pkg-config
+      - name: Build the pinned reference libraries
+        run: |
+          meson setup target/ci-reference vendor/libunwind -Ddocumentation=disabled -Ddebug_frame=enabled
+          ninja -C target/ci-reference src/libunwind.so.11.0.0 src/libunwind-x86_64.so.11.0.0
+      - name: Stage reunwind libraries
+        run: |
+          ./scripts/verify-phase0.sh --smoke
+          cargo build --locked -p libunwind-ptrace-cabi
+          stage="$PWD/target/abi-smoke"
+          cp target/debug/libunwind_ptrace.so "$stage/lib/libunwind-ptrace.so.0"
+          ln -s libunwind-ptrace.so.0 "$stage/lib/libunwind-ptrace.so"
+          ln -s libunwind-x86_64.so "$stage/lib/libunwind-generic.so"
+          echo "STAGE=$stage" >>"$GITHUB_ENV"
+      - name: Build Linux HEAD perf
+        working-directory: ${{ runner.temp }}
+        run: |
+          git init -q linux
+          git -C linux sparse-checkout set tools scripts include/uapi include/linux arch lib kernel/bpf
+          git -C linux fetch -q --depth 1 --filter=blob:none https://github.com/torvalds/linux.git master
+          git -C linux checkout -q FETCH_HEAD
+          {
+              printf '### Linux HEAD perf (x86-64)\n\n'
+              printf -- '- Commit: `%s`\n' "$(git -C linux rev-parse HEAD)"
+              printf -- '- Describe: `%s`\n\n' "$(git -C linux describe --tags --always)"
+          } >>"$GITHUB_STEP_SUMMARY"
+          mkdir -p perf
+          make -s -C linux/tools/perf O="$PWD/perf" -j"$(nproc)" LIBUNWIND=1 LIBUNWIND_DIR="$STAGE" \
+              NO_LIBBPF=1 BUILD_BPF_SKEL=0 NO_LIBPYTHON=1 NO_LIBPERL=1 NO_JEVENTS=1 WERROR=0
+          LD_LIBRARY_PATH="$STAGE/lib" ldd perf/perf | grep -F "$STAGE/lib/libunwind-x86_64.so.11" >/dev/null
+      - name: Run perf DWARF, FP, and stack checks
+        run: |
+          sudo sysctl kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          perf="$RUNNER_TEMP/perf/perf"
+          LD_LIBRARY_PATH="$STAGE/lib" "$perf" test -v dwarf 2>&1 | tee "$RUNNER_TEMP/perf-test.log"
+          grep -Eq '(dwarf unwind|libunwind) +: Ok' "$RUNNER_TEMP/perf-test.log"
+          ./scripts/verify-perf-fp.sh "$perf" "$STAGE/lib"
+          PERF="$perf" REF_LIB="$PWD/target/ci-reference/src" RUST_LIB="$STAGE/lib" ./scripts/verify-perf-stack.sh
+          # verify-perf-container.sh is omitted here: Linux 7.4 perf's
+          # dso__find_binary_type_locked() omits nsinfo__mountns_enter() for
+          # host-to-container DSOs, and passing pinned libunwind also diverges
+          # on missing-library unwinding due to step-into-unmapped-code.
+          # packages.yml runs verify-container-replay.sh on PRs and weekly.
+
+  perf-aarch64:
+    name: Linux HEAD perf (AArch64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Initialize the libunwind submodule
+        run: git submodule update --init --depth 1 vendor/libunwind
+      - name: Install Rust and build dependencies
+        run: |
+          rustup toolchain install stable --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y bison flex libdw-dev libelf-dev libtraceevent-dev pkg-config
+      - name: Build and stage native AArch64 libraries
+        run: |
+          cargo build --locked -p libunwind-cabi -p libunwind-cabi-aarch64
+          stage="$PWD/target/aarch64-perf-stage"
+          rm -rf "$stage"
+          mkdir -p "$stage/lib" "$stage/include"
+          ./scripts/stage-headers.sh "$stage/include"
+          cp target/debug/libunwind.so "$stage/lib/libunwind.so.11"
+          ln -s libunwind.so.11 "$stage/lib/libunwind.so"
+          cp target/debug/libunwind_aarch64.so "$stage/lib/libunwind-aarch64.so.11"
+          ln -s libunwind-aarch64.so.11 "$stage/lib/libunwind-aarch64.so"
+          ln -s libunwind-aarch64.so "$stage/lib/libunwind-generic.so"
+          echo "STAGE=$stage" >>"$GITHUB_ENV"
+      - name: Build Linux HEAD perf
+        working-directory: ${{ runner.temp }}
+        run: |
+          git init -q linux
+          git -C linux sparse-checkout set tools scripts include/uapi include/linux arch lib kernel/bpf
+          git -C linux fetch -q --depth 1 --filter=blob:none https://github.com/torvalds/linux.git master
+          git -C linux checkout -q FETCH_HEAD
+          {
+              printf '### Linux HEAD perf (AArch64)\n\n'
+              printf -- '- Commit: `%s`\n' "$(git -C linux rev-parse HEAD)"
+              printf -- '- Describe: `%s`\n\n' "$(git -C linux describe --tags --always)"
+          } >>"$GITHUB_STEP_SUMMARY"
+          mkdir -p perf
+          make -s -C linux/tools/perf O="$PWD/perf" -j"$(nproc)" LIBUNWIND=1 LIBUNWIND_DIR="$STAGE" \
+              NO_LIBBPF=1 BUILD_BPF_SKEL=0 NO_LIBPYTHON=1 NO_LIBPERL=1 NO_JEVENTS=1 WERROR=0
+          LD_LIBRARY_PATH="$STAGE/lib" ldd perf/perf | grep -F "$STAGE/lib/libunwind-aarch64.so.11" >/dev/null
+      - name: Test native DWARF unwinding and record cross-arch workload
+        run: |
+          sudo sysctl kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          perf="$RUNNER_TEMP/perf/perf"
+          LD_LIBRARY_PATH="$STAGE/lib" "$perf" test -v dwarf 2>&1 | tee "$RUNNER_TEMP/perf-test.log"
+          grep -Eq '(dwarf unwind|libunwind) +: Ok' "$RUNNER_TEMP/perf-test.log"
+          wdir=/tmp/reunwind-arm64-workload
+          art="$RUNNER_TEMP/arm64-perf"
+          rm -rf "$wdir" "$art"
+          mkdir -p "$wdir" "$art/symfs"
+          cc -std=c11 -O2 -Wall -Wextra -Werror -fno-omit-frame-pointer \
+              -fno-optimize-sibling-calls -fasynchronous-unwind-tables \
+              tests/perf/perf_fp.c -o "$wdir/perf-fp"
+          LD_LIBRARY_PATH="$STAGE/lib" "$perf" record -q -N -e cpu-clock:u -F 199 \
+              --call-graph dwarf,16384 -m 512 -o "$art/arm64.perf.data" -- "$wdir/perf-fp"
+          LD_LIBRARY_PATH="$STAGE/lib" "$perf" script --unwind-style=libunwind --no-inline \
+              -F ip,sym -i "$art/arm64.perf.data" >"$RUNNER_TEMP/arm64.script"
+          awk '
+              function check() {
+                  if (first == "leaf") {
+                      samples++
+                      if (chain == "leaf middle outer main") matches++
+                  }
+                  first = chain = ""
+                  depth = 0
+              }
+              NF == 0 { check(); next }
+              ++depth == 1 { first = chain = $2; next }
+              depth <= 4 { chain = chain " " $2 }
+              END {
+                  check()
+                  printf "arm64 dwarf recovered leaf -> middle -> outer -> main in %d/%d leaf samples\n", matches, samples
+                  if (samples < 10 || matches != samples) exit 1
+              }
+          ' "$RUNNER_TEMP/arm64.script"
+          cp -L --parents "$wdir/perf-fp" "$art/symfs"
+          ldd "$wdir/perf-fp" | awk '$2 == "=>" && $3 ~ /^\// { print $3 } $1 ~ /^\// { print $1 }' |
+              sort -u | while IFS= read -r lib; do
+                  cp -L --parents "$lib" "$art/symfs"
+              done
+      - name: Upload AArch64 perf recording and symfs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: arm64-perf-recording
+          path: ${{ runner.temp }}/arm64-perf
+          retention-days: 7
+
+  perf-cross-arch-replay:
+    name: Cross-arch HEAD perf replay (AArch64 on x86-64)
+    needs: [perf-aarch64]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Initialize the libunwind submodule
+        run: git submodule update --init --depth 1 vendor/libunwind
+      - name: Download AArch64 perf recording
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: arm64-perf-recording
+          path: ${{ runner.temp }}/arm64-perf
+      - name: Install Rust and build dependencies
+        run: |
+          rustup toolchain install stable --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y abigail-tools bison flex libdw-dev libelf-dev libtraceevent-dev llvm meson ninja-build pkg-config
+      - name: Stage reunwind remote AArch64 backend
+        run: ./scripts/verify-remote.sh aarch64
+      - name: Build x86-64-hosted pinned AArch64 reference library
+        run: |
+          out="$PWD/target/ref-aarch64-remote"
+          rm -rf "$out"
+          mkdir -p "$out"
+          cat >"$out/cross.ini" <<'INI'
+          [binaries]
+          c = 'gcc'
+          cpp = 'g++'
+          ar = 'ar'
+          strip = 'strip'
+          [host_machine]
+          system = 'linux'
+          cpu_family = 'x86_64'
+          cpu = 'x86_64'
+          endian = 'little'
+          [target_machine]
+          system = 'linux'
+          cpu_family = 'aarch64'
+          cpu = 'aarch64'
+          endian = 'little'
+          INI
+          meson setup "$out" vendor/libunwind --cross-file "$out/cross.ini" \
+              -Ddocumentation=disabled -Ddebug_frame=disabled
+          ninja -C "$out" src/libunwind-aarch64.so.11.0.0
+      - name: Build Linux HEAD perf on x86-64
+        working-directory: ${{ runner.temp }}
+        run: |
+          git init -q linux
+          git -C linux sparse-checkout set tools scripts include/uapi include/linux arch lib kernel/bpf
+          git -C linux fetch -q --depth 1 --filter=blob:none https://github.com/torvalds/linux.git master
+          git -C linux checkout -q FETCH_HEAD
+          mkdir -p perf
+          make -s -C linux/tools/perf O="$PWD/perf" -j"$(nproc)" LIBUNWIND=1 \
+              LIBUNWIND_DIR="$GITHUB_WORKSPACE/target/aarch64-remote-stage" \
+              NO_LIBBPF=1 BUILD_BPF_SKEL=0 NO_LIBPYTHON=1 NO_LIBPERL=1 NO_JEVENTS=1 WERROR=0
+      - name: Compare cross-arch replay against pinned libunwind
+        run: |
+          ./scripts/diff-remote-perf.sh aarch64 \
+              "$RUNNER_TEMP/perf/perf" \
+              "$PWD/target/aarch64-remote-stage/lib" \
+              "$PWD/target/ref-aarch64-remote/src" \
+              "$RUNNER_TEMP/arm64-perf/symfs" \
+              "$RUNNER_TEMP/arm64-perf/arm64.perf.data"
+
+  kernel-vms:
+    name: ${{ matrix.guest }} on Linux HEAD kernel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: aarch64, guest: aarch64-max, runner: ubuntu-26.04, packages: 'qemu-system-arm g++-aarch64-linux-gnu', targets: aarch64-unknown-linux-gnu }
+          - { arch: loongarch64, guest: loongarch64, runner: ubuntu-26.04, packages: 'qemu-system-misc qemu-efi-loongarch64 g++-loongarch64-linux-gnu', targets: loongarch64-unknown-linux-gnu }
+          - { arch: aarch64, guest: aarch64-64k, runner: ubuntu-24.04, packages: 'qemu-system-arm g++-aarch64-linux-gnu', targets: aarch64-unknown-linux-gnu }
+          - { arch: arm, guest: arm, runner: ubuntu-24.04, packages: 'qemu-system-arm g++-arm-linux-gnueabihf', targets: armv7-unknown-linux-gnueabihf }
+          - { arch: riscv, guest: riscv64, runner: ubuntu-24.04, packages: 'qemu-system-misc g++-riscv64-linux-gnu', targets: riscv64gc-unknown-linux-gnu }
+          - { arch: s390x, guest: s390x, runner: ubuntu-24.04, packages: 'qemu-system-s390x g++-s390x-linux-gnu', targets: s390x-unknown-linux-gnu }
+          - { arch: x86_64, guest: x86_64, runner: ubuntu-26.04, packages: 'qemu-system-x86', targets: x86_64-unknown-linux-gnu }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Initialize the libunwind submodule
+        run: git submodule update --init --depth 1 vendor/libunwind
+      - name: Install Rust, cross tools, and QEMU
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add ${{ matrix.targets }}
+          sudo apt-get update
+          sudo apt-get install -y abigail-tools bc bison cpio flex kmod libelf-dev libssl-dev llvm meson ninja-build qemu-user ripgrep zstd ${{ matrix.packages }}
+      - name: Build guest kernel from Linux HEAD
+        run: |
+          git clone -q --depth 1 --single-branch https://github.com/torvalds/linux.git "$RUNNER_TEMP/linux"
+          {
+              printf '### Kernel VM: `%s`\n\n' '${{ matrix.guest }}'
+              printf -- '- Linux commit: `%s`\n' "$(git -C "$RUNNER_TEMP/linux" rev-parse HEAD)"
+              printf -- '- Describe: `%s`\n\n' "$(git -C "$RUNNER_TEMP/linux" describe --tags --always)"
+          } >>"$GITHUB_STEP_SUMMARY"
+          KERNEL_SOURCE="$RUNNER_TEMP/linux" ./scripts/qemu-vm.sh prepare ${{ matrix.guest }}
+          rm -rf "$RUNNER_TEMP/linux"
+      - name: Verify cross target in guest VM
+        if: matrix.guest != 'x86_64'
+        run: |
+          ./scripts/verify-target.sh ${{ matrix.arch }} --vm ${{ matrix.guest }} 2>&1 | tee "$RUNNER_TEMP/vm.log"
+          if [[ '${{ matrix.guest }}' == aarch64-max ]] && grep -Fq 'SKIP: upstream-vg-fallback' "$RUNNER_TEMP/vm.log"; then
+              echo "ERROR: upstream-vg-fallback unexpectedly skipped on aarch64-max" >&2
+              exit 1
+          fi
+      - name: Verify live core socket records in x86_64 VM
+        if: matrix.guest == 'x86_64'
+        run: |
+          cargo build --locked -p libunwind-cabi -p libunwind-cabi-x86_64 -p libunwind-coredump-cabi
+          stage="$PWD/target/x86_64-vm-stage"
+          rm -rf "$stage"
+          mkdir -p "$stage/lib" "$stage/bin"
+          ./scripts/stage-headers.sh "$stage/include"
+          cp target/debug/libunwind.so "$stage/lib/libunwind.so.11"
+          ln -s libunwind.so.11 "$stage/lib/libunwind.so"
+          cp target/debug/libunwind_x86_64.so "$stage/lib/libunwind-x86_64.so.11"
+          ln -s libunwind-x86_64.so.11 "$stage/lib/libunwind-x86_64.so"
+          cp target/debug/libunwind_coredump.so "$stage/lib/libunwind-coredump.so.0"
+          ln -s libunwind-coredump.so.0 "$stage/lib/libunwind-coredump.so"
+          cc -std=c11 -O2 -Wall -Wextra -Werror -I"$stage/include" tests/c-abi/coredump_records.c \
+              -L"$stage/lib" -Wl,-rpath-link,"$stage/lib" -lunwind-coredump -lunwind-x86_64 -lunwind \
+              -o "$stage/bin/coredump-records"
+          trap './scripts/qemu-vm.sh stop x86_64' EXIT
+          ./scripts/qemu-vm.sh start x86_64 "$stage"
+          ./scripts/qemu-vm.sh run x86_64 /bin/busybox uname -rm
+          ./scripts/qemu-vm.sh run x86_64 -E "LD_LIBRARY_PATH=$stage/lib" \
+              /bin/sh -c 'old=$(cat /proc/sys/kernel/core_pattern); trap "printf \"%s\n\" \"\$old\" >/proc/sys/kernel/core_pattern" EXIT; echo @@/tmp/reunwind-core.sock >/proc/sys/kernel/core_pattern; "$1" --live' \
+              sh "$stage/bin/coredump-records"
+
+  upstream-libunwind:
+    name: Upstream libunwind drift watch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Initialize the libunwind submodule
+        run: git submodule update --init --depth 1 vendor/libunwind
+      - name: Install Rust and build tools
+        run: |
+          rustup toolchain install stable --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y abigail-tools lld meson ninja-build
+      - name: Check upstream libunwind public surface and differential
+        run: ./scripts/check-upstream-libunwind.sh --out "$RUNNER_TEMP/upstream-libunwind" --summary "$GITHUB_STEP_SUMMARY"
+      - name: Upload drift reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: upstream-libunwind-drift
+          path: ${{ runner.temp }}/upstream-libunwind
+          retention-days: 14
+          if-no-files-found: ignore
+
+  rust-future:
+    name: Rust beta, nightly stack, and FreeBSD Tier-3
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Initialize the libunwind submodule
+        run: git submodule update --init --depth 1 vendor/libunwind
+      - name: Install beta and nightly Rust
+        run: |
+          rustup toolchain install beta --profile minimal --component clippy,rustfmt
+          rustup toolchain install nightly --profile minimal --component clippy,rust-src
+          {
+              printf '### Future Rust toolchains\n\n'
+              printf -- '- beta: `%s`\n' "$(rustc +beta --version)"
+              printf -- '- nightly: `%s`\n\n' "$(rustc +nightly --version)"
+          } >>"$GITHUB_STEP_SUMMARY"
+      - name: Lint, test, and document with beta
+        env:
+          RUSTUP_TOOLCHAIN: beta
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+          cargo doc --workspace --locked --no-deps
+      - name: Check release signal-stack usage on beta and nightly
+        run: |
+          RUSTUP_TOOLCHAIN=beta REUNWIND_PROFILE=release RUSTFLAGS=-Cforce-unwind-tables=yes \
+              ./scripts/verify-phase0.sh --smoke
+          RUSTUP_TOOLCHAIN=nightly REUNWIND_PROFILE=release RUSTFLAGS=-Cforce-unwind-tables=yes \
+              CARGO_TARGET_DIR="$RUNNER_TEMP/nightly-target" ./scripts/verify-phase0.sh --smoke
+      - name: Lint FreeBSD Tier-3 targets on nightly
+        run: |
+          FREEBSD_TARGET=riscv64gc-unknown-freebsd ./scripts/check-freebsd.sh
+          FREEBSD_TARGET=armv7-unknown-freebsd ./scripts/check-freebsd.sh
+
+  deps-audit:
+    name: Crate advisories and unlocked dependency check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Initialize the libunwind submodule
+        run: git submodule update --init --depth 1 vendor/libunwind
+      - name: Install Rust and cargo-audit
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          cargo install --locked cargo-audit@0.23.0
+      - name: Audit root and fuzz lockfiles
+        run: |
+          cargo audit
+          cargo audit --file fuzz/Cargo.lock
+      - name: Test with unlocked dependencies
+        run: |
+          copy="$RUNNER_TEMP/unlocked"
+          rm -rf "$copy"
+          mkdir -p "$copy"
+          cp -a . "$copy/"
+          rm -rf "$copy/.git" "$copy/target"
+          cp "$copy/Cargo.lock" "$RUNNER_TEMP/Cargo.lock.before"
+          (
+              cd "$copy"
+              cargo update
+              {
+                  printf '### Unlocked dependency diff\n\n```diff\n'
+                  diff -u "$RUNNER_TEMP/Cargo.lock.before" Cargo.lock || true
+                  printf '```\n\n'
+              } >>"$GITHUB_STEP_SUMMARY"
+              cargo clippy --workspace --all-targets -- -D warnings
+              cargo test --workspace
+          )
+      - name: Report watched crate versions
+        run: |
+          python3 - <<'PY' >>"$GITHUB_STEP_SUMMARY"
+          import json
+          import tomllib
+          import urllib.request
+
+          watched = ["libc", "miniz_oxide", "proptest", "ruzstd", "xz4rust", "zstd-zero"]
+          with open("Cargo.lock", "rb") as f:
+              lock = tomllib.load(f)
+          locked = {}
+          for pkg in lock.get("package", []):
+              if pkg["name"] in watched:
+                  locked.setdefault(pkg["name"], []).append(pkg["version"])
+
+          print("### Watched crate versions\n")
+          print("| Crate | Locked | Latest stable |")
+          print("| --- | --- | --- |")
+          for name in watched:
+              req = urllib.request.Request(
+                  f"https://crates.io/api/v1/crates/{name}",
+                  headers={"User-Agent": "reunwind-ci (https://github.com/rantala/reunwind)"},
+              )
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  latest = json.load(resp)["crate"]["max_stable_version"]
+              cur = ", ".join(locked.get(name, ["(not in lock)"]))
+              print(f"| `{name}` | `{cur}` | `{latest}` |")
+          print()
+          PY
+
+  audit-rolling:
+    name: elf-unwind-audit (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: ubuntu-devel-amd64, runner: ubuntu-24.04, image: 'ubuntu:devel' }
+          - { name: fedora-rawhide-amd64, runner: ubuntu-24.04, image: 'fedora:rawhide' }
+          - { name: alpine-edge-amd64, runner: ubuntu-24.04, image: 'alpine:edge' }
+          - { name: ubuntu-devel-arm64, runner: ubuntu-24.04-arm, image: 'ubuntu:devel' }
+          - { name: gcc-latest-amd64, runner: ubuntu-24.04, image: 'gcc:latest' }
+          - { name: gcc-latest-arm64, runner: ubuntu-24.04-arm, image: 'gcc:latest' }
+          - { name: gcc-latest-arm, runner: ubuntu-24.04, image: 'gcc:latest', platform: 'linux/arm/v7' }
+          - { name: gcc-latest-s390x, runner: ubuntu-24.04, image: 'gcc:latest', platform: 'linux/s390x' }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust and LLVM tools
+        run: |
+          rustup toolchain install stable --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y llvm
+      - name: Scan container image unwind tables
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          pull_args=()
+          audit_args=()
+          if [[ -n $PLATFORM ]]; then
+              pull_args=(--platform "$PLATFORM")
+              audit_args=(--platform "$PLATFORM")
+          fi
+          docker pull "${pull_args[@]}" "${{ matrix.image }}"
+          ./scripts/elf-unwind-audit.sh --image "${{ matrix.image }}" "${audit_args[@]}" --jobs 4 --out "$RUNNER_TEMP/audit"
+          {
+              printf '### elf-unwind-audit: `%s`\n\n```text\n' '${{ matrix.name }}'
+              cat "$RUNNER_TEMP/audit/summary.txt"
+              printf '```\n\n'
+          } >>"$GITHUB_STEP_SUMMARY"
+          docker image rm -f "${{ matrix.image }}" >/dev/null 2>&1 || true
+
+  gcc-latest-cabi:
+    name: GCC latest C ABI (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Initialize the libunwind submodule
+        run: git submodule update --init --depth 1 vendor/libunwind
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Pull official gcc:latest image
+        run: docker pull gcc:latest
+      - name: Check headers and C ABI fixtures with GCC latest
+        run: ./scripts/verify-gcc-container.sh --image gcc:latest --summary "$GITHUB_STEP_SUMMARY"
+
+  consumers-latest:
+    name: Latest strace, Go, and Alpine musl
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Initialize the libunwind submodule
+        run: git submodule update --init --depth 1 vendor/libunwind
+      - name: Install Rust and build dependencies
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add x86_64-unknown-linux-musl
+          sudo apt-get update
+          sudo apt-get install -y autoconf automake gawk lld musl-tools pkg-config
+      - name: Stage reunwind libraries
+        run: |
+          ./scripts/verify-phase0.sh --smoke
+          cargo build --locked -p libunwind-ptrace-cabi
+          stage="$PWD/target/abi-smoke"
+          cp target/debug/libunwind_ptrace.so "$stage/lib/libunwind-ptrace.so.0"
+          ln -s libunwind-ptrace.so.0 "$stage/lib/libunwind-ptrace.so"
+          ln -s libunwind-x86_64.so "$stage/lib/libunwind-generic.so"
+          echo "STAGE=$stage" >>"$GITHUB_ENV"
+      - name: Build and verify latest strace master
+        working-directory: ${{ runner.temp }}
+        run: |
+          git clone -q --depth 1 https://github.com/strace/strace.git strace
+          printf '### Latest consumers\n\n- strace: `%s`\n' "$(git -C strace rev-parse HEAD)" >>"$GITHUB_STEP_SUMMARY"
+          cd strace
+          ./bootstrap
+          LD_LIBRARY_PATH="$STAGE/lib" ./configure --with-libunwind="$STAGE" --without-libdw \
+              --enable-mpers=no LDFLAGS="-L$STAGE/lib"
+          make -j"$(nproc)"
+          "$GITHUB_WORKSPACE/scripts/verify-strace.sh" "$PWD/src/strace" "$STAGE/lib"
+      - name: Verify latest upstream Go
+        run: |
+          go_dir="$RUNNER_TEMP/go-latest"
+          rm -rf "$go_dir"
+          mkdir -p "$go_dir"
+          python3 - "$go_dir" <<'PY'
+          import hashlib
+          import json
+          import os
+          import sys
+          import urllib.request
+
+          out_dir = sys.argv[1]
+          with urllib.request.urlopen("https://go.dev/dl/?mode=json", timeout=30) as resp:
+              releases = json.load(resp)
+          release = next(r for r in releases if r.get("stable"))
+          archive = next(
+              f for f in release["files"]
+              if f.get("os") == "linux" and f.get("arch") == "amd64" and f.get("kind") == "archive"
+          )
+          dest = os.path.join(out_dir, archive["filename"])
+          with urllib.request.urlopen(f"https://go.dev/dl/{archive['filename']}", timeout=120) as resp:
+              data = resp.read()
+          digest = hashlib.sha256(data).hexdigest()
+          if digest != archive["sha256"]:
+              sys.exit(f"Go SHA-256 mismatch: expected {archive['sha256']}, got {digest}")
+          with open(dest, "wb") as f:
+              f.write(data)
+          print(dest)
+          PY
+          tarball=$(find "$go_dir" -maxdepth 1 -name 'go*.tar.gz' -print -quit)
+          tar -C "$go_dir" -xzf "$tarball"
+          export PATH="$go_dir/go/bin:$PATH"
+          printf -- '- Go: `%s`\n' "$(go version)" >>"$GITHUB_STEP_SUMMARY"
+          ./scripts/verify-go.sh
+      - name: Verify shared libraries under Alpine edge ld-musl
+        run: |
+          docker pull alpine:edge
+          printf -- '- Alpine: `%s`\n\n' "$(docker image inspect --format '{{index .RepoDigests 0}}' alpine:edge)" >>"$GITHUB_STEP_SUMMARY"
+          runner="$RUNNER_TEMP/alpine-musl-runner.sh"
+          cat >"$runner" <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          lib=$(realpath "$1")
+          prog=$(realpath "$2")
+          shift 2
+          root=$PWD
+          mounts=(-v "$root:$root" -w "$root")
+          if [[ $lib != "$root"/* ]]; then mounts+=(-v "$lib:$lib"); fi
+          prog_dir=$(dirname "$prog")
+          if [[ $prog_dir != "$root"/* && $prog_dir != "$lib"/* ]]; then mounts+=(-v "$prog_dir:$prog_dir"); fi
+          exec docker run --rm --cap-add=SYS_PTRACE --security-opt seccomp=unconfined \
+              "${mounts[@]}" alpine:edge env "LD_LIBRARY_PATH=$lib" "$prog" "$@"
+          SH
+          chmod +x "$runner"
+          MUSL_RUNNER="$runner" ./scripts/verify-musl-shared.sh
+
+  perf-matrix-curated:
+    name: Curated perf matrix (26.04 and devel)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Initialize libunwind and the perf workloads
+        run: git submodule update --init --depth 1 vendor/libunwind vendor/perf-backtrace-test-progs
+      - name: Install Rust and build dependencies
+        run: |
+          rustup toolchain install stable --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y bison flex libdw-dev libelf-dev libtraceevent-dev lld meson ninja-build pkg-config
+      - name: Build pinned reference libraries and stage reunwind
+        run: |
+          meson setup target/ci-reference vendor/libunwind -Ddocumentation=disabled -Ddebug_frame=enabled
+          ninja -C target/ci-reference src/libunwind.so.11.0.0 src/libunwind-x86_64.so.11.0.0
+          ./scripts/verify-phase0.sh --smoke
+          echo "STAGE=$PWD/target/abi-smoke" >>"$GITHUB_ENV"
+      - name: Build Linux HEAD perf
+        working-directory: ${{ runner.temp }}
+        run: |
+          git init -q linux
+          git -C linux sparse-checkout set tools scripts include/uapi include/linux arch lib kernel/bpf
+          git -C linux fetch -q --depth 1 --filter=blob:none https://github.com/torvalds/linux.git master
+          git -C linux checkout -q FETCH_HEAD
+          mkdir -p perf
+          make -s -C linux/tools/perf O="$PWD/perf" -j"$(nproc)" LIBUNWIND=1 LIBUNWIND_DIR="$STAGE" \
+              NO_LIBBPF=1 BUILD_BPF_SKEL=0 NO_LIBPYTHON=1 NO_LIBPERL=1 NO_JEVENTS=1 WERROR=0
+          rm -rf linux
+      - name: Run curated matrix for 26.04 and devel
+        run: |
+          sudo sysctl kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          perf="$RUNNER_TEMP/perf/perf"
+          curated='c-gcc-O2 c-clang-O2 c-gcc-O2-lld c-gcc-O2-mold c-gcc-O2-stripped c-gcc-O2-minidebuginfo c-gcc-O2-debugframe-gz c-gcc-O2-debugframe-zstd c-gcc-O2-no-eh-frame-hdr c-gcc-O2:c_signal rust-release go cfi-edge:signal_entry cfi-edge:val_offset cfi-edge:deref_size cfi-edge:def_cfa_after_expr cfi-edge:stack_dump cfi-edge:stack_dump_short'
+          failed=0
+          for rel in 26.04 devel; do
+              out="$RUNNER_TEMP/matrix/$rel"
+              mkdir -p "$out"
+              if ! EVENT=cpu-clock:u LIBDW=0 JOBS=4 OUT="$out" PERF="$perf" \
+                  REF_LIB="$PWD/target/ci-reference/src" RUST_LIB="$STAGE/lib" \
+                  PROGRAMS="$curated" ./scripts/perf-ubuntu-matrix.sh "$rel"; then
+                  failed=1
+              fi
+              if [[ -f $out/summary.txt ]]; then
+                  {
+                      printf '### Curated perf matrix: `ubuntu:%s`\n\n```text\n' "$rel"
+                      cat "$out/summary.txt"
+                      printf '```\n\n'
+                  } >>"$GITHUB_STEP_SUMMARY"
+              fi
+              if ! python3 - "$out" "$rel" <<'PY'
+          import os
+          import re
+          import sys
+
+          out, rel = sys.argv[1:]
+          raw_path = os.path.join(out, "summary.raw")
+          programs_path = os.path.join(out, rel, "programs.txt")
+          cmp_dir = os.path.join(out, rel, "cmp")
+          errors = []
+
+          if not os.path.isfile(raw_path):
+              sys.exit(f"ERROR: {rel} produced no summary.raw")
+          rows = [line.split() for line in open(raw_path, encoding="utf-8", errors="replace") if line.strip()]
+          if not rows:
+              sys.exit(f"ERROR: {rel} produced no summary.raw rows")
+
+          for row in rows:
+              if len(row) != 10:
+                  errors.append(f"malformed summary.raw row: {' '.join(row)}")
+                  continue
+              r_rel, prog, _pset, n, differ, srec, sref, srust, nforeign, foreign = row
+              rust_txt = os.path.join(cmp_dir, f"{prog}.rust.txt")
+              if int(n) <= 0:
+                  errors.append(f"{r_rel}/{prog}: zero samples ({n})")
+              if srec != "0":
+                  errors.append(f"{r_rel}/{prog}: record exited {srec}")
+              if srust != "0":
+                  errors.append(f"{r_rel}/{prog}: reunwind exited {srust}")
+              if nforeign != "0":
+                  errors.append(f"{r_rel}/{prog}: foreign DSO(s): {foreign}")
+              if sref != "0":
+                  print(f"NOTE: {r_rel}/{prog}: reference libunwind exited {sref}; reunwind exited {srust}")
+                  if not os.path.isfile(rust_txt) or os.path.getsize(rust_txt) == 0:
+                      errors.append(f"{r_rel}/{prog}: missing or empty reunwind report {rust_txt}")
+              elif int(differ) == int(n) and os.path.isfile(rust_txt) and os.path.getsize(rust_txt) == 0:
+                  errors.append(f"{r_rel}/{prog}: empty reunwind report {rust_txt}")
+
+          if not os.path.isfile(programs_path):
+              errors.append(f"{rel}: missing {programs_path}")
+              scenarios = []
+          else:
+              scenarios = [
+                  line.strip()
+                  for line in open(programs_path, encoding="utf-8", errors="replace")
+                  if ":" in line.strip()
+              ]
+          if not scenarios:
+              errors.append(f"{rel}: no program:scenario entries in programs.txt")
+
+          for entry in scenarios:
+              prog = entry.replace(":", ".")
+              chain_path = os.path.join(cmp_dir, f"{prog}.rust.chain")
+              if not os.path.isfile(chain_path):
+                  errors.append(f"{rel}/{prog}: missing {chain_path}")
+                  continue
+              re_sc = re.compile(rf"^{re.escape(prog)}(?: \S+)? libunwind: (\d+)/(\d+) chains matched$")
+              re_lm_hdr = re.compile(rf"^{re.escape(prog)}: (\d+) sample\(s\) in ")
+              re_lm_lu = re.compile(r"^  libunwind: (.+)$")
+              re_frac = re.compile(r"(\d+)/(\d+)$")
+              matched_any = False
+              lm_total = None
+              with open(chain_path, encoding="utf-8", errors="replace") as f:
+                  for raw_line in f:
+                      line = raw_line.rstrip("\r\n")
+                      if (
+                          "perf script (libunwind) failed" in line
+                          or "perf reported lost samples or chunks" in line
+                          or "from libunwind output" in line
+                          or "libunwind: missing " in line
+                          or "libunwind: no samples in " in line
+                          or f"{prog}: no samples in " in line
+                          or (("libunwind:" in line or "sample IPs:" in line) and "<unparsed> frame(s)" in line)
+                          or ("libunwind:" in line and "breakpoint samples" in line)
+                          or line.startswith(("Traceback ", "usage: ", "symbol map "))
+                          or ": error: " in line
+                          or ("expected a " in line and "stack dump" in line)
+                      ):
+                          errors.append(f"{rel}/{prog}: {line}")
+                          continue
+                      if m := re_sc.match(line):
+                          matched_any = True
+                          got, total = int(m.group(1)), int(m.group(2))
+                          if total <= 0 or got != total:
+                              errors.append(f"{rel}/{prog}: {line}")
+                      elif m := re_lm_hdr.match(line):
+                          lm_total = int(m.group(1))
+                      elif m := re_lm_lu.match(line):
+                          matched_any = True
+                          parts = [
+                              p.strip()
+                              for p in m.group(1).split(",")
+                              if p.strip() and not p.strip().startswith("stack root ")
+                          ]
+                          if not parts:
+                              errors.append(f"{rel}/{prog}: no landmarks in {line}")
+                              continue
+                          for part in parts:
+                              fm = re_frac.search(part)
+                              if not fm:
+                                  errors.append(f"{rel}/{prog}: unparsed landmark {part!r}")
+                                  continue
+                              got, total = int(fm.group(1)), int(fm.group(2))
+                              if total <= 0 or got != total or (lm_total is not None and total != lm_total):
+                                  errors.append(f"{rel}/{prog}: {part} (expected {lm_total})")
+              if not matched_any:
+                  errors.append(f"{rel}/{prog}: no libunwind scenario result in {chain_path}")
+
+          if errors:
+              for err in errors:
+                  print(f"ERROR: {err}", file=sys.stderr)
+              sys.exit(1)
+          PY
+              then
+                  failed=1
+              fi
+              docker image rm -f "ru-perf-matrix:$rel" "ubuntu:$rel" >/dev/null 2>&1 || true
+          done
+          exit "$failed"
+      - name: Upload matrix artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: perf-matrix-curated-failure
+          path: ${{ runner.temp }}/matrix
+          retention-days: 14
+          if-no-files-found: ignore
+
+  telemetry:
+    name: Deterministic CI telemetry
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Initialize the libunwind submodule
+        run: git submodule update --init --depth 1 vendor/libunwind
+      - name: Install Rust toolchains and strace
+        run: |
+          rustup toolchain install 1.88.0 --profile minimal
+          rustup toolchain install stable --profile minimal
+          rustup toolchain install beta --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y strace
+      - name: Collect stack usage, binary sizes, and ptrace syscall counts
+        run: ./scripts/collect-ci-telemetry.sh --toolchains "1.88.0 stable beta" --summary "$GITHUB_STEP_SUMMARY"

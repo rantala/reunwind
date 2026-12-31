@@ -151,8 +151,7 @@ fn metadata_fixture() -> [u8; 0x540] {
     bytes[DEBUGLINK_OFF..DEBUGLINK_OFF + 10].copy_from_slice(b"app.debug\0");
     put_u32(&mut bytes, DEBUGLINK_OFF + 12, 0x8abc_def0);
 
-    // Both ELF32 records have 4-byte-aligned descriptors (System V gABI, ELF Ch. 5),
-    // even though the SHT_NOTE section has an 8-byte alignment.
+    // The GNU descriptor starts at byte 16 for both container alignments.
     put_u32(&mut bytes, 52, PT_NOTE);
     put_u32(&mut bytes, 56, NOTE_SEGMENT_OFF as u32);
     put_u32(&mut bytes, 68, 20);
@@ -497,4 +496,16 @@ fn prefers_note_segments_and_falls_back_to_note_sections() {
     put_u32(&mut bytes, metadata_shdr(NOTE) + 20, 18);
     let elf = Elf32File::parse(&bytes).unwrap();
     assert_eq!(elf.gnu_build_id(), None);
+}
+
+#[test]
+fn build_id_skips_invalid_note_alignments() {
+    let mut bytes = metadata_fixture();
+    // System V gABI, ELF32 program and section headers, p_align and sh_addralign.
+    put_u32(&mut bytes, 80, 2);
+    let elf = Elf32File::parse(&bytes).unwrap();
+    assert_eq!(elf.gnu_build_id(), Some([4, 5, 6].as_slice()));
+
+    put_u32(&mut bytes, metadata_shdr(NOTE) + 32, 2);
+    assert_eq!(Elf32File::parse(&bytes).unwrap().gnu_build_id(), None);
 }

@@ -8,8 +8,8 @@
  *
  * - /usr/lib/debug/.build-id/<nn>/<rest>.debug;
  * - /usr/lib/debug/<dir>/<link> for an image in <dir> (deviation debuglink-global-dir);
- * - a .build-id file with a different or absent ID, skipped for the .gnu_debuglink next to
- *   the image (deviation build-id-debug-file-match).
+ * - a .build-id file with a different or absent ID or invalid note alignment, skipped
+ *   for the .gnu_debuglink next to the image (deviation build-id-debug-file-match).
  *
  * A stopped child also resolves an unlinked DSO by kernel build ID at
  * function entry and inside the function, even when objcopy reuses the

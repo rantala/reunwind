@@ -85,6 +85,27 @@ fn build_id_after_variable_length_notes() {
 }
 
 #[test]
+fn build_id_rejects_two_byte_note_alignment() {
+    let id = [1, 2, 3, 4];
+    let build_id = note(b"GNU\0", NT_GNU_BUILD_ID, &id, 4);
+    // Reject the container even when the first descriptor happens to be aligned.
+    assert_eq!(read_id(&build_id, 2), None);
+
+    // A one-byte descriptor places the next note at byte 18 with two-byte
+    // padding, or byte 20 with the GNU four-byte layout.
+    for pad in [2, 4] {
+        let mut area = note(b"XYZ\0", 1, &[9], pad);
+        area.extend_from_slice(&build_id);
+        assert_eq!(read_id(&area, 2), None);
+        if pad == 4 {
+            for align in [0, 1, 4] {
+                assert_eq!(read_id(&area, align), Some(id.to_vec()));
+            }
+        }
+    }
+}
+
+#[test]
 fn ignores_foreign_empty_and_truncated_build_id_notes() {
     let id = [1u8, 2, 3, 4];
     assert_eq!(read_id(&note(b"GNX\0", NT_GNU_BUILD_ID, &id, 4), 4), None);

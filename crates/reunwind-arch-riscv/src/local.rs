@@ -33,7 +33,7 @@ impl RegisterReader for ContextRegisters {
             // SAFETY: Linux riscv_get_elf_hwcap masks V when disabled
             // at exec. PR_RISCV_V_SET_CONTROL cannot turn it off for an
             // enabled thread (Linux Documentation/arch/riscv/vector.rst).
-            // vlenb is a read-only implementation constant (ISA §31.3.6).
+            // vlenb is a read-only implementation constant (ISA 20260120 §31.3.6).
             unsafe {
                 core::arch::asm!("csrr {bytes}, 0xc22", bytes = out(reg) bytes, options(nomem, nostack));
             }

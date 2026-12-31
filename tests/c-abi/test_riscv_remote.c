@@ -88,7 +88,7 @@ long ptrace(int request, ...)
 
 static void check_vector_header(void)
 {
-    /* RISC-V psABI §11, vlenb. Linux supports Zve32x through RISCV_MAX_VLENB. */
+    /* RISC-V psABI, DWARF Register Numbers, vlenb. Linux supports Zve32x through RISCV_MAX_VLENB. */
     const int reg = 4096 + 0xc22;
     const unsigned lengths[] = {0, 2, 4, 8, 16, 24, 32, 8192, 16384};
     unw_word_t word = 123;
@@ -153,7 +153,7 @@ static const unsigned char eh_frame[] = {
     0, 0, 0, 0,  0, 0, 0, 0,
 };
 
-/* RISC-V psABI v1.0 §11. The zRS CIE names the alternate return column 64.
+/* RISC-V psABI, DWARF Register Numbers. The zRS CIE names the alternate return column 64.
    The signal FDE saves x1 at CFA - 16 and column 64 at CFA - 8. */
 static const unsigned char signal_eh_frame[] = {
     0x14, 0, 0, 0,  0, 0, 0, 0,  1, 'z', 'R', 'S', 0,
@@ -230,7 +230,7 @@ static int access_reg(unw_addr_space_t as, unw_regnum_t reg, unw_word_t *value,
 {
     struct fixture *f = arg;
     (void)as;
-    /* RISC-V psABI §11: CSR vlenb occupies column 4096 + 0xc22. */
+    /* RISC-V psABI, DWARF Register Numbers: CSR vlenb occupies column 4096 + 0xc22. */
     if (reg == 4096 + 0xc22 && !write) {
 #ifdef PTRACE_VECTOR
         header[4] = f->vlenb;
@@ -367,7 +367,7 @@ static void check_vector_cfa(unw_addr_space_t as)
 {
     /* Clang's sp + 32 + 1 * vlenb expression from test_riscv_vector_cfi.c.
        DWARF 5 §6.4.2.3 defines DW_CFA_def_cfa_expression. The CIE
-       supplies the default return address in x1 (RISC-V psABI §11). */
+       supplies the default return address in x1 (RISC-V psABI, DWARF Register Numbers). */
     static const unsigned char vector_frame[] = {
         0x10, 0, 0, 0,  0, 0, 0, 0,  1, 'z', 'R', 0,
         1, 0x78, 1, 1, 0x1b,  0x0c, 2, 32,

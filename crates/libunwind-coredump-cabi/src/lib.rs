@@ -621,7 +621,7 @@ pub unsafe extern "C" fn _UCD_access_reg(
         return INVALID;
     }
     let thread = &h.threads.selected;
-    // DEVIATION(riscv-companion-vlenb, RISC-V psABI §11): Resolve DWARF
+    // DEVIATION(riscv-companion-vlenb, RISC-V psABI, DWARF Register Numbers): Resolve DWARF
     // column 7202 from the selected thread's NT_RISCV_VECTOR note or
     // ptrace regset. This lets vector-dependent CFA expressions reach
     // the caller without extending the public libunwind register enum.

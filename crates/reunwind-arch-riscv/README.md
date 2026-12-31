@@ -96,7 +96,7 @@ that leave those registers untouched. This does not create public save
 locations for the captured values. The public PC register and the DWARF alternate return-address column
 both have number 64. In CFI this number designates a rule for recovering a
 return address. The `regnum` module maps register numbers between the two
-interfaces (RISC-V psABI §11).
+interfaces (RISC-V psABI, DWARF Register Numbers).
 
 Check `is_signal_trampoline` before selecting a DWARF row, since the CFI of
 the vDSO trampoline of Linux can omit the saved registers. FreeBSD's has none.

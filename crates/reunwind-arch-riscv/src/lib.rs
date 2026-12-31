@@ -50,11 +50,11 @@ const T0: u64 = 5;
 pub const FP: u64 = 8;
 /// The program counter, `UNW_RISCV_PC` (`libunwind-riscv.h`). No DWARF register names it.
 pub const PC: u64 = regnum::UNW_RISCV_PC as u64;
-/// DWARF alternate frame return column (RISC-V psABI v1.0 §11), meant for signal frames.
+/// DWARF alternate frame return column (RISC-V psABI, DWARF Register Numbers), meant for signal frames.
 pub const ALTERNATE_RETURN_COLUMN: u64 = 64;
 
-/// RISC-V psABI §11 maps CSR 0xc22 to column 4096 + 0xc22.
-/// The read-only vector register size is in bytes (ISA §31.3.6).
+/// RISC-V psABI, DWARF Register Numbers maps CSR 0xc22 to column 4096 + 0xc22.
+/// The read-only vector register size is in bytes (ISA 20260120 §31.3.6).
 pub const VLENB: u64 = 4096 + 0xc22;
 
 /// x0–x31 (RISC-V psABI v1.0 §1.1).
@@ -71,7 +71,7 @@ const S11: u64 = 27;
 /// (RISC-V psABI v1.0 §2.4 and §4.1).
 const WORD_SIZE: u8 = size_of::<u64>() as u8;
 
-/// Integer and floating-point registers are DWARF columns 0–63 (RISC-V psABI v1.0 §11).
+/// Integer and floating-point registers are DWARF columns 0–63 (RISC-V psABI, DWARF Register Numbers).
 const NUM_REGS: usize = regnum::UNW_RISCV_F31 as usize + 1;
 const F0: u64 = regnum::UNW_RISCV_F0 as u64;
 /// The corresponding floating-point callee-saved registers (RISC-V psABI v1.0 §§1.3, 2.2).
@@ -334,7 +334,7 @@ impl Cursor {
         }
         let return_column = row.return_addr_reg;
         // The return address is in an integer register or, in a signal frame, in the alternate
-        // frame return column (RISC-V psABI v1.0 §11).
+        // frame return column (RISC-V psABI, DWARF Register Numbers).
         if return_column >= NUM_GPRS as u64 && return_column != ALTERNATE_RETURN_COLUMN {
             return Err(UnwindError::BadFrame);
         }
@@ -476,7 +476,7 @@ impl FrameRegisters<'_> {
         // DEVIATION(riscv-fp-register-source, DWARF 5 §6.4.1): Use
         // captured f0–f31 for explicit rules in the initial frame.
         // Why: libunwind (commit 80cf9885) loses a return address saved
-        // in ft0. RISC-V psABI §11 defines these source columns.
+        // in ft0. RISC-V psABI, DWARF Register Numbers defines these source columns.
         if (F0..NUM_REGS as u64).contains(&reg) && self.cursor.captured_fp & (1 << (reg - F0)) != 0
         {
             RegisterLocation::Reg(reg as UnwRegnum)

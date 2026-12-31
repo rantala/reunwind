@@ -5,7 +5,7 @@
 
 use reunwind_core::ByteOrder;
 
-/// RISC-V psABI §11, DWARF column for the vlenb CSR (ISA §31.3.6).
+/// RISC-V psABI, DWARF Register Numbers, DWARF column for the vlenb CSR (ISA 20260120 §31.3.6).
 pub const VLENB: i32 = 4096 + 0xc22;
 /// Linux UAPI linux/elf.h, vector regset and per-thread ELF note.
 pub const NT_RISCV_VECTOR: u32 = 0x901;

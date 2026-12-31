@@ -168,7 +168,7 @@ On a failed read spanning dumped and missing bytes, reunwind preserves the outpu
 
 Code: `crates/libunwind-coredump-cabi/src/lib.rs`
 
-## `riscv-companion-vlenb` (RISC-V psABI §11)
+## `riscv-companion-vlenb` (RISC-V psABI, DWARF Register Numbers)
 
 Resolve DWARF column 7202 from the selected thread's NT_RISCV_VECTOR note or ptrace regset. This lets vector-dependent CFA expressions reach the caller without extending the public libunwind register enum.
 

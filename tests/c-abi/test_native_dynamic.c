@@ -52,7 +52,7 @@
 
 extern unw_word_t _U_dyn_info_list_addr(void);
 
-/* AADWARF32 §3.1, AADWARF64 §4.1, RISC-V psABI §11, s390x ELF ABI §1.6.3 and Intel386 psABI §2.4 give these DWARF columns.
+/* AADWARF32 §3.1, AADWARF64 §4.1, RISC-V psABI, DWARF Register Numbers, s390x ELF ABI §1.6.3 and Intel386 psABI §2.4 give these DWARF columns.
  * Linux's architecture-specific mcontext_t holds the register capture. */
 #if defined(__arm__)
 #define DWARF_SP 13

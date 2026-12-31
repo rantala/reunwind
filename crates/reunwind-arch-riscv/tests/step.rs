@@ -121,7 +121,7 @@ fn explicit_cfi_uses_captured_ft0_and_vector_length() {
     }
 }
 
-/// RISC-V psABI §11 numbers v0–v31 as columns 96–127 and a CSR as 4096 plus its address. A
+/// RISC-V psABI, DWARF Register Numbers numbers v0–v31 as columns 96–127 and a CSR as 4096 plus its address. A
 /// function with the vector calling convention saves v1–v7 and v24–v31 (§3.4).
 #[test]
 fn vector_and_csr_rules_do_not_affect_the_step() {
@@ -440,7 +440,7 @@ fn unsupported_return_column_is_a_bad_frame() {
     let registers = captured(0x1000, 0x8000, 0x2004);
     let memory = SliceMemory::new(0, &[]);
     let mut cursor = Cursor::new(&registers).unwrap();
-    // psABI v1.0 §11: 32–63 are f0–f31 and 65 is reserved; neither can hold a return address.
+    // psABI, DWARF Register Numbers: 32–63 are f0–f31 and 65 is reserved; neither can hold a return address.
     for column in [32, 63, 65, 4096] {
         let mut row = row(SP, 0);
         row.return_addr_reg = column;

@@ -1469,7 +1469,7 @@ mod tests {
 
     #[test]
     fn alternate_return_column_survives_both_kinds_of_restore() {
-        // RISC-V psABI v1.0 §11 assigns the alternate return column 64.
+        // RISC-V psABI, DWARF Register Numbers assigns the alternate return column 64.
         // DWARF 5 §6.4.2 defines the state stack and register restore instructions.
         let mut buf = [0; 64];
         let fde = fde_in(

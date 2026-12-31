@@ -3,7 +3,7 @@
 
 //! libunwind's RISC-V register numbers (`riscv_regnum_t`, `libunwind-riscv.h`) and DWARF.
 //!
-//! libunwind numbers x0–x31 and f0–f31 like the DWARF register map (RISC-V psABI v1.0 §11) and
+//! libunwind numbers x0–x31 and f0–f31 like the DWARF register map (RISC-V psABI, DWARF Register Numbers) and
 //! adds `UNW_RISCV_PC` after them. DWARF has no PC register, and its number 64 is the
 //! alternate frame return column instead.
 
@@ -144,7 +144,7 @@ pub const UNW_RISCV_PC: UnwRegnum = 64;
 /// numbers outside the enum.
 pub const fn to_dwarf(reg: UnwRegnum) -> Option<u64> {
     match reg {
-        // RISC-V psABI v1.0 §11: x0–x31 are DWARF 0–31 and f0–f31 are DWARF 32–63.
+        // RISC-V psABI, DWARF Register Numbers: x0–x31 are DWARF 0–31 and f0–f31 are DWARF 32–63.
         UNW_RISCV_X0..=UNW_RISCV_F31 => Some(reg as u64),
         _ => None,
     }

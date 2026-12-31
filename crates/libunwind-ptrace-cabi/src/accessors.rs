@@ -235,7 +235,7 @@ pub unsafe extern "C" fn _UPT_access_reg(
     }
     #[cfg(target_arch = "riscv64")]
     if reg == reunwind_ptrace_backend::riscv_vector::VLENB {
-        // DEVIATION(riscv-companion-vlenb, RISC-V psABI §11): Read the
+        // DEVIATION(riscv-companion-vlenb, RISC-V psABI, DWARF Register Numbers): Read the
         // vector length through the DWARF callback without adding a public
         // register or indexing the fixed register offset table.
         if arg.is_null() || word.is_null() {

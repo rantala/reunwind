@@ -309,6 +309,9 @@ impl<const N: usize, W: CAbiWord, F: Copy> UnwAddrSpace<N, W, F> {
 pub struct TargetHandle {
     /// The space that this handle was last used with, only for comparison.
     space: AtomicPtr<()>,
+    /// Private unwind information for ELF64 text-relative FDEs.
+    #[cfg(target_pointer_width = "64")]
+    pub text_frames: crate::dwarf::TextFrames,
 }
 
 impl TargetHandle {

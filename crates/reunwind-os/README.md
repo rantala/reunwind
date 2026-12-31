@@ -47,7 +47,12 @@ belongs to the stream being decoded.
 
 On 64-bit targets,
 `local_dwarf` locates frame description entries and evaluates native unwind
-rows. An unsupported header version can trigger a file scan. On x86-64
+rows. It uses the relocated `.text` and GOT addresses for relative record
+fields, and the header address for data-relative index entries. The GOT
+origin comes from `DT_PLTGOT` when present, including in an image supplied
+by a program-header hook. An ELF without that tag can use the loaded
+`.got` section instead.
+An unsupported header version can trigger a file scan. On x86-64
 a local lookup also checks an enclosing FDE against the mapped section
 when the nearest index entry ends before the PC. LLD can omit a wider
 FDE with the same start even when the index fills the header.

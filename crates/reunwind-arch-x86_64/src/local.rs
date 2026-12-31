@@ -468,7 +468,15 @@ unsafe fn find_phdr_proc_info(
         |addr| {
             let fde = match parse_fde(&mem, addr, None, &bases) {
                 Err(UnwindError::Invalid) if bases.data_base.is_none() => {
-                    bases = reunwind_os::local_dwarf::mapped_pointer_bases(ip)?;
+                    // SAFETY: The same iterator and accessor remain live.
+                    bases = unsafe {
+                        reunwind_os::local_dwarf::local_pointer_bases(
+                            ip,
+                            custom_iter,
+                            Some(hdr.segbase),
+                        )
+                    }
+                    .map_err(|_| UnwindError::Invalid)?;
                     parse_fde(&mem, addr, None, &bases)?
                 }
                 result => result?,

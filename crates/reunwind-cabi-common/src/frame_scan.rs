@@ -236,6 +236,8 @@ impl<'a> Index<'a> {
         let (memory, header) = memory_at(elf, &range, 0)?;
         let bases = PointerBases {
             addr_size: size_of::<NativeWord>() as u8,
+            #[cfg(target_pointer_width = "64")]
+            text_base: reunwind_os::local_dwarf::elf_pointer_bases(elf, 0).text_base,
             ..PointerBases::new_64(Some(header))
         };
         let table = parse_eh_frame_hdr(&memory, header, header + range.size, &bases)
@@ -341,7 +343,7 @@ impl FrameIndexCheck {
     /// Look up `ip` after the index has missed. `base` and `offset` describe its file mapping.
     /// `read_word` reads the target's memory.
     ///
-    /// The result refers to target memory, like one from the index, so it needs no loan.
+    /// Return the record and any text base needed to parse it again.
     pub fn find_unindexed(
         &self,
         elf: &NativeElf<'_>,
@@ -350,7 +352,7 @@ impl FrameIndexCheck {
         ip: NativeWord,
         need_unwind_info: bool,
         read_word: &dyn Fn(NativeWord) -> Option<NativeWord>,
-    ) -> Result<UnwProcInfo<NativeWord>, UnwindError> {
+    ) -> Result<(UnwProcInfo<NativeWord>, Option<u64>), UnwindError> {
         // DEVIATION(eh-frame-hdr-section-scan, LSB 5.0 §10.6.2): After a miss, scan the file's
         // .eh_frame when its index is absent, has another version or encoding, is unsorted or
         // has fewer entries than the section has records.
@@ -380,7 +382,17 @@ impl FrameIndexCheck {
             section: memory.section,
             target: Some(read_word),
         };
-        let fde = parse_fde(&memory, fde_addr.into(), None, &bases)?;
+        let bare = PointerBases {
+            text_base: None,
+            ..bases
+        };
+        let (fde, text) = match parse_fde(&memory, fde_addr.into(), None, &bare) {
+            Err(UnwindError::Invalid) if bases.text_base.is_some() => (
+                parse_fde(&memory, fde_addr.into(), None, &bases)?,
+                bases.text_base,
+            ),
+            result => (result?, None),
+        };
         let mut info = core::mem::MaybeUninit::uninit();
         // SAFETY: The output is writable. The FDE is part of the target's loaded image.
         let rc = unsafe {
@@ -394,7 +406,7 @@ impl FrameIndexCheck {
         match UnwindError::from_c_code(rc) {
             Some(error) if error != UnwindError::Success => Err(error),
             // SAFETY: Success initialized the record.
-            _ => Ok(unsafe { info.assume_init() }),
+            _ => Ok((unsafe { info.assume_init() }, text)),
         }
     }
 }
@@ -419,6 +431,13 @@ mod tests {
         // An FDE with an LSDA has a personality, which position-independent code reads
         // through a slot in the target (LSB Core 5.0 §10.5.1).
         let frames = Frames::new(&elf, 0).unwrap();
+        // A text-relative record uses .text even when neither the first
+        // load segment nor the start of the executable segment equals it.
+        let text = elf.find_section_by_name(b".text").unwrap().sh_addr;
+        assert_eq!(
+            Frames::new(&elf, bias).unwrap().bases.text_base,
+            Some(text + bias)
+        );
         let mut found = None;
         visit_section_fdes(
             &frames.memory,
@@ -459,14 +478,13 @@ mod tests {
                     bytes[last..last + 8].copy_from_slice(&image[hdr + 12..hdr + 20]);
                 }
             }
-            let info = lookup(&bytes).unwrap();
+            let (info, _) = lookup(&bytes).unwrap();
             assert_eq!(
                 (info.start_ip, info.end_ip, info.unwind_info as u64),
                 (fde.start_ip + bias, fde.end_ip + bias, fde.fde_addr + bias)
             );
             assert_eq!(info.handler, 0x1234);
-            let got = elf.find_section_by_name(b".got").unwrap();
-            assert_eq!(info.gp, got.sh_addr + bias);
+            assert_eq!(info.gp, elf.pltgot().unwrap() + bias);
         }
     }
 
@@ -503,9 +521,9 @@ mod tests {
         // Only the records that the shortened index lacks.
         assert_eq!(list.len as u32, all.len() as u32 - kept);
         let first = list.records.as_ptr();
-        assert_eq!(find(handled.start_ip, Some(8)).unwrap().handler, 8);
+        assert_eq!(find(handled.start_ip, Some(8)).unwrap().0.handler, 8);
         for fde in &all[kept as usize..] {
-            let info = find(fde.end_ip - 1, Some(8)).unwrap();
+            let (info, _) = find(fde.end_ip - 1, Some(8)).unwrap();
             assert_eq!((info.start_ip, info.end_ip), (fde.start_ip, fde.end_ip));
         }
         assert!(find(all[0].start_ip, Some(8)).is_err());

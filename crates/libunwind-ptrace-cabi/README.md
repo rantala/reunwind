@@ -30,6 +30,11 @@ Its cached rows belong to the handle that they were looked up for. Flush the
 address space when a process changes its own mappings.
 [Difference from libunwind](../../docs/deviations.md#companion-cache-per-handle-unw_init_remote-man-page)
 
+When calling `_UPT_find_proc_info` directly with `need_unwind_info`,
+pair each successful lookup with `_UPT_put_unwind_info` on the same
+procedure record. ELF64 text-relative records borrow the text base
+from [the handle](../reunwind-cabi-common/README.md).
+
 On FreeBSD, build with `RUSTFLAGS=-Cforce-unwind-tables=yes`. Mappings come
 from the `KERN_PROC_VMMAP` sysctl and memory goes through `PT_IO`. The rest
 of this page describes Linux.

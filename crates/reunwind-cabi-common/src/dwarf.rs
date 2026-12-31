@@ -30,6 +30,11 @@ mod registration;
 pub(crate) use registration::local_list_proc_info;
 pub use registration::{TableSearch, local_list_covers, remote_dyn_proc_name, remote_proc_info};
 
+#[cfg(target_pointer_width = "64")]
+mod text;
+#[cfg(target_pointer_width = "64")]
+pub use text::TextFrames;
+
 mod saved;
 pub use saved::{apply_saved_state, emit_saved_state};
 
@@ -312,9 +317,14 @@ pub unsafe fn lookup_table_fde<const N: usize, W: CAbiWord, F: Copy>(
     // SAFETY: `as_ptr` is this implementation's own space, and the caller
     // keeps it, the argument and any remote host table live.
     unsafe {
-        lookup_table_fde_ordered(ip, di_ref, (*as_ptr).byte_order, (*as_ptr).is_local, || {
-            AccessorMemory::from_addr_space(as_ptr, arg)
-        })
+        lookup_table_fde_ordered(
+            ip,
+            di_ref,
+            (*as_ptr).byte_order,
+            (*as_ptr).is_local,
+            None,
+            || AccessorMemory::from_addr_space(as_ptr, arg),
+        )
     }
 }
 
@@ -328,7 +338,7 @@ pub unsafe fn lookup_table_fde_with<W: CAbiWord, M: MemoryAccess>(
     memory: impl FnOnce() -> Result<M, UnwindError>,
 ) -> Result<(FdeInfo, u64, c_int), UnwindError> {
     // SAFETY: This entry handles native registrations, whose tables use native byte order.
-    unsafe { lookup_table_fde_ordered(ip, di_ref, ByteOrder::NATIVE, true, memory) }
+    unsafe { lookup_table_fde_ordered(ip, di_ref, ByteOrder::NATIVE, true, None, memory) }
 }
 
 // SAFETY: A remote provider must keep its host-side table live through this call.
@@ -337,6 +347,7 @@ unsafe fn lookup_table_fde_ordered<W: CAbiWord, M: MemoryAccess>(
     di_ref: &reunwind_core::UnwDynInfo<W>,
     byte_order: ByteOrder,
     local: bool,
+    text_base: Option<u64>,
     memory: impl FnOnce() -> Result<M, UnwindError>,
 ) -> Result<(FdeInfo, u64, c_int), UnwindError> {
     let (start, end, ip) = (di_ref.start_ip.into(), di_ref.end_ip.into(), ip.into());
@@ -378,10 +389,13 @@ unsafe fn lookup_table_fde_ordered<W: CAbiWord, M: MemoryAccess>(
             rti.table_data.into(),
             entry_count,
             base,
-            data_base,
+            PointerBases {
+                text_base,
+                addr_size: word_bytes as u8,
+                ..PointerBases::new_64(Some(data_base))
+            },
             table_fmt,
             ip,
-            word_bytes as u8,
             true,
         )
         .map(|fde| (fde, data_base, 0))
@@ -472,10 +486,12 @@ unsafe fn search_local_table<W: CAbiWord>(
         table_addr,
         table_bytes / 8,
         segbase,
-        data_base,
+        PointerBases {
+            addr_size,
+            ..PointerBases::new_64(Some(data_base))
+        },
         TableFormat::Sdata4Segbase,
         ip,
-        addr_size,
         false,
     )?;
     Ok((fde, data_base, 0))
@@ -550,7 +566,11 @@ pub unsafe fn dwarf_find_unwind_table<const N: usize, F: Copy>(
     {
         let hdr_vaddr = load_off.wrapping_add(hdr.vaddr);
         let mem = SliceMemory::with_byte_order(hdr_vaddr, hdr_bytes, elf.byte_order());
-        let bases = PointerBases::new_64(Some(hdr_vaddr));
+        let bases = PointerBases {
+            #[cfg(target_pointer_width = "64")]
+            text_base: reunwind_os::local_dwarf::elf_pointer_bases(&elf, load_off).text_base,
+            ..PointerBases::new_64(Some(hdr_vaddr))
+        };
         if let Ok(parsed) = parse_eh_frame_hdr(&mem, hdr_vaddr, hdr_end, &bases)
             && let Some(table) = parsed.table
             && !table.lost_all_pairs()
@@ -695,20 +715,16 @@ fn search_and_parse_fde<T, F>(
     table_data: u64,
     entry_count: u64,
     base: u64,
-    data_base: u64,
+    bases: PointerBases,
     table_fmt: TableFormat,
     ip: u64,
-    addr_size: u8,
     in_target: bool,
 ) -> Result<FdeInfo, UnwindError>
 where
     T: MemoryAccess + ?Sized,
     F: MemoryAccess + ?Sized,
 {
-    let bases = PointerBases {
-        addr_size,
-        ..PointerBases::new_64(Some(data_base))
-    };
+    let addr_size = bases.addr_size;
     let covering = |fde_addr: u64| -> Result<FdeInfo, UnwindError> {
         let fde = parse_fde(fde_mem, fde_addr, None, &bases)?;
         if ip < fde.start_ip || ip >= fde.end_ip {
@@ -842,7 +858,28 @@ pub unsafe fn eval_proc_info_fde<const N: usize, W: CAbiWord, F: Copy, R>(
         // SAFETY: `as_ptr` is valid and non-null.
         let mem = unsafe { AccessorMemory::from_addr_space(as_ptr, arg) }?;
         let bases = pointer_bases(Some(gp));
-        let mut fde = parse_fde(&mem, fde_addr, None, &bases)?;
+        #[cfg(target_pointer_width = "64")]
+        let (fde_addr, bases) = text::resolve(pi, fde_addr, bases)?;
+        let parsed = parse_fde(&mem, fde_addr, None, &bases);
+        #[cfg(target_pointer_width = "64")]
+        // SAFETY: The address space was validated above and is still live.
+        let (parsed, bases) = if matches!(parsed, Err(UnwindError::Invalid))
+            && unsafe { (*as_ptr).is_local }
+            && let Ok(mapped) = unsafe {
+                let hook = crate::addr_space::iterate_phdr_function(as_ptr);
+                reunwind_os::local_dwarf::local_pointer_bases(start_ip, hook, None)
+            }
+            && mapped.text_base.is_some()
+        {
+            // The public procedure record has no .text field. Recover
+            // it from the same local image on a text-relative reparse.
+            let mut bases = bases;
+            bases.text_base = mapped.text_base;
+            (parse_fde(&mem, fde_addr, None, &bases), bases)
+        } else {
+            (parsed, bases)
+        };
+        let mut fde = parsed?;
         relocate(&mut fde)?;
         eval(&mem, &fde, &bases)
     }
@@ -1081,6 +1118,9 @@ pub unsafe fn with_located_cfi<const N: usize, W: CAbiWord, F: Copy, R>(
             lsda: pi.lsda.into(),
             handler: pi.handler.into(),
             gp: pi.gp.into(),
+            #[cfg(target_pointer_width = "64")]
+            flags: pi.flags.into() & !text::TEXT_FRAME,
+            #[cfg(target_pointer_width = "32")]
             flags: pi.flags.into(),
             format: pi.format,
             unwind_info_size: 0,

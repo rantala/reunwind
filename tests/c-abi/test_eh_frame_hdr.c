@@ -7,12 +7,15 @@
    (`eh-frame-hdr-encodings`), swapped entries (`eh-frame-hdr-scan-fallback`), a
    function around a nested one (`overlapping-fdes`), an index with fewer pairs
    than it declares, raw extended-length records, and readable FDEs or CIEs
-   before the advertised start of .eh_frame. scripts/diff-test.sh runs it against reunwind and, with --pinned,
+   before the advertised start of .eh_frame. Also check a custom iterator
+   with its own PT_DYNAMIC. scripts/diff-test.sh runs it against reunwind and, with --pinned,
    against the pinned reference: the pin returns -UNW_EINVAL for a pcrel table and
    -UNW_ENOINFO for swapped entries and after a nested FDE, and the raw record
    and out-of-range FDE and CIE cases are skipped. */
 
+#define _GNU_SOURCE
 #include <assert.h>
+#include <link.h>
 #include <libunwind.h>
 #include <stdint.h>
 #include <string.h>
@@ -24,7 +27,7 @@ enum {
     HEADER = 28, FRAME = 32, FIRST = FRAME + 20, SECOND = FIRST + 20,
     CODE = 128, NEXT = 160, LENGTH = 16
 };
-static _Alignas(8) unsigned char image[192];
+static _Alignas(8) unsigned char image[224];
 
 static void relative(int at, int target, int encoding)
 {
@@ -150,6 +153,39 @@ static void truncated_index(void)
     }
 }
 
+/* System V gABI Ch. 5. This image has no corresponding ELF file. */
+enum { DYNAMIC = 192, GOT = 112 };
+static int custom_headers(unw_iterate_phdr_callback_t callback, void *arg)
+{
+    Elf64_Phdr ph[] = {
+        {.p_type = PT_LOAD, .p_memsz = sizeof(image), .p_flags = PF_R | PF_X},
+        {.p_type = PT_GNU_EH_FRAME, .p_filesz = HEADER, .p_memsz = HEADER},
+        {.p_type = PT_DYNAMIC, .p_vaddr = DYNAMIC, .p_memsz = 2 * sizeof(Elf64_Dyn)},
+    };
+    struct dl_phdr_info info = {
+        .dlpi_addr = (uintptr_t)image, .dlpi_phdr = ph, .dlpi_phnum = 3,
+    };
+    return callback(&info, sizeof(info), arg);
+}
+
+static void custom_got(void)
+{
+    Elf64_Dyn dyn[] = {{.d_tag = DT_PLTGOT, .d_un.d_ptr = GOT}, {.d_tag = DT_NULL}};
+    memset(image, 0, sizeof(image));
+    assert(lookup(PCREL, DATAREL, 0, HEADER) == 0);
+    image[FRAME + 16] = DATAREL;
+    relative(FIRST + 8, CODE - GOT, DATAREL);
+    relative(SECOND + 8, NEXT - GOT, DATAREL);
+    memcpy(image + DYNAMIC, dyn, sizeof(dyn));
+    unw_set_iterate_phdr_function(unw_local_addr_space, custom_headers);
+    unw_proc_info_t pi = {0};
+    unw_word_t start = (unw_word_t)image + NEXT;
+    assert(unw_get_proc_info_by_ip(unw_local_addr_space, start + 1, &pi, NULL) == 0);
+    assert(pi.start_ip == start && pi.end_ip == start + LENGTH);
+    assert(pi.gp == (unw_word_t)image + GOT);
+    unw_set_iterate_phdr_function(unw_local_addr_space, NULL);
+}
+
 int main(int argc, char **argv)
 {
     int pinned = argc == 2 && !strcmp(argv[1], "--pinned");
@@ -171,6 +207,7 @@ int main(int argc, char **argv)
         relative(4, FIRST, PCREL);
         assert(lookup_image(HEADER) == -UNW_EBADFRAME);
         extended_records();
+        custom_got();
     }
     return 0;
 }

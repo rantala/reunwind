@@ -364,10 +364,21 @@ Code: [`step_without_info_remote`](../crates/reunwind-arch-s390x/src/lib.rs)
 On ELF64 images, `dwarf_find_unwind_table` copies `DT_PLTGOT` from the file's
 dynamic segment into `edi->di_cache.gp` without adding the runtime load offset.
 libunwind does the same on PIE binaries and shared objects (verified on x86-64).
-For a GOT-relative FDE, the search needs a runtime address. The ptrace and
+For a GOT-relative FDE, the search needs a runtime address. Use the same
+`DT_PLTGOT` origin with and without section headers. On AMD64 the GOT
+symbol may lie inside the table (psABI “Global Offset Table (GOT)”) and
+`.got.plt` can be separate from `.got`. Only use the start of `.got` when
+there is no dynamic tag. The ptrace and
 core readers supply it in their private copies of the descriptor. Callers
 that construct a table directly should put the runtime GOT in `gp`. The
 index itself remains relative to `segbase` (LSB Core 5.0 §§10.5.1, 10.6.2).
+ELF64 readers use the loaded `.text` section for text-relative encodings.
+The ptrace and core companions retain its address until `put_unwind_info`.
+A live segment alone cannot identify the beginning of `.text`. When the
+matching file or section headers are missing, the reader reports an error
+instead of assuming the executable segment starts at the first instruction.
+A bare remote table descriptor has no field for this base. A caller that
+only supplies the table cannot describe arbitrary text-relative records.
 
 Code: [`dwarf_find_unwind_table`](../crates/reunwind-cabi-common/src/dwarf.rs)
 

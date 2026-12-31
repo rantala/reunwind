@@ -493,10 +493,12 @@ unsafe fn find_in_image(
     // The exported ELF64 descriptor retains the link-time DT_PLTGOT.
     // Supply the relocated GOT for the companion's private lookup.
     #[cfg(target_pointer_width = "64")]
-    if let Some(elf) = file.elf()
-        && let Some(bias) = elf.load_offset(base, offset, ip)
-        && let Some(got) = reunwind_os::local_dwarf::elf_pointer_bases(&elf, bias).data_base
-    {
+    let bases = file.elf().and_then(|elf| {
+        let bias = elf.load_offset(base, offset, ip)?;
+        Some(reunwind_os::local_dwarf::elf_pointer_bases(&elf, bias))
+    });
+    #[cfg(target_pointer_width = "64")]
+    if let Some(got) = bases.and_then(|b| b.data_base) {
         edi.di_cache.gp = got;
     }
     // Bound the last EHABI entry to this mapping. Rediscover the table on
@@ -520,6 +522,21 @@ unsafe fn find_in_image(
         }
         // SAFETY: table was just filled by this architecture library and pi is writable.
         let rc = unsafe { dwarf_search_unwind_table(space.cast(), ip, table, pi, need, arg) };
+        #[cfg(target_pointer_width = "64")]
+        let rc = if rc == INVALID
+            && table.format != reunwind_core::UnwDynInfoFormat::Table as c_int
+            && let Some(text) = bases.and_then(|b| b.text_base)
+        {
+            // SAFETY: Same live handle, target table and writable output as above.
+            unsafe {
+                (*arg.cast::<Handle>())
+                    .target
+                    .text_frames
+                    .retry(space, ip, table, pi, need, arg, text)
+            }
+        } else {
+            rc
+        };
         if rc == NO_INFO {
             continue;
         }
@@ -578,9 +595,20 @@ unsafe fn find_in_image(
             return (UnwindError::StopUnwind.to_c_return(), None);
         }
         match found {
-            Ok(info) => {
+            Ok((info, _text)) => {
                 // SAFETY: The callback's output is writable.
                 unsafe { pi.write(info) };
+                #[cfg(target_pointer_width = "64")]
+                if let Some(text) = _text {
+                    // SAFETY: The live handle owns the loan and pi is initialized.
+                    let rc = unsafe {
+                        (*arg.cast::<Handle>())
+                            .target
+                            .text_frames
+                            .retain(&mut *pi, text)
+                    };
+                    return (rc, None);
+                }
                 return (0, None);
             }
             Err(UnwindError::NoInfo) => {}
@@ -621,6 +649,8 @@ pub unsafe extern "C" fn _UPT_put_unwind_info(
     }
     // SAFETY: Loans belong to this thread's handle. Unlink before freeing.
     unsafe {
+        #[cfg(target_pointer_width = "64")]
+        (*arg.cast::<Handle>()).target.text_frames.release(pi);
         let mut link = &raw mut (*arg.cast::<Handle>()).loans;
         // unw_create_addr_space(3) pairs callbacks using the original pip.
         // A bytewise copy cannot release memory still borrowed by its owner.

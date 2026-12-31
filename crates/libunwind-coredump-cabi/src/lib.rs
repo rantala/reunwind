@@ -983,9 +983,12 @@ pub unsafe extern "C" fn _UCD_find_proc_info(
     // The exported ELF64 descriptor retains the link-time DT_PLTGOT.
     // Supply the relocated GOT for the companion's private lookup.
     #[cfg(target_pointer_width = "64")]
-    if let Some(bias) = module.elf.load_offset(module.start, module.offset, ip)
-        && let Some(got) = reunwind_os::local_dwarf::elf_pointer_bases(&module.elf, bias).data_base
-    {
+    let bases = module
+        .elf
+        .load_offset(module.start, module.offset, ip)
+        .map(|bias| reunwind_os::local_dwarf::elf_pointer_bases(&module.elf, bias));
+    #[cfg(target_pointer_width = "64")]
+    if let Some(got) = bases.and_then(|b| b.data_base) {
         edi.di_cache.gp = got;
     }
     #[cfg(target_arch = "arm")]
@@ -1017,6 +1020,20 @@ pub unsafe extern "C" fn _UCD_find_proc_info(
         }
         // SAFETY: the architecture library populated this descriptor, pi is writable.
         let rc = unsafe { dwarf_search_unwind_table(space.cast(), ip, table, pi, need, arg) };
+        #[cfg(target_pointer_width = "64")]
+        let rc = if rc == INVALID
+            && table.format != reunwind_core::UnwDynInfoFormat::Table as c_int
+            && let Some(text) = bases.and_then(|b| b.text_base)
+        {
+            // SAFETY: Same live handle, target table and writable output as above.
+            unsafe {
+                h.target
+                    .text_frames
+                    .retry(space, ip, table, pi, need, arg, text)
+            }
+        } else {
+            rc
+        };
         if rc != NO_INFO {
             return rc;
         }
@@ -1029,9 +1046,15 @@ pub unsafe extern "C" fn _UCD_find_proc_info(
         };
         let (start, offset) = (module.start, module.offset);
         match index.find_unindexed(&module.elf, start, offset, ip, need != 0, &read_word) {
-            Ok(info) => {
+            Ok((info, _text)) => {
                 // SAFETY: The caller supplied writable output.
                 unsafe { pi.write(info) };
+                #[cfg(target_pointer_width = "64")]
+                if let Some(text) = _text {
+                    // SAFETY: The live handle owns the loan and pi is initialized.
+                    let rc = unsafe { h.target.text_frames.retain(&mut *pi, text) };
+                    return rc;
+                }
                 return 0;
             }
             Err(UnwindError::NoInfo) => {}
@@ -1054,9 +1077,23 @@ pub unsafe extern "C" fn _UCD_find_proc_info(
     NO_INFO
 }
 
-// Core-owned ELF images remain valid for every cursor until _UCD_destroy.
+/// Release the procedure record returned by `_UCD_find_proc_info`.
+///
+/// # Safety
+/// SAFETY: arg is null or the live core handle that supplied the result.
 #[unsafe(no_mangle)]
-pub extern "C" fn _UCD_put_unwind_info(_: UnwAddrSpacePtr, _: *mut UnwProcInfo, _: *mut c_void) {}
+pub unsafe extern "C" fn _UCD_put_unwind_info(
+    _: UnwAddrSpacePtr,
+    _pi: *mut UnwProcInfo,
+    _arg: *mut c_void,
+) {
+    // Core images live until destroy. Only opaque text-relative records need a put.
+    #[cfg(target_pointer_width = "64")]
+    // SAFETY: The caller keeps the core alive during this callback.
+    if let Some(h) = unsafe { _arg.cast::<Handle<'_>>().as_ref() } {
+        h.target.text_frames.release(_pi);
+    }
+}
 
 // SAFETY: buf and off are writable callback outputs when non-null.
 unsafe fn report(text: &[u8], offset: u64, buf: *mut c_char, len: usize, off: *mut Word) -> c_int {

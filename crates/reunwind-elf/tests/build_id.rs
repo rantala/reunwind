@@ -79,8 +79,23 @@ fn build_id_after_variable_length_notes() {
     }
     assert_eq!(read_id(&notes, 32), None);
     assert_eq!(read_id(&notes, 6), None);
-    for align in [0, 1, 4] {
+}
+
+#[test]
+fn build_id_uses_four_byte_padding_for_small_alignments() {
+    let id = [1, 2, 3, 4];
+    let build_id = note(b"GNU\0", NT_GNU_BUILD_ID, &id, 4);
+    // GNU readelf places the next note at byte 20 even when p_align is 2.
+    let mut notes = note(b"XYZ\0", 1, &[9], 4);
+    notes.extend_from_slice(&build_id);
+    // A two-byte stride would incorrectly accept this header at byte 18.
+    let mut packed = note(b"XYZ\0", 1, &[9], 2);
+    packed.extend_from_slice(&build_id);
+    for align in 0..=4 {
+        assert_eq!(read_id(&build_id, align), Some(id.to_vec()));
         assert_eq!(read_id(&notes, align), Some(id.to_vec()));
+        assert_eq!(read_id(&notes[..notes.len() - 1], align), None);
+        assert_eq!(read_id(&packed, align), None);
     }
 }
 

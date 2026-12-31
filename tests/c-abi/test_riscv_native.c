@@ -13,7 +13,7 @@
 
 #include "riscv_context.h"
 
-/* RISC-V ELF psABI §§1.1 and 2.1: x18 (s2) is callee-saved. Each frame
+/* x18 (s2) is callee-saved (RISC-V psABI, Integer Register Convention). Each frame
    gives it a distinct value to exercise both capture and DWARF recovery. */
 static const unw_word_t outer_s2 = UINT64_C(0x1020304050607080);
 static const unw_word_t inner_s2 = UINT64_C(0xfedcba9876543210);

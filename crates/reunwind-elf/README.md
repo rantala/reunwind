@@ -20,8 +20,10 @@ Local symbols omitted from the dynamic table still need separate debug
 information.
 
 Both readers follow `p_align` in note segments and `sh_addralign` in note
-sections when locating GNU build IDs. An unspecified alignment uses the
-traditional four-byte GNU layout.
+sections when locating GNU build IDs. Like GNU readelf and GDB, they
+use four-byte padding for descriptors and subsequent notes when the
+declared alignment is less than four. Larger alignments must be powers
+of two.
 
 This example reads the GNU build ID from an executable when the linker has
 included one. The caller owns the file bytes for the lifetime of the result.

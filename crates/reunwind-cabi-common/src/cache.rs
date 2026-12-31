@@ -204,7 +204,7 @@ pub fn current_thread_tag() -> u64 {
     tp.max(1)
 }
 
-/// Read the RV64 TLS thread pointer (RISC-V ELF psABI §1.1, x4).
+/// Read the RV64 TLS thread pointer (RISC-V psABI, Integer Register Convention, x4).
 #[cfg(target_arch = "riscv64")]
 #[inline]
 pub fn current_thread_tag() -> u64 {

@@ -22,6 +22,15 @@ if [[ $# == 0 ]]; then
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets -- -D warnings
     "$ROOT/scripts/list-deviations.sh" --check
+    # The RISC-V psABI renumbers sections between editions (vendor/README.md).
+    find crates tools tests/c-abi -type f \( -name '*.rs' -o -name '*.[ch]' \) -exec awk '
+        /RISC-V (ELF )?psABI (v[0-9.]+ )?§/ ||
+        (FILENAME ~ /riscv/ && /(^|[/*(] *|LP64D )psABI (v[0-9.]+ )?[(]?§/) {
+            print FILENAME ":" FNR ": cite the RISC-V psABI section by name: " $0
+            bad = 1
+        }
+        END { exit bad }
+    ' {} +
 
     echo "==> 2. Rust unit tests"
     cargo test --workspace
@@ -422,7 +431,14 @@ if [ -d /usr/lib/debug ] && unshare -rm true 2>/dev/null; then
     cp -a "$DD/stale" "$DD/missing"
     objcopy --remove-section=.note.gnu.build-id "$DD/src/libru-dd-stale.debug" \
         "$DD/missing/root/.build-id/$BID"
-    for case in build-id global stale missing; do
+    # Like GDB, resolve the build ID when both files declare two-byte note
+    # alignment. The stripped DSO has no debuglink to fall back on.
+    mkdir -p "$DD/unaligned/root/.build-id/${BID%/*}"
+    objcopy --strip-all --set-section-alignment .note.gnu.build-id=2 \
+        "$DD/src/libru-dd.so" "$DD/unaligned/libru-dd.so"
+    objcopy --set-section-alignment .note.gnu.build-id=2 \
+        "$DD/src/libru-dd.debug" "$DD/unaligned/root/.build-id/$BID"
+    for case in build-id global stale missing unaligned; do
         # Expand positional arguments inside the mount namespace.
         # shellcheck disable=SC2016
         unshare -rm sh -c 'mount --bind "$1" /usr/lib/debug && exec "$2" "$3" ru_longpath_local' \

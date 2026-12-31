@@ -51,8 +51,8 @@ const _: () = {
 
 /// Offset of x1–x31 or the PC. x0 has no slot.
 pub(crate) const fn gpr_offset(reg: u64) -> Option<u64> {
-    // RISC-V psABI §1.1: t0–t2 are x5–x7, s0–s1 are x8–x9, a0–a7 are x10–x17, s2–s11 are
-    // x18–x27, and t3–t6 are x28–x31.
+    // RISC-V psABI, Integer Register Convention. t0–t2 are x5–x7, s0–s1 are x8–x9,
+    // a0–a7 are x10–x17, s2–s11 are x18–x27, and t3–t6 are x28–x31.
     let index = match reg {
         1..=7 => reg - 1,
         8..=9 => reg - 8 + 11,

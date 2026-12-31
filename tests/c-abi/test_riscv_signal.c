@@ -27,7 +27,8 @@ extern char interrupted[], resume_here[];
 static unsigned char alternate_stack[256 * 1024] __attribute__((aligned(16)));
 
 /* tkill(2) or thr_kill(2) delivers to this thread on return from ecall. RISC-V
- * psABI v1.0 §1.1 uses s0 as a callee-saved pointer; §1.3 preserves fs0.
+ * psABI, Integer Register Convention and Floating-Point Register Convention.
+ * LP64D preserves both s0 and fs0.
  * A signal resume must recover t1 as well as both callee-saved registers. */
 __asm__(".text\n"
         ".type interrupt_frame,@function\n"

@@ -235,7 +235,7 @@ pub unsafe extern "C" fn _ULriscv_get_fpreg(
 }
 
 // SAFETY: The caller owns the cursor and the selected register's save slot.
-// RISC-V psABI v1.0 §2.2 passes the C double by value in fa0.
+// fa0 holds the C double (RISC-V psABI, Hardware Floating-Point Calling Convention).
 #[unsafe(no_mangle)]
 /// # Safety
 /// `cursor` must point to initialized `unw_cursor_t` storage owned exclusively by the caller for the call. All remaining pointers must satisfy the corresponding `libunwind` man-page contract for this entry point.

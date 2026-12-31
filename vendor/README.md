@@ -89,6 +89,11 @@ These repositories are never required for builds, packaging or tests.
 | `LoongArch-Documentation` | [loongson/LoongArch-Documentation](https://github.com/loongson/LoongArch-Documentation) | LoongArch Architecture Reference Manual (Volume 1 ISA referenced by the LoongArch64 prologue scanner, plus toolchain conventions). |
 | `s390x-abi` | [IBM/s390x-abi](https://github.com/IBM/s390x-abi) | ELF Application Binary Interface s390x Supplement. |
 
+Cite RISC-V psABI sections by name. For example, *DWARF Register Numbers*
+moved from §11 in version 1.0 to §13 in the pinned draft. See
+`riscv-elf-psabi-doc/riscv-dwarf.adoc` for the column mapping and
+`riscv-elf-psabi-doc/riscv-cc.adoc` for register roles and calling conventions.
+
 RISC-V Unprivileged ISA section numbers in the code refer to edition
 20260120. The pinned development tree reorganizes the chapters. Under
 `riscv-isa-manual/src/unpriv/`, see `intro.adoc` for instruction length,

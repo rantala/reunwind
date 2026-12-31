@@ -312,7 +312,7 @@ impl RemoteCursor {
             return Err(UnwindError::InvalidIp);
         }
         let mut values = [None; UNW_RISCV_F31 as usize + 1];
-        // RISC-V psABI v1.0 §1.1: x0 is immutable.
+        // x0 is immutable (RISC-V psABI, Integer Register Convention).
         for (index, value) in values.iter_mut().enumerate().skip(1) {
             let reg = index as u64;
             let location = self.frame.location(reg);
@@ -332,7 +332,8 @@ impl RemoteCursor {
     }
 
     fn set_reg(&mut self, reg: u64, value: UnwWord) -> c_int {
-        // libunwind-riscv.h: SP is also the CFA. RISC-V psABI v1.0 §1.1: x0 is immutable.
+        // SP is also the CFA (libunwind-riscv.h).
+        // x0 is immutable (RISC-V psABI, Integer Register Convention).
         if reg == SP || reg == UNW_RISCV_X0 as u64 {
             return UnwindError::ReadOnlyReg.to_c_return();
         }

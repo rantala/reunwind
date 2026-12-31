@@ -101,8 +101,8 @@ cursor_entry!(_Uriscv_set_reg, _ULriscv_set_reg, set_reg, reg: c_int, val: UnwWo
 
 cursor_entry!(_Uriscv_get_fpreg, _ULriscv_get_fpreg, get_fpreg, reg: c_int, valp: *mut UnwFpreg);
 
-// RISC-V psABI §2.2 (LP64D) and AMD64 psABI v1.0 §3.2.3 pass C double
-// by value in a floating-point register.
+// RISC-V psABI, Hardware Floating-Point Calling Convention (LP64D), and
+// AMD64 psABI v1.0 §3.2.3 pass C double in a floating-point register.
 cursor_entry!(_Uriscv_set_fpreg, _ULriscv_set_fpreg, set_fpreg, reg: c_int, value: UnwFpreg);
 
 cursor_entry!(_Uriscv_get_save_loc, _ULriscv_get_save_loc, get_save_loc, reg: c_int, locp: *mut UnwSaveLoc);

@@ -36,17 +36,17 @@ pub const fn context_offset(reg: u64) -> Option<u64> {
     context::gpr_offset(reg)
 }
 
-/// Return address `ra` (x1, RISC-V psABI v1.0 §1.1), the usual CIE return-address column.
+/// Usual CIE return-address column `ra` (x1, RISC-V psABI, Integer Register Convention).
 pub const RA: u64 = 1;
-/// Stack pointer `sp` (x2, RISC-V psABI v1.0 §1.1).
+/// Stack pointer `sp` (x2, RISC-V psABI, Integer Register Convention).
 pub const SP: u64 = 2;
-/// Global pointer `gp` (x3, RISC-V psABI v1.0 §1.1).
+/// Global pointer `gp` (x3, RISC-V psABI, Integer Register Convention).
 pub const GP: u64 = 3;
-/// Thread pointer `tp` (x4, RISC-V psABI v1.0 §1.1).
+/// Thread pointer `tp` (x4, RISC-V psABI, Integer Register Convention).
 pub const TP: u64 = 4;
 /// `t0` (x5), the alternate link register (RISC-V Unprivileged ISA 20260120 §2.5.1).
 const T0: u64 = 5;
-/// Frame pointer `s0`/`fp` (x8, RISC-V psABI v1.0 §1.1).
+/// Frame pointer `s0`/`fp` (x8, RISC-V psABI, Integer Register Convention).
 pub const FP: u64 = 8;
 /// The program counter, `UNW_RISCV_PC` (`libunwind-riscv.h`). No DWARF register names it.
 pub const PC: u64 = regnum::UNW_RISCV_PC as u64;
@@ -57,24 +57,24 @@ pub const ALTERNATE_RETURN_COLUMN: u64 = 64;
 /// The read-only vector register size is in bytes (ISA 20260120 §31.3.6).
 pub const VLENB: u64 = 4096 + 0xc22;
 
-/// x0–x31 (RISC-V psABI v1.0 §1.1).
+/// x0–x31 (RISC-V psABI, Integer Register Convention).
 const NUM_GPRS: usize = 32;
-/// `zero` (x0) is hardwired to 0 (RISC-V psABI v1.0 §1.1: immutable).
+/// `zero` (x0) is hardwired to 0 (RISC-V psABI, Integer Register Convention).
 const ZERO: usize = 0;
-/// Callee-saved `s1` (x9, RISC-V psABI v1.0 §1.1).
+/// Callee-saved `s1` (x9, RISC-V psABI, Integer Register Convention).
 const S1: u64 = 9;
-/// Callee-saved `s2`–`s11` (x18–x27, RISC-V psABI v1.0 §1.1).
+/// Callee-saved `s2`–`s11` (x18–x27, RISC-V psABI, Integer Register Convention).
 const S2: u64 = 18;
 const S11: u64 = 27;
 
 /// Saved integer registers and addresses are 64 bits in the LP64 ABIs
-/// (RISC-V psABI v1.0 §2.4 and §4.1).
+/// (RISC-V psABI, Named ABIs and C/C++ Type Sizes and Alignments).
 const WORD_SIZE: u8 = size_of::<u64>() as u8;
 
 /// Integer and floating-point registers are DWARF columns 0–63 (RISC-V psABI, DWARF Register Numbers).
 const NUM_REGS: usize = regnum::UNW_RISCV_F31 as usize + 1;
 const F0: u64 = regnum::UNW_RISCV_F0 as u64;
-/// The corresponding floating-point callee-saved registers (RISC-V psABI v1.0 §§1.3, 2.2).
+/// Callee-saved FP registers (RISC-V psABI, Floating-Point Register Convention).
 const FS0: u64 = F0 + FP;
 const FS1: u64 = F0 + S1;
 const FS2: u64 = F0 + S2;
@@ -188,7 +188,7 @@ impl Cursor {
     }
 
     /// Use the current frame's link register when a remote frame has no usable CFI.
-    /// RISC-V psABI v1.0 §1.1 uses x1 as the live return address on function entry.
+    /// At function entry x1 holds the return address (RISC-V psABI, Integer Register Convention).
     ///
     /// Unlike `step_dwarf`, this consumes the RA location before reading it: on
     /// error the RA location is already `Null` and `pc_location` already holds
@@ -257,7 +257,8 @@ impl Cursor {
         };
         // DEVIATION(riscv-consumed-ra, unw_step man page): End the walk when a frame without CFI
         // inherits the link register that already supplied its own PC. A call sets ra to the
-        // address after it (RISC-V psABI v1.0 §1.1), so ra holds no other caller here.
+        // address after it (RISC-V psABI, Integer Register Convention and Unprivileged ISA
+        // 20260120 §2.5.1), so ra holds no other caller here.
         // libunwind reports the same frame a second time and then ends the walk.
         // Why: libunwind (commit 80cf9885) keeps the RA location after a CFI step. A save
         // found in this frame's own prologue still allows recursion from one call site.
@@ -359,17 +360,17 @@ impl Cursor {
         // x0 is never restored: it reads as zero in every frame.
         for (index, location) in locations.iter_mut().enumerate().skip(1) {
             let reg = index as u64;
-            // RISC-V psABI v1.0 §1.1 and §2.1: the caller's sp is the CFA, the stack pointer on
-            // entry (riscv-cc.adoc, Frame Pointer Convention); s0–s11 are preserved across
-            // calls; and gp and tp are not modified by procedures, so all of them keep their
-            // values. A return column can use its current value until a step consumes it.
+            // RISC-V psABI, Integer Register Convention and Frame Pointer Convention.
+            // The CFA is the entry sp. Calls preserve s0–s11 and leave gp and tp unchanged.
+            // A return column can use its current value until a step consumes it.
             // A helper reached through the alternate link in t0 leaves ra available until
             // its CFI describes a spill.
             // DEVIATION(riscv-fp-register-source, DWARF 5 §6.4.1): Keep
             // captured FP sources for explicit rules and preserve unspilled
             // fs0–fs11 across calls without publishing new save locations.
             // Why: libunwind (commit 80cf9885) loses returns saved in FP
-            // registers. LP64D preserves fs0–fs11 (RISC-V psABI §§1.3, 2.2).
+            // registers. LP64D preserves fs0–fs11 (RISC-V psABI,
+            // Floating-Point Register Convention).
             if matches!(reg, FS0 | FS1 | FS2..=FS11) && row.reg_rule(reg) == RegRule::Default {
                 captured_fp |= self.captured_fp & (1 << (reg - F0));
             }

@@ -194,7 +194,7 @@ impl Elf {
         let bad = || "truncated ELF header".to_string();
         let e_type = e.u16(h, 16).ok_or_else(bad)?;
         let machine = e.u16(h, 18).ok_or_else(bad)?;
-        // RISC-V psABI v1.0 §8.1: e_machine is shared by RV32 and RV64, distinguished by EI_CLASS.
+        // RISC-V psABI, File Header. RV32 and RV64 share e_machine and differ in EI_CLASS.
         if machine == EM_RISCV && !is64 {
             return Err("unsupported ELF32 RISC-V".into());
         }

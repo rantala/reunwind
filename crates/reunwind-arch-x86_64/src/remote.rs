@@ -1075,8 +1075,6 @@ fn with_frame_cfi<R>(
     // never checks, so its cache keeps unwinding through code that was cancelled or replaced
     // at the same address with the old rules until the caller flushes the cache itself.
     // Interop impact: none for callers that already flush; others get the current rules.
-    // Why: libunwind's DWARF ports never adopted the generation check and
-    // cache flush introduced with dynamic registration (commit 20a192c2).
     let skip_registered = is_local && {
         let state = crate::local::dyn_list_state();
         // SAFETY: `c.as_ptr` is valid; these fields are internally synchronized.

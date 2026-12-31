@@ -10,7 +10,7 @@ use super::address_space;
 use super::context::{CONTEXT_BYTES, capture, slot};
 
 // Space for the part of the ucontext_t that _Uriscv_getcontext fills in.
-// psABI §2.1 requires 16-byte SP alignment.
+// SP needs 16-byte alignment (RISC-V psABI, Integer Calling Convention).
 const CAPTURE_BYTES: usize = CONTEXT_BYTES.next_multiple_of(16);
 // Four words hold the caller's RA, buffer, size, and optional entry PC.
 const FRAME_BYTES: usize = CAPTURE_BYTES + 4 * size_of::<u64>();

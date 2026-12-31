@@ -7,9 +7,9 @@ use reunwind_elf::{
     ELF_MAGIC, ELF64_EHDR_SIZE, ELF64_PHDR_SIZE, ELF64_SHDR_SIZE, ELF64_SYM_SIZE, ELFCLASS64,
     ELFCOMPRESS_ZLIB, ELFDATA2LSB, ELFDATA2MSB, ET_DYN, EV_CURRENT, Elf64File, Elf64Header,
     GnuDebugLink, PF_X, PT_DYNAMIC, PT_GNU_EH_FRAME, PT_LOAD, PT_NOTE, SHF_ALLOC, SHF_COMPRESSED,
-    SHF_EXECINSTR, SHN_ABS, SHN_LORESERVE, SHT_NOBITS, SHT_NULL, SHT_PROGBITS, SHT_STRTAB,
-    SHT_SYMTAB, SHT_SYMTAB_SHNDX, STB_GLOBAL, STB_GNU_UNIQUE, STB_LOCAL, STB_WEAK, STT_FUNC,
-    STT_GNU_IFUNC, STT_NOTYPE, gnu_debuglink_crc32,
+    SHF_EXECINSTR, SHN_ABS, SHN_LORESERVE, SHT_NOBITS, SHT_NOTE, SHT_NULL, SHT_PROGBITS,
+    SHT_STRTAB, SHT_SYMTAB, SHT_SYMTAB_SHNDX, STB_GLOBAL, STB_GNU_UNIQUE, STB_LOCAL, STB_WEAK,
+    STT_FUNC, STT_GNU_IFUNC, STT_NOTYPE, gnu_debuglink_crc32,
 };
 
 // RFC 1952 §8, reflected IEEE CRC32 polynomial for the bitwise reference.
@@ -227,6 +227,29 @@ fn parses_synthetic_elf_and_resolves_symbols() {
     let dbg = elf.debug_frame_range().expect("debug_frame");
     assert_eq!(dbg.file_offset, 1500);
     assert_eq!(dbg.size, 64);
+}
+
+#[test]
+fn build_id_accepts_small_note_section_alignments() {
+    // System V gABI, ELF64 section header. Use a section without a PT_NOTE.
+    for order in [ELFDATA2LSB, ELFDATA2MSB] {
+        let mut img = build_synthetic_elf(order);
+        let sh = 512 + 3 * ELF64_SHDR_SIZE;
+        put_u32(&mut img, sh + 4, SHT_NOTE);
+        put_u64(&mut img, sh + 24, 1600);
+        put_u64(&mut img, sh + 32, 20);
+        put_u32(&mut img, 1600, 4);
+        put_u32(&mut img, 1604, 4);
+        put_u32(&mut img, 1608, reunwind_elf::NT_GNU_BUILD_ID);
+        img[1612..1620].copy_from_slice(b"GNU\0abcd");
+        for align in 0..=4 {
+            put_u64(&mut img, sh + 48, align);
+            assert_eq!(
+                Elf64File::parse(&img).unwrap().gnu_build_id(),
+                Some(b"abcd".as_slice())
+            );
+        }
+    }
 }
 
 #[test]

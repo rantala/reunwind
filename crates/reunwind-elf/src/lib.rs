@@ -461,11 +461,12 @@ fn readable_header_count(image_len: usize, offset: u64, stride: usize, entry_siz
 ///
 /// Each entry holds `namesz`, `descsz` and `type` as 32-bit words, then the name and the
 /// descriptor. The descriptor and next entry start at aligned offsets (System V
-/// gABI, ELF Ch. 5, *Note Section*). Linux ABI, *Object Files*, specifies
-/// the container alignment. If none is specified, use GNU's four-byte layout.
+/// gABI, ELF Ch. 5, *Note Section*). Follow the container alignment (Linux ABI,
+/// *Alignment of Note Sections*) with the four-byte minimum used by GNU
+/// readelf and GDB, even when the file declares a smaller alignment.
 fn find_gnu_build_id(order: ByteOrder, notes: &[u8], align: u64) -> Option<&[u8]> {
     let pad = match align {
-        0 | 1 => 4,
+        0..=3 => 4,
         n if n.is_power_of_two() => usize::try_from(n).ok()?,
         _ => return None,
     };

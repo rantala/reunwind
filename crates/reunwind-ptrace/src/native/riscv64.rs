@@ -33,7 +33,8 @@ pub const OFFSETS: [i32; 65] = {
 /// Byte offset of x1–x31 or the PC in the general register set.
 #[cfg(target_os = "freebsd")]
 const fn general(reg: i32) -> Option<usize> {
-    // ra, sp, gp, tp, t0–t6, s0–s11, a0–a7 and sepc. RISC-V psABI §1.1 names x1–x31.
+    // ra, sp, gp, tp, t0–t6, s0–s11, a0–a7 and sepc. See RISC-V psABI,
+    // Integer Register Convention for the names of x1–x31.
     let index = match reg {
         1..=7 => reg - 1,
         8..=9 => reg - 8 + 11,

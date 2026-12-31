@@ -84,7 +84,7 @@ fn row_at(ip: u64) -> Result<CfiRegState, UnwindError> {
     evaluate_cfi(&LiveMemory, &fde, ip, &bases)
 }
 
-// A frame with a frame pointer (psABI v1.0 §1.1): s0 holds the CFA, the entry sp, and ra, s0 and
+// Under the RISC-V psABI Frame Pointer Convention, s0 holds the CFA, the entry sp, and ra, s0 and
 // s1 are saved below it. The capture point stores pc, sp, s0, s1, ra and the four frame words.
 core::arch::global_asm!(
     ".text",

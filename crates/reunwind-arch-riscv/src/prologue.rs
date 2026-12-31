@@ -50,13 +50,13 @@ enum Base {
     Maybe,
 }
 
-/// RISC-V psABI §§1.1 and 2.1: a call may change ra, t0–t6 and a0–a7.
+/// A call may change ra, t0–t6 and a0–a7 (RISC-V psABI, Integer Register Convention).
 const fn clobbered(reg: usize) -> bool {
     matches!(reg, 1 | 5..=7 | 10..=17 | 28..=31)
 }
 
-/// RISC-V psABI §§1.1 and 2.1: x1 carries the return address and s0–s11
-/// are preserved across calls.
+/// x1 carries the return address and calls preserve s0–s11
+/// (RISC-V psABI, Integer Register Convention).
 const fn tracked(reg: u64) -> bool {
     matches!(reg, RA | FP | S1 | S2..=S11)
 }
@@ -291,8 +291,8 @@ impl Frame {
     }
 
     /// A call or ECALL may change the registers the psABI does not preserve;
-    /// a frame address held in one may survive or move. RISC-V psABI §2.1:
-    /// a0–a7 pass arguments and a0–a1 return values, so once a frame address
+    /// a frame address held in one may survive or move. Under the RISC-V psABI
+    /// Integer Calling Convention, a0–a7 pass arguments and a0–a1 return values, so once a frame address
     /// was passed or stored, a0 and a1 may hold one afterwards. GCC and LLVM
     /// also pass a nested function's static chain in t2, and LLVM's fastcc
     /// passes arguments 9–12 in t3–t6. A frame address left in t0, t1 or ra
@@ -338,7 +338,7 @@ impl Frame {
         // reports a local or the live register as the caller's value; here the original save stays
         // or the walk falls back to the live ra.
         // Why: the scan added in commit 85558977 tracks only SD and LD of the saved registers.
-        // RISC-V psABI §2.1: data below sp does not persist.
+        // RISC-V psABI, Integer Calling Convention. Code cannot rely on data below sp surviving.
         if offset < 0 {
             return None;
         }
@@ -382,7 +382,7 @@ impl Frame {
     }
 
     /// Records a value a save routine writes to rd, computed from `sources`.
-    /// RISC-V psABI v1.0 §1.1: only temporaries and arguments (t1–t6, a0–a7)
+    /// Under the RISC-V psABI Integer Register Convention, only temporaries and arguments (t1–t6, a0–a7)
     /// are free to change. The routine must leave sp to the tracked
     /// adjustments, t0 as its return address (RISC-V Unprivileged ISA §2.5.1),
     /// and ra, gp, tp and s0–s11 alone so that their saves hold the caller's
@@ -961,8 +961,7 @@ impl Cursor {
                     *location = RegisterLocation::Null;
                 }
             }
-            // RISC-V psABI §1.2: subsequent rules referring to SP
-            // use the caller's entry SP, not the sampled register.
+            // Subsequent rules use the CFA for SP (RISC-V psABI, Frame Pointer Convention).
             next.locations[SP as usize] = RegisterLocation::Val(cfa);
             next.sp = cfa;
         }

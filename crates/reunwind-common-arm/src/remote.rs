@@ -1225,6 +1225,15 @@ mod regression_tests {
     use super::*;
     use reunwind_cabi_common::abi::LocalSpace;
 
+    // `libunwind.so.11` exports this symbol (libunwind-dynamic.h). The unit tests do not
+    // link that library. No test here has a native local cursor, so none calls it.
+    #[cfg(target_arch = "arm")]
+    // SAFETY: No other object in the test binary defines this symbol.
+    #[unsafe(no_mangle)]
+    extern "C" fn _U_dyn_info_list_addr() -> u32 {
+        0
+    }
+
     struct MockTarget {
         mem: [u32; 4],
         unaligned_seen: bool,

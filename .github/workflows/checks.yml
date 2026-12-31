@@ -1,0 +1,264 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+
+name: Extended checks
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  schedule:
+    # Long fuzz runs, and new compilers and tools without a change here.
+    - cron: '41 2 * * 6'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+env:
+  RUSTUP_TOOLCHAIN: stable
+  DEBUGINFOD_URLS: ''
+
+jobs:
+  scripts:
+    name: Shell scripts and workflows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install shfmt and actionlint
+        run: |
+          go install mvdan.cc/sh/v3/cmd/shfmt@v3.15.0
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          echo "$(go env GOPATH)/bin" >>"$GITHUB_PATH"
+      - name: Check the format of the scripts
+        run: shfmt -i 4 -ci -d scripts/*.sh
+      - name: Look for errors in the scripts
+        run: shellcheck --severity=error scripts/*.sh
+      - name: Check the workflows
+        env:
+          SHELLCHECK_OPTS: --severity=warning
+        run: actionlint
+
+  x86-64:
+    name: x86-64 C ABI, ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: release build, runner: ubuntu-24.04, profile: release, rustflags: -Cforce-unwind-tables=yes }
+          - { name: linked by GNU ld, runner: ubuntu-24.04, profile: debug, rustflags: -Clink-arg=-fuse-ld=bfd }
+          - { name: Ubuntu 26.04, runner: ubuntu-26.04, profile: debug }
+    env:
+      REUNWIND_PROFILE: ${{ matrix.profile }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Install Rust and the test tools
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          sudo apt-get update
+          sudo apt-get install -y abigail-tools gdb lld meson ninja-build
+      - name: Build the pinned reference libraries
+        run: |
+          meson setup target/ci-reference vendor/libunwind -Ddocumentation=disabled -Ddebug_frame=enabled -Dptrace=enabled -Dcoredump=enabled
+          ninja -C target/ci-reference src/libunwind-ptrace.so.0.0.0 src/libunwind-coredump.so.0.1.0
+      - name: Verify the C ABI and companion differentials
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: |
+          # As in packages.yml: allow kernel core files and user namespaces.
+          sudo sysctl kernel.core_pattern=core kernel.apparmor_restrict_unprivileged_userns=0
+          sudo mkdir -p /usr/lib/debug
+          export REF_PTRACE_LIBDIR="$PWD/target/ci-reference/src"
+          export REF_COREDUMP_LIBDIR="$REF_PTRACE_LIBDIR"
+          export REF_LIBUNWIND_SO="$REF_PTRACE_LIBDIR/libunwind.so.11"
+          ./scripts/verify-phase0.sh
+
+  memory:
+    name: Memory checks, ${{ matrix.mode }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [asan, memcheck]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Install Rust, Clang and Valgrind
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup toolchain install nightly --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-rt-18-dev lld valgrind
+      - name: Run the C fixtures
+        env:
+          CLANG: clang-18
+        run: ./scripts/verify-memory.sh ${{ matrix.mode }}
+
+  fuzz:
+    name: Fuzz the parsers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      RUSTUP_TOOLCHAIN: nightly
+      FUZZ_SECONDS: ${{ github.event_name == 'schedule' && 1500 || 60 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install nightly Rust and cargo-fuzz
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo install --locked cargo-fuzz@0.13.2
+      - name: Build the fuzz targets
+        working-directory: fuzz
+        run: cargo fuzz build
+      - name: Fuzz every target from its seeds
+        working-directory: fuzz
+        run: |
+          corpus=$(mktemp -d)
+          cp -r corpus/. "$corpus"
+          # A finding ends up in the log, with the input in Base64.
+          run() {
+              cargo fuzz run "$1" "$2/$1" -- "-max_total_time=$FUZZ_SECONDS" >"$2/$1.log" 2>&1 && status=0 || status=$?
+              echo "::group::$1: status $status"
+              if ((status)); then cat "$2/$1.log"; else tail -n 60 "$2/$1.log"; fi
+              echo "::endgroup::"
+              return "$status"
+          }
+          export -f run
+          cargo fuzz list | xargs -P 4 -I{} bash -c 'run "$@"' _ {} "$corpus"
+
+  properties:
+    name: Property tests with more cases
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PROPTEST_CASES: 1000000
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo test --release --locked -p reunwind-core -p reunwind-dwarf -p reunwind-elf --test properties
+
+  audit:
+    name: Audit the unwind tables of system binaries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      # Findings do not fail the scan. A panic, a crash or a timeout does.
+      - name: Scan the programs and libraries of the runner
+        run: |
+          ./scripts/elf-unwind-audit.sh --jobs 4 --out "$RUNNER_TEMP/audit" /usr/bin /usr/lib/x86_64-linux-gnu
+          cat "$RUNNER_TEMP/audit/summary.txt"
+
+  consumers:
+    name: strace, perf and Go
+    # verify-perf-fp.sh needs Linux 6.19 or newer.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    env:
+      STRACE_VERSION: '7.4'
+      STRACE_SHA256: 0f25f761009ddf1da342570ee30ebcda48306a30a88c3689aa99f7ee8f4ec2b4
+      # Linux v7.3
+      LINUX_COMMIT: c03c1a14507dfaf8b856c2608f9ac216021fc222
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Install Rust and the build dependencies
+        run: |
+          rustup toolchain install stable --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y bison flex libdw-dev libelf-dev libtraceevent-dev lld pkg-config
+      - name: Stage the libraries
+        run: |
+          ./scripts/verify-phase0.sh --smoke
+          cargo build --locked -p libunwind-ptrace-cabi
+          stage="$PWD/target/abi-smoke"
+          cp target/debug/libunwind_ptrace.so "$stage/lib/libunwind-ptrace.so.0"
+          ln -s libunwind-ptrace.so.0 "$stage/lib/libunwind-ptrace.so"
+          ln -s libunwind-x86_64.so "$stage/lib/libunwind-generic.so"
+          echo "STAGE=$stage" >>"$GITHUB_ENV"
+      - name: Walk the threads of a Go program
+        run: ./scripts/verify-go.sh
+      - name: Build strace
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSLO --retry 3 "https://github.com/strace/strace/releases/download/v$STRACE_VERSION/strace-$STRACE_VERSION.tar.xz"
+          echo "$STRACE_SHA256  strace-$STRACE_VERSION.tar.xz" | sha256sum -c
+          tar xf "strace-$STRACE_VERSION.tar.xz"
+          cd "strace-$STRACE_VERSION"
+          LD_LIBRARY_PATH="$STAGE/lib" ./configure --with-libunwind="$STAGE" --without-libdw \
+              --enable-mpers=no LDFLAGS="-L$STAGE/lib"
+          make -j"$(nproc)"
+      - name: Check the stacks that strace prints
+        run: ./scripts/verify-strace.sh "$RUNNER_TEMP/strace-$STRACE_VERSION/src/strace" "$STAGE/lib"
+      - name: Build perf
+        working-directory: ${{ runner.temp }}
+        run: |
+          git init -q linux
+          git -C linux sparse-checkout set tools scripts include/uapi include/linux arch lib kernel/bpf
+          git -C linux fetch -q --depth 1 --filter=blob:none https://github.com/torvalds/linux "$LINUX_COMMIT"
+          git -C linux checkout -q FETCH_HEAD
+          mkdir perf
+          make -s -C linux/tools/perf O="$PWD/perf" -j"$(nproc)" LIBUNWIND=1 LIBUNWIND_DIR="$STAGE" \
+              NO_LIBBPF=1 BUILD_BPF_SKEL=0 NO_LIBPYTHON=1 NO_LIBPERL=1 WERROR=0
+      - name: Check perf callchains
+        run: |
+          sudo sysctl kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          perf="$RUNNER_TEMP/perf/perf"
+          LD_LIBRARY_PATH="$STAGE/lib" "$perf" test -v dwarf 2>&1 | tee perf-test.log
+          grep -Eq 'dwarf unwind +: Ok' perf-test.log
+          ./scripts/verify-perf-fp.sh "$perf" "$STAGE/lib"
+
+  coverage:
+    name: Line coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Install Rust, cargo-llvm-cov and the test tools
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt,llvm-tools-preview
+          cargo install --locked cargo-llvm-cov@0.9.4
+          sudo apt-get update
+          sudo apt-get install -y abigail-tools gdb lld meson ninja-build
+      # The procedure in docs/test-coverage.md.
+      - name: Run the Rust tests and the C fixtures
+        run: |
+          sudo sysctl kernel.core_pattern=core kernel.apparmor_restrict_unprivileged_userns=0
+          sudo mkdir -p /usr/lib/debug
+          # shellcheck disable=SC1090
+          source <(cargo llvm-cov show-env --sh)
+          ./scripts/verify-phase0.sh
+          ./scripts/verify-coredump-native.sh
+          for arch in aarch64 arm loongarch64 riscv s390x x86; do ./scripts/verify-remote.sh "$arch"; done
+          {
+            echo '```text'
+            cargo llvm-cov report
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"

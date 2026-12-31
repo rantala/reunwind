@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
+
+name: Linux targets
+
+# Cross-built libraries for the targets other than x86-64. aarch64.yml runs the
+# AArch64 checks on arm64 hardware.
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+env:
+  RUSTUP_TOOLCHAIN: stable
+  LOONGARCH64_CC: loongarch64-linux-gnu-gcc-14
+
+jobs:
+  user-mode:
+    name: ${{ matrix.arch }} under QEMU user mode
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: aarch64, packages: g++-aarch64-linux-gnu, targets: aarch64-unknown-linux-gnu aarch64-unknown-linux-musl }
+          - { arch: arm, packages: g++-arm-linux-gnueabihf, targets: armv7-unknown-linux-gnueabihf armv7-unknown-linux-musleabihf }
+          - { arch: loongarch64, packages: g++-14-loongarch64-linux-gnu, targets: loongarch64-unknown-linux-gnu }
+          - { arch: riscv, packages: g++-riscv64-linux-gnu, targets: riscv64gc-unknown-linux-gnu riscv64gc-unknown-linux-musl }
+          - { arch: s390x, packages: g++-s390x-linux-gnu, targets: s390x-unknown-linux-gnu }
+          - { arch: x86, packages: 'g++-i686-linux-gnu libc6:i386 libgcc-s1:i386', targets: i686-unknown-linux-gnu i686-unknown-linux-musl }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Install Rust and the cross tools
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup target add ${{ matrix.targets }}
+          ${{ matrix.arch == 'x86' && 'sudo dpkg --add-architecture i386' || '' }}
+          sudo apt-get update
+          sudo apt-get install -y abigail-tools clang gdb lld llvm meson ninja-build qemu-user ripgrep ${{ matrix.packages }}
+      - name: Verify the target
+        run: ./scripts/verify-target.sh ${{ matrix.arch }}
+
+  kernel:
+    name: ${{ matrix.arch }} on the ${{ matrix.guest }} kernel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            guest: aarch64
+            packages: qemu-system-arm g++-aarch64-linux-gnu g++-arm-linux-gnueabihf
+            targets: aarch64-unknown-linux-gnu armv7-unknown-linux-gnueabihf
+          - arch: aarch64
+            guest: aarch64-64k
+            packages: qemu-system-arm g++-aarch64-linux-gnu
+            targets: aarch64-unknown-linux-gnu
+          - { arch: arm, guest: arm, packages: qemu-system-arm g++-arm-linux-gnueabihf, targets: armv7-unknown-linux-gnueabihf }
+          - { arch: riscv, guest: riscv64, packages: qemu-system-misc g++-riscv64-linux-gnu, targets: riscv64gc-unknown-linux-gnu }
+          - { arch: s390x, guest: s390x, packages: qemu-system-s390x g++-s390x-linux-gnu, targets: s390x-unknown-linux-gnu }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Install Rust, the cross tools and QEMU
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add ${{ matrix.targets }}
+          sudo apt-get update
+          sudo apt-get install -y abigail-tools cpio kmod lld llvm meson ninja-build qemu-user ripgrep zstd ${{ matrix.packages }}
+      - name: Download the guest's kernel
+        run: ./scripts/qemu-vm.sh prepare ${{ matrix.guest }}
+      - name: Verify the target in the guest
+        run: ./scripts/verify-target.sh ${{ matrix.arch }} --vm ${{ matrix.guest }}

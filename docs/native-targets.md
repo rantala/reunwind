@@ -44,6 +44,25 @@ run, set the target's `REF_<ARCH>_NATIVE_LIBDIR` to the directory containing
 both pinned shared libraries. See [reference comparisons](#reference-comparisons)
 for differences in fixture coverage.
 
+### All checks for one target
+
+[verify-target.sh](../scripts/verify-target.sh) runs everything that an x86-64
+host can check for one target, as CI does: Clippy, the suites below, setjmp,
+the remote library and the ptrace and coredump libraries. It builds the pinned
+libunwind with [build-reference.sh](../scripts/build-reference.sh) and compares
+with it, except on LoongArch64. With `--vm` it runs the native, ptrace and
+coredump suites on the kernel of an [emulated machine](#emulated-machines).
+
+```sh
+./scripts/verify-target.sh riscv
+./scripts/qemu-vm.sh prepare riscv64
+./scripts/verify-target.sh riscv --vm riscv64
+```
+
+It needs the C and C++ cross compilers, LLVM, Meson, Ninja, ripgrep and libabigail
+besides the tools of each suite. i386 also needs GDB and an i386 glibc, such as
+Ubuntu's `libc6:i386`, because its ptrace and coredump tests run on the host.
+
 ### Emulated machines
 
 QEMU user mode builds its own signal frames and has no ptrace. To check

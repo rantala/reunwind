@@ -46,7 +46,14 @@ LD_LIBRARY_PATH="$stage/lib" "$stage/check-memory"
 if [ -n "$ref" ]; then LD_LIBRARY_PATH="$ref" "$stage/check-memory" --reference; fi
 modes="plain signal sparse"
 [ "$arch" = arm ] || modes="$modes hdr"
-[ "$arch" != aarch64 ] || modes="$modes signed"
+if [ "$arch" = aarch64 ]; then
+    # Linux elf_hwcaps: paca means that the CPU signs return addresses.
+    if grep -qw paca /proc/cpuinfo; then
+        modes="$modes signed"
+    else
+        echo "SKIP: signed AArch64 frames (the CPU has no pointer authentication)"
+    fi
+fi
 [ "$arch" != x86 ] || modes="$modes vdso"
 for mode in $modes; do
     filter=0x3f

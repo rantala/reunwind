@@ -112,7 +112,7 @@ fetch() {
     local package=$1 path
     path=$(package_field "$package" Filename)
     [[ -n $path ]] || die "no package $package for $deb"
-    curl -fsS -o "$dir/package.deb" "$mirror/$path"
+    curl -fsS --retry 3 -o "$dir/package.deb" "$mirror/$path"
     echo "$(package_field "$package" SHA256)  $dir/package.deb" | sha256sum -c --quiet
     dpkg-deb -x "$dir/package.deb" "$dir/root"
     rm "$dir/package.deb"
@@ -137,7 +137,7 @@ prepare() {
     mkdir -p "$initrd"/{bin,modules}
     if [[ -n $deb ]]; then
         for suite in noble-updates noble; do
-            curl -fsS "$mirror/dists/$suite/main/binary-$deb/Packages.xz" | xz -d
+            curl -fsS --retry 3 "$mirror/dists/$suite/main/binary-$deb/Packages.xz" | xz -d
         done >"$dir/packages"
         fetch busybox-static
         cp "$(find "$dir/root" -type f -name busybox)" "$initrd/bin/busybox"

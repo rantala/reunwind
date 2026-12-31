@@ -210,14 +210,18 @@ cargo +nightly fuzz run cie_fde "$corpus/seeds" -- -max_total_time=60
 
 ### Miri
 
-The [Miri workflow](../.github/workflows/miri.yml) runs weekly and on manual
-dispatch. To run the same checks on x86-64 Linux, use
+The [Miri workflow](../.github/workflows/miri.yml) runs when the crates or
+tools change, with fewer Proptest cases, and in full every week. To run the
+same checks on x86-64 Linux, use
 
 ```sh
 rustup toolchain install nightly --profile minimal --component miri,rust-src
 cargo +nightly miri setup
 ./scripts/verify-miri.sh
 ```
+
+`--part common`, `arch`, `audit`, `parsers` or `properties` runs one part, as
+the parallel CI jobs do.
 
 Miri checks the parsers, host-side architecture and ptrace tests, the audit
 CLI, and selected Linux and C ABI tests. These include cursor claims,
@@ -427,6 +431,27 @@ coredump verifiers compare against libunwind built on the same machine. The
 workflow also builds the workspace with Rust 1.88.0, which covers the code
 that x86-64 builds leave out, and builds the documentation with warnings
 denied.
+
+The [Linux targets workflow](../.github/workflows/targets.yml) runs
+[verify-target.sh](native-targets.md#all-checks-for-one-target) for AArch64,
+Armv7, i386, LoongArch64, RV64 and s390x under QEMU user mode, and for all but
+i386 and LoongArch64 on a real kernel in an emulated machine.
+
+The [extended checks](../.github/workflows/checks.yml) run
+
+- the full C ABI verifier with release libraries, with GNU ld and on Ubuntu 26.04
+- `verify-memory.sh` with ASan and with Memcheck
+- every fuzz target for one minute, and for 25 minutes in the weekly run
+- the property tests with a million cases
+- strace and perf built against the libraries, and `verify-go.sh`
+- `elf-unwind-audit` on the runner's own programs and libraries
+- line coverage of the Rust tests and C fixtures, shown in the job summary
+- shfmt, ShellCheck at its error level, and actionlint
+
+CI does not run `verify-perf-container.sh` or `perf-ubuntu-matrix.sh`. Their
+results depend on timing or need a person to judge the differences. The
+LoongArch64 and SME guests of `qemu-vm.sh` need a kernel build and are not
+in CI either.
 
 [Dependabot](../.github/dependabot.yml) opens weekly pull requests for the
 pinned actions in the workflows, once a release is a week old.

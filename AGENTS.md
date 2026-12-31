@@ -186,7 +186,7 @@ Add the checks that match the change.
 - Parsers, caches and other code Miri can run: `./scripts/verify-miri.sh`.
 - Public APIs of `reunwind-core`, `reunwind-dwarf` or `reunwind-elf`:
   `cargo check --locked --manifest-path fuzz/Cargo.toml`. The fuzz crate is
-  outside the workspace and CI does not build it.
+  outside the workspace.
 - Local lookup, live ELF headers, private mappings or signal safety:
   `./scripts/verify-musl-signal.sh` and `./scripts/verify-extended-elf.sh`.
 - Shared libraries on x86-64 musl: `./scripts/verify-musl-shared.sh`.
@@ -222,6 +222,8 @@ reference library settings. The [perf replay guide](docs/perf-replay.md)
 covers recording and comparison commands. Run the relevant scripts in
 `scripts/` for each affected target.
 
+- `./scripts/verify-target.sh <arch>` runs all QEMU user-mode checks of a
+  target, and `--vm <guest>` the ones that need its kernel.
 - For `aarch64`, `arm`, `riscv`, `x86`, `loongarch64` and `s390x`, run
   `verify-<arch>-native.sh` and, except on s390x, `verify-<arch>.sh`.
   On x86-64 run `verify-remote.sh <arch>`. With a recording from the target,

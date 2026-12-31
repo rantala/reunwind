@@ -1149,6 +1149,15 @@ mod tests {
     use core::sync::atomic::{AtomicBool, Ordering};
     use reunwind_cabi_common::abi::{LocalSpace, UnwAccessors};
 
+    // `libunwind.so.11` exports this symbol (libunwind-dynamic.h). The unit tests do not
+    // link that library. No test here has a native local cursor, so none calls it.
+    #[cfg(target_arch = "x86")]
+    // SAFETY: No other object in the test binary defines this symbol.
+    #[unsafe(no_mangle)]
+    extern "C" fn _U_dyn_info_list_addr() -> u32 {
+        0
+    }
+
     static FOREIGN_CALLBACK_CALLED: AtomicBool = AtomicBool::new(false);
 
     unsafe extern "C" fn foreign_reg(

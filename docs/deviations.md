@@ -836,7 +836,7 @@ Code: `crates/reunwind-common-s390x/src/lib.rs`
 
 Transfer only the selected i386 register. A 16-byte union write to a packed 10-byte x87 slot or an 8-byte XMM half overwrites the next register in the pinned local library. Its generic library transfers only eight bytes, so it truncates x87 and full XMM registers.
 
-**Why:** Upstream corrected the analogous adjacent-register overwrite on PPC32 in [PR #991](https://github.com/libunwind/libunwind/pull/991) ([commit 80b1165f](https://github.com/libunwind/libunwind/commit/80b1165f)). The i386 ABI still needs the 16-byte union for full XMM registers, while Linux sigcontext.h packs shorter saves.
+**Why:** Upstream corrected the analogous adjacent-register overwrite in [PR #991](https://github.com/libunwind/libunwind/pull/991) ([commit 80b1165f](https://github.com/libunwind/libunwind/commit/80b1165f)). The i386 ABI still needs the 16-byte union for full XMM registers, while Linux sigcontext.h packs shorter saves.
 
 Code: `crates/reunwind-common-x86/src/remote.rs`, `crates/reunwind-common-x86/src/remote/signal.rs`
 

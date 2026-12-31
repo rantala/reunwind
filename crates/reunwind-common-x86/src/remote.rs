@@ -202,8 +202,8 @@ impl Local {
         // x87 slot or an 8-byte XMM half overwrites the next register in the
         // pinned local library. Its generic library transfers only eight bytes,
         // so it truncates x87 and full XMM registers.
-        // Why: Upstream corrected the analogous adjacent-register overwrite on
-        // PPC32 in PR #991 (commit 80b1165f). The i386 ABI still needs the 16-byte union
+        // Why: Upstream corrected the analogous adjacent-register overwrite
+        // in PR #991 (commit 80b1165f). The i386 ABI still needs the 16-byte union
         // for full XMM registers, while Linux sigcontext.h packs shorter saves.
         if let Some((address, len)) = self.extra_slot(signal, reg) {
             if write {

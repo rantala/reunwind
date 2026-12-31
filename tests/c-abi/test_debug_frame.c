@@ -9,7 +9,8 @@
  * without a "z" augmentation. The split build also checks that a stripped
  * image recovers the FDE via .gnu_debuglink, including ptrace and core
  * lookups with two simultaneously live results. The script also runs copies whose
- * .debug_frame is compressed (`compressed-debug-frame`), and --missing on a damaged one. */
+ * .debug_frame is compressed (`compressed-debug-frame`), and --missing with
+ * a damaged checksum or trailing data after the zlib stream. */
 
 #define _GNU_SOURCE
 #include <assert.h>

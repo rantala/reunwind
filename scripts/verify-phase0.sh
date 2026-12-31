@@ -535,7 +535,7 @@ embed_debuginfo() {
 }
 embed_debuginfo "$fixture.debug" "$fixture.stripped" "$fixture.mini"
 "$fixture.mini"
-python3 - "$fixture.zlib-gnu" "$fixture.damaged" <<'EOF'
+python3 - "$fixture.zlib-gnu" "$fixture.damaged" "$fixture.trailing" <<'EOF'
 import sys
 data = bytearray(open(sys.argv[1], "rb").read())
 # RFC 1950 §2.2: the stream ends with its Adler-32. .zdebug_frame is not aligned, so find it
@@ -545,11 +545,19 @@ count, names = (int.from_bytes(data[at : at + 2], "little") for at in (60, 62))
 field = lambda i, at, n: int.from_bytes(data[shoff + 64 * i + at :][:n], "little")
 name = lambda i: bytes(data[field(names, 24, 8) + field(i, 0, 4) :].split(b"\0", 1)[0])
 section = next(i for i in range(count) if name(i) == b".zdebug_frame")
-data[field(section, 24, 8) + field(section, 32, 8) - 1] ^= 1
+# Include one more file byte after the intact stream in the section.
+size_at = shoff + 64 * section + 32
+size = field(section, 32, 8)
+assert field(section, 24, 8) + size < len(data)
+trailing = data.copy()
+trailing[size_at:size_at + 8] = (size + 1).to_bytes(8, "little")
+open(sys.argv[3], "wb").write(trailing)
+data[field(section, 24, 8) + size - 1] ^= 1
 open(sys.argv[2], "wb").write(data)
 EOF
-chmod +x "$fixture.damaged"
+chmod +x "$fixture.damaged" "$fixture.trailing"
 "$fixture.damaged" --missing
+"$fixture.trailing" --missing
 
 # A fixed link address lets the separate core reader query the same IP.
 fixture="$STAGE/bin/test-debug-companions"

@@ -32,6 +32,9 @@ read immediately. A vDSO copy failure reports the callback error and
 keeps the `[vdso]` pathname when the buffer fits. Other failed image
 copies leave the pathname buffer untouched.
 
+A compressed zlib debug section must contain exactly one complete stream.
+Trailing data after the Adler-32 checksum invalidates the section.
+
 On i386 the index uses the header address. Set `di.gp` to the runtime
 GOT address for data-relative FDE fields. Table searches pass that base
 through `pi.gp` for subsequent cursor steps.

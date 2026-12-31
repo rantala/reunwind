@@ -135,10 +135,11 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Option<bool> {
     // The decoder checks the stream header and the Adler-32 (RFC 1950 §§2.2–2.3).
     let flags = inflate_flags::TINFL_FLAG_PARSE_ZLIB_HEADER
         | inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
-    let (status, _, written) = decompress(decoder, source, out, 0, flags);
+    let (status, consumed, written) = decompress(decoder, source, out, 0, flags);
     // SAFETY: The decoder owns no other storage and is not used again.
     unsafe { mmap_pool::free_mapped(state) };
-    Some(status == TINFLStatus::Done && written == out.len())
+    // RFC 1950 §2.2 excludes bytes following ADLER32 from the stream.
+    Some(status == TINFLStatus::Done && consumed == source.len() && written == out.len())
 }
 
 enum ZstdAttempt {
@@ -414,13 +415,12 @@ mod tests {
         damaged[14] ^= 1;
         assert!(contents(&section(&damaged, 4)).is_none());
         assert!(contents(&section(&damaged, 4)).is_none());
-        // Contents of another size than the header states.
-        for (index, size) in [3, 5].into_iter().enumerate() {
-            let mut stream = [0; 16];
-            stream[..15].copy_from_slice(&STREAM);
-            stream[15] = index as u8;
-            assert!(contents(&section(&stream, size)).is_none());
+        for size in [3, 5] {
+            assert!(contents(&section(&STREAM, size)).is_none());
         }
+        let mut trailing = [0; 16];
+        trailing[..15].copy_from_slice(&STREAM);
+        assert!(contents(&section(&trailing, 4)).is_none());
         assert!(contents(&section(&STREAM[..14], 4)).is_none());
         assert!(contents(&section(&STREAM[..13], u64::MAX)).is_none());
     }

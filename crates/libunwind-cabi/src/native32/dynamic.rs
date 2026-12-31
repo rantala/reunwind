@@ -36,8 +36,8 @@ pub unsafe extern "C" fn _U_dyn_register(di: *mut UnwDynInfo) {
     // libraries also invalidate their cached rows on registration and cancellation.
     // With a list written by libunwind or the application, a generic library caches no
     // rows of registered procedures.
-    // Why: Upstream generation validation (commit 20a192c2) was introduced for IA-64.
-    // Its DWARF-based ports do not call the validation routine on this path.
+    // Why: libunwind's DWARF ports never adopted the generation check and
+    // cache flush introduced with dynamic registration (commit 20a192c2).
 
     // SAFETY: The process's local space owns this synchronized cache.
     unsafe { UnwAddrSpace::cache(address_space::local_space()).flush(0, 0) };

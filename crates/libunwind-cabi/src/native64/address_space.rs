@@ -69,8 +69,6 @@ pub(super) fn flush_local() {
     // when a registration changes so the next step sees the current JIT table. The pinned
     // AArch64 and x86-64 unwinders can keep the cancelled row after a same-address
     // replacement until the caller explicitly flushes the cache.
-    // Why: Upstream generation validation (commit 20a192c2) was introduced for IA-64.
-    // Its DWARF-based ports do not call the validation routine on this path.
 
     // SAFETY: LOCAL owns the synchronized cache for the lifetime of the process.
     unsafe { UnwAddrSpace::cache(LOCAL.as_ptr()).flush(0, 0) };

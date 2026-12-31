@@ -124,7 +124,7 @@ Code: `crates/libunwind-cabi/src/loongarch64/resume.rs`
 
 Discard cached rows when a registration changes so the next step sees the current JIT table. The pinned AArch64 and x86-64 unwinders can keep the cancelled row after a same-address replacement until the caller explicitly flushes the cache. The Arm and i386 local libraries also invalidate their cached rows on registration and cancellation. With a list written by libunwind or the application, a generic library caches no rows of registered procedures.
 
-**Why:** Upstream generation validation ([commit 20a192c2](https://github.com/libunwind/libunwind/commit/20a192c2)) was introduced for IA-64. Its DWARF-based ports do not call the validation routine on this path.
+**Why:** libunwind's DWARF ports never adopted the generation check and cache flush introduced with dynamic registration ([commit 20a192c2](https://github.com/libunwind/libunwind/commit/20a192c2)).
 
 Code: `crates/libunwind-cabi/src/native32/dynamic.rs`, `crates/libunwind-cabi/src/native64/address_space.rs`, `crates/reunwind-arch-x86_64/src/remote.rs`, `crates/reunwind-common-arm/src/remote.rs`, `crates/reunwind-common-x86/src/remote.rs`
 

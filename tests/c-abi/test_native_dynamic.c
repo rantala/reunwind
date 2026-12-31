@@ -37,6 +37,7 @@
 #define _GNU_SOURCE
 #include <assert.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <libunwind.h>
 #include <stdint.h>
@@ -85,12 +86,14 @@ extern unw_word_t _U_dyn_info_list_addr(void);
 
 /* Registrations in another thread must not end walks through ordinary ELF code. */
 static atomic_int churning = 1;
+static atomic_ulong churn_rounds = 0;
 static void *churn(void *arg)
 {
     unw_dyn_info_t *di = arg;
     while (atomic_load(&churning)) {
         _U_dyn_register(di);
         _U_dyn_cancel(di);
+        atomic_fetch_add_explicit(&churn_rounds, 1, memory_order_relaxed);
     }
     return NULL;
 }
@@ -124,9 +127,15 @@ static void check_concurrent_registration(void)
     }
     _U_dyn_register(&entries[0]);
     int expected = walk_depth();
+    atomic_store(&churning, 1);
+    atomic_store(&churn_rounds, 0);
     pthread_t thread;
     assert(pthread_create(&thread, NULL, churn, &entries[1]) == 0);
-    for (int i = 0; i < 300; ++i) {
+    while (atomic_load_explicit(&churn_rounds, memory_order_relaxed) == 0)
+        sched_yield();
+    for (int i = 0;
+         i < 60 || (i < 300 && atomic_load_explicit(&churn_rounds, memory_order_relaxed) < 200);
+         ++i) {
         assert(walk_depth() == expected);
         unw_context_t ctx;
         unw_cursor_t c;

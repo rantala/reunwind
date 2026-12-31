@@ -125,7 +125,7 @@ pub const SHF_COMPRESSED: u64 = 0x800;
 
 /// Zlib compression in an `SHF_COMPRESSED` header (`ELFCOMPRESS_ZLIB`, System V gABI Ch. 4, `1`).
 pub const ELFCOMPRESS_ZLIB: u32 = 1;
-/// Zstandard compression in an `SHF_COMPRESSED` header (`ELFCOMPRESS_ZSTD`, System V gABI Ch. 4, `2`).
+/// Zstandard compression in an `SHF_COMPRESSED` header (`ELFCOMPRESS_ZSTD`, ELF gABI 4.3 draft §3.7, Table 3.6).
 pub const ELFCOMPRESS_ZSTD: u32 = 2;
 
 /// Undefined section index `SHN_UNDEF` (System V gABI, ELF Ch. 4, `0`).

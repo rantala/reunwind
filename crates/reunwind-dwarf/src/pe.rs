@@ -348,9 +348,8 @@ mod tests {
         assert_eq!(addr, 0x5004);
     }
 
-    /// `.eh_frame` of a 32-bit MIPS firmware image (linux-firmware `powervr/rogue_*.fw`)
-    /// encodes `initial_location` as absolute `DW_EH_PE_sdata4` 0xc0016648: in a 4-byte
-    /// address space that is address 0xc0016648, not its 64-bit sign extension. Likewise a
+    /// An absolute `DW_EH_PE_sdata4` initial location of 0xc0016648 in a
+    /// four-byte address space must retain its low 32 bits. Likewise a
     /// PC-relative value wraps around the 32-bit address space.
     #[test]
     fn four_byte_addresses_wrap_to_32_bits() {

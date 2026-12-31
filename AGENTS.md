@@ -96,10 +96,13 @@ Regenerate [docs/deviations.md](docs/deviations.md) with
   signal frame. `test_local_stack.c` enforces this.
 - Prefer portable syscalls across glibc and musl. Use target assembly for
   context capture and resume where needed to avoid libucontext.
-- Keep `miniz_oxide` and `ruzstd` in the std-based `elf-unwind-audit` CLI. Verify
-  decoded sizes and checksums. Retain the 2 GiB output cap and 128 MiB
-  Zstandard history limit. The latter is ruzstd's `DEFAULT_MAX_WINDOW_SIZE`,
-  so recheck it when upgrading ruzstd.
+- Keep `ruzstd` in the std-based `elf-unwind-audit` CLI; remote `.debug_frame`
+  and MiniDebugInfo decompression in the runtime crates use `#![no_std]`
+  decoders (`miniz_oxide`, `zstd-zero` and `xz4rust`) backed by `mmap_pool`,
+  and local steps never decompress. Verify decoded sizes and checksums. Retain
+  the 2 GiB output cap (256 MiB for MiniDebugInfo) and 128 MiB Zstandard
+  history limit (enforced explicitly in both `decoded.rs` and `elf.rs`,
+  matching `zstd(1)` and `ruzstd`'s `DEFAULT_MAX_WINDOW_SIZE`).
 - Keep the workspace building with Rust 1.88, the `rust-version` in
   `Cargo.toml`. CI builds it with that toolchain. Its release builds need
   `RUSTFLAGS=-Cforce-unwind-tables=yes` for complete backtraces.

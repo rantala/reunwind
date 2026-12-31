@@ -68,7 +68,7 @@ impl DebugFrameSection {
 /// Parsed Common Information Entry (CIE) metadata (DWARF 5 §6.4.1, LSB Core 5.0 §10.6.1).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct CieInfo {
-    /// CIE format version (`1`, `3`, `4`, or `5`).
+    /// CIE format version (`1`, `3`, or `4`).
     pub version: u8,
     /// Target pointer size in bytes (`4` or `8`).
     pub addr_size: u8,
@@ -883,6 +883,9 @@ fn read_initial_length<M: MemoryAccess + ?Sized>(
         let len64 = mem.read_u64(*addr)?;
         *addr = len_end;
         (len64, true)
+    } else if len32 >= 0xffff_fff0 {
+        // DWARF 5 §7.2.2 reserves the remaining initial lengths.
+        return Err(UnwindError::BadFrame);
     } else {
         (u64::from(len32), false)
     };
@@ -948,8 +951,9 @@ fn parse_cie_within<M: MemoryAccess + ?Sized>(
     let version = mem.read_u8(cur)?;
     cur += 1;
 
-    // Supported CIE versions: 1 (.eh_frame / DWARF 2), 3 (DWARF 3), 4 (DWARF 4), 5 (DWARF 5).
-    if !matches!(version, 1 | 3 | 4 | 5) {
+    // LSB Core 5.0 §10.6.1.1 uses 1 and DWARF 3 §6.4.1 uses 3.
+    // DWARF 5 §7.24 retains DWARF 4's CIE version 4.
+    if !matches!(version, 1 | 3 | 4) {
         return Err(UnwindError::BadVersion);
     }
 
@@ -2239,6 +2243,35 @@ mod tests {
 
     /// A `.debug_frame` CIE as GNU as emits it for `.cfi_signal_frame` with
     /// `.cfi_sections .debug_frame`: augmentation `aug` and no augmentation data.
+    #[test]
+    fn reserved_initial_lengths_are_invalid_even_without_section_bounds() {
+        let (mut bytes, _) = debug_frame_cie_with_augmentation(b"");
+        for length in 0xffff_fff0u32..0xffff_ffff {
+            bytes[..4].copy_from_slice(&length.to_le_bytes());
+            let mem = SliceMemory::new(0, &bytes);
+            assert!(matches!(
+                parse_cie(&mem, 0, true, &PointerBases::new_64(None)),
+                Err(UnwindError::BadFrame)
+            ));
+        }
+    }
+
+    #[test]
+    fn dwarf_five_uses_cie_version_four() {
+        let mut bytes = [12, 0, 0, 0, 255, 255, 255, 255, 4, 0, 8, 0, 1, 120, 30, 0];
+        let parse = |data: &[u8]| {
+            parse_cie(
+                &SliceMemory::new(0, data),
+                0,
+                true,
+                &PointerBases::new_64(None),
+            )
+        };
+        assert_eq!(parse(&bytes).unwrap().version, 4);
+        bytes[8] = 5;
+        assert!(matches!(parse(&bytes), Err(UnwindError::BadVersion)));
+    }
+
     fn debug_frame_cie_with_augmentation(aug: &[u8]) -> ([u8; 32], u64) {
         // CIE_id, version 1, aug, code_align 1, data_align -8, return address column 16,
         // then DW_CFA_def_cfa r7 8; DW_CFA_offset r16 1.

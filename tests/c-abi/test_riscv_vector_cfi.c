@@ -15,7 +15,7 @@
 #include "riscv_context.h"
 
 /* Clang RV64GCV CFA expression for sp + 32 + 1 * vlenb (DWARF 5
-   §§2.5 and 6.4, RISC-V psABI §11). riscv-fp-register-source uses
+   §§2.5 and 6.4, RISC-V psABI, DWARF Register Numbers). riscv-fp-register-source uses
    ft0 as the return address. Only the unwind metadata is executed. */
 extern char vector_row[];
 __asm__(".pushsection .text\n"

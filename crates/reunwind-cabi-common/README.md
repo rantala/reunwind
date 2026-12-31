@@ -32,9 +32,17 @@ read immediately. A vDSO copy failure reports the callback error and
 keeps the `[vdso]` pathname when the buffer fits. Other failed image
 copies leave the pathname buffer untouched.
 
-On i386 the index uses the header address. Set `di.gp` to the runtime
+A compressed zlib debug section must contain exactly one complete stream.
+Trailing data after the Adler-32 checksum invalidates the section.
+
+The data-relative index uses the header address. Set `di.gp` to the runtime
 GOT address for data-relative FDE fields. Table searches pass that base
-through `pi.gp` for subsequent cursor steps.
+through `pi.gp` for subsequent cursor steps. ELF64 ptrace and core readers
+keep the target FDE address and the relocated `.text` base together in
+opaque unwind information when the record requires both. A handle has
+eight slots for simultaneous text-relative results. Return each result
+using the original procedure pointer and `put_unwind_info`. An ordinary
+walk needs only one slot. Other records use no slots.
 
 On i386 and Arm, a dynamic alias can cover a prefix of a template.
 CFI transitions are checked against the full template FDE. Procedure

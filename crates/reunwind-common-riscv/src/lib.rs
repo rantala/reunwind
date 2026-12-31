@@ -81,7 +81,7 @@ pub fn fallback_proc_info(pc: u64) -> UnwProcInfo {
     }
 }
 
-/// Names in libunwind-riscv.h order (RISC-V psABI v1.0 §1.1 and §11).
+/// Names in libunwind-riscv.h order (RISC-V psABI v1.0 §1.1 and DWARF Register Numbers).
 const REGISTER_NAMES: [&CStr; UNW_RISCV_PC as usize + 1] = [
     c"zero", c"ra", c"sp", c"gp", c"tp", c"t0", c"t1", c"t2", c"s0", c"s1", c"a0", c"a1", c"a2",
     c"a3", c"a4", c"a5", c"a6", c"a7", c"s2", c"s3", c"s4", c"s5", c"s6", c"s7", c"s8", c"s9",

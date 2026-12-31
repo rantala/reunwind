@@ -21,7 +21,7 @@ static volatile int restarted;
 
 /* Deliberately omit CFI. Pass the caller's SP, RA and s0 to the probe before
    repurposing s0 and overwriting RA (RISC-V psABI §§1.1, 2.1, Unprivileged
-   ISA §§2.4, 2.5.1, 4.3, 28.3.1, 28.5). */
+   ISA 20260120 §§2.4, 2.5.1, 4.3, 28.3.1, 28.5). */
 extern void no_cfi_frame(void);
 __asm__(".pushsection .text\n"
         ".balign 4\n"

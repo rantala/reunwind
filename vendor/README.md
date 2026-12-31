@@ -77,7 +77,7 @@ These repositories are never required for builds, packaging or tests.
 | --- | --- | --- |
 | `dwarf-doc` | [dwarfstd/dwarf-doc](https://git.dwarfstd.org/dwarf-doc/) | DWARF Debugging Information Format Version 5 standard (LaTeX source in `dwarf5/latexdoc/`). |
 | `dwarf-spec` | [dwarfstd/dwarf-spec](https://git.dwarfstd.org/dwarf-spec/) | DWARF Debugging Information Format working draft for DWARF 6 (`latexdoc/`), with a summary of the changes since DWARF 5. |
-| `gabi` | [xinuos/gabi](https://github.com/xinuos/gabi) | Generic System V Application Binary Interface (ELF object file format). |
+| `gabi` | [xinuos/gabi](https://github.com/xinuos/gabi) | Generic System V ABI 4.2 (ELF object file format). For `ELFCOMPRESS_ZSTD` see the [4.3 draft §3.7, Table 3.6](https://gabi.xinuos.com/elf/03-sheader.html#compressed-sections). |
 | `Linux-ABI` | [x86-psABIs/Linux-ABI](https://gitlab.com/x86-psABIs/Linux-ABI) | Linux Extensions to the gABI: `.eh_frame`, `.eh_frame_hdr`, `PT_GNU_EH_FRAME`, build IDs and `.note.gnu.property`. Supplements the LSB, which defines the `DW_EH_PE_*` values. |
 | `man-pages` | [docs/man-pages](https://git.kernel.org/pub/scm/docs/man-pages/man-pages.git) | Linux man pages (`man/`), such as `ptrace(2)`, `sigreturn(2)`, `dl_iterate_phdr(3)`, `proc_pid_maps(5)` and `vdso(7)`. |
 | `abi-aa` | [ARM-software/abi-aa](https://github.com/ARM-software/abi-aa) | Application Binary Interface for the Arm Architecture (`aapcs64`, `aadwarf64`, `aaelf64`, `pauthabielf64`, `aapcs32`, `aadwarf32`, `aaelf32`, `ehabi32`). |
@@ -88,6 +88,14 @@ These repositories are never required for builds, packaging or tests.
 | `la-abi-specs` | [loongson/la-abi-specs](https://github.com/loongson/la-abi-specs) | LoongArch Application Binary Interface specifications (`lapcs`, `laelf`, `ladwarf`). |
 | `LoongArch-Documentation` | [loongson/LoongArch-Documentation](https://github.com/loongson/LoongArch-Documentation) | LoongArch Architecture Reference Manual (Volume 1 ISA referenced by the LoongArch64 prologue scanner, plus toolchain conventions). |
 | `s390x-abi` | [IBM/s390x-abi](https://github.com/IBM/s390x-abi) | ELF Application Binary Interface s390x Supplement. |
+
+RISC-V Unprivileged ISA section numbers in the code refer to edition
+20260120. The pinned development tree reorganizes the chapters. Under
+`riscv-isa-manual/src/unpriv/`, see `intro.adoc` for instruction length,
+`rv32.adoc` and `rv64.adoc` for base instructions, `zca.adoc`, `zcb.adoc`
+and `zcd.adoc` for compressed instructions, and `vector-common.adoc` for vector
+registers and `vlenb`.
+The instruction listings cited as chapter 36 are in `rv-32-64g.adoc`.
 
 ### Specification texts
 

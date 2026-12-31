@@ -30,8 +30,6 @@ const PHDR_SIZE: usize = 32;
 const SHDR_SIZE: usize = 40;
 /// Elf32_Sym size and field layout (System V gABI, ELF Ch. 4).
 const SYM_SIZE: usize = 16;
-/// Alignment of ELF32 note records and descriptors (System V gABI, ELF Ch. 5).
-const NOTE_ALIGN: u64 = 4;
 /// Arm exception index section type (AAELF32, *Section Headers*).
 const SHT_ARM_EXIDX: u32 = 0x7000_0001;
 
@@ -341,16 +339,14 @@ impl<'a> Elf32File<'a> {
             .filter(|header| header.kind == PT_NOTE)
             .find_map(|header| {
                 let notes = self.file_slice(header.file_offset, header.file_size)?;
-                // ELF32 note descriptors pad to 4 bytes regardless of the segment
-                // alignment (System V gABI Ch. 5; the test fixture documents this).
-                find_gnu_build_id(ByteOrder::Little, notes, NOTE_ALIGN)
+                find_gnu_build_id(ByteOrder::Little, notes, header.align.into())
             })
             .or_else(|| {
                 self.sections()
                     .filter(|section| section.kind == SHT_NOTE)
                     .find_map(|section| {
                         let notes = self.file_slice(section.file_offset, section.size)?;
-                        find_gnu_build_id(ByteOrder::Little, notes, NOTE_ALIGN)
+                        find_gnu_build_id(ByteOrder::Little, notes, section.align.into())
                     })
             })
     }

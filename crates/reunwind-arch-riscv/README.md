@@ -17,7 +17,9 @@ advertises V. The first such read may activate the thread's vector state.
 
 When a frame has no CFI, pass the start of the procedure containing
 `cursor.lookup_ip()` to `step_without_info`. It scans up to 4 KiB of
-straight-line RV64GCV code before the PC. It tracks SP adjustments by an
+straight-line RV64GCV code before the PC. If the computed entry SP lacks
+16-byte alignment, the cursor discards the scan and tries the link register.
+It tracks SP adjustments by an
 immediate or by a register holding a known constant, such as the
 `lui a0, 2; addi a0, a0, -656; sub sp, sp, a0` of a large frame, and stack
 saves and reloads of RA and s0–s11, including compressed forms. Constants
@@ -79,7 +81,7 @@ regs[PC as usize] = 0x1002;
 regs[SP as usize] = 0x8000;
 regs[RA as usize] = 0x2040;
 let mut cursor = Cursor::new(&regs).unwrap();
-// C.ADDI sp,-16 (RISC-V Unprivileged ISA §§28.5.2 and 28.8).
+// C.ADDI sp,-16 (RISC-V Unprivileged ISA 20260120 §§28.5.2 and 28.8).
 let memory = SliceMemory::new(0x1000, &[0x41, 0x11]);
 assert!(cursor.step_without_info(Some(0x1000), &memory, &regs).unwrap());
 assert_eq!(cursor.pc(), 0x2040);
@@ -89,10 +91,12 @@ assert!(!cursor.step_without_info_remote(&memory, &regs).unwrap());
 
 The `RegisterReader` supplies x1–x31 by number and the PC as `PC`. Register x0 always
 reads as zero. For LP64D, f0–f31 use numbers 32–63 and hold raw floating-point
-bits. The public PC register and the DWARF alternate return-address column
+bits. An explicit DWARF rule can use captured fs0–fs11 across frames
+that leave those registers untouched. This does not create public save
+locations for the captured values. The public PC register and the DWARF alternate return-address column
 both have number 64. In CFI this number designates a rule for recovering a
 return address. The `regnum` module maps register numbers between the two
-interfaces (RISC-V psABI §11).
+interfaces (RISC-V psABI, DWARF Register Numbers).
 
 Check `is_signal_trampoline` before selecting a DWARF row, since the CFI of
 the vDSO trampoline of Linux can omit the saved registers. FreeBSD's has none.

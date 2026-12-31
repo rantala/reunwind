@@ -44,17 +44,17 @@ pub const SP: u64 = 2;
 pub const GP: u64 = 3;
 /// Thread pointer `tp` (x4, RISC-V psABI v1.0 §1.1).
 pub const TP: u64 = 4;
-/// `t0` (x5), the alternate link register (RISC-V Unprivileged ISA §2.5.1).
+/// `t0` (x5), the alternate link register (RISC-V Unprivileged ISA 20260120 §2.5.1).
 const T0: u64 = 5;
 /// Frame pointer `s0`/`fp` (x8, RISC-V psABI v1.0 §1.1).
 pub const FP: u64 = 8;
 /// The program counter, `UNW_RISCV_PC` (`libunwind-riscv.h`). No DWARF register names it.
 pub const PC: u64 = regnum::UNW_RISCV_PC as u64;
-/// DWARF alternate frame return column (RISC-V psABI v1.0 §11), meant for signal frames.
+/// DWARF alternate frame return column (RISC-V psABI, DWARF Register Numbers), meant for signal frames.
 pub const ALTERNATE_RETURN_COLUMN: u64 = 64;
 
-/// RISC-V psABI §11 maps CSR 0xc22 to column 4096 + 0xc22.
-/// The read-only vector register size is in bytes (ISA §31.3.6).
+/// RISC-V psABI, DWARF Register Numbers maps CSR 0xc22 to column 4096 + 0xc22.
+/// The read-only vector register size is in bytes (ISA 20260120 §31.3.6).
 pub const VLENB: u64 = 4096 + 0xc22;
 
 /// x0–x31 (RISC-V psABI v1.0 §1.1).
@@ -71,7 +71,7 @@ const S11: u64 = 27;
 /// (RISC-V psABI v1.0 §2.4 and §4.1).
 const WORD_SIZE: u8 = size_of::<u64>() as u8;
 
-/// Integer and floating-point registers are DWARF columns 0–63 (RISC-V psABI v1.0 §11).
+/// Integer and floating-point registers are DWARF columns 0–63 (RISC-V psABI, DWARF Register Numbers).
 const NUM_REGS: usize = regnum::UNW_RISCV_F31 as usize + 1;
 const F0: u64 = regnum::UNW_RISCV_F0 as u64;
 /// The corresponding floating-point callee-saved registers (RISC-V psABI v1.0 §§1.3, 2.2).
@@ -93,7 +93,7 @@ pub struct Cursor {
     returned_via_t0: bool,
     // Captured floating-point sources are available to explicit DWARF
     // rules even when the public cursor starts with GPRs alone.
-    initial: bool,
+    captured_fp: u32,
 }
 
 impl Cursor {
@@ -115,7 +115,7 @@ impl Cursor {
             sp,
             activation: true,
             returned_via_t0: false,
-            initial: true,
+            captured_fp: u32::MAX,
         })
     }
 
@@ -150,7 +150,7 @@ impl Cursor {
     /// An activation (the captured frame, or code a signal interrupted) resumes at its PC, so
     /// the PC itself is looked up. Any other frame's PC is a return address, which follows the
     /// call that created the next frame: `jal` and `jalr` are 4 bytes long and `c.jalr`
-    /// is 2 bytes (RISC-V Unprivileged ISA §§2.5.1 and 28.4). The return address minus 1
+    /// is 2 bytes (RISC-V Unprivileged ISA 20260120 §§2.5.1 and 28.4). The return address minus 1
     /// lies inside the call whichever its length, so the lookup finds the call's own FDE and CFI
     /// row even when the call ends its function, as a call to a function that does not return
     /// can, and the return address belongs to the next function (DWARF 5 §6.4.4). Subtracting 4
@@ -270,7 +270,7 @@ impl Cursor {
         self.locations[RA as usize] = RegisterLocation::Null;
         self.pc_location = location;
         self.pc = pc;
-        self.initial = false;
+        self.captured_fp = 0;
         self.activation = false;
         self.returned_via_t0 = false;
         Ok(pc != 0)
@@ -334,7 +334,7 @@ impl Cursor {
         }
         let return_column = row.return_addr_reg;
         // The return address is in an integer register or, in a signal frame, in the alternate
-        // frame return column (RISC-V psABI v1.0 §11).
+        // frame return column (RISC-V psABI, DWARF Register Numbers).
         if return_column >= NUM_GPRS as u64 && return_column != ALTERNATE_RETURN_COLUMN {
             return Err(UnwindError::BadFrame);
         }
@@ -355,6 +355,7 @@ impl Cursor {
         };
         let rules = FrameRules::new(row, unwind_data, memory, &current, &self.locations)?;
         let mut locations = [RegisterLocation::Null; NUM_REGS];
+        let mut captured_fp = 0;
         // x0 is never restored: it reads as zero in every frame.
         for (index, location) in locations.iter_mut().enumerate().skip(1) {
             let reg = index as u64;
@@ -364,6 +365,14 @@ impl Cursor {
             // values. A return column can use its current value until a step consumes it.
             // A helper reached through the alternate link in t0 leaves ra available until
             // its CFI describes a spill.
+            // DEVIATION(riscv-fp-register-source, DWARF 5 §6.4.1): Keep
+            // captured FP sources for explicit rules and preserve unspilled
+            // fs0–fs11 across calls without publishing new save locations.
+            // Why: libunwind (commit 80cf9885) loses returns saved in FP
+            // registers. LP64D preserves fs0–fs11 (RISC-V psABI §§1.3, 2.2).
+            if matches!(reg, FS0 | FS1 | FS2..=FS11) && row.reg_rule(reg) == RegRule::Default {
+                captured_fp |= self.captured_fp & (1 << (reg - F0));
+            }
             let default = match reg {
                 SP => RegisterLocation::Val(rules.cfa()),
                 GP | TP | FP | S1 | S2..=S11 | FS0 | FS1 | FS2..=FS11 => self.locations[index],
@@ -411,6 +420,7 @@ impl Cursor {
             locations[return_column as usize] = RegisterLocation::Null;
         }
         let stepped = self.finish_step(locations, pc, pc_location, sp, row.is_signal_frame)?;
+        self.captured_fp = captured_fp;
         self.returned_via_t0 = return_column == T0 && !row.is_signal_frame;
         Ok(stepped)
     }
@@ -438,13 +448,13 @@ impl Cursor {
             sp,
             activation,
             returned_via_t0: false,
-            initial: false,
+            captured_fp: 0,
         };
         Ok(pc != 0 || activation)
     }
 }
 
-// DEVIATION(misaligned-ip, unw_step man page): Unprivileged ISA §1.5 aligns
+// DEVIATION(misaligned-ip, unw_step man page): Unprivileged ISA 20260120 §1.5 aligns
 // RV64GC instructions to halfwords.
 fn check_return_address(pc: u64) -> Result<(), UnwindError> {
     if pc.is_multiple_of(2) {
@@ -466,8 +476,9 @@ impl FrameRegisters<'_> {
         // DEVIATION(riscv-fp-register-source, DWARF 5 §6.4.1): Use
         // captured f0–f31 for explicit rules in the initial frame.
         // Why: libunwind (commit 80cf9885) loses a return address saved
-        // in ft0. RISC-V psABI §11 defines these source columns.
-        if self.cursor.initial && (F0..NUM_REGS as u64).contains(&reg) {
+        // in ft0. RISC-V psABI, DWARF Register Numbers defines these source columns.
+        if (F0..NUM_REGS as u64).contains(&reg) && self.cursor.captured_fp & (1 << (reg - F0)) != 0
+        {
             RegisterLocation::Reg(reg as UnwRegnum)
         } else {
             register_location(&self.cursor.locations, reg)

@@ -16,6 +16,7 @@
    - Legacy and realtime Linux signal frames.
    - Only a zero accessor status is a success, and an unreadable or rejected
      register prevents resume (test_remote_access.h, `remote-resume-errors`).
+   - An unspecified PSW return rule ends the walk (`s390x-register-defaults`).
    - Stops from the trampoline probe and a final frame's saved SP
      (`fallback-stop-unwind`).
    `--pinned` skips the stops, the statuses, the resume errors, the resume without an
@@ -58,7 +59,7 @@ extern int UNW_OBJ(dwarf_search_unwind_table)(unw_addr_space_t, unw_word_t, unw_
 
 /* DWARF 5 §6.4 and s390x ELF ABI §1.6. A stmg at offset 0 saves r12, r14,
    and r15, aghi at 6 allocates 160 bytes, and std at 10 saves f8. */
-static const unsigned char eh_frame[] = {
+static unsigned char eh_frame[] = {
     0,0,0,0x14, 0,0,0,0, 1,'z','R',0, 1,0x78,14,1,
     0x1b,0x0c,15,0xa0, 1,0,0,0, 0,0,0,0x1c, 0,0,0,0x1c,
     0xff,0xff,0xcf,0xe0, 0,0,0,18, 0,0x46,0x8c,8, 0x8e,6,0x8f,5,
@@ -484,6 +485,16 @@ int main(int argc, char **argv)
         check_signal(as);
         if (!pinned) {
             check_stops(as);
+            /* s390x ELF ABI §1.6.4, no rule for the PSW address. */
+            struct fixture psw = {.regs = {[UNW_REG_IP] = STOP, [UNW_REG_SP] = STACK}};
+            store_word(psw.stack + 320 - 40, STACK + 160);
+            unw_cursor_t pc;
+            eh_frame[14] = 65;
+            unw_flush_cache(as, 0, 0);
+            assert(unw_init_remote(&pc, as, &psw) == 0);
+            assert(unw_step(&pc) == 0);
+            eh_frame[14] = 14;
+            unw_flush_cache(as, 0, 0);
             /* null-call-recovery: initial PC 0 recovers r14 once and stops at 0. */
             struct fixture nf = {
                 .regs = {[UNW_REG_IP] = 0, [UNW_REG_SP] = STACK, [UNW_S390X_R14] = CALLER},

@@ -264,10 +264,22 @@ libunwind exports `_UI<arch>_debug_level` only when it is configured with
 libunwind's own companion libraries are its only users. The x86-64 local and
 generic libraries follow libunwind's default and leave it out, as distribution
 builds do. The checked-in ABI baseline comes from a build with debug logs, so
-`scripts/verify-phase0.sh` filters the symbol. The libraries of the other six
+`scripts/verify-phase0.sh` filters the symbol. The exact export lists in
+`scripts/check-symbols.sh` are also checked against the pinned Meson build
+with `debug_logs=false`. The libraries of the other six
 targets do define it, and their checks against libunwind filter it too.
 
 Code: [`DEBUG_LEVEL`](../crates/reunwind-native-debug/src/lib.rs)
+
+## The x86-64 libraries export `dwarf_find_debug_frame`
+
+The pinned Meson build used by [diff-test.sh](../scripts/diff-test.sh)
+enables `debug_frame`. This adds `_ULx86_64_dwarf_find_debug_frame` and
+`_Ux86_64_dwarf_find_debug_frame` to the local and generic libraries,
+respectively. The x86-64 XML baselines use the default `auto`, which
+disables this feature. [verify-phase0.sh](../scripts/verify-phase0.sh)
+adjusts the expected XML and checks the helper in both namespaces with
+[test_find_debug_frame.c](../tests/c-abi/test_find_debug_frame.c).
 
 ## `libunwind-setjmp` leaves the jump functions to glibc
 
@@ -352,6 +364,21 @@ Code: [`step_without_info_remote`](../crates/reunwind-arch-s390x/src/lib.rs)
 On ELF64 images, `dwarf_find_unwind_table` copies `DT_PLTGOT` from the file's
 dynamic segment into `edi->di_cache.gp` without adding the runtime load offset.
 libunwind does the same on PIE binaries and shared objects (verified on x86-64).
+For a GOT-relative FDE, the search needs a runtime address. Use the same
+`DT_PLTGOT` origin with and without section headers. On AMD64 the GOT
+symbol may lie inside the table (psABI “Global Offset Table (GOT)”) and
+`.got.plt` can be separate from `.got`. Only use the start of `.got` when
+there is no dynamic tag. The ptrace and
+core readers supply it in their private copies of the descriptor. Callers
+that construct a table directly should put the runtime GOT in `gp`. The
+index itself remains relative to `segbase` (LSB Core 5.0 §§10.5.1, 10.6.2).
+ELF64 readers use the loaded `.text` section for text-relative encodings.
+The ptrace and core companions retain its address until `put_unwind_info`.
+A live segment alone cannot identify the beginning of `.text`. When the
+matching file or section headers are missing, the reader reports an error
+instead of assuming the executable segment starts at the first instruction.
+A bare remote table descriptor has no field for this base. A caller that
+only supplies the table cannot describe arbitrary text-relative records.
 
 Code: [`dwarf_find_unwind_table`](../crates/reunwind-cabi-common/src/dwarf.rs)
 
@@ -378,3 +405,12 @@ bit 0, so it still rejects `pc & 3 == 2` as an unaligned Arm address, as
 
 Code: [`RemoteCursor::install_registers`](../crates/reunwind-common-arm/src/remote.rs),
 [`PcWrite::select_instruction_set`](../crates/reunwind-ptrace/src/native/arm.rs)
+
+## AArch64 requires a known signing state for a nonzero return
+
+AADWARF64 §4.1 Note 8 initializes column 34 to unsigned. An explicit
+`DW_CFA_undefined` removes that information (DWARF 5 §6.4.2.3). Treating
+the initial value as a fallback could put a signed address in the PC.
+[The cursor](../crates/reunwind-arch-aarch64/src/lib.rs) reports
+`-UNW_EBADFRAME` without advancing. A missing or zero return address
+still ends the walk without requiring the signing state.

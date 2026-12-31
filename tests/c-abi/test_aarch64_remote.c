@@ -6,6 +6,7 @@
    synthetic target supplies registers, memory, a remote .eh_frame_hdr table,
    a Linux rt_sigframe and an instruction PAC mask.
 
+   Ordinary and explicitly undefined signing-state rules (`aarch64-pac-ret-pc`).
    Fallback without CFI (`aarch64-frameless-leaf`, `aarch64-fallback-pac`):
    - A sampled leaf with zero X29 recovers the live X30 once, preserves SP and
      stops when the caller has no frame record.
@@ -604,7 +605,7 @@ static void check_names(unw_cursor_t *c, struct fixture *f, int caller)
     }
 }
 
-static void check_unwind(unw_addr_space_t as, bool signed_ra)
+static void check_unwind(unw_addr_space_t as, unsigned sign_op)
 {
     struct fixture fixture = {
         .regs = {
@@ -618,7 +619,19 @@ static void check_unwind(unw_addr_space_t as, bool signed_ra)
         .stack = {CALLER_FP, CALLER_PC},
     };
     memcpy(fixture.frame_data, eh_frame, sizeof(eh_frame));
-    if (signed_ra) {
+    if (sign_op == 3) {
+        /* DWARF 5 §6.4.2.3, DW_CFA_undefined on AADWARF64 column 34. */
+        const unsigned char rule[] = {0x07, 34};
+        memcpy(fixture.frame_data + FDE_NOP_OFFSET, rule, sizeof(rule));
+        fixture.stack[1] |= pac_mask;
+    } else if (sign_op == 2) {
+        /* AADWARF64 §4.4, DW_CFA_val_expression RA_SIGN_STATE, DW_OP_lit1.
+           Grow the FDE into the padding following its three NOPs. */
+        const unsigned char rule[] = {0x16, 34, 1, 0x31};
+        fixture.frame_data[20] += 4;
+        memcpy(fixture.frame_data + FDE_NOP_OFFSET, rule, sizeof(rule));
+        fixture.stack[1] |= pac_mask;
+    } else if (sign_op) {
         /* AADWARF64 §4.6.1: replace the first FDE padding NOP with
            DW_CFA_AARCH64_negate_ra_state. */
         fixture.frame_data[FDE_NOP_OFFSET] = 0x2d;
@@ -641,6 +654,12 @@ static void check_unwind(unw_addr_space_t as, bool signed_ra)
     unw_proc_info_t pi;
     assert(unw_get_proc_info(&cursor, &pi) == 0);
     assert(pi.start_ip == CODE_START && pi.end_ip == CODE_END);
+    if (sign_op == 3) {
+        assert(unw_step(&cursor) == -UNW_EBADFRAME);
+        assert(reg_value(&cursor, UNW_REG_IP) == STOPPED_PC);
+        assert(reg_value(&cursor, UNW_REG_SP) == STACK_ADDR);
+        return;
+    }
     assert(unw_step(&cursor) == 1);
     assert(reg_value(&cursor, UNW_REG_IP) == CALLER_PC);
     check_names(&cursor, &fixture, 1);
@@ -1257,6 +1276,12 @@ int main(int argc, char **argv)
     /* The synthetic target replaces unwind bytes at the same virtual address. */
     unw_flush_cache(as, 0, 0);
     check_unwind(as, true);
+    if (!pinned) {
+        unw_flush_cache(as, 0, 0);
+        check_unwind(as, 2);
+        unw_flush_cache(as, 0, 0);
+        check_unwind(as, 3);
+    }
     unw_flush_cache(as, 0, 0);
     check_saved_vg(as, pinned);
     unw_flush_cache(as, 0, 0);

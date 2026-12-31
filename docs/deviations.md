@@ -20,7 +20,7 @@ Code: `crates/libunwind-cabi-aarch64/src/lib.rs`
 
 When a frame has no CFI, -UNW_ESTOPUNWIND from get_proc_name, from access_mem while scanning an AArch64 leaf or RISC-V/LoongArch prologue, from AArch64 signal vector-record reads, from i386 signal probes or EBP-chain reads, from any accessor probed by the x86-64 heuristics, from RISC-V and s390x signal probes, or from remote dynamic-list reads and searches is returned by unw_step(3), like the same signal from find_proc_info. Interop impact: an accessor that ends the walk this way stops unw_step with -UNW_ESTOPUNWIND without advancing the cursor.
 
-**Why:** libunwind drops these stops in fallback and dynamic-list paths (commits 85558977, c5f1d12c, and 80cf9885); only find_proc_info's stop is documented. unw_create_addr_space(3): the optional get_proc_name accessor reports the distance from the procedure start on success. unw_create_addr_space(3): on success offp gives the distance from the procedure start. A missing or truncated name is optional.
+**Why:** libunwind drops these stops in fallback and dynamic-list paths (commits 85558977, c5f1d12c, and 80cf9885). Only find_proc_info's stop is documented.
 
 Code: `crates/libunwind-cabi-aarch64/src/remote.rs`, `crates/libunwind-cabi-loongarch64/src/remote.rs`, `crates/libunwind-cabi-riscv/src/remote.rs`, `crates/libunwind-cabi-s390x/src/remote.rs`, `crates/reunwind-arch-aarch64/src/context/freebsd.rs`, `crates/reunwind-arch-aarch64/src/context/linux.rs`, `crates/reunwind-arch-aarch64/src/leaf.rs`, `crates/reunwind-arch-aarch64/src/signal.rs`, `crates/reunwind-arch-loongarch64/src/prologue.rs`, `crates/reunwind-arch-riscv/src/prologue.rs`, `crates/reunwind-arch-s390x/src/lib.rs`, `crates/reunwind-arch-x86/src/lib.rs`, `crates/reunwind-arch-x86/src/linux.rs`, `crates/reunwind-arch-x86_64/src/remote.rs`, `crates/reunwind-cabi-common/src/dwarf/registration.rs`
 
@@ -34,9 +34,9 @@ Code: `crates/libunwind-cabi-aarch64/src/remote.rs`, `crates/libunwind-cabi-loon
 
 ## `misaligned-ip` (unw_step man page)
 
-Arm ARM A64 requires 4-byte PC alignment; reject misaligned remote resume targets before writing any registers.
+Reject misaligned return addresses on Arm, RV64 and LoongArch64. Check remote resume targets on AArch64, RV64, LoongArch64 and s390x before writing registers.
 
-**Why:** Executing at a misaligned PC raises an immediate PC alignment fault, matching local AArch64 resume and the RV64/LoongArch64/s390x remote resume checks.
+**Why:** A misaligned branch can fault or have unpredictable results. Arm ARM A64 requires a four-byte aligned PC. Arm and Thumb have different alignment and state-bit rules.
 
 Code: `crates/libunwind-cabi-aarch64/src/remote.rs`, `crates/libunwind-cabi-loongarch64/src/remote.rs`, `crates/libunwind-cabi-riscv/src/remote.rs`, `crates/libunwind-cabi-s390x/src/remote.rs`, `crates/reunwind-arch-arm/src/lib.rs`, `crates/reunwind-arch-loongarch64/src/lib.rs`, `crates/reunwind-arch-riscv/src/lib.rs`
 
@@ -168,7 +168,7 @@ On a failed read spanning dumped and missing bytes, reunwind preserves the outpu
 
 Code: `crates/libunwind-coredump-cabi/src/lib.rs`
 
-## `riscv-companion-vlenb` (RISC-V psABI §11)
+## `riscv-companion-vlenb` (RISC-V psABI, DWARF Register Numbers)
 
 Resolve DWARF column 7202 from the selected thread's NT_RISCV_VECTOR note or ptrace regset. This lets vector-dependent CFA expressions reach the caller without extending the public libunwind register enum.
 
@@ -255,6 +255,14 @@ Apply VG save rules and retain the location across rows with no rule. Pinned loc
 **Why:** AADWARF64 “Changes in vector length” requires an FDE to describe the old VG. The upstream frame-record fix ([issue #1061](https://github.com/libunwind/libunwind/issues/1061), [commit 9ad21817](https://github.com/libunwind/libunwind/commit/9ad21817)) preserves VG in the fallback but does not cover this save. [Commit 3dfb1000](https://github.com/libunwind/libunwind/commit/3dfb1000) reads the live VG only in the local library.
 
 Code: `crates/reunwind-arch-aarch64/src/lib.rs`, `crates/reunwind-arch-aarch64/src/local.rs`
+
+## `aarch64-pac-ret-pc` (AADWARF64 §4.4)
+
+Accept ordinary rules for the signing state and the SP+PC instructions used by `-mbranch-protection=pac-ret+pc`, which the pin rejects.
+
+**Why:** libunwind's SP toggle ([commit f67ef286](https://github.com/libunwind/libunwind/commit/f67ef286)) alone cannot describe a saved signing state. Leaving PAC bits in PC breaks the next lookup.
+
+Code: `crates/reunwind-arch-aarch64/src/lib.rs`, `crates/reunwind-dwarf/src/cfi.rs`
 
 ## `aarch64-fallback-pac` (AAPCS64 §6.4.6)
 
@@ -426,13 +434,13 @@ Code: `crates/reunwind-arch-riscv/src/lib.rs`
 
 ## `riscv-fp-register-source` (DWARF 5 §6.4.1)
 
-Use captured f0–f31 for explicit rules in the initial frame.
+Keep captured FP sources for explicit rules and preserve unspilled fs0–fs11 across calls without publishing new save locations.
 
-**Why:** libunwind ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) loses a return address saved in ft0. RISC-V psABI §11 defines these source columns.
+**Why:** libunwind ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) loses returns saved in FP registers. LP64D preserves fs0–fs11 (RISC-V psABI §§1.3, 2.2).
 
 Code: `crates/reunwind-arch-riscv/src/lib.rs`
 
-## `riscv-prologue-unknown-insn` (RISC-V Unprivileged ISA ch. 36)
+## `riscv-prologue-unknown-insn` (RISC-V Unprivileged ISA 20260120 ch. 36)
 
 Stop the scan at any instruction outside the RV64GCV subset modeled here, such as a custom or reserved opcode or one longer than 32 bits, whose effect on sp and the saved registers is unknown. libunwind skips such an instruction and applies the adjustments it recognized around it. Interop impact: here the fallback keeps the sampled SP and consumes the live ra, which holds the caller only until the procedure's first ordinary call; after it, the next frame repeats the procedure at the call's return site. libunwind continues with an SP that is wrong if the skipped instruction changed sp, and misses saves made by vendor instructions such as paired stores.
 
@@ -440,7 +448,7 @@ Stop the scan at any instruction outside the RV64GCV subset modeled here, such a
 
 Code: `crates/reunwind-arch-riscv/src/prologue.rs`
 
-## `riscv-prologue-store-tracking` (RISC-V Unprivileged ISA §2.6)
+## `riscv-prologue-store-tracking` (RISC-V Unprivileged ISA 20260120 §2.6)
 
 Record a save only for the first SP-relative SD of a register that still holds its value from procedure entry. Stop the scan when any later store overwrites or tears a save with another value, or stores below sp. A load ends a save only when it reloads the register from that save. libunwind takes the last SP-relative SD of ra or s0–s11 as its save, whatever the register then held, ends a save at any SP-relative LD of the register, and ignores other stores. Interop impact: where a procedure spills a modified s-register or a copy of ra to a local, loads a stack argument into an s-register, or overwrites a save slot, libunwind reports a local or the live register as the caller's value; here the original save stays or the walk falls back to the live ra.
 
@@ -448,7 +456,7 @@ Record a save only for the first SP-relative SD of a register that still holds i
 
 Code: `crates/reunwind-arch-riscv/src/prologue.rs`
 
-## `riscv-prologue-register-adjust` (RISC-V Unprivileged ISA §2.4.2)
+## `riscv-prologue-register-adjust` (RISC-V Unprivileged ISA 20260120 §2.4.2)
 
 Apply ADD, SUB and C.ADD of sp and a register that holds a constant built with LUI, ADDI, ADDIW, SLLI, ADD, SUB, C.LI, C.LUI, C.ADDI, C.ADDIW, C.SLLI, C.MV or C.ADD. Constants also pass into and out of a save routine, which builds them only with LUI, ADDI, SLLI, ADD and the compressed forms other than C.ADDIW, and adjusts sp by a register only with ADD and C.ADD. Clang allocates frames of 8 KiB or more with `lui a0, N; addi a0, a0, M; sub sp, sp, a0`, and GCC with `li t0, -N; add sp, sp, t0`. libunwind cancels the scan at these register adjustments of sp, keeps the sampled SP and consumes the live ra. Interop impact: in such a frame libunwind reports the callee's SP as the caller's, and after the procedure's first call the return site in the procedure itself as the caller; here the walk continues from the caller's frame.
 
@@ -456,7 +464,7 @@ Apply ADD, SUB and C.ADD of sp and a register that holds a constant built with L
 
 Code: `crates/reunwind-arch-riscv/src/prologue.rs`
 
-## `riscv-prologue-save-routine` (RISC-V Unprivileged ISA §2.5.1)
+## `riscv-prologue-save-routine` (RISC-V Unprivileged ISA 20260120 §2.5.1)
 
 Follow a routine called through the alternate link register t0 until it returns through t0, and apply its stack adjustments and saves to the caller's frame. With -msave-restore, GCC and LLVM open the prologue with `jal t0, __riscv_save_<n>` (or AUIPC t0 and JALR t0 when out of range, §2.5.1). libunwind cancels the scan there, keeps the sampled SP and takes the PC from the live ra. Interop impact: libunwind leaves the caller's SP and s0–s11 at the callee's values, and after the procedure's first ordinary call it also reports the return site in the procedure itself as the caller. Here the walk continues from the caller's frame.
 
@@ -474,9 +482,9 @@ Code: `crates/reunwind-arch-riscv/src/signal.rs`
 
 ## `s390x-register-defaults` (DWARF 5 §6.4.1)
 
-Drop unspecified volatile saves.
+Drop unspecified volatile saves and stop on an unspecified PSW return column (65), even after a PC write.
 
-**Why:** libunwind ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) retains them, contrary to s390x ELF ABI §1.6.4. Match public numbers after mapping the interleaved FPR columns.
+**Why:** libunwind ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) retains unspecified values. The s390x ELF ABI §1.6.4 leaves them undefined.
 
 Code: `crates/reunwind-arch-s390x/src/lib.rs`
 
@@ -592,7 +600,7 @@ Keep the cached IP and its backing location intact on a failed write.
 
 Code: `crates/reunwind-arch-x86_64/src/remote.rs`, `crates/reunwind-common-x86/src/remote.rs`
 
-## `x86-64-scratch-saves` (DWARF5 §6.4.2.3)
+## `x86-64-scratch-saves` (DWARF 5 §6.4.2.3)
 
 Report scratch locations recovered from explicit register rules or a signal context.
 
@@ -604,7 +612,7 @@ Code: `crates/reunwind-arch-x86_64/src/remote.rs`
 
 Return the offset of the cursor's IP with a truncated procedure name too.
 
-**Why:** libunwind ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) looks up a return address at the call, one byte lower, and leaves that offset uncorrected on `-UNW_ENOMEM`. SAFETY: The caller supplies a writable word at a non-null `offp`.
+**Why:** libunwind ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) looks up a return address at the call, one byte lower, and leaves that offset uncorrected on `-UNW_ENOMEM`.
 
 Code: `crates/reunwind-arch-x86_64/src/remote.rs`
 
@@ -828,7 +836,7 @@ Code: `crates/reunwind-common-s390x/src/lib.rs`
 
 Transfer only the selected i386 register. A 16-byte union write to a packed 10-byte x87 slot or an 8-byte XMM half overwrites the next register in the pinned local library. Its generic library transfers only eight bytes, so it truncates x87 and full XMM registers.
 
-**Why:** Upstream corrected the analogous adjacent-register overwrite on PPC32 in [PR #991](https://github.com/libunwind/libunwind/pull/991) ([commit 80b1165f](https://github.com/libunwind/libunwind/commit/80b1165f)). The i386 ABI still needs the 16-byte union for full XMM registers, while Linux sigcontext.h packs shorter saves.
+**Why:** Upstream corrected the analogous adjacent-register overwrite in [PR #991](https://github.com/libunwind/libunwind/pull/991) ([commit 80b1165f](https://github.com/libunwind/libunwind/commit/80b1165f)). The i386 ABI still needs the 16-byte union for full XMM registers, while Linux sigcontext.h packs shorter saves.
 
 Code: `crates/reunwind-common-x86/src/remote.rs`, `crates/reunwind-common-x86/src/remote/signal.rs`
 
@@ -887,14 +895,6 @@ Both value-offset instructions restore a register to CFA plus the factored offse
 **Why:** libunwind added DW_CFA_val_expression in [commit 4eb880e1](https://github.com/libunwind/libunwind/commit/4eb880e1) without adding either value-offset instruction to its CFI dispatcher.
 
 Code: `crates/reunwind-dwarf/src/cfi.rs`, `crates/reunwind-dwarf/src/frame.rs`
-
-## `aarch64-pac-ret-pc` (AADWARF64 §4.4)
-
-Accept the opcodes that describe signing with SP and PC. Interop impact: frames compiled with `-mbranch-protection=pac-ret+pc` unwind, where pinned libunwind rejects the FDE.
-
-**Why:** libunwind added the SP-only toggle ([commit f67ef286](https://github.com/libunwind/libunwind/commit/f67ef286)) before AADWARF64 defined these opcodes in 2024Q3 and 2025Q4.
-
-Code: `crates/reunwind-dwarf/src/cfi.rs`
 
 ## `eh-frame-hdr-scan-fallback` (LSB 5.0 §10.6.2)
 

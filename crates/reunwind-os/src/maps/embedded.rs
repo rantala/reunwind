@@ -23,7 +23,8 @@ fn read_multibyte(bytes: &[u8], pos: &mut usize) -> Option<u64> {
         *pos += 1;
         value |= u64::from(byte & 0x7f) << (7 * index);
         if byte & 0x80 == 0 {
-            return Some(value);
+            // XZ §1.2 forbids a redundant most-significant zero group.
+            return (index == 0 || byte != 0).then_some(value);
         }
     }
     None
@@ -67,7 +68,9 @@ fn decode<const DICT: usize>(stream: &[u8], out: &mut [u8]) -> Result<bool, Unwi
                 read += step.input_consumed();
                 written += step.output_produced();
                 if step.is_end_of_stream() {
-                    break Ok(written == out.len());
+                    // XZ §2. MiniDebugInfo holds one embedded stream. Its
+                    // footer must be the one used by uncompressed_size.
+                    break Ok(read == stream.len() && written == out.len());
                 }
                 if !step.made_progress() {
                     break Ok(false);
@@ -138,6 +141,19 @@ pub fn closer_symbol<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multibyte_numbers_use_the_shortest_encoding() {
+        for (bytes, expected) in [
+            (&[0][..], Some(0)),
+            (&[0x80, 1], Some(128)),
+            (&[0x80, 0], None),
+            (&[0xff, 0xff, 0], None),
+            (&[0x80], None),
+        ] {
+            assert_eq!(read_multibyte(bytes, &mut 0), expected);
+        }
+    }
 
     // A bare ELF64 header, compressed by xz 5.4.5: by default, with --check=crc32 --x86, with
     // -9 and with --check=none --block-size=40.

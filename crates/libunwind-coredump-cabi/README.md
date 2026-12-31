@@ -20,6 +20,11 @@ thread. After the walks finish, call `_UCD_destroy(core)` and
 space with caching on, as
 [cached rows belong to a handle](../../docs/deviations.md#companion-cache-per-handle-unw_init_remote-man-page).
 
+When calling `_UCD_find_proc_info` directly with `need_unwind_info`,
+pair each successful lookup with `_UCD_put_unwind_info` on the same
+procedure record. ELF64 text-relative records borrow the text base
+from [the handle](../reunwind-cabi-common/README.md).
+
 Use `_UCD_add_backing_file_at_vaddr` with any address inside a load
 segment. Its file offset corresponds to the segment start. An existing
 `NT_FILE` entry or earlier registration takes precedence, and the reader

@@ -52,7 +52,7 @@
 
 extern unw_word_t _U_dyn_info_list_addr(void);
 
-/* AADWARF32 §3.1, AADWARF64 §4.1, RISC-V psABI §11, s390x ELF ABI §1.6.3 and Intel386 psABI §2.4 give these DWARF columns.
+/* AADWARF32 §3.1, AADWARF64 §4.1, RISC-V psABI, DWARF Register Numbers, s390x ELF ABI §1.6.3 and Intel386 psABI §2.4 give these DWARF columns.
  * Linux's architecture-specific mcontext_t holds the register capture. */
 #if defined(__arm__)
 #define DWARF_SP 13
@@ -401,7 +401,6 @@ int main(int argc, char **argv)
 #endif
     prepare(&first, 2 * sizeof(unw_word_t));
     prepare(&second, 4 * sizeof(unw_word_t));
-#if defined(__arm__) || defined(__i386__)
     if (argc == 1) {
         /* arm-dwarf-got on Arm: LSB Core §10.5.1 datarel | sdata4 initial PC.
            Keep the index relative to frame but the FDE relative to gp. */
@@ -410,7 +409,6 @@ int main(int argc, char **argv)
         int32_t offset = (int32_t)((uintptr_t)code - first.di.gp);
         memcpy(first.frame + 32, &offset, sizeof(offset));
     }
-#endif
 
     unw_dyn_info_list_t *list = (void *)(uintptr_t)_U_dyn_info_list_addr();
     assert(list);

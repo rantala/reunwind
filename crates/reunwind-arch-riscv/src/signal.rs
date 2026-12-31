@@ -10,9 +10,9 @@ use crate::context::{SIGINFO_SIZE, TRAMPOLINE};
 use crate::{Cursor, NUM_REGS, PC, SP, context_offset};
 
 // Instructions start on any 2-byte boundary when the C extension is present (RISC-V
-// Unprivileged ISA §1.5), so the trampoline need not be 4-byte aligned.
+// Unprivileged ISA 20260120 §1.5), so the trampoline need not be 4-byte aligned.
 const INSN_ALIGN: u64 = 2;
-// RISC-V Unprivileged ISA §1.5: instructions consist of one or two 16-bit parcels.
+// RISC-V Unprivileged ISA 20260120 §1.5: instructions consist of one or two 16-bit parcels.
 const PARCEL_SIZE: usize = 2;
 
 impl Cursor {
@@ -99,7 +99,7 @@ impl Cursor {
     }
 }
 
-/// The size of an instruction. RISC-V Unprivileged ISA §1.5: the low two bits of a 16-bit
+/// The size of an instruction. RISC-V Unprivileged ISA 20260120 §1.5: the low two bits of a 16-bit
 /// instruction are not both set.
 const fn size(insn: u32) -> u64 {
     if insn & 3 == 3 { 4 } else { 2 }
@@ -111,7 +111,7 @@ fn matches(parcels: u32, insn: u32) -> bool {
 }
 
 fn read_parcels(memory: &dyn MemoryAccess, address: u64) -> Result<Option<u32>, UnwindError> {
-    // RISC-V Unprivileged ISA §1.5: instructions are stored as 16-bit little-endian parcels,
+    // RISC-V Unprivileged ISA 20260120 §1.5: instructions are stored as 16-bit little-endian parcels,
     // lowest parcel first, whatever the data endianness. Read the second parcel only when
     // the low two bits indicate a 32-bit instruction so a compressed instruction at page end
     // does not fault on unmapped bytes past it.

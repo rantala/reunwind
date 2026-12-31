@@ -677,7 +677,7 @@ pub unsafe fn get_save_loc_for_namespace(
     // AMD64 psABI §§3.2.1 and 3.6.2: RBX, RBP, RSP, R12-R15 and RIP
     // have locations by default. Signal and explicit CFI saves can
     // supply locations for the other columns too.
-    // DEVIATION(x86-64-scratch-saves, DWARF5 §6.4.2.3): Report scratch
+    // DEVIATION(x86-64-scratch-saves, DWARF 5 §6.4.2.3): Report scratch
     // locations recovered from explicit register rules or a signal context.
     // Why: libunwind (commit 80cf9885) reports no save even when the cursor
     // reads and writes a real spill or a redirected register. Callers need
@@ -831,6 +831,7 @@ pub unsafe fn get_proc_name(
     // offset of the cursor's IP with a truncated procedure name too.
     // Why: libunwind (commit 80cf9885) looks up a return address at the call, one byte
     // lower, and leaves that offset uncorrected on `-UNW_ENOMEM`.
+
     // SAFETY: The caller supplies a writable word at a non-null `offp`.
     unsafe { c.write_offset(rc, off, offp) };
     rc
@@ -1074,9 +1075,8 @@ fn with_frame_cfi<R>(
     // never checks, so its cache keeps unwinding through code that was cancelled or replaced
     // at the same address with the old rules until the caller flushes the cache itself.
     // Interop impact: none for callers that already flush; others get the current rules.
-    // Why: libunwind's `unwi_dyn_validate_cache`, which compares that generation and flushes
-    // (commit 20a192c2), is only called by the IA-64 unwinder, the original user of the
-    // dynamic registration API; the DWARF-based ports never adopted it.
+    // Why: libunwind's DWARF ports never adopted the generation check and
+    // cache flush introduced with dynamic registration (commit 20a192c2).
     let skip_registered = is_local && {
         let state = crate::local::dyn_list_state();
         // SAFETY: `c.as_ptr` is valid; these fields are internally synchronized.

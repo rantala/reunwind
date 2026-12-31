@@ -125,7 +125,7 @@ pub const SHF_COMPRESSED: u64 = 0x800;
 
 /// Zlib compression in an `SHF_COMPRESSED` header (`ELFCOMPRESS_ZLIB`, System V gABI Ch. 4, `1`).
 pub const ELFCOMPRESS_ZLIB: u32 = 1;
-/// Zstandard compression in an `SHF_COMPRESSED` header (`ELFCOMPRESS_ZSTD`, System V gABI Ch. 4, `2`).
+/// Zstandard compression in an `SHF_COMPRESSED` header (`ELFCOMPRESS_ZSTD`, ELF gABI 4.3 draft §3.7, Table 3.6).
 pub const ELFCOMPRESS_ZSTD: u32 = 2;
 
 /// Undefined section index `SHN_UNDEF` (System V gABI, ELF Ch. 4, `0`).
@@ -461,11 +461,14 @@ fn readable_header_count(image_len: usize, offset: u64, stride: usize, entry_siz
 ///
 /// Each entry holds `namesz`, `descsz` and `type` as 32-bit words, then the name and the
 /// descriptor. The descriptor and next entry start at aligned offsets (System V
-/// gABI, ELF Ch. 5, *Note Section*). Use the 8-byte layout for an explicit
-/// alignment of 8, as in `.note.gnu.property`. Otherwise use the traditional
-/// 4-byte GNU layout, including for over-aligned containers.
+/// gABI, ELF Ch. 5, *Note Section*). Linux ABI, *Object Files*, specifies
+/// the container alignment. If none is specified, use GNU's four-byte layout.
 fn find_gnu_build_id(order: ByteOrder, notes: &[u8], align: u64) -> Option<&[u8]> {
-    let pad: usize = if align == 8 { 8 } else { 4 };
+    let pad = match align {
+        0 | 1 => 4,
+        n if n.is_power_of_two() => usize::try_from(n).ok()?,
+        _ => return None,
+    };
     let padded = |n: usize| n.checked_add(pad - 1).map(|v| v & !(pad - 1));
     let mut off = 0usize;
     loop {

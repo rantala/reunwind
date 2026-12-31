@@ -1126,10 +1126,17 @@ static int jit_memory(unw_addr_space_t as, unw_word_t addr, unw_word_t *out, int
     struct jit_target *target = arg;
     /* DWARF 5 §6.4 and AMD64 psABI §3.6.2. CFA = RSP + 8, RIP at CFA - 8.
        LSB Core 5.0 §10.5–10.6. FDE address is pcrel/sdata4 at JIT_FRAME + 28. */
-    static const uint8_t frame[] = {
+    uint8_t frame[] = {
         16,0,0,0, 0,0,0,0, 1,'z','R',0, 1,0x78,16,1, 0x1b,0x0c,7,8,
         16,0,0,0, 24,0,0,0, 0xe4,0xbf,0xff,0xff, 0x50,0,0,0, 0,0x90,1,0,
     };
+    /* LSB Core 5.0 §§10.5.1 and 10.6.2. The index remains relative
+       to JIT_FRAME when the record uses a separate GOT base. */
+    if (target->node.gp) {
+        frame[16] = 0x3b;
+        int32_t offset = JIT_CODE - target->node.gp;
+        memcpy(frame + 28, &offset, sizeof(offset));
+    }
     static const int32_t table[] = {JIT_CODE - JIT_FRAME, 20};
     if (write || addr == target->missing)
         return -UNW_EINVAL;
@@ -1215,6 +1222,12 @@ static void test_remote_jit(void) {
         assert(t.puts == 0);
     }
 
+    t.node.gp = JIT_FRAME + 0x1000;
+    ++t.head.generation;
+    assert(unw_init_remote(&cursor, as, &t) == 0);
+    assert(unw_step(&cursor) == 1 && unw_get_proc_info_by_ip(as, JIT_CODE, &pi, &t) == 0);
+    assert(pi.start_ip == JIT_CODE && pi.gp == t.node.gp);
+    t.node.gp = 0;
     t.head.first = (void *)(JIT_PREFIX + (JIT_COUNT - 1) * sizeof(t.node));
     ++t.head.generation;
     assert(unw_init_remote(&cursor, as, &t) == 0);
@@ -1695,6 +1708,16 @@ static void test_cie_address_size(unw_addr_space_t as) {
     assert(UNW_OBJ(dwarf_search_unwind_table)(as, 0xf0f, &di, &pi, 1, NULL) == 0);
     assert(pi.start_ip == 0xf00 && pi.end_ip == 0xf10 && pi.unwind_info == section + 16);
     assert(UNW_OBJ(dwarf_search_unwind_table)(as, 0xf10, &di, &pi, 0, NULL) == -UNW_ENOINFO);
+    /* DWARF 5 §7.24 still specifies CIE version 4. */
+    section[8] = 5;
+    assert(UNW_OBJ(dwarf_search_unwind_table)(as, 0xf0f, &di, &pi, 0, NULL) < 0);
+    section[8] = 4;
+    /* DWARF 5 §7.2.2 reserves these initial lengths. */
+    for (uint32_t len = 0xfffffff0; len < 0xffffffff; ++len) {
+        memcpy(section, &len, sizeof(len));
+        assert(UNW_OBJ(dwarf_search_unwind_table)(as, 0xf0f, &di, &pi, 0, NULL) < 0);
+    }
+    memcpy(section, (uint8_t[]){12, 0, 0, 0}, 4);
     --di.u.ti.table_len;
     assert(UNW_OBJ(dwarf_search_unwind_table)(as, 0xf0f, &di, &pi, 0, NULL) == -UNW_ENOINFO);
 }

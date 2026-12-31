@@ -535,7 +535,16 @@ embed_debuginfo() {
 }
 embed_debuginfo "$fixture.debug" "$fixture.stripped" "$fixture.mini"
 "$fixture.mini"
-python3 - "$fixture.zlib-gnu" "$fixture.damaged" <<'EOF'
+# An intact final index of the expected size must not hide an earlier
+# end of stream or invalid bytes between streams (XZ format §2).
+{
+    cat "$fixture.debug.xz"
+    printf junk
+    cat "$fixture.debug.xz"
+} >"$fixture.extra.xz"
+objcopy --add-section .gnu_debugdata="$fixture.extra.xz" "$fixture.stripped" "$fixture.extra"
+"$fixture.extra" --missing
+python3 - "$fixture.zlib-gnu" "$fixture.damaged" "$fixture.trailing" <<'EOF'
 import sys
 data = bytearray(open(sys.argv[1], "rb").read())
 # RFC 1950 §2.2: the stream ends with its Adler-32. .zdebug_frame is not aligned, so find it
@@ -545,11 +554,84 @@ count, names = (int.from_bytes(data[at : at + 2], "little") for at in (60, 62))
 field = lambda i, at, n: int.from_bytes(data[shoff + 64 * i + at :][:n], "little")
 name = lambda i: bytes(data[field(names, 24, 8) + field(i, 0, 4) :].split(b"\0", 1)[0])
 section = next(i for i in range(count) if name(i) == b".zdebug_frame")
-data[field(section, 24, 8) + field(section, 32, 8) - 1] ^= 1
+# Include one more file byte after the intact stream in the section.
+size_at = shoff + 64 * section + 32
+size = field(section, 32, 8)
+assert field(section, 24, 8) + size < len(data)
+trailing = data.copy()
+trailing[size_at:size_at + 8] = (size + 1).to_bytes(8, "little")
+open(sys.argv[3], "wb").write(trailing)
+data[field(section, 24, 8) + size - 1] ^= 1
 open(sys.argv[2], "wb").write(data)
 EOF
-chmod +x "$fixture.damaged"
+chmod +x "$fixture.damaged" "$fixture.trailing"
 "$fixture.damaged" --missing
+"$fixture.trailing" --missing
+
+# Keep the sample addresses fixed across the process and its core.
+fixture="$STAGE/bin/test-relative-fde"
+cc -std=c11 -Wall -Wextra -Werror -no-pie -Wl,-z,lazy -I"$STAGE/include" \
+    tests/c-abi/test_relative_fde.c -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" \
+    -lunwind-ptrace -lunwind-coredump -lunwind-x86_64 -lunwind -o "$fixture"
+"$fixture"
+python3 - "$fixture" <<'PY'
+from pathlib import Path
+import struct
+import sys
+
+path = Path(sys.argv[1])
+data = bytearray(path.read_bytes())
+# System V gABI Ch. 4, ELF64 section headers and section name table.
+shoff, = struct.unpack_from("<Q", data, 40)
+stride, count, names = struct.unpack_from("<HHH", data, 58)
+headers = [struct.unpack_from("<IIQQQQ", data, shoff + i*stride) for i in range(count)]
+strings = headers[names][4]
+sections = {}
+for name, _, _, addr, offset, size in headers:
+    start = strings + name
+    sections[data[start:data.index(0, start)].decode()] = addr, offset, size
+# System V gABI Ch. 5, DT_PLTGOT. Exercise the split GOT case.
+_, dyn, size = sections[".dynamic"]
+got = dict(struct.iter_unpack("<QQ", data[dyn:dyn+size]))[3]
+assert got != sections[".got"][0]
+# LSB Core 5.0 §§10.5.1 and 10.6.1. Only probe uses the zRS CIE.
+frame, off, size = sections[".eh_frame"]
+cie = data.index(b"\x01zRS\0\x01\x78\x10\x01\x1b", off, off+size) - 8
+fde = cie + 4 + struct.unpack_from("<I", data, cie)[0]
+back, rel, length = struct.unpack_from("<IiI", data, fde+4)
+assert fde+4-back == cie and length == 3
+pc = frame + fde+8-off + rel
+for suffix, encoding, base in [("text", 0x2b, sections[".text"][0]), ("got", 0x3b, got)]:
+    data[cie+17] = encoding
+    struct.pack_into("<i", data, fde+8, pc-base)
+    Path(f"{path}.{suffix}").write_bytes(data)
+    if suffix == "text":
+        # Force the unindexed fallback by damaging the header version.
+        scan = data.copy()
+        scan[sections[".eh_frame_hdr"][1]] = 0
+        Path(f"{path}.scan").write_bytes(scan)
+        # With no .text metadata, guessing the start of PT_LOAD is unsafe.
+        missing = data.copy()
+        missing[40:48] = bytes(8)
+        missing[58:64] = bytes(6)
+        Path(f"{path}.missing").write_bytes(missing)
+# Hide all section headers without modifying the loaded segments.
+data[40:48] = bytes(8)
+data[58:64] = bytes(6)
+Path(f"{path}.stripped").write_bytes(data)
+PY
+for variant in got stripped text scan missing; do
+    binary="$fixture.$variant"
+    chmod +x "$binary"
+    args=()
+    if [[ $variant == missing ]]; then args=(--missing); fi
+    "$binary" "${args[@]}"
+    if command -v gdb >/dev/null; then
+        gdb -nx -batch -ex starti -ex "generate-core-file $fixture.core" "$binary"
+        "$binary" "${args[@]}" "$fixture.core"
+        rm -f "$fixture.core"
+    fi
+done
 
 # A fixed link address lets the separate core reader query the same IP.
 fixture="$STAGE/bin/test-debug-companions"

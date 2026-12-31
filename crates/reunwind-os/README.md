@@ -40,9 +40,19 @@ own metadata. For split images it matches offset-zero mappings on either
 side of the code by device and inode. It checks the PC and file offset
 against an executable load segment at the same bias. Anonymous
 images such as the vDSO are confined to their own mapping.
+The MiniDebugInfo reader checks that XZ index integers use the shortest
+encoding before it reserves space for the embedded ELF file. It accepts
+one XZ stream occupying the entire section, so the index used for sizing
+belongs to the stream being decoded.
+
 On 64-bit targets,
 `local_dwarf` locates frame description entries and evaluates native unwind
-rows. An unsupported header version can trigger a file scan. On x86-64
+rows. It uses the relocated `.text` and GOT addresses for relative record
+fields, and the header address for data-relative index entries. The GOT
+origin comes from `DT_PLTGOT` when present, including in an image supplied
+by a program-header hook. An ELF without that tag can use the loaded
+`.got` section instead.
+An unsupported header version can trigger a file scan. On x86-64
 a local lookup also checks an enclosing FDE against the mapped section
 when the nearest index entry ends before the PC. LLD can omit a wider
 FDE with the same start even when the index fills the header.

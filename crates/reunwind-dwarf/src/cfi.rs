@@ -50,9 +50,9 @@ const DW_CFA_AARCH64_SET_RA_STATE: u8 = 0x2b;
 const DW_CFA_AARCH64_NEGATE_RA_STATE_WITH_PC: u8 = 0x2c;
 /// Toggles signing with SP (`DW_CFA_AARCH64_negate_ra_state`, AADWARF64 §4.4).
 const DW_CFA_AARCH64_NEGATE_RA_STATE: u8 = 0x2d;
-/// GNU exception argument stack size (`DW_CFA_GNU_args_size = 0x2e`, LSB Core 5.0 §10.5).
+/// GNU exception argument stack size (`DW_CFA_GNU_args_size = 0x2e`, LSB Core 5.0 §10.5.2, Table 10-7).
 const DW_CFA_GNU_ARGS_SIZE: u8 = 0x2e;
-/// GNU negative extended offset (`DW_CFA_GNU_negative_offset_extended = 0x2f`, LSB Core 5.0 §10.5).
+/// GNU negative extended offset (`DW_CFA_GNU_negative_offset_extended = 0x2f`, LSB Core 5.0 §10.5.2, Table 10-7).
 const DW_CFA_GNU_NEGATIVE_OFFSET_EXTENDED: u8 = 0x2f;
 
 /// Maximum number of explicit rules held in one CFI row without allocation.
@@ -1469,7 +1469,7 @@ mod tests {
 
     #[test]
     fn alternate_return_column_survives_both_kinds_of_restore() {
-        // RISC-V psABI v1.0 §11 assigns the alternate return column 64.
+        // RISC-V psABI, DWARF Register Numbers assigns the alternate return column 64.
         // DWARF 5 §6.4.2 defines the state stack and register restore instructions.
         let mut buf = [0; 64];
         let fde = fde_in(

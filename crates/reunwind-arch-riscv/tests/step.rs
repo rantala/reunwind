@@ -40,6 +40,37 @@ fn row(cfa_reg: u64, offset: i64) -> CfiRegState {
     row
 }
 
+#[test]
+fn captured_fp_sources_follow_lp64d_preservation() {
+    // riscv-fp-register-source, RISC-V psABI §1.3 and §2.2.
+    for (source, rule, preserved) in [
+        (40, RegRule::Default, true),
+        (59, RegRule::Default, true),
+        (40, RegRule::Undefined, false),
+        (32, RegRule::Default, false),
+    ] {
+        let mut regs = captured(0x1000, 0x8000, 0x2004);
+        regs.0[source as usize] = 0x3008;
+        let mut cursor = Cursor::new(&regs).unwrap();
+        let mem = SliceMemory::new(0, &[]);
+        let mut first = row(SP, 16);
+        first.set_reg_rule(source, rule).unwrap();
+        assert_eq!(
+            cursor.step_dwarf_remote(&first, &mem, &mem, &regs),
+            Ok(true)
+        );
+        let mut next = row(SP, 16);
+        next.set_reg_rule(RA, RegRule::Register(source)).unwrap();
+        assert_eq!(
+            cursor.step_dwarf_remote(&next, &mem, &mem, &regs),
+            Ok(preserved)
+        );
+        if preserved {
+            assert_eq!(cursor.pc(), 0x3008);
+        }
+    }
+}
+
 fn words(values: &[u64]) -> Vec<u8> {
     values
         .iter()
@@ -90,7 +121,7 @@ fn explicit_cfi_uses_captured_ft0_and_vector_length() {
     }
 }
 
-/// RISC-V psABI §11 numbers v0–v31 as columns 96–127 and a CSR as 4096 plus its address. A
+/// RISC-V psABI, DWARF Register Numbers numbers v0–v31 as columns 96–127 and a CSR as 4096 plus its address. A
 /// function with the vector calling convention saves v1–v7 and v24–v31 (§3.4).
 #[test]
 fn vector_and_csr_rules_do_not_affect_the_step() {
@@ -409,7 +440,7 @@ fn unsupported_return_column_is_a_bad_frame() {
     let registers = captured(0x1000, 0x8000, 0x2004);
     let memory = SliceMemory::new(0, &[]);
     let mut cursor = Cursor::new(&registers).unwrap();
-    // psABI v1.0 §11: 32–63 are f0–f31 and 65 is reserved; neither can hold a return address.
+    // psABI, DWARF Register Numbers: 32–63 are f0–f31 and 65 is reserved; neither can hold a return address.
     for column in [32, 63, 65, 4096] {
         let mut row = row(SP, 0);
         row.return_addr_reg = column;
@@ -502,7 +533,7 @@ fn remote_step_without_a_readable_link_register_does_not_retry_it() {
 
 #[test]
 fn misaligned_ordinary_callers_are_rejected() {
-    // misaligned-ip: instructions may start at any halfword (Unprivileged ISA §1.5).
+    // misaligned-ip: instructions may start at any halfword (Unprivileged ISA 20260120 §1.5).
     let memory = SliceMemory::new(0, &[]);
     for (pc, signal, expected) in [
         (0x2202, false, Ok(true)),

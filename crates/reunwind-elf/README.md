@@ -19,6 +19,10 @@ table still allows lookup through a valid GNU table.
 Local symbols omitted from the dynamic table still need separate debug
 information.
 
+Both readers follow `p_align` in note segments and `sh_addralign` in note
+sections when locating GNU build IDs. An unspecified alignment uses the
+traditional four-byte GNU layout.
+
 This example reads the GNU build ID from an executable when the linker has
 included one. The caller owns the file bytes for the lifetime of the result.
 

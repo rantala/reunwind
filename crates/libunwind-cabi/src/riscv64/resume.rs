@@ -37,12 +37,12 @@ impl Context {
 // permits unw_resume to abandon intervening frames.
 pub(super) unsafe fn resume(cursor: &LocalCursor) -> Result<c_int, UnwindError> {
     let pc = cursor.pc();
-    // Unprivileged ISA §1.5: RV64GC instructions may start on a halfword boundary.
+    // Unprivileged ISA 20260120 §1.5: RV64GC instructions may start on a halfword boundary.
     if pc == 0 || !pc.is_multiple_of(2) {
         return Err(UnwindError::InvalidIp);
     }
     let sp = cursor.read_register(SP)?;
-    // RISC-V psABI v1.0 §2.1 requires 128-bit stack alignment.
+    // RISC-V psABI, Integer Calling Convention, requires 128-bit stack alignment.
     if sp == 0 || !sp.is_multiple_of(16) {
         return Err(UnwindError::BadFrame);
     }

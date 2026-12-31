@@ -153,7 +153,7 @@ impl Frame {
                 } else if parcel & 0x1f != 0x1f {
                     pending = Some((at, u32::from(parcel)));
                 } else {
-                    // DEVIATION(riscv-prologue-unknown-insn, RISC-V Unprivileged ISA ch. 36): Stop
+                    // DEVIATION(riscv-prologue-unknown-insn, RISC-V Unprivileged ISA 20260120 ch. 36): Stop
                     // the scan at any instruction outside the RV64GCV subset modeled here, such as
                     // a custom or reserved opcode or one longer than 32 bits, whose effect on sp
                     // and the saved registers is unknown. libunwind skips such an instruction and
@@ -327,7 +327,7 @@ impl Frame {
     /// Storing that value again to the same slot changes nothing. No other
     /// store may overwrite or tear a save.
     fn store(&mut self, source: Option<u64>, offset: i64, width: u64) -> Option<()> {
-        // DEVIATION(riscv-prologue-store-tracking, RISC-V Unprivileged ISA §2.6): Record a save
+        // DEVIATION(riscv-prologue-store-tracking, RISC-V Unprivileged ISA 20260120 §2.6): Record a save
         // only for the first SP-relative SD of a register that still holds its value from procedure
         // entry. Stop the scan when any later store overwrites or tears a save with another value,
         // or stores below sp. A load ends a save only when it reloads the register from that save.
@@ -605,7 +605,7 @@ impl Frame {
             }
             // §2.4.2 ADD and SUB (funct7 0 and 0100000) adjust sp by a known
             // constant, as in `sub sp, sp, a1` for a large frame.
-            // DEVIATION(riscv-prologue-register-adjust, RISC-V Unprivileged ISA §2.4.2): Apply
+            // DEVIATION(riscv-prologue-register-adjust, RISC-V Unprivileged ISA 20260120 §2.4.2): Apply
             // ADD, SUB and C.ADD of sp and a register that holds a constant built with LUI,
             // ADDI, ADDIW, SLLI, ADD, SUB, C.LI, C.LUI, C.ADDI, C.ADDIW, C.SLLI, C.MV or
             // C.ADD. Constants also pass into and out of a save routine, which builds them only
@@ -685,7 +685,7 @@ impl Frame {
                 self.write(RA)
             }
             // §2.5.1: t0 links millicode, such as register save routines.
-            // DEVIATION(riscv-prologue-save-routine, RISC-V Unprivileged ISA §2.5.1): Follow a
+            // DEVIATION(riscv-prologue-save-routine, RISC-V Unprivileged ISA 20260120 §2.5.1): Follow a
             // routine called through the alternate link register t0 until it returns through
             // t0, and apply its stack adjustments and saves to the caller's frame. With
             // -msave-restore, GCC and LLVM open the prologue with `jal t0, __riscv_save_<n>`
@@ -737,7 +737,7 @@ impl Frame {
             (0x57, 7) => self.write(rd),
             (0x57, 2) if insn >> 26 == 0b01_0000 => self.write(rd),
             (0x57, _) => Some(()),
-            // DEVIATION(riscv-prologue-unknown-insn, RISC-V Unprivileged ISA ch. 36): Any other
+            // DEVIATION(riscv-prologue-unknown-insn, RISC-V Unprivileged ISA 20260120 ch. 36): Any other
             // instruction cancels the scan.
             _ => None,
         }
@@ -825,7 +825,7 @@ impl Frame {
                 self.derive(rd, &[], self.base(rs2))?;
                 self.set_constant(rd, value)
             }
-            // DEVIATION(riscv-prologue-register-adjust, RISC-V Unprivileged ISA §2.4.2): C.ADD
+            // DEVIATION(riscv-prologue-register-adjust, RISC-V Unprivileged ISA 20260120 §2.4.2): C.ADD
             // sp, rs2 with a known constant adjusts the frame, as ADD does in `standard`.
             (2, 4) if rd == SP && rs2 != SP => self.adjust_by(rs2, false),
             (2, 4) => {
@@ -947,6 +947,9 @@ impl Cursor {
         let mut scanned = false;
         if let Some(frame) = frame
             && let Some(cfa) = next.sp.checked_add(frame.depth)
+            // RISC-V psABI, Integer Calling Convention. A standard LP64D
+            // caller enters with 128-bit alignment. Ignore an implausible scan.
+            && cfa.is_multiple_of(16)
         {
             scanned = true;
             for (reg, (location, slot)) in next.locations.iter_mut().zip(frame.saved).enumerate() {

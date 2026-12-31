@@ -29,6 +29,7 @@
      (test_remote_dynamic.h, `remote-dyn-cursor-proc-info`).
    - Only a zero accessor status is a success, and an unreadable or rejected
      register prevents resume (test_remote_access.h, `remote-resume-errors`).
+   A second frame uses captured fs0 (`riscv-fp-register-source`).
    `--pinned` skips the vector CFA, the stricter short-read checks, the stop and the
    resume errors, and maps Zicfiss column 4113 to hardwired-zero `x0`. */
 
@@ -87,7 +88,7 @@ long ptrace(int request, ...)
 
 static void check_vector_header(void)
 {
-    /* RISC-V psABI §11, vlenb. Linux supports Zve32x through RISCV_MAX_VLENB. */
+    /* RISC-V psABI, DWARF Register Numbers, vlenb. Linux supports Zve32x through RISCV_MAX_VLENB. */
     const int reg = 4096 + 0xc22;
     const unsigned lengths[] = {0, 2, 4, 8, 16, 24, 32, 8192, 16384};
     unw_word_t word = 123;
@@ -152,7 +153,7 @@ static const unsigned char eh_frame[] = {
     0, 0, 0, 0,  0, 0, 0, 0,
 };
 
-/* RISC-V psABI v1.0 §11. The zRS CIE names the alternate return column 64.
+/* RISC-V psABI, DWARF Register Numbers. The zRS CIE names the alternate return column 64.
    The signal FDE saves x1 at CFA - 16 and column 64 at CFA - 8. */
 static const unsigned char signal_eh_frame[] = {
     0x14, 0, 0, 0,  0, 0, 0, 0,  1, 'z', 'R', 'S', 0,
@@ -164,7 +165,7 @@ static const unsigned char signal_eh_frame[] = {
 
 struct fixture {
     unw_word_t regs[UNW_RISCV_PC + 1];
-    unw_word_t stack[8];
+    unw_word_t stack[9]; /* Aligned SP when the final ra slot falls just outside. */
     unsigned char code[CODE_END - CODE_START];
     unw_word_t vlenb;
     int stack_error;
@@ -217,7 +218,7 @@ static int access_mem(unw_addr_space_t as, unw_word_t addr, unw_word_t *value,
         }
         memcpy(value, f->code + (addr - CODE_START), sizeof(*value));
     } else if (addr >= CODE_START && addr <= CODE_END + 8)
-        /* Two RV64I NOPs (RISC-V Unprivileged ISA §2.4.3). */
+        /* Two RV64I NOPs (RISC-V Unprivileged ISA 20260120 §2.4.3). */
         *value = UINT64_C(0x0000001300000013);
     else
         return -UNW_EINVAL;
@@ -229,7 +230,7 @@ static int access_reg(unw_addr_space_t as, unw_regnum_t reg, unw_word_t *value,
 {
     struct fixture *f = arg;
     (void)as;
-    /* RISC-V psABI §11: CSR vlenb occupies column 4096 + 0xc22. */
+    /* RISC-V psABI, DWARF Register Numbers: CSR vlenb occupies column 4096 + 0xc22. */
     if (reg == 4096 + 0xc22 && !write) {
 #ifdef PTRACE_VECTOR
         header[4] = f->vlenb;
@@ -366,7 +367,7 @@ static void check_vector_cfa(unw_addr_space_t as)
 {
     /* Clang's sp + 32 + 1 * vlenb expression from test_riscv_vector_cfi.c.
        DWARF 5 §6.4.2.3 defines DW_CFA_def_cfa_expression. The CIE
-       supplies the default return address in x1 (RISC-V psABI §11). */
+       supplies the default return address in x1 (RISC-V psABI, DWARF Register Numbers). */
     static const unsigned char vector_frame[] = {
         0x10, 0, 0, 0,  0, 0, 0, 0,  1, 'z', 'R', 0,
         1, 0x78, 1, 1, 0x1b,  0x0c, 2, 32,
@@ -510,7 +511,7 @@ static void check_unmoved(unw_cursor_t *cursor, const struct fixture *f)
 
 static void check_prologue(unw_addr_space_t as, int pinned)
 {
-    /* RISC-V Unprivileged ISA §§2.4, 2.5.1, 4.3, 28.3.1, 28.4, 28.5.2,
+    /* RISC-V Unprivileged ISA 20260120 §§2.4, 2.5.1, 4.3, 28.3.1, 28.4, 28.5.2,
        28.8 and ch. 36. Same LP64D frame using ordinary and compressed instructions:
        addi sp,sp,-32; sd ra,24(sp); sd s0,16(sp); addi s0,sp,32; jalr a0;
        ld ra,24(sp); ld s0,16(sp); addi sp,sp,32; ret. */
@@ -521,6 +522,17 @@ static void check_prologue(unw_addr_space_t as, int pinned)
     static const uint16_t compressed[] = {
         0x1101, 0xec06, 0xe822, 0x1000, 0x9502, 0x60e2, 0x6442, 0x6105, 0x8082,
     };
+    if (!pinned) {
+        /* ADDI sp,sp,-8 would imply a misaligned caller. Use the link register. */
+        struct fixture f = normal_frame();
+        f.refuse_lookup = 1;
+        f.regs[UNW_REG_IP] = CODE_START + 4;
+        memcpy(f.code, (uint32_t[]){0xff810113}, 4);
+        unw_cursor_t c;
+        assert(unw_init_remote(&c, as, &f) == 0 && unw_step(&c) == 1);
+        assert(reg_value(&c, UNW_REG_IP) == INCOMING_RA);
+        assert(reg_value(&c, UNW_REG_SP) == STACK_ADDR);
+    }
     for (size_t width = 2; width <= 4; width += 2) {
         struct fixture f = normal_frame();
         f.refuse_lookup = 1;
@@ -569,14 +581,14 @@ static void check_prologue(unw_addr_space_t as, int pinned)
     assert(unw_step(&cursor) == 0);
 
     /* A branch makes even the preceding allocation and save uncertain.
-       C.BEQZ s0,0 (RISC-V Unprivileged ISA §§28.4, 28.8). */
+       C.BEQZ s0,0 (RISC-V Unprivileged ISA 20260120 §§28.4, 28.8). */
     const uint16_t branch = 0xc001;
     memcpy(f.code + 4, &branch, sizeof(branch));
     assert(unw_init_remote(&cursor, as, &f) == 0);
     assert(unw_step(&cursor) == 1 && reg_value(&cursor, UNW_REG_IP) == INCOMING_RA);
     assert(reg_value(&cursor, UNW_REG_SP) == STACK_ADDR);
 
-    /* Zcb ALU instructions (RISC-V Unprivileged ISA §29.5.4) must not cancel
+    /* Zcb ALU instructions (RISC-V Unprivileged ISA 20260120 §29.5.4) must not cancel
        the prologue scan: c.addi sp,-32; c.sdsp ra,24(sp); c.sdsp s0,16(sp);
        c.mul a0,a1; c.not a0. */
     static const uint16_t zcb[] = {0x1101, 0xec06, 0xe822, 0x9d4d, 0x9d75};
@@ -965,6 +977,25 @@ int main(int argc, char **argv)
         check_remote_resume(UNW_RISCV_PC);
     }
     check_unwind(as, pinned);
+    if (!pinned) {
+        /* RISC-V psABI §1.3, DWARF 5 §6.4.2.3. After the advance
+           replace the final two rules with DW_CFA_register ra,fs0. */
+        struct fixture f = normal_frame();
+        unsigned char frame[sizeof(eh_frame)];
+        memcpy(frame, eh_frame, sizeof(frame));
+        memcpy(frame + 42, (unsigned char[]){0x09, 1, 40, 0}, 4);
+        f.cfi = frame;
+        f.regs[UNW_RISCV_PC] = CODE_START;
+        f.stack[1] = STOPPED_PC + 4;
+        unw_word_t saved = CODE_END;
+        memcpy(&f.fpreg, &saved, sizeof(saved));
+        unw_cursor_t c;
+        unw_flush_cache(as, 0, 0);
+        assert(unw_init_remote(&c, as, &f) == 0);
+        assert(unw_step(&c) == 1 && reg_value(&c, UNW_REG_IP) == STOPPED_PC + 4);
+        assert(unw_step(&c) == 1 && reg_value(&c, UNW_REG_IP) == saved);
+        unw_flush_cache(as, 0, 0);
+    }
     unw_flush_cache(as, 0, 0);
     check_signal_return_column(as, pinned);
     unw_flush_cache(as, 0, 0);

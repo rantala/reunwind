@@ -72,7 +72,14 @@ fn build_id_after_variable_length_notes() {
         assert_eq!(read_id(&notes[..50], 8), None);
     }
     let notes = note(b"GNU\0", NT_GNU_BUILD_ID, &id, 4);
-    for align in [0, 1, 4, 16, 32] {
+    for align in [16, 32] {
+        let mut area = note(b"GNU\0", 1, &[9], align);
+        area.extend(note(b"GNU\0", NT_GNU_BUILD_ID, &id, align));
+        assert_eq!(read_id(&area, align as u64), Some(id.to_vec()));
+    }
+    assert_eq!(read_id(&notes, 32), None);
+    assert_eq!(read_id(&notes, 6), None);
+    for align in [0, 1, 4] {
         assert_eq!(read_id(&notes, align), Some(id.to_vec()));
     }
 }

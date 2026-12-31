@@ -224,7 +224,7 @@ static void check_threads(struct UCD_info *core)
         memset(&expected, marker, sizeof(expected));
         assert(_UCD_access_reg(NULL, UNW_REG_SP, &sp, 0, core) == 0 && sp == expected);
 #ifdef __riscv
-        /* RISC-V psABI §11, DWARF column for vlenb. */
+        /* RISC-V psABI, DWARF Register Numbers, DWARF column for vlenb. */
         unw_word_t vlenb = 123;
         int rc = _UCD_access_reg(NULL, 4096 + 0xc22, &vlenb, 0, core);
         if (marker < 23 || marker == 83)

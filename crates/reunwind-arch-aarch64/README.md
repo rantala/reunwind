@@ -31,7 +31,12 @@ assert_eq!(cursor.lookup_ip(), 0x500f);
 ```
 
 Use `lookup_ip` to find each row. When a row marks its return address as
-signed, pass the target's instruction PAC mask to `step_dwarf`. For remote
+signed, pass the target's instruction PAC mask to `step_dwarf`. Signing can
+be described by AArch64 instructions or a DWARF rule for column 34.
+An explicitly undefined signing state with a nonzero return address
+gives `BadFrame` and leaves the cursor unchanged.
+`step_dwarf_with` calls the supplied stripping function only when needed.
+For remote
 walks without CFI, pass the target mask to `step_frame_pointer_masked`.
 `DW_OP_AARCH64_operation` (`DW_SUB_OP_AARCH64_sign`, AADWARF64 §4.5)
 forwards to `RegisterReader::aarch64_sign`. `local::LocalCursor` signs with

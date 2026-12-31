@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
 
-//! RV64GC instruction parcels (RISC-V Unprivileged ISA §§1.5, 28.8 and ch. 36).
+//! RV64GC instruction parcels (RISC-V Unprivileged ISA 20260120 §§1.5, 28.8 and ch. 36).
 //! Register numbers follow RISC-V psABI §1.1.
 
 use reunwind_arch_riscv::{Cursor, FP, PC, RA, RegisterLocation, SP, SliceMemory, UnwindError};
@@ -27,6 +27,13 @@ fn step(code: &[u16], pc: u64, sp: u64) -> Result<Cursor, UnwindError> {
 
 fn scan(code: &[u16]) -> Result<Cursor, UnwindError> {
     step(code, START + 2 * code.len() as u64, STACK)
+}
+
+#[test]
+fn misaligned_entry_sp_discards_the_scan() {
+    // ADDI sp,sp,-8 would leave the caller misaligned (psABI, Stack).
+    let frame = scan(&[0x0113, 0xff81]).unwrap();
+    assert_eq!((frame.pc(), frame.sp()), (LINK, STACK));
 }
 
 #[test]
@@ -418,7 +425,7 @@ fn own_return_address_save_allows_recursion() {
 }
 
 // Saves through t0-linked millicode (riscv-prologue-save-routine, RISC-V
-// Unprivileged ISA §§2.5.1 and 29.13.2). The caller's return address and
+// Unprivileged ISA 20260120 §§2.5.1 and 29.13.2). The caller's return address and
 // saved registers lie in the frame the routine allocates.
 const RETURN: u64 = 0x7776;
 
@@ -958,7 +965,7 @@ fn large_frames_allocate_through_a_register_constant() {
     // C.LUI, C.ADDIW and C.ADD. LI a0,1; SLLI a0,a0,13; SUB sp,sp,a0, and
     // as C.LI and C.SLLI. A call between the constant and the allocation
     // may change a0, as does LD a0,0(a2), and an unknown register cancels
-    // the scan. LUI a0,0x80000; ADDIW a0,a0,-1 wraps to 0x7fffffff.
+    // the scan. LUI a0,0x80000; ADDIW a0,a0,-16 wraps to 0x7ffffff0.
     for (case, depth) in [
         (
             &[0xe2b7, 0xffff, 0x829b, 0x0002, 0x0133, 0x0051][..],
@@ -974,8 +981,8 @@ fn large_frames_allocate_through_a_register_constant() {
         (&[0x0133, 0x40b1][..], None),
         (&[0x6509, 0x3503, 0x0006, 0x0133, 0x40a1][..], None),
         (
-            &[0x0537, 0x8000, 0x051b, 0xfff5, 0x0133, 0x40a1][..],
-            Some(0x7fff_ffff),
+            &[0x0537, 0x8000, 0x051b, 0xff05, 0x0133, 0x40a1][..],
+            Some(0x7fff_fff0),
         ),
     ] {
         let frame = walk_large(case, 0x2400, 2 * case.len() as u64).unwrap();

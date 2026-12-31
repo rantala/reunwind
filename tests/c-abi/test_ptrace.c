@@ -18,7 +18,8 @@
    - PTRACE_NATIVE_COMPANION builds also name a vDSO function in the tracer
      (unw_local_addr_space) and in the child.
    - verify-ptrace-native.sh also runs the walk in copies of the program
-     whose .eh_frame_hdr has an unknown version, a short count or no table.
+     whose .eh_frame_hdr has an unknown version, a short count or no table
+     (`eh-frame-hdr-section-scan`).
    - AArch64 companion: unw_resume continues the stopped child in its
      caller. The next stop must report the caller's PC, SP and X19, with
      both ordinary and signed (PTRACE_SIGNED_RA) return addresses.

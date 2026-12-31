@@ -21,6 +21,71 @@ struct ObjectFrameHeader {
     end: u64,
     object: (u64, u64),
     gp: u64,
+    bases: PointerBases,
+}
+
+/// Relocated bases for .eh_frame records (LSB Core 5.0 §10.5.1).
+/// Use DT_PLTGOT (gABI Ch. 5, Dynamic Section) as in live images.
+/// The GOT origin can differ from the start of .got (AMD64 psABI
+/// “Global Offset Table (GOT)”), in particular with a separate .got.plt.
+/// Keep these separate from the public, target-specific procedure GP.
+pub fn elf_pointer_bases(elf: &Elf64File<'_>, bias: u64) -> PointerBases {
+    let section = |name: &[u8]| {
+        elf.sections_named(name).find_map(|sh| {
+            elf.loaded_section_bytes(&sh)?;
+            sh.sh_addr.checked_add_signed(bias as i64)
+        })
+    };
+    let got = match elf.pltgot() {
+        Some(got) => got.checked_add_signed(bias as i64),
+        None => section(b".got"),
+    };
+    PointerBases {
+        text_base: section(b".text"),
+        ..PointerBases::new_64(got)
+    }
+}
+
+/// Recover the record bases for the same object that supplied the index.
+///
+/// # Safety
+/// SAFETY: A supplied iterator must honor dl_iterate_phdr(3).
+pub unsafe fn local_pointer_bases(
+    ip: u64,
+    hook: Option<RawIteratePhdrFunc>,
+    index: Option<u64>,
+) -> Result<PointerBases, UnwindError> {
+    let mapped = |index: Option<u64>| {
+        with_mapped_elf(ip, |_, elf, bias| {
+            if let Some(expected) = index {
+                let header = elf.eh_frame_hdr_range()?;
+                if header.vaddr.checked_add_signed(bias as i64)? != expected {
+                    return None;
+                }
+            }
+            Some(elf_pointer_bases(&elf, bias))
+        })
+    };
+    if hook.is_none()
+        && let Ok(bases) = mapped(index)
+    {
+        return Ok(bases);
+    }
+    // SAFETY: The caller guarantees the iterator contract.
+    let header = unsafe { find_frame_header(ip, hook) }?;
+    if index.is_some_and(|addr| addr != header.start) {
+        return Err(UnwindError::Invalid);
+    }
+    let mut bases = header.bases;
+    // PT_LOAD alone cannot identify .text. A forwarding hook may still
+    // have a matching file, but its dynamic segment takes precedence.
+    if hook.is_some()
+        && let Ok(file) = mapped(Some(header.start))
+    {
+        bases.text_base = file.text_base;
+        bases.data_base = bases.data_base.or(file.data_base);
+    }
+    Ok(bases)
 }
 
 fn with_mapped_elf<R>(
@@ -136,6 +201,7 @@ unsafe fn find_frame_header(
             start,
             end,
             object: (object_start, object_end),
+            bases: elf_pointer_bases(&elf, bias),
             gp: elf
                 .pltgot()
                 .and_then(|got| procedure_gp(got, bias, false))
@@ -155,17 +221,26 @@ fn live_frame_header(
     if segment.vaddr < segment.start_ip || end > segment.end_ip {
         return Err(UnwindError::BadFrame);
     }
-    let gp = segment.dynamic.and_then(|(start, size)| {
+    let got = segment.dynamic.and_then(|(start, size)| {
         let ptr = dynamic_pltgot(size, |off| {
             LocalMemory.read_u64(start.checked_add(off)?).ok()
         })?;
-        procedure_gp(ptr, segment.load_bias, segment.pltgot_is_relocated(ptr))
+        Some((ptr, segment.pltgot_is_relocated(ptr)))
     });
     Ok(ObjectFrameHeader {
         start: segment.vaddr,
         end,
         object: (segment.start_ip, segment.end_ip),
-        gp: gp.unwrap_or(0),
+        gp: got
+            .and_then(|(ptr, relocated)| procedure_gp(ptr, segment.load_bias, relocated))
+            .unwrap_or(0),
+        bases: PointerBases::new_64(got.and_then(|(ptr, relocated)| {
+            if relocated {
+                Some(ptr)
+            } else {
+                ptr.checked_add_signed(segment.load_bias as i64)
+            }
+        })),
     })
 }
 
@@ -226,13 +301,12 @@ pub unsafe fn find_proc_fde_with_bases(
     // SAFETY: Forward the iterator contract.
     match unsafe { find_frame_header(ip, hook) } {
         Ok(header) => {
-            let bases = PointerBases::new_64(Some(header.start));
+            let bases = header.bases;
             Ok((find_local_fde(ip, &header, &bases)?, header.gp, bases))
         }
         Err(UnwindError::NoInfo) => {
             // SAFETY: Forward the iterator contract.
-            let (fde, gp) = unsafe { find_unindexed_fde(ip, hook) }?;
-            Ok((fde, gp, PointerBases::new_64(None)))
+            unsafe { find_unindexed_fde_with_bases(ip, hook) }
         }
         Err(error) => Err(error),
     }
@@ -254,7 +328,12 @@ fn find_local_fde(
     header: &ObjectFrameHeader,
     bases: &PointerBases,
 ) -> Result<FdeInfo, UnwindError> {
-    match parse_eh_frame_hdr_if_supported(&LocalMemory, header.start, header.end, bases)? {
+    // LSB Core 5.0 §10.6.2. Only the header and its pairs use this origin.
+    let header_bases = PointerBases {
+        data_base: Some(header.start),
+        ..*bases
+    };
+    match parse_eh_frame_hdr_if_supported(&LocalMemory, header.start, header.end, &header_bases)? {
         Some(parsed) => parsed.find_fde(&LocalMemory, Some(header.object), bases, ip),
         None => scan_mapped_eh_frame(ip, header.start, None),
     }
@@ -271,6 +350,18 @@ pub unsafe fn find_unindexed_fde(
     ip: u64,
     hook: Option<RawIteratePhdrFunc>,
 ) -> Result<(FdeInfo, u64), UnwindError> {
+    // SAFETY: Forward the iterator contract.
+    unsafe { find_unindexed_fde_with_bases(ip, hook) }.map(|(fde, gp, _)| (fde, gp))
+}
+
+/// Find an unindexed FDE together with the bases needed to evaluate it.
+///
+/// # Safety
+/// SAFETY: A supplied iterator must honor dl_iterate_phdr(3)'s callback and lifetime contract.
+pub unsafe fn find_unindexed_fde_with_bases(
+    ip: u64,
+    hook: Option<RawIteratePhdrFunc>,
+) -> Result<(FdeInfo, u64, PointerBases), UnwindError> {
     if hook.is_some()
         // SAFETY: Forwards the caller's iterator.
         && unsafe { find_segment_for_ip_with(ip, PT_LOAD, hook) }.is_none()
@@ -278,12 +369,13 @@ pub unsafe fn find_unindexed_fde(
         return Err(UnwindError::NoInfo);
     }
     with_mapped_elf(ip, |_, elf, bias| {
-        let fde = scan_eh_frame(&elf, bias, ip, &PointerBases::new_64(None), None)?;
+        let bases = elf_pointer_bases(&elf, bias);
+        let fde = scan_eh_frame(&elf, bias, ip, &bases, None)?;
         let gp = elf
             .pltgot()
             .and_then(|got| procedure_gp(got, bias, false))
             .unwrap_or(0);
-        Some((fde, gp))
+        Some((fde, gp, bases))
     })
     .map_err(|_| UnwindError::NoInfo)
 }
@@ -307,7 +399,7 @@ pub fn scan_mapped_eh_frame(
                 return None;
             }
         }
-        let bases = PointerBases::new_64(Some(hdr_addr));
+        let bases = elf_pointer_bases(&elf, bias);
         scan_eh_frame(&elf, bias, ip, &bases, enclosing)
     })
 }
@@ -553,6 +645,30 @@ mod eh_hdr_tests {
         let buf = image((1, DATAREL_SDATA4, DATAREL_SDATA4), 2, SORTED);
         let mem = SliceMemory::new(HDR, &buf);
         let fde = proc_fde_in_eh_frame_header(&mem, HDR, HDR_SIZE, 0x41120).unwrap();
+        assert_eq!((fde.start_ip, fde.end_ip), (0x41100, 0x41140));
+    }
+
+    /// Covers `eh-frame-hdr-encodings` with a text-relative pointer and data-relative pairs.
+    #[test]
+    fn text_relative_header_and_record_use_the_same_text_base() {
+        // LSB Core 5.0 §§10.5.1 and 10.6.2. The pairs still use HDR.
+        const TEXT: u64 = 0x3f000;
+        const TEXTREL_SDATA4: u8 = 0x2b;
+        let mut buf = image((1, DATAREL_SDATA4, DATAREL_SDATA4), 2, SORTED);
+        buf[1] = TEXTREL_SDATA4;
+        buf[4..8].copy_from_slice(&((FRAME - TEXT) as u32).to_le_bytes());
+        buf[(FRAME - HDR) as usize + 16] = TEXTREL_SDATA4;
+        for (start, addr) in SORTED {
+            let at = (addr - HDR) as usize + 8;
+            buf[at..at + 4].copy_from_slice(&((start - TEXT) as u32).to_le_bytes());
+        }
+        let mem = SliceMemory::new(HDR, &buf);
+        let bases = PointerBases {
+            text_base: Some(TEXT),
+            ..PointerBases::new_64(Some(0x43000))
+        };
+        let fde =
+            find_fde_in_eh_frame_hdr(&mem, HDR, HDR + HDR_SIZE, None, &bases, 0x41120).unwrap();
         assert_eq!((fde.start_ip, fde.end_ip), (0x41100, 0x41140));
     }
 

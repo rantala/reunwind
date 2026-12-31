@@ -433,8 +433,9 @@ unsafe fn find_phdr_proc_info(
     // SAFETY: unw_set_iterate_phdr_function(3) requires a dl_iterate_phdr replacement.
     let Some(hdr) = (unsafe { phdr::find_eh_frame_hdr_for_ip_with(ip, custom_iter) }) else {
         // SAFETY: As above.
-        let found = unsafe { reunwind_os::local_dwarf::find_unindexed_fde(ip, custom_iter) };
-        let result = found.map(|(fde, _)| (fde, 0, 0));
+        let found =
+            unsafe { reunwind_os::local_dwarf::find_unindexed_fde_with_bases(ip, custom_iter) };
+        let result = found.map(|(fde, _, bases)| (fde, bases.data_base.unwrap_or(0), 0));
         let format = UnwDynInfoFormat::RemoteTable as c_int;
         // SAFETY: The caller supplied writable output, and the FDE is in the live image.
         return unsafe {
@@ -452,7 +453,9 @@ unsafe fn find_phdr_proc_info(
         Ok(mem) => mem,
         Err(error) => return error.to_c_return(),
     };
-    let bases = PointerBases::new_64(Some(hdr.segbase));
+    // LSB Core 5.0 §10.5.1. Avoid opening the backing file on the usual
+    // PC-relative path. Only the index is relative to hdr.segbase.
+    let mut bases = PointerBases::new_64(None);
     let mut first_start = None;
     let indexed = search_remote_unwind_table(
         &mem,
@@ -463,7 +466,21 @@ unsafe fn find_phdr_proc_info(
         ip,
         bases.addr_size,
         |addr| {
-            let fde = parse_fde(&mem, addr, None, &bases)?;
+            let fde = match parse_fde(&mem, addr, None, &bases) {
+                Err(UnwindError::Invalid) if bases.data_base.is_none() => {
+                    // SAFETY: The same iterator and accessor remain live.
+                    bases = unsafe {
+                        reunwind_os::local_dwarf::local_pointer_bases(
+                            ip,
+                            custom_iter,
+                            Some(hdr.segbase),
+                        )
+                    }
+                    .map_err(|_| UnwindError::Invalid)?;
+                    parse_fde(&mem, addr, None, &bases)?
+                }
+                result => result?,
+            };
             first_start.get_or_insert(fde.start_ip);
             (fde.start_ip..fde.end_ip)
                 .contains(&ip)
@@ -497,7 +514,7 @@ unsafe fn find_phdr_proc_info(
             pi,
             format as c_int,
             need_unwind_info,
-            result.map(|fde| (fde, hdr.segbase, 0)),
+            result.map(|fde| (fde, bases.data_base.unwrap_or(hdr.segbase), 0)),
         )
     }
 }

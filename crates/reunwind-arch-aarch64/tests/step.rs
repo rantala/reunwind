@@ -271,6 +271,49 @@ fn register_overrides_feed_pc_lookup_and_the_next_cfa() {
 }
 
 #[test]
+fn undefined_sign_state_is_an_incomplete_frame_only_for_a_live_return() {
+    // aarch64-pac-ret-pc. DWARF 5 §6.4.2.3 and AADWARF64 §4.1 Note 8.
+    let mut row = row(SP, 16);
+    row.set_reg_rule(34, RegRule::Undefined).unwrap();
+    let mem = SliceMemory::new(0, &[]);
+    for lr in [0x2004, 0x007f_0000_0000_2004, 0] {
+        let regs = captured(0x1000, 0x8000, lr);
+        let mut cursor = Cursor::new(&regs).unwrap();
+        let result = cursor.step_dwarf_with(&row, &mem, &mem, &regs, |_| panic!());
+        if lr == 0 {
+            assert_eq!(result, Ok(false));
+        } else {
+            assert_eq!(result, Err(UnwindError::BadFrame));
+            assert_eq!(cursor.pc(), 0x1000);
+            assert_eq!(cursor.read_reg(SP, &mem, &regs), Ok(0x8000));
+        }
+    }
+}
+
+#[test]
+fn pac_ordinary_rule_uses_low_four_bits() {
+    // aarch64-pac-ret-pc, AADWARF64 §4.1 Note 8 and §4.4.
+    let mask = 0x007f_0000_0000_0000;
+    let registers = captured(0x1000, 0x8000, mask | 0x2004);
+    let mut row = row(SP, 0);
+    row.set_reg_rule(34, RegRule::ValExpression { addr: 0, len: 1 })
+        .unwrap();
+    for state in [0, 1, 2, 3, 15, 17] {
+        let expr = [0x30 + state]; // DW_OP_litN, DWARF 5 §2.5.1.1
+        let mem = SliceMemory::new(0, &expr);
+        let mut cursor = Cursor::new(&registers).unwrap();
+        let result = cursor.step_dwarf(&row, &mem, &mem, &registers, Some(mask));
+        if matches!(state, 3 | 15) {
+            assert_eq!(result, Err(UnwindError::BadVersion));
+            assert_eq!(cursor.pc(), 0x1000);
+        } else {
+            assert_eq!(result, Ok(true));
+            assert_eq!(cursor.pc(), if state == 0 { mask | 0x2004 } else { 0x2004 });
+        }
+    }
+}
+
+#[test]
 fn pac_uses_target_mask_only_for_signed_return_addresses() {
     let pc = 0x2004;
     let mask = 0x007f_0000_0000_0000;
@@ -372,7 +415,7 @@ mod linux_signal {
     fn signal_image(records: &[u8]) -> Vec<u8> {
         let mut bytes = vec![0u8; (FRAME - IMAGE) as usize + 592 + records.len()];
         bytes[..8].copy_from_slice(&[0x68, 0x11, 0x80, 0xd2, 0x01, 0, 0, 0xd4]);
-        // DWARF 5 §2.5.1.3 DW_OP_bregx VG, 0. The unavailable-VG row uses it as its CFA.
+        // DWARF 5 §2.5.1.2 DW_OP_bregx VG, 0. The unavailable-VG row uses it as its CFA.
         bytes[8..11].copy_from_slice(&[0x92, 0x2e, 0x00]);
         let gpr = (FRAME - IMAGE) as usize + 312;
         bytes[gpr..gpr + 8].copy_from_slice(&42u64.to_le_bytes());
@@ -641,7 +684,7 @@ fn plt_entry_recognized_at_each_instruction_and_zero_pc_rejected() {
 
 #[test]
 fn cfa_expression_reads_vg_at_each_vector_length() {
-    // DWARF 5 §2.5.1.3 DW_OP_bregx: CFA = VG + 0. AAPCS64 defines VG as the
+    // DWARF 5 §2.5.1.2 DW_OP_bregx: CFA = VG + 0. AAPCS64 defines VG as the
     // SVE vector length in bytes divided by eight. 16, 32, 64 and 256-byte
     // vectors are the lengths a stopped thread or a core's SVE header reports.
     let expr = [0x92, 0x2e, 0x00];

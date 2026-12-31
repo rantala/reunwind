@@ -4,7 +4,8 @@
 name: FreeBSD
 
 # packages.yml lints for FreeBSD on every PR and push to master. The VMs here
-# are slow, so start them only when the tested packages change.
+# are slow, so start them only when the tested packages or the fixtures and
+# files that verify-freebsd.sh uses change.
 on:
   push:
     branches: [master]
@@ -27,10 +28,18 @@ on:
       - 'crates/reunwind-core/**'
       - 'crates/reunwind-dwarf/**'
       - 'crates/reunwind-elf/**'
+      - 'crates/reunwind-native-debug/**'
       - 'crates/reunwind-os/**'
       - 'crates/reunwind-panic/**'
       - 'crates/reunwind-ptrace/**'
+      - 'include/**'
+      - 'scripts/build-name-fixtures.sh'
+      - 'scripts/check-symbols.sh'
+      - 'scripts/stage-headers.sh'
       - 'scripts/verify-freebsd.sh'
+      - 'tests/c-abi/**'
+      # The submodule pin.
+      - 'vendor/libunwind'
   pull_request:
     paths: *paths
   workflow_dispatch:

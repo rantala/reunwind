@@ -79,7 +79,10 @@ _Static_assert(UNW_X86_64_CFA == 17, "UNW_X86_64_CFA");
 static void check_backtrace2(void) {
     void *buf[4] = {0};
     Dl_info entry, first;
-    assert(dladdr((void *)(uintptr_t)unw_backtrace2, &entry) && entry.dli_saddr);
+    void *entry_addr = dlsym(RTLD_NEXT, "unw_backtrace2");
+    if (!entry_addr)
+        entry_addr = (void *)(uintptr_t)unw_backtrace2;
+    assert(dladdr(entry_addr, &entry) && entry.dli_saddr);
     buf[3] = buf;
     assert(unw_backtrace2(buf, 3, NULL, 0) == 3 && buf[3] == buf);
     assert(dladdr(buf[0], &first) && first.dli_saddr == entry.dli_saddr);
@@ -245,11 +248,21 @@ int main(void) {
 
 #ifdef UNW_LOCAL_ONLY
     check_backtrace2();
+    /* In a non-PIE dynamic executable, taking the address of an imported
+     * function yields its canonical PLT stub rather than libunwind.so.11.
+     * Prefer RTLD_NEXT so shared builds inspect the library entry points,
+     * and fall back to the direct symbols for static linkage. */
+    void *unw_bt = dlsym(RTLD_NEXT, "unw_backtrace");
+#ifndef RU_TEST_ASAN
+    int shared_libunwind = unw_bt != NULL;
+#endif
+    if (!unw_bt)
+        unw_bt = (void *)(uintptr_t)unw_backtrace;
     /* A signal can arrive at the entry, so it needs its own FDE. */
     unw_proc_info_t entry = {0};
-    assert(unw_get_proc_info_by_ip(unw_local_addr_space, (unw_word_t)unw_backtrace, &entry,
+    assert(unw_get_proc_info_by_ip(unw_local_addr_space, (unw_word_t)(uintptr_t)unw_bt, &entry,
                                    NULL) == 0);
-    assert(entry.start_ip == (unw_word_t)unw_backtrace && entry.end_ip > entry.start_ip);
+    assert(entry.start_ip == (unw_word_t)(uintptr_t)unw_bt && entry.end_ip > entry.start_ip);
     void **bt = malloc(16 * sizeof(*bt));
     assert(bt);
     int n_bt = bt_level1(bt, 16);
@@ -257,9 +270,10 @@ int main(void) {
 #ifndef RU_TEST_ASAN
     /* unw_backtrace(3): backtrace is an alias, not a separate wrapper.
      * The ASan runtime intercepts the name, so C code finds its wrapper. */
-    __typeof__(backtrace) *volatile alias = backtrace;
-    int (*volatile target)(void **, int) = unw_backtrace;
-    assert((uintptr_t)alias == (uintptr_t)target);
+    void *volatile alias = shared_libunwind ? dlsym(RTLD_NEXT, "backtrace")
+                                            : (void *)(uintptr_t)backtrace;
+    void *volatile target = unw_bt;
+    assert(alias != NULL && (uintptr_t)alias == (uintptr_t)target);
 #endif
     int n_unw = unw_backtrace(bt, 16);
     assert(n_unw >= 1);

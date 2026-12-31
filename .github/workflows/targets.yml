@@ -40,8 +40,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          submodules: recursive
           persist-credentials: false
+      - name: Initialize the libunwind submodule
+        run: git submodule update --init --depth 1 vendor/libunwind
       - name: Install Rust and the cross tools
         run: |
           rustup toolchain install stable --profile minimal --component clippy
@@ -74,8 +75,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          submodules: recursive
           persist-credentials: false
+      - name: Initialize the libunwind submodule
+        run: git submodule update --init --depth 1 vendor/libunwind
       - name: Install Rust, the cross tools and QEMU
         run: |
           rustup toolchain install stable --profile minimal

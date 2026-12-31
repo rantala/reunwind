@@ -4,7 +4,7 @@
 # Verify native Linux targets
 
 Choose the test that matches the code you changed. Run commands from the
-repository root after `git submodule update --init --recursive`.
+repository root after `git submodule update --init vendor/libunwind`.
 
 - **C ABI and frame stepping.** Use the target scripts below. They run
   cross-compiled executables under QEMU user mode. For the host x86-64

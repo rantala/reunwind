@@ -4,3 +4,55 @@
 [submodule "vendor/perf-backtrace-test-progs"]
 	path = vendor/perf-backtrace-test-progs
 	url = https://github.com/rantala/perf-backtrace-test-progs.git
+[submodule "vendor/dwarf-doc"]
+	path = vendor/dwarf-doc
+	url = https://git.dwarfstd.org/dwarf-doc.git
+	shallow = true
+[submodule "vendor/dwarf-spec"]
+	path = vendor/dwarf-spec
+	url = https://git.dwarfstd.org/dwarf-spec.git
+	shallow = true
+[submodule "vendor/gabi"]
+	path = vendor/gabi
+	url = https://github.com/xinuos/gabi.git
+	shallow = true
+[submodule "vendor/abi-aa"]
+	path = vendor/abi-aa
+	url = https://github.com/ARM-software/abi-aa.git
+	shallow = true
+[submodule "vendor/x86-64-ABI"]
+	path = vendor/x86-64-ABI
+	url = https://gitlab.com/x86-psABIs/x86-64-ABI.git
+	shallow = true
+[submodule "vendor/i386-ABI"]
+	path = vendor/i386-ABI
+	url = https://gitlab.com/x86-psABIs/i386-ABI.git
+	shallow = true
+[submodule "vendor/riscv-elf-psabi-doc"]
+	path = vendor/riscv-elf-psabi-doc
+	url = https://github.com/riscv-non-isa/riscv-elf-psabi-doc.git
+	shallow = true
+[submodule "vendor/riscv-isa-manual"]
+	path = vendor/riscv-isa-manual
+	url = https://github.com/riscv/riscv-isa-manual.git
+	shallow = true
+[submodule "vendor/la-abi-specs"]
+	path = vendor/la-abi-specs
+	url = https://github.com/loongson/la-abi-specs.git
+	shallow = true
+[submodule "vendor/LoongArch-Documentation"]
+	path = vendor/LoongArch-Documentation
+	url = https://github.com/loongson/LoongArch-Documentation.git
+	shallow = true
+[submodule "vendor/s390x-abi"]
+	path = vendor/s390x-abi
+	url = https://github.com/IBM/s390x-abi.git
+	shallow = true
+[submodule "vendor/man-pages"]
+	path = vendor/man-pages
+	url = https://git.kernel.org/pub/scm/docs/man-pages/man-pages.git
+	shallow = true
+[submodule "vendor/Linux-ABI"]
+	path = vendor/Linux-ABI
+	url = https://gitlab.com/x86-psABIs/Linux-ABI.git
+	shallow = true

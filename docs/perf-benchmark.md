@@ -14,7 +14,7 @@ executable.
 
 Run the commands from the reunwind checkout on x86-64 Linux. You need
 a C compiler and Python 3.11 or later. To build all three components from
-source, initialize the submodule and install Rust, Meson, Ninja and the
+source, initialize `vendor/libunwind` and install Rust, Meson, Ninja and the
 build dependencies for a Linux perf checkout with libdw and libunwind enabled.
 
 Record a workload once with `perf record --call-graph dwarf`, or reuse files

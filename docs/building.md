@@ -12,11 +12,13 @@ a single package, use its README or run `cargo doc -p <package> --open`.
 The minimum Rust version is 1.88. Use current stable Rust with rustfmt
 and Clippy for development. Install a C toolchain, GNU binutils
 and xz.
-The pinned submodule provides public C headers, tests and ABI baselines.
+Building and testing the Rust workspace does not require any
+[submodules](../vendor/README.md). Initialize `vendor/libunwind` when
+staging or packaging the public C headers or running the C ABI verifiers.
 
 ```sh
-git submodule update --init --recursive
 cargo build --workspace --locked
+git submodule update --init vendor/libunwind
 ```
 
 With Rust 1.88.0 on x86-64 Linux, set `RUSTFLAGS=-Cforce-unwind-tables=yes`

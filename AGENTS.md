@@ -45,7 +45,8 @@ Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
 
 Preserve upstream MIT notices verbatim. Keep adaptations outside the submodule
 and record their provenance. After cloning or changing the pin, run
-`git submodule update --init --recursive`. After upstream header changes, run
+`git submodule update --init vendor/libunwind`. The other submodules are
+optional, see [vendor/README.md](vendor/README.md). After upstream header changes, run
 `./scripts/stage-headers.sh <temporary-directory>` and copy the configured
 `libunwind-common.h`, `libunwind-aarch64.h` and `libunwind-riscv.h` into
 `crates/libunwind-cabi/include/`. Keep the other headers linked.
@@ -123,6 +124,8 @@ Regenerate [docs/deviations.md](docs/deviations.md) with
 
 Update the guide that owns a topic in the same commit as the change.
 
+- [Vendored submodules and specifications](vendor/README.md): what each submodule
+  is for, the LSB, RFC and `.xz` texts, and links to the other specifications.
 - [Building and verification](docs/building.md): workspace builds, x86-64 ABI
   checks, lint policy, memory checks, Miri, fuzzing, packaging and CI.
 - [Native Linux targets](docs/native-targets.md): cross-builds, per-target

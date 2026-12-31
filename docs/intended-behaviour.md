@@ -264,7 +264,9 @@ libunwind exports `_UI<arch>_debug_level` only when it is configured with
 libunwind's own companion libraries are its only users. The x86-64 local and
 generic libraries follow libunwind's default and leave it out, as distribution
 builds do. The checked-in ABI baseline comes from a build with debug logs, so
-`scripts/verify-phase0.sh` filters the symbol. The libraries of the other six
+`scripts/verify-phase0.sh` filters the symbol. The exact export lists in
+`scripts/check-symbols.sh` are also checked against the pinned Meson build
+with `debug_logs=false`. The libraries of the other six
 targets do define it, and their checks against libunwind filter it too.
 
 Code: [`DEBUG_LEVEL`](../crates/reunwind-native-debug/src/lib.rs)

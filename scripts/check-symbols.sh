@@ -204,6 +204,10 @@ fi
 check_soname "$LIBUNWIND" "libunwind.so.11"
 check_soname "$LIBUNWIND_GENERIC" "libunwind-x86_64.so.11"
 
+# The reference in diff-test.sh uses Meson's debug_logs=false. Both
+# x86-64 namespaces omit _UIx86_64_debug_level. verify-phase0.sh projects
+# the debug-logging-enabled XML baseline onto this configuration.
+
 check_exports "$LIBUNWIND" \
     "T _ULx86_64_apply_reg_state" \
     "T _ULx86_64_create_addr_space" \

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com> */
 
+#define _GNU_SOURCE /* musl exposes ucontext_t to the public headers. */
 #include <assert.h>
 #include <libunwind-ptrace.h>
 #include <stdint.h>
@@ -15,9 +16,7 @@
 extern const char ptrace_first_stop[], ptrace_middle_return[], ptrace_leaf[];
 #ifndef PTRACE_DEBUG_FRAME
 extern const char ptrace_indirect_personality[];
-#endif
 
-#if !defined(PTRACE_DEBUG_FRAME) && defined(PTRACE_NATIVE_COMPANION)
 static int aligned_only_reads;
 static int aligned_only_mem(unw_addr_space_t as, unw_word_t addr, unw_word_t *value, int write,
                             void *arg)
@@ -145,7 +144,7 @@ void check_ptrace_accessors(unw_addr_space_t as, void *ui, pid_t child)
     _UPT_put_unwind_info(as, &leaf, ui);
     _UPT_put_unwind_info(as, &middle, ui);
     check_image_stop(ui);
-#if !defined(PTRACE_DEBUG_FRAME) && defined(PTRACE_NATIVE_COMPANION)
+#ifndef PTRACE_DEBUG_FRAME
     /* Both indexed (.eh_frame_hdr) and unindexed (.eh_frame scan under damaged
        headers) lookups must route DW_EH_PE_indirect personality reads through
        the address space's selected access_mem callback using word-aligned

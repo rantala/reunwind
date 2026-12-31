@@ -435,6 +435,14 @@ the pinned architecture library. The x86-64 public register set covers
 the GPRs and RIP. Dynamic registration list lookup returns `-UNW_ENOINFO`,
 as in the pinned x86-64 backend.
 
+The x86-64 accessor tests read an unaligned indirect personality pointer
+through a callback that accepts only aligned words. They check the value
+and propagation of `-UNW_ESTOPUNWIND`. The native verifier repeats these
+checks with a bad `.eh_frame_hdr` version, a short count and a missing table
+to exercise the fallback scan. Run `./scripts/verify-musl-shared.sh` to
+exercise the same cases on musl. The comparison with libunwind uses a
+separate executable without the accessor hook.
+
 [Stopped-child fixture](../tests/c-abi/test_ptrace.c) · [Verified native ptrace ports](../TODO.md#verified-native-ports)
 
 ### Coredump

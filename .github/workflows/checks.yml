@@ -259,6 +259,7 @@ jobs:
           # shellcheck disable=SC1090
           source <(cargo llvm-cov show-env --sh)
           ./scripts/verify-phase0.sh
+          ./scripts/verify-ptrace-native.sh
           ./scripts/verify-coredump-native.sh
           for arch in aarch64 arm loongarch64 riscv s390x x86; do ./scripts/verify-remote.sh "$arch"; done
           {

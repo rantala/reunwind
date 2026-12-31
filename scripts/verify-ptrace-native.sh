@@ -18,9 +18,17 @@ case "$target" in
         echo "Unsupported native Linux target $target" >&2; exit 1
         ;;
 esac
-cargo build --locked --target "$target" -p libunwind-ptrace-cabi -p libunwind-cabi -p "libunwind-cabi-$arch"
+# Use the workspace build for host walks. Even --target "$host" creates
+# separate objects whose profiles the host cargo llvm-cov report misses.
+target_args=()
+build=${CARGO_TARGET_DIR:-target}
+if [[ -n ${PTRACE_TARGET:-} || -n ${CARGO_BUILD_TARGET:-} ]]; then
+    target_args=(--target "$target")
+    build="$build/$target"
+fi
+cargo build --locked "${target_args[@]}" -p libunwind-ptrace-cabi -p libunwind-cabi -p "libunwind-cabi-$arch"
 out=$(realpath "${CARGO_TARGET_DIR:-target}")/ptrace-native/"$arch"
-build=$(realpath "${CARGO_TARGET_DIR:-target}")/"$target"/debug
+build=$(realpath "$build/debug")
 mkdir -p "$out/lib"
 scripts/stage-headers.sh "$out/include"
 for name in unwind "unwind-$arch" unwind-ptrace; do
@@ -90,7 +98,12 @@ for mode in "${modes[@]}"; do
     compile=("${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -fasynchronous-unwind-tables -Wl,--eh-frame-hdr
         -I"$out/include" "${flags[@]}" tests/c-abi/test_ptrace.c "tests/c-abi/${fixture_arch}_ptrace_frames.S"
         -L"$out/lib" "-Wl,-rpath-link,$out/lib" -lunwind-ptrace "-lunwind-$arch" -lunwind)
-    "${compile[@]}" -DPTRACE_NATIVE_COMPANION -o "$fixture"
+    native=(-DPTRACE_NATIVE_COMPANION)
+    if [[ $arch == x86_64 ]]; then
+        # Exercise indirect reads with both the original and damaged indexes.
+        native+=(-DPTRACE_BACKEND_TEST tests/c-abi/x86_64_ptrace_accessors.c)
+    fi
+    "${compile[@]}" "${native[@]}" -o "$fixture"
     if [[ -n $ref || ${1:-} == --build-only ]]; then
         "${compile[@]}" -o "$out/compare-$mode"
     fi

@@ -30,6 +30,7 @@ if you use matching system LLVM tools.
     cargo llvm-cov report --json --summary-only \
         --output-path "$CARGO_TARGET_DIR/rust-coverage.json"
     ./scripts/verify-phase0.sh
+    ./scripts/verify-ptrace-native.sh
     ./scripts/verify-coredump-native.sh
     for arch in aarch64 arm loongarch64 riscv s390x x86; do
         ./scripts/verify-remote.sh "$arch"
@@ -40,6 +41,10 @@ if you use matching system LLVM tools.
     printf 'Coverage reports are in %s\n' "$CARGO_TARGET_DIR"
 )
 ```
+
+Leave `PTRACE_TARGET` and `CARGO_BUILD_TARGET` unset for this host run.
+Passing an explicit target builds separate ptrace libraries whose profiles
+the host report misses.
 
 To include the comparisons against libunwind, set `REF_LIBUNWIND_SO` to
 its local shared library, and `REF_PTRACE_LIBDIR` and `REF_COREDUMP_LIBDIR`

@@ -50,7 +50,20 @@ otherwise stalls the run between inputs.
 ## Seed corpora
 
 Seeds live in `corpus/<target>/` and are regenerated with
-`python3 fuzz/gen_seeds.py`. Two kinds of producer seeds exist:
+`python3 fuzz/gen_seeds.py` from the repository root.
+
+The `eh_frame_hdr` target reads each full header in both byte orders.
+It also interprets the input as a raw table with a four-byte prefix.
+Byte 0 selects the format. Byte 1 selects the address width (bit 0),
+byte order (bit 1) and number of pairs (bits 2–7), capped at the number
+of complete pairs. Bytes 2–3 hold a little-endian query offset from the
+table base. Run `cargo test --locked --bin eh_frame_hdr` in this directory
+to check raw table lookups in both byte orders. The tests also check the
+FDE ranges with the header bounded at the first record and at the end of
+the input. A complete index misses the wider duplicate at IP `0x1110`.
+With room for undeclared pairs, the bounded scan finds that duplicate.
+
+Two kinds of producer seeds exist:
 
 - Copied byte streams: OCaml 5 `.cfi_escape` in
   `caml_c_call_stack_args` (`cfi_eval/ocaml5-cfi-escape`,

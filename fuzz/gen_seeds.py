@@ -23,28 +23,27 @@ def write(target, name, data):
         out.write(bytes(data))
 
 
-def cie_absptr(initial_insns):
+def cie_absptr(initial_insns, order="<"):
     # Version 1 CIE, augmentation "zR", code align 1, data align -8 (0x78),
     # return register 16, FDE encoding absptr (0), then initial instructions.
     body = b"\x00\x00\x00\x00" + bytes([1]) + b"zR\x00" + bytes([1, 0x78, 16, 1, 0])
     body += bytes(initial_insns)
-    return struct.pack("<I", len(body)) + body
+    return struct.pack(order + "I", len(body)) + body
 
 
-def fde_absptr(cie_field_addr, cie_addr, start, size, insns, aug=b""):
+def fde_absptr(cie_field_addr, cie_addr, start, size, insns, aug=b"", order="<"):
     # cie_pointer is the distance back to the CIE (LSB Core 5.0 10.6.1.2).
-    body = struct.pack("<I", cie_field_addr - cie_addr)
-    body += struct.pack("<Q", start) + struct.pack("<Q", size)
+    body = struct.pack(order + "IQQ", cie_field_addr - cie_addr, start, size)
     body += bytes([len(aug)]) + bytes(aug) + bytes(insns)
-    return struct.pack("<I", len(body)) + body
+    return struct.pack(order + "I", len(body)) + body
 
 
-def eh_frame(fdes):
-    cie = cie_absptr([0x0C, 0x07, 0x08, 0x90, 0x01])
+def eh_frame(fdes, order="<"):
+    cie = cie_absptr([0x0C, 0x07, 0x08, 0x90, 0x01], order)
     out = bytearray(cie)
     for start, size, insns in fdes:
         field_addr = len(out) + 4
-        out += fde_absptr(field_addr, 0, start, size, insns)
+        out += fde_absptr(field_addr, 0, start, size, insns, order=order)
     return out
 
 
@@ -66,33 +65,42 @@ def main():
     write("eh_pe", "bad-encoding", [0x77, 0x01, 1, 2, 3, 4])
 
     # --- .eh_frame_hdr binary search (LSB Core 5.0 10.6.2) ---
-    table = bytearray()
-    for ip_off, fde_off in [(0x100, 0x800), (0x200, 0x840), (0x400, 0x880)]:
-        table += struct.pack("<ii", ip_off, fde_off)
-    write("eh_frame_hdr", "sdata4-3-entries", [0, 0x06] + list(table))
-    table64 = struct.pack("<qqqq", 0x1000, 0x2000, 0x5000, 0x2100)
-    write("eh_frame_hdr", "sdata8-2-entries", [1, 0x05] + list(table64))
-    write("eh_frame_hdr", "empty", [0, 0])
-    write("eh_frame_hdr", "truncated-entry", [0, 0x02, 1, 2, 3])
+    def raw_table(entries, wide=False, order="<"):
+        # Bit 0 selects 64-bit addresses, bit 1 big endian, bits 2..7
+        # the count. Query the last entry independently of the payload.
+        selector = (len(entries) << 2) | ((order == ">") << 1) | int(wide)
+        query = entries[-1][0] if entries else 0
+        prefix = struct.pack("<BBH", int(wide), selector, query)
+        pair = order + ("qq" if wide else "ii")
+        return prefix + b"".join(struct.pack(pair, *entry) for entry in entries)
+
+    table = [(0x100, 0x800), (0x200, 0x840), (0x400, 0x880)]
+    table64 = [(0x1000, 0x2000), (0x5000, 0x2100)]
+    write("eh_frame_hdr", "sdata4-3-entries", raw_table(table))
+    write("eh_frame_hdr", "sdata4-3-entries-be", raw_table(table, order=">"))
+    write("eh_frame_hdr", "sdata8-2-entries", raw_table(table64, wide=True))
+    write("eh_frame_hdr", "empty", raw_table([]))
+    write("eh_frame_hdr", "truncated-entry", raw_table(table)[:-1])
 
     # A whole header and its records: version 1, pcrel|sdata4 pointer, udata4
     # count, datarel|sdata4 table. The target maps the input at 0x10000. LLD
     # drops the later record of a duplicate start from the index.
-    def hdr_image(fdes, indexed, count=None):
-        frames = eh_frame(fdes)
-        offsets, at = [], 4 + struct.unpack_from("<I", frames, 0)[0]
+    def hdr_image(fdes, indexed, count=None, order="<"):
+        frames = eh_frame(fdes, order)
+        offsets, at = [], 4 + struct.unpack_from(order + "I", frames, 0)[0]
         while at < len(frames):
             offsets.append(at)
-            at += 4 + struct.unpack_from("<I", frames, at)[0]
+            at += 4 + struct.unpack_from(order + "I", frames, at)[0]
         size = 12 + 8 * len(indexed)
-        out = bytearray([1, 0x1B, 0x03, 0x3B]) + struct.pack("<i", size - 4)
-        out += struct.pack("<I", len(indexed) if count is None else count)
+        out = bytearray([1, 0x1B, 0x03, 0x3B]) + struct.pack(order + "i", size - 4)
+        out += struct.pack(order + "I", len(indexed) if count is None else count)
         for i in sorted(indexed, key=lambda i: fdes[i][0]):
-            out += struct.pack("<ii", fdes[i][0] - 0x10000, size + offsets[i])
+            out += struct.pack(order + "ii", fdes[i][0] - 0x10000, size + offsets[i])
         return out + frames
 
     nested = [(0x1000, 0x100, [0x00]), (0x1040, 0x40, [0x00]), (0x1000, 0x140, [0x00])]
     write("eh_frame_hdr", "header-nested", hdr_image(nested, [0, 1]))
+    write("eh_frame_hdr", "header-nested-be", hdr_image(nested, [0, 1], order=">"))
     write("eh_frame_hdr", "header-short-count", hdr_image(nested, [0, 1], 1))
     write("eh_frame_hdr", "header-long-count", hdr_image(nested, [0, 1], 0xFFFFFFFF))
 

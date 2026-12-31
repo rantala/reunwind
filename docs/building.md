@@ -443,7 +443,8 @@ The [extended checks](../.github/workflows/checks.yml) run
 
 - the full C ABI verifier with release libraries, with GNU ld and on Ubuntu 26.04
 - `verify-memory.sh` with ASan and with Memcheck
-- every fuzz target for one minute, and for 25 minutes in the weekly run
+- the `.eh_frame_hdr` seed lookups, then every fuzz target for one minute
+  and for 25 minutes in the weekly run
 - the property tests with a million cases
 - strace and perf built against the libraries, the two
   [perf stack dump controls](perf-ubuntu-replay.md#stack-dump-controls)

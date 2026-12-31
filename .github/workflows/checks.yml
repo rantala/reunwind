@@ -126,6 +126,9 @@ jobs:
         run: |
           rustup toolchain install nightly --profile minimal
           cargo install --locked cargo-fuzz@0.13.2
+      - name: Check the frame header seeds
+        working-directory: fuzz
+        run: cargo test --locked --bin eh_frame_hdr
       - name: Build the fuzz targets
         working-directory: fuzz
         run: cargo fuzz build

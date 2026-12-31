@@ -47,6 +47,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}-${{ github.event_name }}
+  cancel-in-progress: true
+
 jobs:
   test:
     name: FreeBSD ${{ matrix.version }} ${{ matrix.architecture }}
@@ -58,7 +62,7 @@ jobs:
         include:
           - { version: '14.5', architecture: x86-64 }
           - { version: '15.2', architecture: x86-64 }
-          # QEMU emulates this CPU.
+          # QEMU emulates this CPU. Cross-compile on the Linux runner and run tests in the VM.
           - { version: '15.2', architecture: arm64 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -72,13 +76,16 @@ jobs:
           operating_system: freebsd
           version: ${{ matrix.version }}
           architecture: ${{ matrix.architecture }}
+          sync_files: ${{ matrix.architecture == 'arm64' && 'false' || 'true' }}
       - name: Install Rust
+        if: matrix.architecture == 'x86-64'
         shell: cpa.sh {0} --sync-files none
         run: |
           sudo pkg install -y bash rust
           freebsd-version -ku
           rustc -vV
       - name: Run the Rust tests
+        if: matrix.architecture == 'x86-64'
         shell: cpa.sh {0} --sync-files runner-to-vm
         run: |
           export CARGO_TARGET_DIR=/tmp/target
@@ -92,10 +99,89 @@ jobs:
           export CARGO_TARGET_DIR=/tmp/target
           cargo test --locked --lib -p reunwind-arch-x86_64 -p reunwind-cabi-common -p reunwind-ptrace
           ./scripts/verify-freebsd.sh
+      - name: Prepare the cross-compilation toolchain and sysroot
+        if: matrix.architecture == 'arm64'
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add aarch64-unknown-freebsd
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+          ssh -n runner@cross_platform_actions_host 'freebsd-version -ku'
+          rustc -vV
+          sysroot="$RUNNER_TEMP/freebsd-sysroot"
+          rm -rf "$sysroot"
+          mkdir -p "$sysroot"
+          ssh -n runner@cross_platform_actions_host \
+              'tar -C / --exclude=usr/lib/debug --exclude=usr/lib/clang -cf - lib usr/lib usr/include' \
+              | tar -C "$sysroot" -xf -
+          # Rewrite absolute symlinks inside the extracted sysroot so they do not point to the host.
+          while IFS= read -r -d '' link; do
+              target=$(readlink "$link")
+              case "$target" in
+                  /*) ln -sfn "$sysroot$target" "$link" ;;
+              esac
+          done < <(find "$sysroot" -type l -print0)
+          echo "FREEBSD_SYSROOT=$sysroot" >>"$GITHUB_ENV"
+      - name: Cross-compile and run the AArch64 Rust tests
+        if: matrix.architecture == 'arm64'
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: |
+          target=aarch64-unknown-freebsd
+          compiler=(clang "--target=$target" "--sysroot=$FREEBSD_SYSROOT" -fuse-ld=lld)
+          export CARGO_TARGET_AARCH64_UNKNOWN_FREEBSD_LINKER=clang
+          export CC_aarch64_unknown_freebsd="${compiler[*]}"
+          export CARGO_TARGET_AARCH64_UNKNOWN_FREEBSD_RUSTFLAGS="-Cforce-unwind-tables=yes -Clink-arg=--target=$target -Clink-arg=--sysroot=$FREEBSD_SYSROOT -Clink-arg=-fuse-ld=lld"
+          log1=$(mktemp)
+          log2=$(mktemp)
+          trap 'rm -f "$log1" "$log2"' EXIT
+          cargo test --locked --no-run --target "$target" --message-format=json-render-diagnostics \
+              --lib --test build_id --test elf64 --test phdr --test properties \
+              -p reunwind-core -p reunwind-dwarf -p reunwind-elf -p reunwind-os -p reunwind-panic \
+              -p libunwind-setjmp-cabi >"$log1"
+          cargo test --locked --no-run --target "$target" --message-format=json-render-diagnostics \
+              --lib --tests \
+              -p reunwind-arch-aarch64 -p reunwind-cabi-common -p reunwind-ptrace >"$log2"
+          stage=$(mktemp -d)
+          trap 'rm -rf "$stage"; rm -f "$log1" "$log2"' EXIT
+          python3 - "$stage" "$log1" "$log2" <<'PY'
+          import json, os, shlex, shutil, sys
+
+          stage = sys.argv[1]
+          seen = []
+          for path in sys.argv[2:]:
+              with open(path, encoding="utf-8") as fh:
+                  for line in fh:
+                      try:
+                          msg = json.loads(line)
+                      except json.JSONDecodeError:
+                          continue
+                      if msg.get("reason") != "compiler-artifact":
+                          continue
+                      profile = msg.get("profile") or {}
+                      exe = msg.get("executable")
+                      if profile.get("test") and exe and exe not in seen:
+                          seen.append(exe)
+          if not seen:
+              sys.exit("No test executables produced")
+          run_lines = ["set -eu", 'cd "$(dirname "$0")"']
+          for exe in seen:
+              name = os.path.basename(exe)
+              shutil.copy2(exe, os.path.join(stage, name))
+              run_lines.append(f"echo '==> {name}'")
+              run_lines.append(f"./{shlex.quote(name)}")
+          with open(os.path.join(stage, "run.sh"), "w", encoding="utf-8") as out:
+              out.write("\n".join(run_lines) + "\n")
+          PY
+          # shellcheck disable=SC2016 # Expanded on the VM.
+          tar -C "$stage" -cf - . | ssh runner@cross_platform_actions_host \
+              'dir=$(mktemp -d /tmp/reunwind-tests.XXXXXX) && tar -C "$dir" -xf - && sh "$dir/run.sh"; status=$?; rm -rf "$dir"; exit $status'
       - name: Verify the AArch64 libraries
         if: matrix.architecture == 'arm64'
-        shell: cpa.sh {0} --sync-files none
-        run: |
-          export CARGO_TARGET_DIR=/tmp/target
-          cargo test --locked --lib --tests -p reunwind-arch-aarch64 -p reunwind-cabi-common -p reunwind-ptrace
-          ./scripts/verify-freebsd.sh
+        env:
+          RUSTUP_TOOLCHAIN: stable
+          FREEBSD_TARGET: aarch64-unknown-freebsd
+          FREEBSD_RUNNER: ssh runner@cross_platform_actions_host
+        run: ./scripts/verify-freebsd.sh

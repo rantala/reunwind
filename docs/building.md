@@ -149,8 +149,9 @@ FREEBSD_SYSROOT=/path/to/sysroot FREEBSD_RUNNER='ssh root@freebsd' \
 ```
 
 The [FreeBSD workflow](../.github/workflows/freebsd.yml) runs the Rust tests
-in VMs on FreeBSD 14.5 and 15.2 amd64 and 15.2 arm64, and the C fixtures on
-all three.
+and C fixtures in VMs on FreeBSD 14.5 and 15.2 amd64 and 15.2 arm64. On
+arm64 it cross-compiles the tests and libraries on the Linux runner and runs
+them inside the VM.
 
 For the sysroot, unpack `lib`, `usr/lib` and `usr/include` from the
 release's `base.txz`. To run the `reunwind-os` tests by hand, cross-link the
@@ -417,13 +418,14 @@ On pushes and pull requests, CI builds the locked workspace with Rust 1.88.0.
 It also runs the x86-64 release smoke test with unwind tables enabled.
 The signal-stack fixture checks that seven uncached local steps fit in
 28 KiB, including the kernel signal frame.
-The stable toolchain runs Clippy, workspace tests and doctests, verifies the
-Cargo archives, and builds the documentation with warnings denied. On x86-64
-Linux, CI builds the pinned reference and runs `verify-phase0.sh` and
-`verify-coredump-native.sh`, including ABI checks, stopped-child walks and
-GDB core comparisons. It runs `verify-musl-signal.sh` for signal cleanup,
-`verify-musl-shared.sh` for the shared libraries on musl, and
-`verify-extended-elf.sh` for extended ELF numbering on glibc and musl.
+In the `packages` job, the stable toolchain checks formatting and the
+deviation list, runs Clippy (including FreeBSD), workspace tests and doctests,
+verifies the Cargo archives, and builds the documentation with warnings
+denied. In parallel, the `x86-64-linux` job builds the pinned reference and
+runs `verify-phase0.sh` and `verify-coredump-native.sh`, including ABI checks,
+stopped-child walks and GDB core comparisons. It runs `verify-musl-signal.sh`
+for signal cleanup, `verify-musl-shared.sh` for the shared libraries on musl,
+and `verify-extended-elf.sh` for extended ELF numbering on glibc and musl.
 It also runs `verify-setjmp.sh` for both C libraries and
 `verify-step-trace.sh`.
 See the [Cargo packages workflow](../.github/workflows/packages.yml).
@@ -450,7 +452,7 @@ The [extended checks](../.github/workflows/checks.yml) run
 - the full C ABI verifier with release libraries, with GNU ld and on Ubuntu 26.04
 - `verify-memory.sh` with ASan and with Memcheck
 - the `.eh_frame_hdr` seed lookups, then every fuzz target for one minute
-  and for 25 minutes in the weekly run
+  and for 25 minutes in the weekly run, sharded across two jobs
 - the property tests with a million cases
 - strace and perf built against the libraries, the two
   [perf stack dump controls](perf-ubuntu-replay.md#stack-dump-controls)

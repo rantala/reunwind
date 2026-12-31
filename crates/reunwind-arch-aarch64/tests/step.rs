@@ -415,7 +415,7 @@ mod linux_signal {
     fn signal_image(records: &[u8]) -> Vec<u8> {
         let mut bytes = vec![0u8; (FRAME - IMAGE) as usize + 592 + records.len()];
         bytes[..8].copy_from_slice(&[0x68, 0x11, 0x80, 0xd2, 0x01, 0, 0, 0xd4]);
-        // DWARF 5 §2.5.1.3 DW_OP_bregx VG, 0. The unavailable-VG row uses it as its CFA.
+        // DWARF 5 §2.5.1.2 DW_OP_bregx VG, 0. The unavailable-VG row uses it as its CFA.
         bytes[8..11].copy_from_slice(&[0x92, 0x2e, 0x00]);
         let gpr = (FRAME - IMAGE) as usize + 312;
         bytes[gpr..gpr + 8].copy_from_slice(&42u64.to_le_bytes());
@@ -684,7 +684,7 @@ fn plt_entry_recognized_at_each_instruction_and_zero_pc_rejected() {
 
 #[test]
 fn cfa_expression_reads_vg_at_each_vector_length() {
-    // DWARF 5 §2.5.1.3 DW_OP_bregx: CFA = VG + 0. AAPCS64 defines VG as the
+    // DWARF 5 §2.5.1.2 DW_OP_bregx: CFA = VG + 0. AAPCS64 defines VG as the
     // SVE vector length in bytes divided by eight. 16, 32, 64 and 256-byte
     // vectors are the lengths a stopped thread or a core's SVE header reports.
     let expr = [0x92, 0x2e, 0x00];

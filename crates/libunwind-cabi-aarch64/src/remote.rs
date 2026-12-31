@@ -55,8 +55,8 @@ impl Target {
         // unw_step(3), like the same signal from find_proc_info. Interop impact: an accessor that
         // ends the walk this way stops unw_step with -UNW_ESTOPUNWIND without advancing the cursor.
         // Why: libunwind drops these stops in fallback and dynamic-list paths (commits 85558977,
-        // c5f1d12c, and 80cf9885); only find_proc_info's stop is documented. unw_create_addr_space(3):
-        // the optional get_proc_name accessor reports the distance from the procedure start on success.
+        // c5f1d12c, and 80cf9885). Only find_proc_info's stop is documented.
+
         // unw_create_addr_space(3): on success offp gives the distance
         // from the procedure start. A missing or truncated name is optional.
         let Some(get_name) = self.accessors().get_proc_name else {
@@ -290,11 +290,12 @@ impl RemoteCursor {
         if self.frame.pc() == 0 {
             return Err(UnwindError::InvalidIp);
         }
-        // DEVIATION(misaligned-ip, unw_step man page): Arm ARM A64 requires
-        // 4-byte PC alignment; reject misaligned remote resume targets before
-        // writing any registers.
-        // Why: Executing at a misaligned PC raises an immediate PC alignment fault,
-        // matching local AArch64 resume and the RV64/LoongArch64/s390x remote resume checks.
+        // DEVIATION(misaligned-ip, unw_step man page): Reject misaligned
+        // return addresses on Arm, RV64 and LoongArch64. Check remote resume
+        // targets on AArch64, RV64, LoongArch64 and s390x before writing registers.
+        // Why: A misaligned branch can fault or have unpredictable results.
+        // Arm ARM A64 requires a four-byte aligned PC. Arm and Thumb have
+        // different alignment and state-bit rules.
         if !self.frame.pc().is_multiple_of(4) {
             return Err(UnwindError::InvalidIp);
         }

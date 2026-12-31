@@ -831,6 +831,7 @@ pub unsafe fn get_proc_name(
     // offset of the cursor's IP with a truncated procedure name too.
     // Why: libunwind (commit 80cf9885) looks up a return address at the call, one byte
     // lower, and leaves that offset uncorrected on `-UNW_ENOMEM`.
+
     // SAFETY: The caller supplies a writable word at a non-null `offp`.
     unsafe { c.write_offset(rc, off, offp) };
     rc

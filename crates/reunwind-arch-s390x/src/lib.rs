@@ -185,8 +185,12 @@ impl Cursor {
             let reg = public_reg(column).ok_or(UnwindError::BadFrame)?;
             // ELF ABI §1.6.4 specifies same_value for r15. A spill
             // rule can restore it independently of the computed CFA.
-            // DEVIATION(s390x-register-defaults, DWARF 5 §6.4.1): Drop unspecified volatile saves.
-            // Why: libunwind (commit 80cf9885) retains them, contrary to s390x ELF ABI §1.6.4.
+            // DEVIATION(s390x-register-defaults, DWARF 5 §6.4.1): Drop
+            // unspecified volatile saves and stop on an unspecified PSW
+            // return column (65), even after a PC write.
+            // Why: libunwind (commit 80cf9885) retains unspecified values.
+            // The s390x ELF ABI §1.6.4 leaves them undefined.
+
             // Match public numbers after mapping the interleaved FPR columns.
             let default = match reg {
                 0..=5 | 16..=23 => RegisterLocation::Null,
@@ -205,11 +209,11 @@ impl Cursor {
                 core::convert::identity,
             )?;
         }
-        // When the return column is the PSW address (DWARF column 65) and the row
-        // has no rule for it, read the current frame's PC rather than the capture's
-        // writable PSW slot retained in `next[PC]` for `unw_set_reg(UNW_REG_IP)`.
+        // DEVIATION(s390x-register-defaults, DWARF 5 §6.4.1): s390x ELF ABI
+        // §1.6.4 leaves column 65 undefined. End the walk (DWARF 5 §6.4.4)
+        // without consuming the writable PSW slot retained for unw_set_reg.
         let ra = if return_reg == PC && row.reg_rule(DWARF_PC) == RegRule::Default {
-            RegisterLocation::Val(self.pc)
+            RegisterLocation::Null
         } else {
             next[return_reg as usize]
         };

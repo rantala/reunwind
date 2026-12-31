@@ -474,9 +474,9 @@ Code: `crates/reunwind-arch-riscv/src/signal.rs`
 
 ## `s390x-register-defaults` (DWARF 5 §6.4.1)
 
-Drop unspecified volatile saves.
+Drop unspecified volatile saves and stop on an unspecified PSW return column (65), even after a PC write.
 
-**Why:** libunwind ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) retains them, contrary to s390x ELF ABI §1.6.4. Match public numbers after mapping the interleaved FPR columns.
+**Why:** libunwind ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) retains unspecified values. The s390x ELF ABI §1.6.4 leaves them undefined.
 
 Code: `crates/reunwind-arch-s390x/src/lib.rs`
 

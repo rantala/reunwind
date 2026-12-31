@@ -37,5 +37,7 @@ assert_eq!(cursor.pc(), 0x3456);
 
 Use `step_lookup_ip` when selecting a CFI row. For an interrupted frame it
 uses the exact PSW address. For an ordinary capture or return it uses the
-preceding byte. `step_without_info_remote` ends the walk because the s390x
+preceding byte. When the return column is 65, a missing PSW address rule
+ends the walk. An explicit `same_value` rule keeps the current PC.
+`step_without_info_remote` ends the walk because the s390x
 ABI makes the stack back-chain optional.

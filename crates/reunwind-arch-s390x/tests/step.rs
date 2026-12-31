@@ -264,7 +264,7 @@ fn rejects_misaligned_callers_before_installing_locations() {
 }
 
 #[test]
-fn return_column_psw_without_rule_reads_current_pc_not_original_capture() {
+fn psw_return_column_requires_a_rule() {
     let mut frame = Cursor::new(&Registers).unwrap();
     let mem = SliceMemory::new(0, &[]);
     // Step 1: advance from capture PC 0x1234 to 0x3456 via r14.
@@ -276,10 +276,16 @@ fn return_column_psw_without_rule_reads_current_pc_not_original_capture() {
     );
     assert_eq!((frame.pc(), frame.sp()), (0x3456, 0x20a0));
 
-    // Step 2: CIE return column 65 (PSW address) with no explicit rule for column 65
-    // and an advancing SP must read the current PC (0x3456), not the original capture (0x1234).
+    // s390x-register-defaults: even an advancing SP cannot supply a missing PSW.
+    // DWARF 5 §6.4.4 ends the walk for an undefined return address.
     let mut second = ordinary_row(65);
     second.set_reg_rule(SP, RegRule::ValOffset(0)).unwrap();
+    let mut missing = frame.clone();
+    assert_eq!(
+        missing.step_dwarf_remote(&second, &mem, &mem, &Registers),
+        Ok(false)
+    );
+    second.set_reg_rule(65, RegRule::SameValue).unwrap();
     assert_eq!(
         frame.step_dwarf_remote(&second, &mem, &mem, &Registers),
         Ok(true)

@@ -72,6 +72,8 @@ A caller-supplied index must contain every declared pair. With record
 bounds, `EhFrameHdr::find_fde` verifies an enclosing match by scanning
 for a nearer covering FDE omitted from the index. Ordinary gaps in a
 full index still require only a binary search and a few nearby entries.
+The reader supports CIE versions 1, 3 and 4. DWARF 5 uses CIE version 4
+(§7.24). Other versions return `BadVersion`.
 The CIE's address size governs relocation of both `.debug_frame`
 endpoints and `DW_CFA_set_loc` addresses. Older CIEs without an
 explicit size use the target pointer size. Four-byte addresses wrap

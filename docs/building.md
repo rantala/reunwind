@@ -384,7 +384,12 @@ the deviations refer to. Move it in a commit of its own:
 5. Review every entry in [deviations.md](deviations.md) that a fixture run with
    `--pinned` no longer confirms. If upstream now behaves as this
    implementation does, remove the `DEVIATION` comment and the `--pinned`
-   branch of the test, and regenerate the list with `list-deviations.sh`. Hashes
+   branch of the test, and regenerate the list with `list-deviations.sh`.
+   The script checks explicit `/* DEVIATION(id) */` and `/* DEVIATION: id`
+   references and backticked kebab-case IDs in C fixture comments. It also
+   checks prose references such as `deviation debuglink-global-dir` in C
+   and Rust comments and the links in [test fixtures](test-fixtures.md)
+   against the Rust markers. Hashes
    in the `Why:` lines name the upstream commits that explain a difference, so
    keep them. Replace the pin's own hash only where the claim was checked again.
 6. Review [intended-behaviour.md](intended-behaviour.md) in the same way, and

@@ -15,6 +15,10 @@
 # carries the description. The "Why:" line is required there; issue, PR and commit references in it become
 # links to libunwind's GitHub repository.
 #
+# C fixture comments can reference a Rust marker with /* DEVIATION(id) */
+# or /* DEVIATION: id. Also check backticked kebab-case names in C fixtures,
+# prose references in C and Rust comments and the fixture guide links.
+#
 # Usage: scripts/list-deviations.sh          regenerate docs/deviations.md
 #        scripts/list-deviations.sh --check  fail if docs/deviations.md is out of date or a marker is malformed
 
@@ -28,7 +32,7 @@ mkdir -p "$root/docs"
 
 generate() {
     local files
-    files=$(grep -rlI --include='*.rs' --exclude-dir=target 'DEVIATION' crates tools 2>/dev/null | LC_ALL=C sort || true)
+    files=$(grep -rilI --include='*.rs' --exclude-dir=target 'DEVIATION' crates tools 2>/dev/null | LC_ALL=C sort || true)
     # shellcheck disable=SC2086
     awk -v repo=https://github.com/libunwind/libunwind '
         function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
@@ -57,7 +61,56 @@ generate() {
             return out s
         }
         function err(msg) { printf "%s:%d: %s\n", FILENAME, FNR, msg > "/dev/stderr"; bad = 1 }
-        FNR == 1 { flush() }
+        function references(line,    name) {
+            while (match(line, /[Dd]eviation:?[ \t]+`?[a-z0-9]+(-[a-z0-9]+)+/)) {
+                name = substr(line, RSTART, RLENGTH)
+                line = substr(line, RSTART + RLENGTH)
+                sub(/^[Dd]eviation:?[ \t]+`?/, "", name)
+                uses[name] = FILENAME ":" FNR
+            }
+        }
+        function anchor(key,    suffix) {
+            suffix = tolower(ref[key])
+            gsub(/[^a-z0-9_ -]/, "", suffix)
+            gsub(/ /, "-", suffix)
+            return key "-" suffix
+        }
+        FNR == 1 { flush(); comment = 0 }
+        FILENAME == "docs/test-fixtures.md" {
+            line = $0
+            while (match(line, /\[`[^`]+`\]\(deviations\.md#[^)]*\)/)) {
+                link = substr(line, RSTART, RLENGTH)
+                split(link, parts, "`")
+                key = parts[2]
+                if (!(key in ref) || link != "[`" key "`](deviations.md#" anchor(key) ")")
+                    err("invalid deviation link: " link)
+                line = substr(line, RSTART + RLENGTH)
+            }
+            next
+        }
+        FILENAME ~ /\.rs$/ && /^[ \t]*\/\// { references($0) }
+        FILENAME ~ /\.[ch]$/ {
+            if ($0 ~ /^[ \t]*\/\*/) comment = 1
+            if (comment || $0 ~ /^[ \t]*\/\//) {
+                references($0)
+                line = $0
+                while (match(line, /`[a-z0-9]+(-[a-z0-9]+)+`/)) {
+                    uses[substr(line, RSTART + 1, RLENGTH - 2)] = FILENAME ":" FNR
+                    line = substr(line, RSTART + RLENGTH)
+                }
+            }
+            if ($0 ~ /\*\//) comment = 0
+            if ($0 ~ /^[ \t]*\/\*[ \t]*DEVIATION([^A-Za-z0-9_]|$)/) {
+                fixture = $0
+                sub(/^[ \t]*\/\*[ \t]*DEVIATION/, "", fixture)
+                sub(/[ \t]*(\*\/)?[ \t]*$/, "", fixture)
+                if (fixture ~ /^\([a-z0-9-]+\)$/) fixture = substr(fixture, 2, length(fixture)-2)
+                else if (fixture ~ /^:[ \t]*[a-z0-9-]+$/) sub(/^:[ \t]*/, "", fixture)
+                else { err("malformed C fixture DEVIATION reference"); next }
+                if (!(fixture in ref)) err("unknown DEVIATION reference: " fixture)
+            }
+            next
+        }
         # A marker is a plain // comment on its own line whose text starts with the word DEVIATION. Comment lines
         # are recognized first and their syntax validated after, so string literals never count as markers and a
         # misspelt marker is an error rather than silently skipped.
@@ -95,6 +148,10 @@ generate() {
         { flush() }
         END {
             flush()
+            for (key in uses) if (!(key in ref)) {
+                printf "%s: unknown DEVIATION reference: %s\n", uses[key], key > "/dev/stderr"
+                bad = 1
+            }
             print "<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->"
             print "<!-- Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com> -->"
             print ""
@@ -112,7 +169,7 @@ generate() {
             }
             exit bad
         }
-    ' $files /dev/null
+    ' $files tests/c-abi/*.[ch] docs/test-fixtures.md /dev/null
 }
 
 case "${1:-}" in

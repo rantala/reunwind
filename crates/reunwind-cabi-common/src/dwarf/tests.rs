@@ -1137,3 +1137,122 @@ fn dwarf_find_unwind_table_rejects_image_larger_than_isize_max() {
     };
     assert_eq!(rc, UnwindError::Invalid.to_c_return());
 }
+
+#[test]
+fn elf_data_base_and_eh_frame_hdr_table_match_textrel_retry() {
+    extern crate std;
+    use reunwind_dwarf::pe::{DW_EH_PE_DATAREL, DW_EH_PE_SDATA4, DW_EH_PE_TEXTREL};
+
+    // Build a minimal ELF64 LE image with .text (0x1000), .got (0x2000),
+    // and PT_GNU_EH_FRAME whose eh_frame_ptr uses DW_EH_PE_textrel | sdata4.
+    let mut img = std::vec![0u8; 0x400];
+    img[0..4].copy_from_slice(b"\x7fELF");
+    img[4] = 2; // ELFCLASS64
+    img[5] = 1; // ELFDATA2LSB
+    img[6] = 1; // EV_CURRENT
+    img[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+    img[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    img[20..24].copy_from_slice(&1u32.to_le_bytes());
+    img[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    img[40..48].copy_from_slice(&0x200u64.to_le_bytes()); // e_shoff
+    img[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+    img[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+    img[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum
+    img[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+    img[60..62].copy_from_slice(&4u16.to_le_bytes()); // e_shnum
+    img[62..64].copy_from_slice(&3u16.to_le_bytes()); // e_shstrndx
+
+    // PHDR 0: PT_LOAD [0x1000, 0x2400) file [0, 0x400)
+    let p0 = 64;
+    img[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes());
+    img[p0 + 4..p0 + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+    img[p0 + 16..p0 + 24].copy_from_slice(&0x1000u64.to_le_bytes());
+    img[p0 + 32..p0 + 40].copy_from_slice(&0x400u64.to_le_bytes());
+    img[p0 + 40..p0 + 48].copy_from_slice(&0x400u64.to_le_bytes());
+    // PHDR 1: PT_GNU_EH_FRAME at file 0x100, vaddr 0x1100, size 20
+    let p1 = 64 + 56;
+    img[p1..p1 + 4].copy_from_slice(&0x6474_e550u32.to_le_bytes());
+    img[p1 + 4..p1 + 8].copy_from_slice(&4u32.to_le_bytes());
+    img[p1 + 8..p1 + 16].copy_from_slice(&0x100u64.to_le_bytes());
+    img[p1 + 16..p1 + 24].copy_from_slice(&0x1100u64.to_le_bytes());
+    img[p1 + 32..p1 + 40].copy_from_slice(&20u64.to_le_bytes());
+    img[p1 + 40..p1 + 48].copy_from_slice(&20u64.to_le_bytes());
+
+    // .eh_frame_hdr at 0x100: version 1, textrel|sdata4, udata4 count=1, datarel|sdata4.
+    let hdr = 0x100;
+    img[hdr] = 1;
+    img[hdr + 1] = DW_EH_PE_TEXTREL | DW_EH_PE_SDATA4;
+    img[hdr + 2] = 0x03; // DW_EH_PE_udata4
+    img[hdr + 3] = DW_EH_PE_DATAREL | DW_EH_PE_SDATA4;
+    img[hdr + 4..hdr + 8].copy_from_slice(&0x40i32.to_le_bytes()); // eh_frame = text_base + 0x40
+    img[hdr + 8..hdr + 12].copy_from_slice(&1u32.to_le_bytes()); // fde_count = 1
+    img[hdr + 12..hdr + 16].copy_from_slice(&0x10i32.to_le_bytes()); // start = hdr + 0x10
+    img[hdr + 16..hdr + 20].copy_from_slice(&0x80i32.to_le_bytes()); // fde = hdr + 0x80
+
+    // Shstrtab at 0x180: "\0.text\0.got\0.shstrtab\0"
+    let shstr = b"\0.text\0.got\0.shstrtab\0";
+    img[0x180..0x180 + shstr.len()].copy_from_slice(shstr);
+    let sh = 0x200;
+    // Section 1: .text at vaddr 0x1040, file 0x40, size 0x40 (matches PT_LOAD)
+    let s1 = sh + 64;
+    img[s1..s1 + 4].copy_from_slice(&1u32.to_le_bytes());
+    img[s1 + 4..s1 + 8].copy_from_slice(&1u32.to_le_bytes());
+    img[s1 + 8..s1 + 16].copy_from_slice(&6u64.to_le_bytes());
+    img[s1 + 16..s1 + 24].copy_from_slice(&0x1040u64.to_le_bytes());
+    img[s1 + 24..s1 + 32].copy_from_slice(&0x40u64.to_le_bytes());
+    img[s1 + 32..s1 + 40].copy_from_slice(&0x40u64.to_le_bytes());
+    // Section 2: .got at vaddr 0x1140, file 0x140, size 0x10 (no DT_PLTGOT -> .got fallback)
+    let s2 = sh + 128;
+    img[s2..s2 + 4].copy_from_slice(&7u32.to_le_bytes());
+    img[s2 + 4..s2 + 8].copy_from_slice(&1u32.to_le_bytes());
+    img[s2 + 8..s2 + 16].copy_from_slice(&3u64.to_le_bytes());
+    img[s2 + 16..s2 + 24].copy_from_slice(&0x1140u64.to_le_bytes());
+    img[s2 + 24..s2 + 32].copy_from_slice(&0x140u64.to_le_bytes());
+    img[s2 + 32..s2 + 40].copy_from_slice(&0x10u64.to_le_bytes());
+    // Section 3: .shstrtab
+    let s3 = sh + 192;
+    img[s3..s3 + 4].copy_from_slice(&12u32.to_le_bytes());
+    img[s3 + 4..s3 + 8].copy_from_slice(&3u32.to_le_bytes());
+    img[s3 + 24..s3 + 32].copy_from_slice(&0x180u64.to_le_bytes());
+    img[s3 + 32..s3 + 40].copy_from_slice(&(shstr.len() as u64).to_le_bytes());
+
+    let elf = reunwind_elf::Elf64File::parse(&img).unwrap();
+    // Without DT_PLTGOT, elf_data_base falls back to .got + bias.
+    assert_eq!(elf_data_base(&elf, 0x4000), Some(0x5140));
+    // Negative signed bias underflowing past 0 returns None.
+    assert_eq!(elf_data_base(&elf, i64::MIN as u64), None);
+
+    // On 64-bit targets, eh_frame_hdr_table retries textrel Invalid with .text base.
+    #[cfg(target_pointer_width = "64")]
+    {
+        let fast = eh_frame_hdr_table(&elf, 0x4000, 0x5000, 0x5400, 0x5140).expect("textrel table");
+        assert_eq!(fast.gp, 0x5140);
+        assert_eq!(fast.format, UnwDynInfoFormat::RemoteTable as i32);
+        // SAFETY: `fast.u.rti` is active because `format == RemoteTable`.
+        let rti = unsafe { fast.u.rti };
+        assert_eq!(rti.segbase, 0x5100);
+        assert_eq!(rti.table_len, 1);
+        assert_eq!(rti.table_data, 0x510c);
+
+        static CACHE: crate::cache::RsCache = crate::cache::RsCache::new();
+        let mut space =
+            UnwAddrSpace::<1>::new_remote(UnwAccessors::empty(), ByteOrder::Little, &CACHE);
+        // SAFETY: `UnwElfDynInfo` contains only integers, pointers, and a C union.
+        let mut edi: UnwElfDynInfo = unsafe { core::mem::zeroed() };
+        edi.ei.image = img.as_mut_ptr().cast();
+        edi.ei.size = img.len();
+        edi.di_cache.format = -1;
+        edi.di_debug.format = -1;
+        // SAFETY: `edi` and `space` live throughout discovery.
+        let rc = unsafe {
+            dwarf_find_unwind_table(&mut edi, &mut space, core::ptr::null(), 0x5000, 0, 0x5010)
+        };
+        assert_eq!(rc, 1);
+        assert_eq!(edi.di_cache.format, fast.format);
+        // SAFETY: `edi.di_cache.u.rti` is active because `format == RemoteTable`.
+        let slow_rti = unsafe { edi.di_cache.u.rti };
+        assert_eq!(slow_rti.segbase, rti.segbase);
+        assert_eq!(slow_rti.table_len, rti.table_len);
+        assert_eq!(slow_rti.table_data, rti.table_data);
+    }
+}

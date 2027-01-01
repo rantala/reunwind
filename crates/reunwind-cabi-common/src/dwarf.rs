@@ -559,61 +559,11 @@ pub unsafe fn dwarf_find_unwind_table<const N: usize, F: Copy>(
     let mut found = false;
 
     // 1. Parse `.eh_frame_hdr` (LSB Core 5.0 §10.6.2) for O(log N) remote/local lookup.
-    // The dyn-info ABI can only express a data-relative table, so a header
-    // in any other form yields no di_cache here; the shared parser still
-    // applies, including its clamping of an over-long fde_count to the
-    // entries that fit the header bytes.
-    if let Some(hdr) = elf.eh_frame_hdr_range()
-        && let Ok(off) = usize::try_from(hdr.file_offset)
-        && let Ok(sz) = usize::try_from(hdr.size)
-        && let Some(hdr_bytes) = bytes.get(off..off.saturating_add(sz))
-        && let Some(hdr_end) = load_off.wrapping_add(hdr.vaddr).checked_add(hdr.size)
+    if let Some(di_cache) =
+        eh_frame_hdr_table(&elf, load_off, start_ip, end_ip, elf.pltgot().unwrap_or(0))
     {
-        let hdr_vaddr = load_off.wrapping_add(hdr.vaddr);
-        let mem = SliceMemory::with_byte_order(hdr_vaddr, hdr_bytes, elf.byte_order());
-        let bases = PointerBases {
-            #[cfg(target_pointer_width = "64")]
-            text_base: reunwind_os::local_dwarf::elf_pointer_bases(&elf, load_off).text_base,
-            ..PointerBases::new_64(Some(hdr_vaddr))
-        };
-        if let Ok(parsed) = parse_eh_frame_hdr(&mem, hdr_vaddr, hdr_end, &bases)
-            && let Some(table) = parsed.table
-            && !table.lost_all_pairs()
-            && let Some(is_64) = match table.encoding {
-                encoding if encoding == DW_EH_PE_DATAREL | DW_EH_PE_SDATA4 => Some(false),
-                encoding if encoding == DW_EH_PE_DATAREL | DW_EH_PE_SDATA8 => Some(true),
-                _ => None,
-            }
-        {
-            let (format, table_len) = if is_64 {
-                (
-                    UnwDynInfoFormat::RemoteTable64 as i32,
-                    table.count.saturating_mul(2),
-                )
-            } else {
-                (UnwDynInfoFormat::RemoteTable as i32, table.count)
-            };
-            edi_ref.di_cache = UnwDynInfo {
-                next: core::ptr::null_mut(),
-                prev: core::ptr::null_mut(),
-                start_ip,
-                end_ip,
-                // Intended: libunwind leaves `di_cache.gp` as the link-time `DT_PLTGOT`
-                // without adding `load_off`. See docs/intended-behaviour.md.
-                gp: elf.pltgot().unwrap_or(0),
-                format,
-                pad: 0,
-                u: UnwDynInfoUnion {
-                    rti: UnwDynRemoteTableInfo {
-                        name_ptr: 0,
-                        segbase: hdr_vaddr,
-                        table_len,
-                        table_data: table.addr,
-                    },
-                },
-            };
-            found = true;
-        }
+        edi_ref.di_cache = di_cache;
+        found = true;
     }
 
     let section = frame_bytes(&elf).or_else(|| {
@@ -638,13 +588,95 @@ pub unsafe fn dwarf_find_unwind_table<const N: usize, F: Copy>(
     c_int::from(found)
 }
 
-fn frame_bytes<'a>(elf: &Elf64File<'a>) -> Option<&'a [u8]> {
-    let Some(range) = elf.debug_frame_range() else {
-        return crate::debug_frame::compressed_contents(elf.compressed_debug_frame());
+/// Compute the relocated `DT_PLTGOT` (or `.got` section fallback) without scanning section
+/// headers when `PT_DYNAMIC` already provides `DT_PLTGOT`.
+pub fn elf_data_base(elf: &Elf64File<'_>, bias: u64) -> Option<u64> {
+    match elf.pltgot() {
+        Some(got) => got.checked_add_signed(bias as i64),
+        None => elf.sections_named(b".got").find_map(|sh| {
+            elf.loaded_section_bytes(&sh)?;
+            sh.sh_addr.checked_add_signed(bias as i64)
+        }),
+    }
+}
+
+/// Parse `.eh_frame_hdr` into a `UnwDynInfo` search table descriptor without scanning
+/// `.debug_frame` or `.text` sections on the common path.
+///
+/// The dyn-info ABI can only express a data-relative table, so a header in any other form
+/// yields `None`; the shared parser still clamps an over-long `fde_count` to the entries that
+/// fit the header bytes.
+pub fn eh_frame_hdr_table(
+    elf: &Elf64File<'_>,
+    load_off: u64,
+    start_ip: u64,
+    end_ip: u64,
+    gp: u64,
+) -> Option<UnwDynInfo> {
+    let hdr = elf.eh_frame_hdr_range()?;
+    let off = usize::try_from(hdr.file_offset).ok()?;
+    let sz = usize::try_from(hdr.size).ok()?;
+    let hdr_bytes = elf.bytes().get(off..off.checked_add(sz)?)?;
+    let hdr_vaddr = load_off.wrapping_add(hdr.vaddr);
+    let hdr_end = hdr_vaddr.checked_add(hdr.size)?;
+    let mem = SliceMemory::with_byte_order(hdr_vaddr, hdr_bytes, elf.byte_order());
+    let base_only = PointerBases::new_64(Some(hdr_vaddr));
+    let parsed = match parse_eh_frame_hdr(&mem, hdr_vaddr, hdr_end, &base_only) {
+        Ok(parsed) => parsed,
+        #[cfg(target_pointer_width = "64")]
+        Err(UnwindError::Invalid) => {
+            let bases = PointerBases {
+                text_base: reunwind_os::local_dwarf::elf_pointer_bases(elf, load_off).text_base,
+                ..base_only
+            };
+            parse_eh_frame_hdr(&mem, hdr_vaddr, hdr_end, &bases).ok()?
+        }
+        Err(_) => return None,
     };
-    let off = usize::try_from(range.file_offset).ok()?;
-    let size = usize::try_from(range.size).ok()?;
-    elf.bytes().get(off..off.checked_add(size)?)
+    let table = parsed.table.filter(|table| !table.lost_all_pairs())?;
+    let is_64 = match table.encoding {
+        encoding if encoding == DW_EH_PE_DATAREL | DW_EH_PE_SDATA4 => false,
+        encoding if encoding == DW_EH_PE_DATAREL | DW_EH_PE_SDATA8 => true,
+        _ => return None,
+    };
+    let (format, table_len) = if is_64 {
+        (
+            UnwDynInfoFormat::RemoteTable64 as i32,
+            table.count.saturating_mul(2),
+        )
+    } else {
+        (UnwDynInfoFormat::RemoteTable as i32, table.count)
+    };
+    Some(UnwDynInfo {
+        next: core::ptr::null_mut(),
+        prev: core::ptr::null_mut(),
+        start_ip,
+        end_ip,
+        gp,
+        format,
+        pad: 0,
+        u: UnwDynInfoUnion {
+            rti: UnwDynRemoteTableInfo {
+                name_ptr: 0,
+                segbase: hdr_vaddr,
+                table_len,
+                table_data: table.addr,
+            },
+        },
+    })
+}
+
+fn frame_bytes<'a>(elf: &Elf64File<'a>) -> Option<&'a [u8]> {
+    match elf.debug_frame()? {
+        reunwind_elf::ElfDebugFrame::Uncompressed(range) => {
+            let off = usize::try_from(range.file_offset).ok()?;
+            let size = usize::try_from(range.size).ok()?;
+            elf.bytes().get(off..off.checked_add(size)?)
+        }
+        reunwind_elf::ElfDebugFrame::Compressed(section) => {
+            crate::debug_frame::compressed_contents(Some(section))
+        }
+    }
 }
 
 /// The ELF class of the native companion libraries.

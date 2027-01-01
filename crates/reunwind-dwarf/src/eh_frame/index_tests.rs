@@ -410,21 +410,29 @@ fn bounded_shifted_lookup_retries_in_logarithmic_reads() {
 
 #[test]
 fn bounded_shifted_lookup_scans_when_the_index_omits_the_record() {
-    // eh-frame-hdr-scan-fallback. Keep the keys sorted, but make the
-    // final pair point at the preceding record instead of the last one.
+    // eh-frame-hdr-scan-fallback. The final pair points at the
+    // preceding record instead of the last one.
     let mut image = Image::new(ByteOrder::Little, 8, TableFormat::Sdata4Segbase, false, 8);
     let last = image.code + STEP * (COUNT - 1);
     image.pair(COUNT - 1, last + 8, image.frame + (COUNT - 1) * RECORD);
-    let mem = image.memory();
-    let header = image.parsed();
     let bounds = Some((image.frame, image.frame + (COUNT + 1) * RECORD));
     let ip = last + 1;
-    assert_eq!(
-        header.find_fde(&mem, None, &image.bases, ip),
-        Err(UnwindError::NoInfo)
-    );
-    let found = header.find_fde(&mem, bounds, &image.bases, ip).unwrap();
-    assert_eq!((found.start_ip, found.end_ip), (last, last + LEN));
+    for unsorted in [false, true] {
+        if unsorted {
+            // Swapping two nearby pairs must not prevent section recovery.
+            for (i, j) in [(COUNT - 4, COUNT - 3), (COUNT - 3, COUNT - 4)] {
+                image.pair(i, image.code + j * STEP + 8, image.frame + (j + 1) * RECORD);
+            }
+        }
+        let mem = image.memory();
+        let header = image.parsed();
+        assert_eq!(
+            header.find_fde(&mem, None, &image.bases, ip),
+            Err(UnwindError::NoInfo)
+        );
+        let found = header.find_fde(&mem, bounds, &image.bases, ip).unwrap();
+        assert_eq!((found.start_ip, found.end_ip), (last, last + LEN));
+    }
 }
 
 #[test]
@@ -535,6 +543,19 @@ fn intact_gap_does_not_consult_the_header_or_unrelated_records() {
         assert_eq!(image.remote(&access, ip), expected);
         assert_eq!(access.count.get(), budget, "ordinary lookup did extra work");
     }
+    // Below the first key the first record can rule out a shift.
+    // With no further records readable this must remain a clean miss.
+    let short = SliceMemory::new(
+        image.base,
+        &image.bytes[..(image.frame + 2 * RECORD - image.base) as usize],
+    );
+    let bounds = Some((image.frame, image.frame + (COUNT + 1) * RECORD));
+    assert_eq!(
+        image
+            .parsed()
+            .find_fde(&short, bounds, &image.bases, image.code - 1),
+        Err(UnwindError::NoInfo)
+    );
 }
 
 #[test]

@@ -89,10 +89,10 @@ CC=aarch64-linux-gnu-gcc PTRACE_TARGET=aarch64-unknown-linux-gnu \
 
 The guest runs tests as root. It sees the host's files read-only, apart
 from the directories given to `start`. Pass the directory that holds a
-`REF_<ARCH>_NATIVE_LIBDIR`, too. The AArch64 guests also run armhf
-programs, for `ARM_COMPAT_RUNNER`. The emulated Cortex-A72 has neither SVE
-nor pointer authentication. Runs with a `-cpu` option stay in QEMU user
-mode.
+`REF_<ARCH>_NATIVE_LIBDIR`, too. The AArch64 guests with 4 KiB pages also
+run armhf programs for `ARM_COMPAT_RUNNER`. The emulated Cortex-A72 has
+neither SVE nor pointer authentication. Runs with a `-cpu` option stay in
+QEMU user mode.
 
 On 2026-12-26 the native and ptrace suites passed in all five guests on
 Linux 6.8 (RV64: 7.0). So did the vDSO lookups, with 4 KiB and 64 KiB pages.
@@ -104,8 +104,12 @@ Setting `KERNEL_SOURCE` makes `prepare` build a minimal kernel for any guest
 (`arm`, `aarch64`, `aarch64-64k`, `aarch64-max`, `loongarch64`, `riscv64`,
 `s390x` or `x86_64`) with the shared options in
 [`qemu-vm.config`](../scripts/qemu-vm.config) and guest-specific options
-selected in `qemu-vm.sh`. Override the compiler with `KERNEL_CC`. This takes
-about four minutes with four cores. The `loongarch64` guest downloads Debian
+selected in `qemu-vm.sh`. The `arm`, `aarch64` and `aarch64-max` kernels
+enable `COMPAT_32BIT_TIME` for armhf glibc's time32 `futex` calls.
+RV64 enables `RISCV_ISA_FALLBACK` to boot with QEMU 8.2's `riscv,isa`
+device tree property. Override the compiler with `KERNEL_CC`. This takes
+about four minutes with four cores.
+The `loongarch64` guest downloads Debian
 `sid`'s `busybox-static` automatically when `BUSYBOX` is unset, and needs UEFI
 firmware such as Ubuntu 25.04+'s `qemu-efi-loongarch64`. QEMU 8.2 accepts
 only the first 4 MiB of that file. The rest is padding.

@@ -81,16 +81,19 @@ pointers. DWARF64 `.debug_frame` uses eight bytes for both fields.
 Header counts and FDE lengths retain their encoded width on ELF32.
 A caller-supplied index must contain every declared pair. With record
 bounds, `EhFrameHdr::find_fde` verifies an enclosing match by scanning
-for a nearer covering FDE omitted from the index. It also scans on a miss
-when a decoded FDE disagrees with its index key. A caller supplying
+for a nearer covering FDE omitted from the index. When a decoded FDE
+disagrees with its index key, a miss or a hit past the function start
+also triggers a scan. A caller supplying
 only the index has no bounds for a section scan. In that case
 `EhFrameHdr::find_fde` and `search_remote_fde` use the observed key
 displacement to retry the binary search. For a PC below the first key,
 they compare that key with its record to check for a forward shift.
 If the retry fails, they check each indexed record in tables of at most
 1,024 entries. Both retries require a known index extent and a record
-covering the original PC. Ordinary
-gaps in a full index still cost a binary search and a few nearby entries.
+covering the original PC. If a stale predecessor already covers the PC,
+the retry can select a closer nested function. An unreadable record
+leaves the verified match intact. Ordinary gaps in a full index still
+cost a binary search and a few nearby entries.
 If the missed start fills the preceding window, a second binary search
 checks the first equal key for a covering FDE before a run of empty ones.
 

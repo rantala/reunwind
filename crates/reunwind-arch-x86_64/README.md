@@ -36,10 +36,11 @@ for the address space so its register-state cache stays off the thread stack.
 }
 ```
 
-When a local frame index appears stale, a lookup miss can trigger a
-retry within the object. If a damaged record prevents recovery, the
-original miss still allows the PLT and frame-pointer fallbacks. An
-explicit stop or a failure reading the primary candidate still propagates.
+When a local frame index appears stale, a lookup can retry within the
+object to recover a missing function or find a nearer nested one. If a
+damaged record prevents recovery, a verified match remains usable and a
+miss still allows the PLT and frame-pointer fallbacks. An explicit stop
+or a failure reading the primary candidate still propagates.
 
 For a remote address space, supply `UnwAccessors` callbacks for target
 memory, registers, and metadata. Keep their context and the address space

@@ -215,6 +215,80 @@ fn check_boundaries(image: &Image, shift: i64) {
     }
 }
 
+#[test]
+fn shifted_enclosing_hit_does_not_hide_a_nested_record() {
+    // overlapping-fdes, eh-frame-hdr-scan-fallback. A forward shift
+    // leaves the first key below the nested function and the next above.
+    let mut image = Image::new(ByteOrder::Little, 8, TableFormat::Sdata4Segbase, false, 16);
+    let outer = image.frame + RECORD;
+    image.word(outer + 12, 2 * STEP, 4);
+    let inner = image.code + STEP;
+    let header = image.parsed();
+    let end = image.frame + (COUNT + 1) * RECORD;
+    let mem = image.memory();
+    for (pc, start) in [
+        (inner - 1, image.code),
+        (inner, inner),
+        (inner + LEN - 1, inner),
+        (inner + LEN, image.code),
+    ] {
+        let expected = scan_section_for_fde(
+            &mem,
+            image.frame,
+            end - image.frame,
+            false,
+            0,
+            &image.bases,
+            pc,
+        )
+        .unwrap();
+        assert_eq!(expected.start_ip, start);
+        for bounds in [Some((image.frame, end)), None] {
+            assert_eq!(
+                header.find_fde(&mem, bounds, &image.bases, pc),
+                Ok(expected)
+            );
+        }
+        assert_eq!(image.remote(&mem, pc), Ok(expected));
+    }
+
+    // An unreadable nested record on the optional retry cannot erase
+    // the already verified enclosing match.
+    let short = SliceMemory::new(
+        image.base,
+        &image.bytes[..(outer + RECORD - image.base) as usize],
+    );
+    for bounds in [Some((image.frame, end)), None] {
+        assert_eq!(
+            header
+                .find_fde(&short, bounds, &image.bases, inner)
+                .unwrap()
+                .fde_addr,
+            outer
+        );
+    }
+    assert_eq!(image.remote(&short, inner).unwrap().fde_addr, outer);
+
+    // A caller-requested stop during the shifted lookup is different
+    // from an unavailable record. Stop at each read in turn.
+    let mut access = Accesses {
+        mem: image.memory(),
+        count: Cell::new(0),
+        fail_at: 0,
+        error: UnwindError::StopUnwind,
+    };
+    assert_eq!(image.remote(&access, inner).unwrap().start_ip, inner);
+    let reads = access.count.replace(0);
+    for fail in 1..=reads {
+        if cfg!(miri) && fail != reads {
+            continue;
+        }
+        access.fail_at = fail;
+        assert_eq!(image.remote(&access, inner), Err(UnwindError::StopUnwind));
+        assert_eq!(access.count.replace(0), fail);
+    }
+}
+
 // Inject a failure at any single target access, including reads of the
 // header, table pairs, FDEs, CIEs and the speculative retry.
 struct Accesses<'a> {

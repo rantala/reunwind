@@ -9,7 +9,8 @@
    (`overlapping-fdes`), an index with fewer pairs
    than it declares, raw extended-length records, and readable FDEs or CIEs
    before the advertised start of .eh_frame. Also check a custom iterator
-   with its own PT_DYNAMIC and a PLT step after a failed index retry.
+   with its own PT_DYNAMIC, nested ranges under shifted keys, and a PLT
+   step after a failed index retry.
    scripts/diff-test.sh runs it against reunwind and, with --pinned,
    against the pinned reference: the pin returns -UNW_EINVAL for a pcrel table and
    -UNW_ENOINFO for swapped entries and after a nested FDE, and the raw record
@@ -217,6 +218,14 @@ static void custom_got(void)
     assert(unw_get_proc_info_by_ip(unw_local_addr_space, start + 1, &pi, NULL) == 0);
     assert(pi.start_ip == start && pi.end_ip == start + LENGTH);
     assert(pi.gp == (unw_word_t)image + GOT);
+    /* A shifted key can select an outer record that also covers
+       the PC. The nested record still supplies the closer start. */
+    image[FIRST + 12] = 2 * (NEXT - CODE);
+    memset(&pi, 0, sizeof(pi));
+    assert(unw_get_proc_info_by_ip(unw_local_addr_space, start + 1, &pi, NULL) == 0);
+    assert(pi.start_ip == start && pi.end_ip == start + LENGTH);
+    assert(pi.gp == (unw_word_t)image + GOT);
+    image[FIRST + 12] = LENGTH;
     /* No predecessor when the first key moved above this PC. */
     start = (unw_word_t)image + CODE;
     memset(&pi, 0, sizeof(pi));

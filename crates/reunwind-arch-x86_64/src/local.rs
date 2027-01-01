@@ -492,14 +492,17 @@ unsafe fn find_phdr_proc_info(
                 .ok_or(UnwindError::NoInfo)
         },
     );
-    // DEVIATION(eh-frame-hdr-scan-fallback, LSB 5.0 §10.6.2): If a
-    // missed index disagrees with its records or has no predecessor,
-    // retry with the object's record bounds and pointer bases.
+    // DEVIATION(eh-frame-hdr-scan-fallback, LSB 5.0 §10.6.2): Retry
+    // suspect misses and shifted hits that could hide a nested FDE
+    // with the object's record bounds and pointer bases.
     // Why: A forward shift can leave libunwind (commit f020b240)
     // looking at an earlier function or below the first key.
-    if (stale || (first_start.is_none() && hdr.fde_count != 0))
-        && matches!(indexed, Err(UnwindError::NoInfo))
-    {
+    let retry = match &indexed {
+        Err(UnwindError::NoInfo) => stale || (first_start.is_none() && hdr.fde_count != 0),
+        Ok(fde) => stale && fde.start_ip < ip && first_start == Some(fde.start_ip),
+        Err(_) => false,
+    };
+    if retry {
         // SAFETY: The caller keeps the same iterator and object live.
         let found =
             match unsafe { reunwind_os::local_dwarf::find_proc_fde_with_bases(ip, custom_iter) } {
@@ -507,7 +510,7 @@ unsafe fn find_phdr_proc_info(
                 Err(UnwindError::StopUnwind) => Err(UnwindError::StopUnwind),
                 // This retry is speculative. An unrelated malformed record
                 // must not suppress the PLT and frame-pointer fallbacks.
-                Err(_) => Err(UnwindError::NoInfo),
+                Err(_) => indexed.map(|fde| (fde, bases.data_base.unwrap_or(hdr.segbase), 0)),
             };
         // SAFETY: The caller supplied writable output, as for the indexed path.
         return unsafe {

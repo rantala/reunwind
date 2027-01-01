@@ -554,7 +554,7 @@ Code: `crates/reunwind-arch-x86_64/src/fallback.rs`
 
 ## `eh-frame-hdr-scan-fallback` (LSB 5.0 §10.6.2)
 
-If a missed index disagrees with its records or has no predecessor, retry with the object's record bounds and pointer bases.
+Retry suspect misses and shifted hits that could hide a nested FDE with the object's record bounds and pointer bases.
 
 **Why:** A forward shift can leave libunwind ([commit f020b240](https://github.com/libunwind/libunwind/commit/f020b240)) looking at an earlier function or below the first key.
 

@@ -282,6 +282,20 @@ impl IndexProbe {
         }
     }
 
+    fn needs_retry(&self, ip: u64, result: &Result<FdeInfo, UnwindError>) -> bool {
+        match result {
+            Err(UnwindError::NoInfo) => self.first_start.is_none() || self.displacement.is_some(),
+            // A shifted predecessor can cover the PC and still hide a
+            // nested record. Nothing can start closer than an exact hit.
+            Ok(fde) => {
+                self.displacement.is_some()
+                    && fde.start_ip < ip
+                    && self.first_start == Some(fde.start_ip)
+            }
+            Err(_) => false,
+        }
+    }
+
     // DEVIATION(eh-frame-hdr-scan-fallback, LSB 5.0 §10.6.2): If
     // every key moved forward, there may be no predecessor to compare.
     // Why: libunwind (commit f020b240) misses the leading functions in
@@ -343,10 +357,7 @@ pub fn search_remote_fde<M: MemoryAccess + ?Sized>(
             covering(fde, ip)
         },
     );
-    if !matches!(result, Err(UnwindError::NoInfo))
-        || (probe.first_start.is_some() && probe.displacement.is_none())
-        || entry_count == 0
-    {
+    if entry_count == 0 || !probe.needs_retry(ip, &result) {
         return result;
     }
     let Some((frame, capacity)) = index_header(mem, table_data, base, format, bases.addr_size)?
@@ -375,7 +386,27 @@ pub fn search_remote_fde<M: MemoryAccess + ?Sized>(
     let shifted = probe
         .shifted_ip(ip, bases.addr_size)
         .ok_or(UnwindError::NoInfo)?;
-    search_stale_index(count, ip, shifted, read, mem, frame..end, bases)
+    let retry = search_stale_index(count, ip, shifted, read, mem, frame..end, bases);
+    prefer_covering(result, retry)
+}
+
+// DEVIATION(overlapping-fdes, DWARF 5 §6.4.1): Keep the greatest
+// covering start, breaking ties in section order. A speculative read
+// failure cannot erase an already verified match.
+fn prefer_covering(
+    original: Result<FdeInfo, UnwindError>,
+    retry: Result<FdeInfo, UnwindError>,
+) -> Result<FdeInfo, UnwindError> {
+    match (original, retry) {
+        (_, Err(UnwindError::StopUnwind)) => Err(UnwindError::StopUnwind),
+        (Ok(old), Ok(new)) if nearer(&new, &old) => Ok(new),
+        (Ok(old), _) => Ok(old),
+        (_, result) => result,
+    }
+}
+
+fn nearer(fde: &FdeInfo, old: &FdeInfo) -> bool {
+    fde.start_ip > old.start_ip || (fde.start_ip == old.start_ip && fde.fde_addr < old.fde_addr)
 }
 
 fn covering(fde: FdeInfo, ip: u64) -> Result<FdeInfo, UnwindError> {
@@ -433,10 +464,7 @@ fn search_stale_index<M: MemoryAccess + ?Sized>(
         };
         // DEVIATION(overlapping-fdes, DWARF 5 §6.4.1): Use the closest
         // covering start, breaking ties in section order.
-        if best.is_none_or(|old| {
-            fde.start_ip > old.start_ip
-                || (fde.start_ip == old.start_ip && fde.fde_addr < old.fde_addr)
-        }) {
+        if best.is_none_or(|old| nearer(&fde, &old)) {
             best = Some(fde);
         }
     }
@@ -1031,6 +1059,17 @@ impl EhFrameHdr {
             return Err(UnwindError::BadFrame);
         }
         let records = self.eh_frame_ptr..end;
+        let scan = || {
+            scan_section_for_fde(
+                mem,
+                records.start,
+                records.end - records.start,
+                false,
+                0,
+                bases,
+                ip,
+            )
+        };
         let table_error = if let Some(table) = &self.table {
             // LSB Core 5.0 §10.6.2. Only the index uses the header as
             // its data base. For example, i386 FDEs use the object's GOT.
@@ -1062,12 +1101,17 @@ impl EhFrameHdr {
                     covering(fde, ip)
                 },
             );
-            if matches!(result, Err(UnwindError::NoInfo)) {
+            if probe.needs_retry(ip, &result) {
                 probe.check_first(mem, table.count, read, records.clone(), bases)?;
                 if scan_range.is_none()
                     && let Some(shifted) = probe.shifted_ip(ip, bases.addr_size)
                 {
-                    return search_stale_index(table.count, ip, shifted, read, mem, records, bases);
+                    let retry =
+                        search_stale_index(table.count, ip, shifted, read, mem, records, bases);
+                    return prefer_covering(result, retry);
+                }
+                if scan_range.is_some() && result.is_ok() {
+                    return prefer_covering(result, scan());
                 }
             }
             // DEVIATION(eh-frame-hdr-scan-fallback, LSB 5.0 §10.6.2): A
@@ -1107,15 +1151,7 @@ impl EhFrameHdr {
         }
         // Keep a concrete index error if recovery fails. An index miss
         // alone must not hide a malformed or unreadable record.
-        match scan_section_for_fde(
-            mem,
-            records.start,
-            records.end - records.start,
-            false,
-            0,
-            bases,
-            ip,
-        ) {
+        match scan() {
             Err(e) if e != UnwindError::StopUnwind && table_error != UnwindError::NoInfo => {
                 Err(table_error)
             }

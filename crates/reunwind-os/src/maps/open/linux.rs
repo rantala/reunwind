@@ -4,6 +4,7 @@
 //! `openat2(2)` lookups and the files of a pidfd.
 
 use core::ffi::{CStr, c_int};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::{FLAGS, Fd};
 use crate::sys;
@@ -11,6 +12,18 @@ use crate::sys;
 // Linux UAPI linux/openat2.h: the first openat2-only flag lives above
 // the int-sized flags accepted by open(2).
 const OPENAT2_REGULAR: u64 = 1 << 32;
+
+/// Remember a confirmed kernel-wide rejection of `OPENAT2_REGULAR` so subsequent opens skip the
+/// unsupported flag. Only set after a plain `openat2` retry proves `SYS_openat2` reached the
+/// kernel; never cache `ENOSYS`, `EPERM`, or an unconfirmed `EINVAL` from seccomp filters.
+static OPENAT2_REGULAR_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+
+fn openat2_plain_proves_flag_unsupported(plain_res: Result<(), c_int>) -> bool {
+    match plain_res {
+        Ok(()) => true,
+        Err(err) => !matches!(err, libc::ENOSYS | libc::EINVAL | libc::EPERM),
+    }
+}
 
 impl Fd {
     fn openat2(dir: c_int, path: &CStr, flags: u64, resolve: u64) -> Result<Self, c_int> {
@@ -34,19 +47,38 @@ impl Fd {
     }
 
     pub(super) fn regular(dir: c_int, path: &CStr, resolve: u64, fallback: &CStr) -> Option<Self> {
-        match Self::openat2(
-            dir,
-            path,
-            u64::from(FLAGS as u32) | OPENAT2_REGULAR,
-            resolve,
-        ) {
+        let base_flags = u64::from(FLAGS as u32);
+        if OPENAT2_REGULAR_UNSUPPORTED.load(Ordering::Relaxed) {
+            if resolve == 0 {
+                return Self::from_result(sys::open(fallback, FLAGS)).ok();
+            }
+            return match Self::openat2(dir, path, base_flags, resolve) {
+                Ok(fd) => Some(fd),
+                Err(libc::ENOSYS | libc::EINVAL | libc::EPERM) => {
+                    Self::from_result(sys::open(fallback, FLAGS)).ok()
+                }
+                Err(_) => None,
+            };
+        }
+        match Self::openat2(dir, path, base_flags | OPENAT2_REGULAR, resolve) {
             Ok(fd) => Some(fd),
-            // openat2(2), seccomp(2): missing syscall, unknown flag or
-            // filtered syscall. Never retry EFTYPE (Linux fs/namei.c,
-            // do_open), ELOOP or a missing file through a different path.
-            Err(libc::ENOSYS | libc::EINVAL | libc::EPERM) => {
+            // openat2(2), seccomp(2): unknown flag, missing syscall or filtered
+            // syscall. Probe plain `openat2` on `EINVAL` so we only cache the
+            // flag rejection when `SYS_openat2` actually reached the kernel.
+            // Never retry EFTYPE (Linux fs/namei.c, do_open), ELOOP or a missing
+            // file through a different path.
+            Err(libc::EINVAL) => {
+                let plain = Self::openat2(dir, path, base_flags, resolve);
+                let proves = openat2_plain_proves_flag_unsupported(
+                    plain.as_ref().map(|_| ()).map_err(|&e| e),
+                );
+                if proves {
+                    OPENAT2_REGULAR_UNSUPPORTED.store(true, Ordering::Relaxed);
+                    return plain.ok();
+                }
                 Self::from_result(sys::open(fallback, FLAGS)).ok()
             }
+            Err(libc::ENOSYS | libc::EPERM) => Self::from_result(sys::open(fallback, FLAGS)).ok(),
             Err(_) => None,
         }
     }
@@ -101,13 +133,22 @@ impl TaskFiles {
         // Linux UAPI asm-generic/fcntl.h: reopen the O_PATH descriptor
         // itself, even when the executable's directory entry is gone.
         const O_EMPTYPATH: u64 = 1 << 26;
-        Fd::openat2(
-            exe.raw(),
-            c"",
-            u64::from(FLAGS as u32) | OPENAT2_REGULAR | O_EMPTYPATH,
-            0,
-        )
-        .ok()
+        let base_flags = u64::from(FLAGS as u32) | O_EMPTYPATH;
+        if OPENAT2_REGULAR_UNSUPPORTED.load(Ordering::Relaxed) {
+            return Fd::openat2(exe.raw(), c"", base_flags, 0).ok();
+        }
+        match Fd::openat2(exe.raw(), c"", base_flags | OPENAT2_REGULAR, 0) {
+            Ok(fd) => Some(fd),
+            Err(libc::EINVAL) => {
+                let plain = Fd::openat2(exe.raw(), c"", base_flags, 0);
+                if openat2_plain_proves_flag_unsupported(plain.as_ref().map(|_| ()).map_err(|&e| e))
+                {
+                    OPENAT2_REGULAR_UNSUPPORTED.store(true, Ordering::Relaxed);
+                }
+                plain.ok()
+            }
+            Err(_) => None,
+        }
     }
 }
 
@@ -181,5 +222,15 @@ mod tests {
             }
             Err(code) => panic!("unexpected openat2 error {code}"),
         }
+    }
+
+    #[test]
+    fn openat2_flag_unsupported_requires_kernel_reachability() {
+        assert!(openat2_plain_proves_flag_unsupported(Ok(())));
+        assert!(openat2_plain_proves_flag_unsupported(Err(libc::ENOENT)));
+        assert!(openat2_plain_proves_flag_unsupported(Err(libc::EACCES)));
+        assert!(!openat2_plain_proves_flag_unsupported(Err(libc::ENOSYS)));
+        assert!(!openat2_plain_proves_flag_unsupported(Err(libc::EINVAL)));
+        assert!(!openat2_plain_proves_flag_unsupported(Err(libc::EPERM)));
     }
 }

@@ -206,6 +206,10 @@ pub(super) fn local_mapping(ip: u64) -> Option<MapMatch> {
     lookup(-1, ip, &mut [])
 }
 
+pub(super) fn local_mapping_with_path(ip: u64, path: &mut [u8]) -> Option<MapMatch> {
+    lookup(-1, ip, as_uninit(path))
+}
+
 /// Pass the offset-zero mappings of the file of `code` to `inspect` until it accepts one.
 /// `code` must still contain `ip` in the same snapshot.
 #[cfg(target_pointer_width = "64")]

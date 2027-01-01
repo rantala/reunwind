@@ -466,3 +466,19 @@ Negative-cache entries for damaged inputs are capped by `MAX_NEGATIVE_ENTRIES`
 so arbitrary corrupt inputs cannot grow the list without bound.
 
 Code: [`HEAD`](../crates/reunwind-cabi-common/src/decoded.rs)
+
+## Negative caches for `OPENAT2_REGULAR` and `PROCMAP_QUERY` are probe-gated
+
+Process-wide negative caching of optional Linux syscalls must not let a
+per-thread seccomp filter disable working lookups on unrestricted threads:
+
+- `OPENAT2_REGULAR_UNSUPPORTED` is set only after `openat2` returns `EINVAL`
+  and a retry without `OPENAT2_REGULAR` proves `SYS_openat2` reached the
+  kernel (either succeeding or returning an error other than `ENOSYS`,
+  `EINVAL`, or `EPERM`).
+- `PROCMAP_QUERY_UNSUPPORTED` records only `ENOTTY` (never `ENOSYS`), skips
+  only non-build-ID lookups (so `deleted_image` always attempts the ioctl),
+  and is cleared if a later `PROCMAP_QUERY` succeeds.
+
+Code: [`Fd::regular`](../crates/reunwind-os/src/maps/open/linux.rs),
+[`query_mapping_id`](../crates/reunwind-os/src/maps/procfs.rs)

@@ -408,6 +408,15 @@ pub fn gnu_debuglink_crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
+/// `.debug_frame` or `.zdebug_frame` section discovered in a single header pass.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ElfDebugFrame<'a> {
+    /// Uncompressed `.debug_frame` section range within the file.
+    Uncompressed(ElfRange),
+    /// Compressed `SHF_COMPRESSED` `.debug_frame` or GNU `.zdebug_frame` section payload.
+    Compressed(CompressedSection<'a>),
+}
+
 /// File and virtual-address range of an ELF section or segment.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct ElfRange {
@@ -1311,6 +1320,45 @@ impl<'a> Elf64File<'a> {
             })
     }
 
+    /// Locate an uncompressed `.debug_frame`, compressed `.debug_frame`, or GNU `.zdebug_frame`
+    /// section in a single pass over the section headers, with uncompressed `.debug_frame`
+    /// taking priority over `SHF_COMPRESSED` `.debug_frame` and then `.zdebug_frame`.
+    pub fn debug_frame(&self) -> Option<ElfDebugFrame<'a>> {
+        let strtab = self.shstrtab()?;
+        let mut compressed_debug = None;
+        let mut zdebug = None;
+        for sh in self.section_headers() {
+            if sh.sh_type == SHT_NULL || sh.sh_type == SHT_NOBITS || sh.sh_size == 0 {
+                continue;
+            }
+            let Ok(name_off) = usize::try_from(sh.sh_name) else {
+                continue;
+            };
+            if cstr_eq(strtab, name_off, b".debug_frame") {
+                if sh.sh_flags & SHF_COMPRESSED == 0 {
+                    if self.range_in_file(sh.sh_offset, sh.sh_size) {
+                        return Some(ElfDebugFrame::Uncompressed(ElfRange {
+                            file_offset: sh.sh_offset,
+                            vaddr: sh.sh_addr,
+                            size: sh.sh_size,
+                        }));
+                    }
+                } else if compressed_debug.is_none()
+                    && let Some(bytes) = self.section_bytes(&sh)
+                {
+                    compressed_debug = parse_compressed(self.byte_order, 8, bytes);
+                }
+            } else if compressed_debug.is_none()
+                && zdebug.is_none()
+                && cstr_eq(strtab, name_off, b".zdebug_frame")
+                && let Some(bytes) = self.section_bytes(&sh)
+            {
+                zdebug = parse_zdebug(bytes);
+            }
+        }
+        compressed_debug.or(zdebug).map(ElfDebugFrame::Compressed)
+    }
+
     /// Contents of the `.gnu_debugdata` section, an XZ stream with an ELF file (GDB Manual
     /// §18.4, MiniDebugInfo).
     pub fn gnu_debugdata(&self) -> Option<&'a [u8]> {
@@ -1506,28 +1554,680 @@ impl<'a> Elf64File<'a> {
         shndx_table: Option<&[u8]>,
         lookup: &mut SymbolLookup<'a>,
     ) {
-        let strtab = StringTable::new(strtab);
-        for (sym_idx, bytes) in sym_bytes.chunks_exact(entsize).enumerate() {
-            let Some(sym) = parse_sym(self.byte_order, bytes) else {
-                continue;
-            };
-            let Some(section) =
-                resolve_symbol_section(sym.st_shndx, sym_idx, shndx_table, self.byte_order)
-            else {
-                continue;
-            };
-            lookup.consider(sym, section, sym.st_value, strtab);
+        match self.byte_order {
+            ByteOrder::Little => {
+                scan_symbols_ordered::<true>(sym_bytes, entsize, strtab, shndx_table, lookup);
+            }
+            ByteOrder::Big => {
+                scan_symbols_ordered::<false>(sym_bytes, entsize, strtab, shndx_table, lookup);
+            }
         }
     }
 }
 
-fn parse_sym(order: ByteOrder, bytes: &[u8]) -> Option<Elf64Sym> {
-    Some(Elf64Sym {
-        st_name: order.u32(bytes, 0)?,
-        st_info: *bytes.get(4)?,
-        st_other: *bytes.get(5)?,
-        st_shndx: order.u16(bytes, 6)?,
-        st_value: order.u64(bytes, 8)?,
-        st_size: order.u64(bytes, 16)?,
-    })
+#[inline]
+fn u16_at<const LE: bool>(bytes: &[u8], offset: usize) -> u16 {
+    let raw = [bytes[offset], bytes[offset + 1]];
+    if LE {
+        u16::from_le_bytes(raw)
+    } else {
+        u16::from_be_bytes(raw)
+    }
+}
+
+#[inline]
+fn u32_at<const LE: bool>(bytes: &[u8], offset: usize) -> u32 {
+    let raw = [
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ];
+    if LE {
+        u32::from_le_bytes(raw)
+    } else {
+        u32::from_be_bytes(raw)
+    }
+}
+
+#[inline]
+fn u64_at<const LE: bool>(bytes: &[u8], offset: usize) -> u64 {
+    let raw = [
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+        bytes[offset + 4],
+        bytes[offset + 5],
+        bytes[offset + 6],
+        bytes[offset + 7],
+    ];
+    if LE {
+        u64::from_le_bytes(raw)
+    } else {
+        u64::from_be_bytes(raw)
+    }
+}
+
+fn scan_symbols_ordered<'a, const LE: bool>(
+    sym_bytes: &[u8],
+    entsize: usize,
+    strtab: &'a [u8],
+    shndx_table: Option<&[u8]>,
+    lookup: &mut SymbolLookup<'a>,
+) {
+    if entsize < ELF64_SYM_SIZE {
+        return;
+    }
+    let order = if LE {
+        ByteOrder::Little
+    } else {
+        ByteOrder::Big
+    };
+    let strtab = StringTable::new(strtab);
+    for (sym_idx, bytes) in sym_bytes.chunks_exact(entsize).enumerate() {
+        // System V gABI Ch. 4, Elf64_Sym: st_name (0), st_info (4),
+        // st_other (5), st_shndx (6), st_value (8), st_size (16).
+        let entry = &bytes[..ELF64_SYM_SIZE];
+        let st_info = entry[4];
+        let sym_type = st_info & 0x0f;
+        if sym_type != STT_FUNC && sym_type != STT_GNU_IFUNC && sym_type != STT_NOTYPE {
+            continue;
+        }
+        let st_shndx = u16_at::<LE>(entry, 6);
+        if st_shndx == SHN_UNDEF {
+            continue;
+        }
+        let st_value = u64_at::<LE>(entry, 8);
+        // SHN_XINDEX only resolves to Regular or Reserved, never Absolute, so any
+        // non-SHN_ABS symbol uses lookup.vaddr as origin.
+        if st_shndx != SHN_ABS && st_value > lookup.vaddr {
+            continue;
+        }
+        let st_size = u64_at::<LE>(entry, 16);
+        if st_size > 0 && st_shndx != SHN_ABS {
+            let offset = lookup.vaddr - st_value;
+            if offset >= st_size && st_value.saturating_add(st_size) <= lookup.min_label {
+                continue;
+            }
+        } else if st_size == 0 {
+            // Sized matches always win over unsized labels and unsized labels never raise
+            // min_label.
+            if lookup.best_sized.is_some() {
+                continue;
+            }
+            if st_shndx < SHN_LORESERVE {
+                match lookup.section_scope {
+                    SectionScope::Gap => continue,
+                    SectionScope::InSection(ip_sec) if usize::from(st_shndx) != ip_sec => continue,
+                    SectionScope::Unknown | SectionScope::InSection(_) => {}
+                }
+            }
+        }
+        let sym = Elf64Sym {
+            st_name: u32_at::<LE>(entry, 0),
+            st_info,
+            st_other: entry[5],
+            st_shndx,
+            st_value,
+            st_size,
+        };
+        let Some(section) = resolve_symbol_section(sym.st_shndx, sym_idx, shndx_table, order)
+        else {
+            continue;
+        };
+        lookup.consider(sym, section, sym.st_value, strtab);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate alloc;
+
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    use super::*;
+
+    fn put_u16(buf: &mut [u8], off: usize, v: u16, le: bool) {
+        let b = if le { v.to_le_bytes() } else { v.to_be_bytes() };
+        buf[off..off + 2].copy_from_slice(&b);
+    }
+
+    fn put_u32(buf: &mut [u8], off: usize, v: u32, le: bool) {
+        let b = if le { v.to_le_bytes() } else { v.to_be_bytes() };
+        buf[off..off + 4].copy_from_slice(&b);
+    }
+
+    fn put_u64(buf: &mut [u8], off: usize, v: u64, le: bool) {
+        let b = if le { v.to_le_bytes() } else { v.to_be_bytes() };
+        buf[off..off + 8].copy_from_slice(&b);
+    }
+
+    fn push_sym(
+        out: &mut Vec<u8>,
+        name: u32,
+        info: u8,
+        shndx: u16,
+        value: u64,
+        size: u64,
+        le: bool,
+    ) {
+        let mut s = [0u8; ELF64_SYM_SIZE];
+        put_u32(&mut s, 0, name, le);
+        s[4] = info;
+        put_u16(&mut s, 6, shndx, le);
+        put_u64(&mut s, 8, value, le);
+        put_u64(&mut s, 16, size, le);
+        out.extend_from_slice(&s);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_shdr(
+        out: &mut Vec<u8>,
+        name: u32,
+        sh_type: u32,
+        flags: u64,
+        addr: u64,
+        offset: u64,
+        size: u64,
+        link: u32,
+        entsize: u64,
+        le: bool,
+    ) {
+        let mut sh = [0u8; ELF64_SHDR_SIZE];
+        put_u32(&mut sh, 0, name, le);
+        put_u32(&mut sh, 4, sh_type, le);
+        put_u64(&mut sh, 8, flags, le);
+        put_u64(&mut sh, 16, addr, le);
+        put_u64(&mut sh, 24, offset, le);
+        put_u64(&mut sh, 32, size, le);
+        put_u32(&mut sh, 40, link, le);
+        put_u64(&mut sh, 56, entsize, le);
+        out.extend_from_slice(&sh);
+    }
+
+    fn build_symbol_elf(le: bool) -> Vec<u8> {
+        let mut shstrtab = Vec::new();
+        shstrtab.push(0);
+        let n_text = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".text\0");
+        let n_symtab = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".symtab\0");
+        let n_strtab = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".strtab\0");
+        let n_shndx = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".symtab_shndx\0");
+        let n_shstr = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".shstrtab\0");
+
+        let mut strtab = Vec::new();
+        strtab.push(0);
+        let s_obj = strtab.len() as u32;
+        strtab.extend_from_slice(b"obj_at_ip\0");
+        let s_early = strtab.len() as u32;
+        strtab.extend_from_slice(b"early_label\0");
+        let s_exact = strtab.len() as u32;
+        strtab.extend_from_slice(b"exact_label\0");
+        let s_func = strtab.len() as u32;
+        strtab.extend_from_slice(b"sized_func\0");
+        let s_abs = strtab.len() as u32;
+        strtab.extend_from_slice(b"abs_sym\0");
+        let s_xidx = strtab.len() as u32;
+        strtab.extend_from_slice(b"xidx_func\0");
+        let s_after = strtab.len() as u32;
+        strtab.extend_from_slice(b"after_func\0");
+
+        let mut syms = Vec::new();
+        let mut shndx = Vec::new();
+        let push_x = |shndx: &mut Vec<u8>, v: u32| {
+            shndx.extend_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() });
+        };
+
+        // 0: null
+        push_sym(&mut syms, 0, 0, SHN_UNDEF, 0, 0, le);
+        push_x(&mut shndx, 0);
+        // 1: STT_OBJECT at 0x1020 must be skipped
+        push_sym(&mut syms, s_obj, (STB_GLOBAL << 4) | 1, 1, 0x1020, 0x40, le);
+        push_x(&mut shndx, 0);
+        // 2: unsized label at 0x1000
+        push_sym(&mut syms, s_early, STB_GLOBAL << 4, 1, 0x1000, 0, le);
+        push_x(&mut shndx, 0);
+        // 3: sized function [0x1010, 0x1030) raises min_label to 0x1030
+        push_sym(
+            &mut syms,
+            s_func,
+            (STB_GLOBAL << 4) | STT_FUNC,
+            1,
+            0x1010,
+            0x20,
+            le,
+        );
+        push_x(&mut shndx, 0);
+        // 4: unsized label at exact offset 0 (0x1038)
+        push_sym(&mut syms, s_exact, STB_GLOBAL << 4, 1, 0x1038, 0, le);
+        push_x(&mut shndx, 0);
+        // 5: SHN_ABS at runtime ip 0x5060 (vaddr 0x1060 with bias 0x4000)
+        push_sym(&mut syms, s_abs, STB_GLOBAL << 4, SHN_ABS, 0x5060, 0, le);
+        push_x(&mut shndx, 0);
+        // 6: SHN_XINDEX sized function [0x1080, 0x1090) in section 1
+        push_sym(
+            &mut syms,
+            s_xidx,
+            (STB_GLOBAL << 4) | STT_FUNC,
+            SHN_XINDEX,
+            0x1080,
+            0x10,
+            le,
+        );
+        push_x(&mut shndx, 1);
+        // 7: STT_FILE (type 4) skipped even at exact address
+        push_sym(&mut syms, s_after, (STB_LOCAL << 4) | 4, 1, 0x1040, 0, le);
+        push_x(&mut shndx, 0);
+        // 8: sized function [0x10a0, 0x10c0) shadows unsized label at 0x10a0
+        push_sym(
+            &mut syms,
+            s_after,
+            (STB_GLOBAL << 4) | STT_NOTYPE,
+            1,
+            0x10a0,
+            0,
+            le,
+        );
+        push_x(&mut shndx, 0);
+        push_sym(
+            &mut syms,
+            s_func,
+            (STB_GLOBAL << 4) | STT_FUNC,
+            1,
+            0x10a0,
+            0x20,
+            le,
+        );
+        push_x(&mut shndx, 0);
+
+        let mut img = vec![0u8; ELF64_EHDR_SIZE];
+        img[0..4].copy_from_slice(&ELF_MAGIC);
+        img[4] = ELFCLASS64;
+        img[5] = if le { ELFDATA2LSB } else { ELFDATA2MSB };
+        img[6] = EV_CURRENT;
+        put_u16(&mut img, 16, ET_DYN, le);
+        put_u16(&mut img, 18, 62, le);
+        put_u32(&mut img, 20, 1, le);
+        put_u16(&mut img, 52, ELF64_EHDR_SIZE as u16, le);
+        put_u16(&mut img, 58, ELF64_SHDR_SIZE as u16, le);
+        put_u16(&mut img, 60, 6, le);
+        put_u16(&mut img, 62, 5, le);
+
+        let sym_off = img.len() as u64;
+        img.extend_from_slice(&syms);
+        let str_off = img.len() as u64;
+        img.extend_from_slice(&strtab);
+        let shndx_off = img.len() as u64;
+        img.extend_from_slice(&shndx);
+        let shstr_off = img.len() as u64;
+        img.extend_from_slice(&shstrtab);
+
+        let shoff = img.len() as u64;
+        put_u64(&mut img, 40, shoff, le);
+        // 0: SHT_NULL
+        push_shdr(&mut img, 0, SHT_NULL, 0, 0, 0, 0, 0, 0, le);
+        // 1: .text [0x1000, 0x1100)
+        push_shdr(
+            &mut img,
+            n_text,
+            SHT_PROGBITS,
+            SHF_ALLOC | SHF_EXECINSTR,
+            0x1000,
+            0,
+            0x100,
+            0,
+            0,
+            le,
+        );
+        // 2: .symtab
+        push_shdr(
+            &mut img,
+            n_symtab,
+            SHT_SYMTAB,
+            0,
+            0,
+            sym_off,
+            syms.len() as u64,
+            3,
+            ELF64_SYM_SIZE as u64,
+            le,
+        );
+        // 3: .strtab
+        push_shdr(
+            &mut img,
+            n_strtab,
+            SHT_STRTAB,
+            0,
+            0,
+            str_off,
+            strtab.len() as u64,
+            0,
+            0,
+            le,
+        );
+        // 4: .symtab_shndx
+        push_shdr(
+            &mut img,
+            n_shndx,
+            SHT_SYMTAB_SHNDX,
+            0,
+            0,
+            shndx_off,
+            shndx.len() as u64,
+            2,
+            4,
+            le,
+        );
+        // 5: .shstrtab
+        push_shdr(
+            &mut img,
+            n_shstr,
+            SHT_STRTAB,
+            0,
+            0,
+            shstr_off,
+            shstrtab.len() as u64,
+            0,
+            0,
+            le,
+        );
+        img
+    }
+
+    #[test]
+    fn fast_symbol_scan_preserves_ranking_endianness_and_min_label() {
+        for le in [true, false] {
+            let bytes = build_symbol_elf(le);
+            let elf = Elf64File::parse(&bytes).unwrap();
+            let bias = 0x4000;
+            // Inside sized_func; STT_OBJECT skipped.
+            assert_eq!(
+                elf.lookup_symbol(bias + 0x1020, bias)
+                    .map(|m| (m.name, m.offset)),
+                Some((b"sized_func".as_slice(), 0x10))
+            );
+            // Past sized_func: early_label must NOT leak past min_label (0x1030).
+            assert_eq!(elf.lookup_symbol(bias + 0x1034, bias), None);
+            // Exact unsized label at 0x1038 matches.
+            assert_eq!(
+                elf.lookup_symbol(bias + 0x1038, bias)
+                    .map(|m| (m.name, m.offset)),
+                Some((b"exact_label".as_slice(), 0))
+            );
+            // STT_FILE at 0x1040 skipped; exact_label (0x1038 >= min_label 0x1030) wins.
+            assert_eq!(
+                elf.lookup_symbol(bias + 0x1040, bias)
+                    .map(|m| (m.name, m.offset)),
+                Some((b"exact_label".as_slice(), 8))
+            );
+            // SHN_ABS compares against runtime IP.
+            assert_eq!(
+                elf.lookup_symbol(bias + 0x1060, bias)
+                    .map(|m| (m.name, m.offset)),
+                Some((b"abs_sym".as_slice(), 0))
+            );
+            // SHN_XINDEX resolves regular section 1.
+            assert_eq!(
+                elf.lookup_symbol(bias + 0x1088, bias)
+                    .map(|m| (m.name, m.offset)),
+                Some((b"xidx_func".as_slice(), 8))
+            );
+            // Sized function shadows unsized label at same address.
+            assert_eq!(
+                elf.lookup_symbol(bias + 0x10a0, bias)
+                    .map(|m| (m.name, m.offset)),
+                Some((b"sized_func".as_slice(), 0))
+            );
+        }
+    }
+
+    #[test]
+    fn single_pass_debug_frame_matches_priority_order() {
+        let mut shstrtab = Vec::new();
+        shstrtab.push(0);
+        let n_zdebug = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".zdebug_frame\0");
+        let n_debug = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".debug_frame\0");
+        let n_shstr = shstrtab.len() as u32;
+        shstrtab.extend_from_slice(b".shstrtab\0");
+
+        // Valid .zdebug_frame payload ("ZLIB" + BE64 size + 1 byte).
+        let mut zpayload = b"ZLIB".to_vec();
+        zpayload.extend_from_slice(&1u64.to_be_bytes());
+        zpayload.push(0);
+        // Valid SHF_COMPRESSED .debug_frame payload (Elf64_Chdr + 1 byte).
+        let mut cpayload = vec![0u8; 24];
+        cpayload[0..4].copy_from_slice(&ELFCOMPRESS_ZLIB.to_le_bytes());
+        cpayload[8..16].copy_from_slice(&1u64.to_le_bytes());
+        cpayload.push(0);
+        let raw_payload = [0x11u8; 12];
+
+        let build = |include_raw: bool, include_comp: bool, include_z: bool| {
+            let mut img = vec![0u8; ELF64_EHDR_SIZE];
+            img[0..4].copy_from_slice(&ELF_MAGIC);
+            img[4] = ELFCLASS64;
+            img[5] = ELFDATA2LSB;
+            img[6] = EV_CURRENT;
+            put_u16(&mut img, 16, ET_DYN, true);
+            put_u16(&mut img, 52, ELF64_EHDR_SIZE as u16, true);
+            put_u16(&mut img, 58, ELF64_SHDR_SIZE as u16, true);
+
+            let z_off = img.len() as u64;
+            img.extend_from_slice(&zpayload);
+            let c_off = img.len() as u64;
+            img.extend_from_slice(&cpayload);
+            let r_off = img.len() as u64;
+            img.extend_from_slice(&raw_payload);
+            let s_off = img.len() as u64;
+            img.extend_from_slice(&shstrtab);
+
+            let shoff = img.len() as u64;
+            put_u64(&mut img, 40, shoff, true);
+            push_shdr(&mut img, 0, SHT_NULL, 0, 0, 0, 0, 0, 0, true);
+            let mut count = 1u16;
+            if include_z {
+                push_shdr(
+                    &mut img,
+                    n_zdebug,
+                    SHT_PROGBITS,
+                    0,
+                    0,
+                    z_off,
+                    zpayload.len() as u64,
+                    0,
+                    0,
+                    true,
+                );
+                count += 1;
+            }
+            if include_comp {
+                push_shdr(
+                    &mut img,
+                    n_debug,
+                    SHT_PROGBITS,
+                    SHF_COMPRESSED,
+                    0,
+                    c_off,
+                    cpayload.len() as u64,
+                    0,
+                    0,
+                    true,
+                );
+                count += 1;
+            }
+            if include_raw {
+                push_shdr(
+                    &mut img,
+                    n_debug,
+                    SHT_PROGBITS,
+                    0,
+                    0,
+                    r_off,
+                    raw_payload.len() as u64,
+                    0,
+                    0,
+                    true,
+                );
+                count += 1;
+            }
+            let shstrndx = count;
+            push_shdr(
+                &mut img,
+                n_shstr,
+                SHT_STRTAB,
+                0,
+                0,
+                s_off,
+                shstrtab.len() as u64,
+                0,
+                0,
+                true,
+            );
+            count += 1;
+            put_u16(&mut img, 60, count, true);
+            put_u16(&mut img, 62, shstrndx, true);
+            img
+        };
+
+        let raw_img = build(true, true, true);
+        let raw_elf = Elf64File::parse(&raw_img).unwrap();
+        assert_eq!(
+            raw_elf.debug_frame(),
+            Some(ElfDebugFrame::Uncompressed(
+                raw_elf.debug_frame_range().unwrap()
+            ))
+        );
+        let comp_img = build(false, true, true);
+        let comp_elf = Elf64File::parse(&comp_img).unwrap();
+        assert_eq!(
+            comp_elf.debug_frame(),
+            Some(ElfDebugFrame::Compressed(
+                comp_elf.compressed_debug_frame().unwrap()
+            ))
+        );
+        let z_img = build(false, false, true);
+        let z_elf = Elf64File::parse(&z_img).unwrap();
+        assert_eq!(
+            z_elf.debug_frame(),
+            Some(ElfDebugFrame::Compressed(
+                z_elf.compressed_debug_frame().unwrap()
+            ))
+        );
+        let none_img = build(false, false, false);
+        let none_elf = Elf64File::parse(&none_img).unwrap();
+        assert_eq!(none_elf.debug_frame(), None);
+
+        // Truncated section headers yield no debug_frame safely without panicking.
+        let mut trunc = raw_img[..raw_img.len() - 4].to_vec();
+        assert_eq!(Elf64File::parse(&trunc).and_then(|e| e.debug_frame()), None);
+        // Corrupt .debug_frame offset beyond EOF still yields None safely.
+        trunc = build(true, false, false);
+        let shoff = u64::from_le_bytes(trunc[40..48].try_into().unwrap()) as usize;
+        // Section 1 is the only .debug_frame; push sh_offset past EOF.
+        let past_eof = trunc.len() as u64 + 64;
+        put_u64(&mut trunc, shoff + 64 + 24, past_eof, true);
+        let bad_elf = Elf64File::parse(&trunc).unwrap();
+        assert_eq!(bad_elf.debug_frame(), None);
+    }
+
+    #[test]
+    fn scan_symbols_ordered_handles_edge_cases_and_truncation() {
+        // Minimal ELF64 LE with SHT_SYMTAB (1) + SHT_STRTAB (2) + PROGBITS .text (3) at [0x1000, 0x1100).
+        let mut strtab = vec![0u8];
+        let mut add_name = |name: &[u8]| -> u32 {
+            let off = strtab.len() as u32;
+            strtab.extend_from_slice(name);
+            strtab.push(0);
+            off
+        };
+        let n_abs = add_name(b"abs_hi");
+        let n_wrap = add_name(b"wrap_big");
+        let n_label = add_name(b"unsized_lbl");
+        let n_other = add_name(b"other_sec");
+        let n_cover = add_name(b"cover_fn");
+        let push_sym = |buf: &mut Vec<u8>, name: u32, info: u8, shndx: u16, val: u64, size: u64| {
+            let mut e = [0u8; 24];
+            e[0..4].copy_from_slice(&name.to_le_bytes());
+            e[4] = info;
+            e[6..8].copy_from_slice(&shndx.to_le_bytes());
+            e[8..16].copy_from_slice(&val.to_le_bytes());
+            e[16..24].copy_from_slice(&size.to_le_bytes());
+            buf.extend_from_slice(&e);
+        };
+        let mut syms = vec![0u8; 24]; // STN_UNDEF
+        // SHN_ABS above vaddr must not match.
+        push_sym(&mut syms, n_abs, 0x12, SHN_ABS, 0x2000, 0x10);
+        // st_value + st_size overflow saturates safely and covers vaddr.
+        push_sym(&mut syms, n_wrap, 0x12, 3, 0x1000, u64::MAX);
+        // Unsized label in another section is ignored when IP is in section 3.
+        push_sym(&mut syms, n_other, 0x10, 4, 0x1010, 0);
+        // Unsized label in section 3 loses to covering sized symbol.
+        push_sym(&mut syms, n_label, 0x10, 3, 0x1010, 0);
+        push_sym(&mut syms, n_cover, 0x12, 3, 0x1010, 0x20);
+        // Trailing truncated entry (8 bytes) must be ignored by chunks_exact.
+        syms.extend_from_slice(&[0u8; 8]);
+
+        let sym_off = 64usize;
+        let str_off = sym_off + syms.len();
+        let sh_off = (str_off + strtab.len()).next_multiple_of(8);
+        let mut buf = vec![0u8; sh_off + 5 * 64];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2;
+        buf[5] = 1;
+        buf[6] = 1;
+        buf[16..18].copy_from_slice(&3u16.to_le_bytes());
+        buf[18..20].copy_from_slice(&62u16.to_le_bytes());
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf[40..48].copy_from_slice(&(sh_off as u64).to_le_bytes());
+        buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        buf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        buf[60..62].copy_from_slice(&5u16.to_le_bytes());
+        buf[sym_off..sym_off + syms.len()].copy_from_slice(&syms);
+        buf[str_off..str_off + strtab.len()].copy_from_slice(&strtab);
+        // Section 1: SHT_SYMTAB
+        let s1 = sh_off + 64;
+        buf[s1 + 4..s1 + 8].copy_from_slice(&2u32.to_le_bytes());
+        buf[s1 + 24..s1 + 32].copy_from_slice(&(sym_off as u64).to_le_bytes());
+        buf[s1 + 32..s1 + 40].copy_from_slice(&(syms.len() as u64).to_le_bytes());
+        buf[s1 + 40..s1 + 44].copy_from_slice(&2u32.to_le_bytes());
+        buf[s1 + 56..s1 + 64].copy_from_slice(&24u64.to_le_bytes());
+        // Section 2: SHT_STRTAB
+        let s2 = sh_off + 128;
+        buf[s2 + 4..s2 + 8].copy_from_slice(&3u32.to_le_bytes());
+        buf[s2 + 24..s2 + 32].copy_from_slice(&(str_off as u64).to_le_bytes());
+        buf[s2 + 32..s2 + 40].copy_from_slice(&(strtab.len() as u64).to_le_bytes());
+        // Section 3: SHT_PROGBITS SHF_ALLOC|SHF_EXECINSTR at [0x1000, 0x1100)
+        let s3 = sh_off + 192;
+        buf[s3 + 4..s3 + 8].copy_from_slice(&1u32.to_le_bytes());
+        buf[s3 + 8..s3 + 16].copy_from_slice(&6u64.to_le_bytes());
+        buf[s3 + 16..s3 + 24].copy_from_slice(&0x1000u64.to_le_bytes());
+        buf[s3 + 32..s3 + 40].copy_from_slice(&0x100u64.to_le_bytes());
+        // Section 4: SHT_PROGBITS SHF_ALLOC|SHF_EXECINSTR at [0x2000, 0x2100)
+        let s4 = sh_off + 256;
+        buf[s4 + 4..s4 + 8].copy_from_slice(&1u32.to_le_bytes());
+        buf[s4 + 8..s4 + 16].copy_from_slice(&6u64.to_le_bytes());
+        buf[s4 + 16..s4 + 24].copy_from_slice(&0x2000u64.to_le_bytes());
+        buf[s4 + 32..s4 + 40].copy_from_slice(&0x100u64.to_le_bytes());
+
+        let elf = Elf64File::parse(&buf).unwrap();
+        // Covering sized symbol beats unsized label and overflowing wrap_big.
+        let m = elf.lookup_symbol(0x1018, 0).unwrap();
+        assert_eq!(m.name, b"cover_fn");
+        assert_eq!(m.offset, 8);
+        // Outside cover_fn, wrap_big matches by saturating range check.
+        let m = elf.lookup_symbol(0x1080, 0).unwrap();
+        assert_eq!(m.name, b"wrap_big");
+        // In a gap (SectionScope::Gap), unsized symbols in section 3/4 are skipped.
+        assert_eq!(
+            elf.lookup_symbol(0x1500, 0).map(|m| m.name),
+            Some(&b"wrap_big"[..])
+        );
+    }
 }

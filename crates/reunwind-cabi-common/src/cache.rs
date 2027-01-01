@@ -6,7 +6,7 @@
 use core::cell::UnsafeCell;
 use core::ffi::c_int;
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use reunwind_core::{UnwCachingPolicy, UnwindError};
 use reunwind_dwarf::{CfaRule, CfiRegState, RegRule};
@@ -490,6 +490,18 @@ impl RsCache {
         (shard_idx, ways)
     }
 
+    /// Snapshot the current live epoch value for validating [`FastTraceCache`] hits.
+    #[inline]
+    pub fn epoch_value(&self) -> u64 {
+        self.current_epoch()
+    }
+
+    /// Read the raw configured active-slot count (`0` means default [`RS_CACHE_ENTRIES`]).
+    #[inline]
+    pub fn active_slots_raw(&self) -> u32 {
+        self.active_slots.load(Ordering::Relaxed)
+    }
+
     /// Snapshot the current epoch; take it before the lookup whose result will be inserted.
     #[inline]
     pub fn epoch(&self) -> RsCacheEpoch {
@@ -658,13 +670,25 @@ impl RsCache {
         thread_tag: u64,
         extract: impl FnOnce(&UnwProcInfo, &CfiRegState) -> R,
     ) -> Option<R> {
+        self.read_fast_with_epoch(lookup_ip, thread_tag, extract)
+            .map(|(_, value)| value)
+    }
+
+    /// Like [`Self::read_fast`], also returning the exact live epoch verified under the shard lock
+    /// so callers can populate [`FastTraceCache`] without racing a concurrent flush.
+    pub fn read_fast_with_epoch<R>(
+        &self,
+        lookup_ip: u64,
+        thread_tag: u64,
+        extract: impl FnOnce(&UnwProcInfo, &CfiRegState) -> R,
+    ) -> Option<(u64, R)> {
         let (shard_idx, ways) = self.locate(lookup_ip, thread_tag);
         let guard = self.shards[shard_idx].try_lock()?;
         let cur_epoch = self.current_epoch();
         let way = guard.find_way(ways, cur_epoch, thread_tag, lookup_ip)?;
         let entry = guard.entry(way);
         let pi = entry.proc_info();
-        Some(extract(&pi, &entry.cfi))
+        Some((cur_epoch, extract(&pi, &entry.cfi)))
     }
 
     /// Copy a cached row straight from its slot to `row`. Initialize `row` and return
@@ -766,6 +790,198 @@ impl RsCache {
 }
 
 impl Default for RsCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Number of sets in [`FastTraceCache`] (power of two).
+pub const FAST_TRACE_SETS: usize = 256;
+
+/// Associativity of [`FastTraceCache`].
+pub const FAST_TRACE_WAYS: usize = 2;
+
+/// One seqlock-protected entry in [`FastTraceCache`].
+#[derive(Debug)]
+struct FastTraceSlot {
+    /// `0` = empty, odd = writer active, even > 0 = published snapshot.
+    seq: AtomicU64,
+    lookup_ip: AtomicU64,
+    epoch: AtomicU64,
+    thread_tag: AtomicU64,
+    payload: AtomicU64,
+}
+
+impl FastTraceSlot {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            lookup_ip: AtomicU64::new(0),
+            epoch: AtomicU64::new(0),
+            thread_tag: AtomicU64::new(0),
+            payload: AtomicU64::new(0),
+        }
+    }
+
+    #[inline(always)]
+    fn get(&self, cur_epoch: u64, thread_tag: u64, lookup_ip: u64) -> Option<u64> {
+        let s1 = self.seq.load(Ordering::Acquire);
+        if s1 == 0 || (s1 & 1) != 0 {
+            return None;
+        }
+        if self.lookup_ip.load(Ordering::Relaxed) != lookup_ip {
+            return None;
+        }
+        let ep = self.epoch.load(Ordering::Relaxed);
+        let tag = self.thread_tag.load(Ordering::Relaxed);
+        let payload = self.payload.load(Ordering::Relaxed);
+        // ISO C++11 §29.8 [atomics.fences] p3: pairs with the writer's Release fence
+        // between marking `seq` odd and writing payload atomics.
+        core::sync::atomic::fence(Ordering::Acquire);
+        if self.seq.load(Ordering::Relaxed) == s1 && ep == cur_epoch && tag == thread_tag {
+            Some(payload)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn store(&self, cur_epoch: u64, thread_tag: u64, lookup_ip: u64, payload: u64) {
+        let s = self.seq.load(Ordering::Relaxed);
+        if (s & 1) != 0 {
+            return;
+        }
+        if self
+            .seq
+            .compare_exchange(s, s.wrapping_add(1), Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        // ISO C++11 §29.8 [atomics.fences] p3: orders the odd `seq` store before payload writes.
+        core::sync::atomic::fence(Ordering::Release);
+        self.lookup_ip.store(lookup_ip, Ordering::Relaxed);
+        self.epoch.store(cur_epoch, Ordering::Relaxed);
+        self.thread_tag.store(thread_tag, Ordering::Relaxed);
+        self.payload.store(payload, Ordering::Relaxed);
+        let next = s.wrapping_add(2);
+        self.seq
+            .store(if next == 0 { 2 } else { next }, Ordering::Release);
+    }
+}
+
+/// Lock-free, epoch-validated 2-way set-associative cache of packed 64-bit backtrace rules.
+///
+/// Sits in front of [`RsCache`] for `unw_backtrace`: lookups take no shard lock or atomic RMW
+/// and validate against [`RsCache::epoch_value`], so `unw_flush_cache`, `UNW_CACHE_NONE`,
+/// `unw_set_cache_size`, and `_U_dyn_*` updates remain exact. Writes are nonblocking (a slot
+/// with an odd seqlock count is skipped), keeping signal-handler re-entrancy deadlock-free.
+/// All fields start at zero so static instances live in `.bss` (`20,736` bytes).
+/// Intentionally not reset across `fork()`; see `docs/intended-behaviour.md`.
+#[derive(Debug)]
+pub struct FastTraceCache {
+    sets: [[FastTraceSlot; FAST_TRACE_WAYS]; FAST_TRACE_SETS],
+    victims: [AtomicU8; FAST_TRACE_SETS],
+}
+
+impl FastTraceCache {
+    /// Create an empty, all-zero fast trace cache suitable for `.bss`.
+    pub const fn new() -> Self {
+        Self {
+            sets: [const { [const { FastTraceSlot::new() }; FAST_TRACE_WAYS] }; FAST_TRACE_SETS],
+            victims: [const { AtomicU8::new(0) }; FAST_TRACE_SETS],
+        }
+    }
+
+    // Knuth, TAOCP Vol. 3 §6.4: Fibonacci hashing with 64-bit golden-ratio odd multiplier.
+    #[inline(always)]
+    fn set_index(lookup_ip: u64, thread_tag: u64, set_mask: usize) -> usize {
+        (((lookup_ip ^ thread_tag).wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 56) as usize & set_mask
+    }
+
+    /// Compute `(set_mask, ways)` honoring [`RsCache::active_slots_raw`].
+    #[inline(always)]
+    pub fn geometry(active_slots_raw: u32) -> (usize, usize) {
+        if active_slots_raw == 0 {
+            (FAST_TRACE_SETS - 1, FAST_TRACE_WAYS)
+        } else if active_slots_raw == 1 {
+            (0, 1)
+        } else {
+            let sets = (active_slots_raw as usize >> 1)
+                .clamp(1, FAST_TRACE_SETS)
+                .next_power_of_two()
+                .min(FAST_TRACE_SETS);
+            (sets - 1, FAST_TRACE_WAYS)
+        }
+    }
+
+    /// Look up a packed 64-bit rule matching `(cur_epoch, thread_tag, lookup_ip)` without locking.
+    #[inline(always)]
+    pub fn get(
+        &self,
+        cur_epoch: u64,
+        thread_tag: u64,
+        lookup_ip: u64,
+        set_mask: usize,
+        ways: usize,
+    ) -> Option<u64> {
+        let idx = Self::set_index(lookup_ip, thread_tag, set_mask);
+        let set = &self.sets[idx];
+        if let Some(payload) = set[0].get(cur_epoch, thread_tag, lookup_ip) {
+            return Some(payload);
+        }
+        if ways > 1 {
+            return set[1].get(cur_epoch, thread_tag, lookup_ip);
+        }
+        None
+    }
+
+    /// Publish a packed 64-bit rule extracted under the [`RsCache`] epoch `cur_epoch`.
+    #[inline]
+    pub fn insert(
+        &self,
+        cur_epoch: u64,
+        thread_tag: u64,
+        lookup_ip: u64,
+        set_mask: usize,
+        ways: usize,
+        payload: u64,
+    ) {
+        let idx = Self::set_index(lookup_ip, thread_tag, set_mask);
+        let set = &self.sets[idx];
+        let way = if ways <= 1 {
+            0
+        } else {
+            let mut stale = None;
+            let mut target = None;
+            for (w, slot) in set.iter().enumerate() {
+                let s = slot.seq.load(Ordering::Relaxed);
+                if (s & 1) != 0 {
+                    continue;
+                }
+                let ep = slot.epoch.load(Ordering::Relaxed);
+                if ep == cur_epoch
+                    && slot.thread_tag.load(Ordering::Relaxed) == thread_tag
+                    && slot.lookup_ip.load(Ordering::Relaxed) == lookup_ip
+                {
+                    target = Some(w);
+                    break;
+                }
+                if stale.is_none() && ep != cur_epoch {
+                    stale = Some(w);
+                }
+            }
+            if let Some(w) = target.or(stale) {
+                w
+            } else {
+                usize::from(self.victims[idx].fetch_add(1, Ordering::Relaxed) & 1)
+            }
+        };
+        set[way].store(cur_epoch, thread_tag, lookup_ip, payload);
+    }
+}
+
+impl Default for FastTraceCache {
     fn default() -> Self {
         Self::new()
     }
@@ -1404,5 +1620,74 @@ mod tests {
         cache.flush(0, 0);
         assert!(cache.read_proc_info(0x4020, 7).is_none());
         assert_eq!(cache.read_fast(0x4020, 7, |p, _| p.start_ip), None);
+    }
+
+    #[test]
+    fn fast_trace_cache_hit_miss_flush_isolation_and_sizing() {
+        let cache = FastTraceCache::new();
+        let (mask, ways) = FastTraceCache::geometry(0);
+        assert_eq!((mask, ways), (FAST_TRACE_SETS - 1, FAST_TRACE_WAYS));
+        assert_eq!(cache.get(1, 0, 0x1000, mask, ways), None);
+
+        // Two distinct IPs forced into the same set via mask = 0 stay resident together (2-way).
+        cache.insert(1, 0, 0x1000, 0, 2, 0xaaaa);
+        cache.insert(1, 0, 0x2000, 0, 2, 0xbbbb);
+        assert_eq!(cache.get(1, 0, 0x1000, 0, 2), Some(0xaaaa));
+        assert_eq!(cache.get(1, 0, 0x2000, 0, 2), Some(0xbbbb));
+
+        // Thread tag and epoch isolation.
+        assert_eq!(cache.get(1, 7, 0x1000, 0, 2), None);
+        assert_eq!(cache.get(2, 0, 0x1000, 0, 2), None);
+
+        // In-place update replaces payload for same (epoch, tag, ip).
+        cache.insert(1, 0, 0x1000, 0, 2, 0xcccc);
+        assert_eq!(cache.get(1, 0, 0x1000, 0, 2), Some(0xcccc));
+        assert_eq!(cache.get(1, 0, 0x2000, 0, 2), Some(0xbbbb));
+
+        // Active size 1 limits cache to way 0 of set 0.
+        let (m1, w1) = FastTraceCache::geometry(1);
+        assert_eq!((m1, w1), (0, 1));
+        cache.insert(2, 0, 0x3000, m1, w1, 0x1111);
+        assert_eq!(cache.get(2, 0, 0x3000, m1, w1), Some(0x1111));
+        cache.insert(2, 0, 0x4000, m1, w1, 0x2222);
+        assert_eq!(cache.get(2, 0, 0x3000, m1, w1), None);
+        assert_eq!(cache.get(2, 0, 0x4000, m1, w1), Some(0x2222));
+
+        // Odd seq simulates an interrupted writer: both get and store skip it without blocking.
+        let slot = &cache.sets[0][0];
+        slot.seq.store(3, Ordering::Relaxed);
+        assert_eq!(slot.get(2, 0, 0x4000), None);
+        slot.store(2, 0, 0x5000, 0x9999);
+        assert_eq!(slot.seq.load(Ordering::Relaxed), 3);
+        assert_eq!(slot.lookup_ip.load(Ordering::Relaxed), 0x4000);
+        // Active size 4 gives 2 sets × 2 ways.
+        assert_eq!(FastTraceCache::geometry(4), (1, 2));
+    }
+
+    #[test]
+    fn fast_trace_cache_concurrent_readers_and_writers() {
+        const MAGIC: u64 = 0x55aa_55aa_55aa_55aa;
+        #[cfg(miri)]
+        const ITERS: u64 = 64;
+        #[cfg(not(miri))]
+        const ITERS: u64 = 5_000;
+
+        let cache = FastTraceCache::new();
+        std::thread::scope(|s| {
+            let cache_ref = &cache;
+            let reader = s.spawn(move || {
+                for i in 0..ITERS {
+                    let ip = 0x1000 + (i % 4);
+                    if let Some(payload) = cache_ref.get(1, 0, ip, 0, 1) {
+                        assert_eq!(payload, ip ^ MAGIC, "torn read for ip={ip:#x}");
+                    }
+                }
+            });
+            for i in 0..ITERS {
+                let ip = 0x1000 + (i % 4);
+                cache_ref.insert(1, 0, ip, 0, 1, ip ^ MAGIC);
+            }
+            reader.join().unwrap();
+        });
     }
 }

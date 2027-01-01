@@ -441,10 +441,11 @@ Code: [`MappedElf::map_file`](../crates/reunwind-os/src/maps.rs)
 
 ## Custom locks are not reset across `fork()`
 
-`DYN_INFO_LOCK`, `RsCacheShard`, and `ActiveForwards` do not register
-`pthread_atfork` handlers. Under POSIX.1-2017 `fork(2)`, a child forked from a
-multithreaded process may only call async-signal-safe functions before `exec`,
-and all unwind read paths (`dyn_try_read`, `RsCacheShard::try_lock`,
+`DYN_INFO_LOCK`, `RsCacheShard`, `FastTraceCache`, and `ActiveForwards` do not
+register `pthread_atfork` handlers. Under POSIX.1-2017 `fork(2)`, a child forked
+from a multithreaded process may only call async-signal-safe functions before
+`exec`, and all unwind read paths (`dyn_try_read`, `RsCacheShard::try_lock`,
+`FastTraceCache::get`/`insert` nonblocking seqlock slots,
 `ActiveForwards::enter`) are nonblocking and never wait on these locks.
 `_U_dyn_register` and `_U_dyn_cancel` are not async-signal-safe. Registering
 `pthread_atfork` would match neither libunwind nor `libc`-free initialization
@@ -453,6 +454,7 @@ linkage and DSO unloading.
 
 Code: [`DYN_INFO_LOCK`](../crates/reunwind-cabi-common/src/registry.rs),
 [`RsCacheShard`](../crates/reunwind-cabi-common/src/cache.rs),
+[`FastTraceCache`](../crates/reunwind-cabi-common/src/cache.rs),
 [`ActiveForwards`](../crates/reunwind-cabi-common/src/addr_space.rs)
 
 ## Decompressed `.debug_frame` sections are retained for process lifetime

@@ -22,5 +22,6 @@ pub use abi::{
 };
 pub use regs::{X86_64Regnum, is_fpreg, regname_cstr, regname_ptr};
 pub use remote::RsCache;
+pub use reunwind_cabi_common::cache::FastTraceCache;
 
 pub use reunwind_core::{ByteOrder, UnwindError};

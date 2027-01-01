@@ -4,8 +4,8 @@
 /* x86-64 .eh_frame_hdr fixture for the local libunwind.so.11. It supplies
    unw_get_proc_info_in_range directly, bypassing perf, which discards the table
    encoding, with independently encoded pointers and table pairs
-   (`eh-frame-hdr-encodings`), swapped entries (`eh-frame-hdr-scan-fallback`), a
-   function around a nested one (`overlapping-fdes`), an index with fewer pairs
+   (`eh-frame-hdr-encodings`), swapped entries (`eh-frame-hdr-scan-fallback`), nested
+   and duplicate-start records (`overlapping-fdes`), an index with fewer pairs
    than it declares, raw extended-length records, and readable FDEs or CIEs
    before the advertised start of .eh_frame. Also check a custom iterator
    with its own PT_DYNAMIC. scripts/diff-test.sh runs it against reunwind and, with --pinned,
@@ -136,6 +136,27 @@ static void nested_records(int pinned)
     }
 }
 
+/* overlapping-fdes: one covering FDE followed by eight empty ones with
+   the same key. The pinned search only tries the final empty record. */
+static void equal_starts(int pinned)
+{
+    enum { COUNT = 9, SIZE = 12 + 8 * COUNT, CIE = 88, FULL = CIE + 20, EMPTY = FULL + 20 };
+    memset(image, 0, sizeof(image));
+    assert(lookup(PCREL, DATAREL, 0, HEADER) == 0);
+    memmove(image + CIE, image + FRAME, 60);
+    relative(4, CIE, PCREL);
+    relative(FULL + 8, NEXT, PCREL);
+    relative(EMPTY + 8, NEXT, PCREL);
+    image[EMPTY + 12] = 0;
+    image[8] = COUNT;
+    for (int i = 0; i < COUNT; ++i) {
+        relative(12 + 8 * i, NEXT, DATAREL);
+        relative(16 + 8 * i, i ? EMPTY : FULL, DATAREL);
+    }
+    assert(lookup_image(SIZE) == (pinned ? -UNW_ENOINFO : 0));
+    memset(image, 0, sizeof(image));
+}
+
 /* LSB Core 5.0 §10.6.2: fde_count declares pairs that the supplied length
    may not hold. Only complete pairs are searched, so a function in one of
    them is found and any other is missing (libunwind commit d7a541f2). */
@@ -197,6 +218,7 @@ int main(int argc, char **argv)
     /* eh-frame-hdr-scan-fallback: the binary predecessor misses NEXT. */
     assert(lookup(PCREL, DATAREL, 1, HEADER) == (pinned ? -UNW_ENOINFO : 0));
     nested_records(pinned);
+    equal_starts(pinned);
     truncated_index();
     if (!pinned) {
         assert(lookup(PCREL, DATAREL, 0, HEADER) == 0);

@@ -510,6 +510,7 @@ fn search_neighbors<T>(
             _ => None,
         };
     }
+    let leftmost = nearby[0];
     // DEVIATION(overlapping-fdes, DWARF 5 §6.4.1): When a nested FDE ends
     // before the PC, continue with the entries before it, greatest start
     // first, so the rest of an enclosing function keeps its rows.
@@ -532,6 +533,40 @@ fn search_neighbors<T>(
                 if error != UnwindError::StopUnwind
                     && candidate.is_some_and(|(nearest, _)| start <= nearest) => {}
             result => return result,
+        }
+    }
+    // DEVIATION(overlapping-fdes, DWARF 5 §6.4.1): A covering FDE can
+    // precede many empty ones with the same start, as in Geekbench 4.
+    // Why: libunwind (commit f020b240) takes the last predecessor. If
+    // the whole left window shares its key, try the first equal entry
+    // too. Binary search keeps even an all-empty index logarithmic.
+    if *sorted
+        && insertion > NEIGHBORS
+        && let (Some((key, tried)), Some((left, _))) = (candidate, leftmost)
+        && key == left
+    {
+        let (mut lo, mut hi) = (0, insertion - NEIGHBORS);
+        let mut first = None;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match read(mid) {
+                Ok((start, _)) if start < key => lo = mid + 1,
+                Ok((start, addr)) if start == key => {
+                    first = Some(addr);
+                    hi = mid;
+                }
+                Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+                _ => return Err(UnwindError::NoInfo),
+            }
+        }
+        if let Some(addr) = first
+            && addr != tried
+        {
+            match resolve(addr) {
+                Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+                Err(_) => {}
+                ok => return ok,
+            }
         }
     }
     Err(UnwindError::NoInfo)
@@ -1912,6 +1947,61 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fde.start_ip, 0x1000 + 1_000_000 * 16);
+    }
+
+    #[test]
+    fn long_equal_starts_try_the_first_fde_in_logarithmic_reads() {
+        use core::cell::Cell;
+        // overlapping-fdes: a long function, eight or more empty records
+        // at its start, and a distinct successor. The last duplicate can
+        // also have a shorter, nonempty range of its own.
+        for count in [11, 1 << 20, u64::MAX] {
+            let find = |ip, complete, first| {
+                let reads = Cell::new(0);
+                search_entries(
+                    count,
+                    ip,
+                    complete,
+                    |i| {
+                        assert!(i < count);
+                        reads.set(reads.get() + 1);
+                        assert!(reads.get() <= 2 * (count.ilog2() + 1) + 6);
+                        let start = if i == 0 {
+                            0x1000
+                        } else if i == count - 1 {
+                            0x3000
+                        } else {
+                            0x2000
+                        };
+                        Ok((start, i))
+                    },
+                    |i| {
+                        if i == 1 {
+                            return first;
+                        }
+                        if i == count - 2 && ip == 0x2000 {
+                            return Ok(i);
+                        }
+                        Err(UnwindError::NoInfo)
+                    },
+                )
+            };
+            assert_eq!(find(0x2000, true, Ok(1)), Ok(count - 2));
+            assert_eq!(find(0x20ff, true, Ok(1)), Ok(1));
+            assert_eq!(find(0x20ff, false, Ok(1)), Err(UnwindError::NoInfo));
+            for err in [
+                UnwindError::NoInfo,
+                UnwindError::BadFrame,
+                UnwindError::StopUnwind,
+            ] {
+                let expected = if err == UnwindError::StopUnwind {
+                    err
+                } else {
+                    UnwindError::NoInfo
+                };
+                assert_eq!(find(0x2100, true, Err(err)), Err(expected));
+            }
+        }
     }
 
     #[test]

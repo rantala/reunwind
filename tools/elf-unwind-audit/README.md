@@ -39,6 +39,14 @@ need relocations. So are core files, and big-endian files other than s390x,
 which reunwind does not support. Counters that start with `skip:` give
 their number.
 
+For indexed, nonempty FDEs the audit checks the first and last byte at
+the target address width. `hdr:search-recovered` counts endpoints that
+the remote search finds after the binary predecessor misses.
+`rust-search_unwind_table-miss` counts remaining failures in executable
+ranges. Other endpoints are counted under `hdr:search-outside-exec`.
+These are metadata probes. The audit skips executable section contents,
+so it cannot confirm instruction-dependent SVE epilogue recovery.
+
 ## Run from the checkout
 
 To inspect a file without installing the CLI or use the repository's

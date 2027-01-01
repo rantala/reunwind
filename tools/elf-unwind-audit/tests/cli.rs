@@ -1121,3 +1121,57 @@ fn scan_only_deduplicates_identical_build_id_matches() {
         );
     }
 }
+
+/// LSB Core 5.0 §§10.6.1–2. A nonempty record and an empty record share
+/// a start. Only the first covers either endpoint of the function.
+#[test]
+fn search_audit_distinguishes_recovered_endpoints_from_misses() {
+    let dir = TempDir::new("search");
+    let sample = |key: u32, start: u32| {
+        // Data-relative pairs and a PC-relative pointer to the adjacent frame section.
+        let mut data = vec![1, 0x1b, 3, 0x3b];
+        for word in [24, 2, key, 48, key, 68] {
+            data.extend_from_slice(&word.to_le_bytes());
+        }
+        // DWARF 5 §6.4.1. zR, RIP return column and CFA = RSP + 8.
+        data.extend_from_slice(&[
+            16, 0, 0, 0, 0, 0, 0, 0, 1, b'z', b'R', 0, 1, 0x78, 16, 1, 0x1b, 0x0c, 7, 8,
+        ]);
+        for len in [16, 0] {
+            let at = data.len() as u32;
+            for word in [16, at + 4 - 28, start - (at + 8), len, 0] {
+                data.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        data.resize(0x90, 0);
+        let mut file = elf64(
+            |at| {
+                vec![
+                    (PT_LOAD, at, 0x1000, 0x90, 0x90),
+                    (PT_GNU_EH_FRAME, at, 0x1000, 28, 28),
+                ]
+            },
+            2,
+            &data,
+        );
+        file[68] = 5; // gABI §5, PF_R | PF_X.
+        file
+    };
+    let recovered = records(&dir.write("duplicate", &sample(0x80, 0x80)));
+    assert!(recovered.contains("hdr:search-recovered\t2"), "{recovered}");
+    assert!(
+        !recovered.contains("rust-search_unwind_table-miss"),
+        "{recovered}"
+    );
+    let missed = records(&dir.write("shifted", &sample(0x90, 0x80)));
+    assert!(
+        missed.contains("anom:rust-search_unwind_table-miss\t2"),
+        "{missed}"
+    );
+    let outside = records(&dir.write("outside", &sample(0x120, 0x100)));
+    assert!(outside.contains("hdr:search-outside-exec\t2"), "{outside}");
+    assert!(
+        !outside.contains("rust-search_unwind_table-miss"),
+        "{outside}"
+    );
+}

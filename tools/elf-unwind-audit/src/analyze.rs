@@ -6,11 +6,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
-use reunwind_core::{ByteOrder, MemoryAccess};
+use reunwind_core::{ByteOrder, MemoryAccess, UnwindError};
 use reunwind_dwarf::{
     CfiRegState, DebugFrameSection, FdeInfo, PointerBases, TableFormat, evaluate_cfi,
     evaluate_cfi_ranges, parse_cie, parse_fde, read_encoded_pointer, read_encoded_scalar,
-    search_unwind_table,
+    search_remote_unwind_table, search_unwind_table_sized,
 };
 
 use crate::cfi::{self, Kind, NRow, ProgCtx, RawRecord};
@@ -457,7 +457,7 @@ fn audit_elf(ctx: &mut Ctx, path: &Path, elf: &Elf, opts: &Opts) {
 
     if let Some(h) = hdr_addr {
         let eh = sections.iter().find(|s| s.kind == Kind::Eh);
-        audit_eh_frame_hdr(ctx, &img, h, hdr_size, eh, &bases);
+        audit_eh_frame_hdr(ctx, &img, h, hdr_size, eh, &bases, &exec);
     }
 
     if elf.machine == elf::EM_ARM && !debug_only {
@@ -489,7 +489,8 @@ fn producers(data: &[u8]) -> BTreeSet<String> {
 }
 
 /// Build the loaded image: every `PT_LOAD` segment's file contents, except that executable
-/// sections are left as untouched zero pages (they are never read and would cost memory).
+/// sections are left as untouched zero pages. As with metadata-only readers,
+/// instruction-dependent SVE epilogue recovery is unavailable for those sections.
 /// Segments that cannot be loaded are left out and reported.
 fn build_image(ctx: &mut Ctx, elf: &Elf) -> Image {
     let mut img = Image::new(elf.endian);
@@ -1394,6 +1395,7 @@ fn audit_eh_frame_hdr(
     hsize: u64,
     eh: Option<&CfiSection>,
     bases: &PointerBases,
+    exec: &[(u64, u64)],
 ) {
     let head = img.slice(hdr, 4.min(hsize)).unwrap_or(&[]);
     let Some(end) = hdr.checked_add(hsize) else {
@@ -1602,23 +1604,49 @@ fn audit_eh_frame_hdr(
         .filter(|f| f.info.end_ip > f.info.start_ip && in_table.contains(&f.info.fde_addr))
     {
         for ip in [f.info.start_ip, f.info.end_ip - 1] {
-            let got = search_unwind_table(img, table, count, hdr, format, ip);
-            let ok = match got {
-                Ok(a) => by_addr
-                    .get(&a)
-                    .is_some_and(|g| g.info.start_ip <= ip && ip < g.info.end_ip),
-                Err(_) => false,
+            if !in_exec(exec, ip) {
+                // Already reported as an invalid range above. This cannot
+                // represent a sampled instruction pointer in this object.
+                ctx.count("hdr:search-outside-exec", 1);
+                continue;
+            }
+            let covers = |addr| {
+                let fde = &by_addr.get(&addr).ok_or(UnwindError::BadFrame)?.info;
+                (fde.start_ip..fde.end_ip)
+                    .contains(&ip)
+                    .then_some(())
+                    .ok_or(UnwindError::NoInfo)
             };
-            if !ok {
+            let raw =
+                search_unwind_table_sized(img, table, count, hdr, format, ip, bases.addr_size);
+            if raw.and_then(covers).is_ok() {
+                continue;
+            }
+            // Only retry a missed endpoint. The remote API checks adjacent
+            // entries and the actual header extent without assuming it can
+            // scan the entire section. Reuse the records parsed above.
+            let result = search_remote_unwind_table(
+                img,
+                table,
+                count,
+                hdr,
+                format,
+                ip,
+                bases.addr_size,
+                covers,
+            );
+            if let Err(error) = result {
                 ctx.anom(
                     "rust-search_unwind_table-miss",
                     ip,
                     format!(
-                        "FDE@{:#x} [{:#x},{:#x}) -> {got:?}",
+                        "FDE@{:#x} [{:#x},{:#x}) candidate {raw:?}, remote {error:?}",
                         f.off, f.info.start_ip, f.info.end_ip
                     ),
                     &[],
                 );
+            } else {
+                ctx.count("hdr:search-recovered", 1);
             }
         }
     }

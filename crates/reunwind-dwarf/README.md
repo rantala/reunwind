@@ -81,18 +81,19 @@ pointers. DWARF64 `.debug_frame` uses eight bytes for both fields.
 Header counts and FDE lengths retain their encoded width on ELF32.
 A caller-supplied index must contain every declared pair. With record
 bounds, `EhFrameHdr::find_fde` verifies an enclosing match by scanning
-for a nearer covering FDE omitted from the index. When a decoded FDE
-disagrees with its index key, a miss or a hit past the function start
-also triggers a scan. A caller supplying
-only the index has no bounds for a section scan. In that case
-`EhFrameHdr::find_fde` and `search_remote_fde` use the observed key
-displacement to retry the binary search. For a PC below the first key,
-they compare that key with its record to check for a forward shift.
-If the retry fails, they check each indexed record in tables of at most
-1,024 entries. Both retries require a known index extent and a record
-covering the original PC. If a stale predecessor or its neighbor already
-covers the PC, the retry can select a closer nested function. An unreadable record
-leaves the verified match intact. Ordinary gaps in a full index still
+for a nearer covering FDE omitted from the index.
+
+When a decoded FDE disagrees with its index key, `EhFrameHdr::find_fde`
+and `search_remote_fde` first retry the binary search using the observed
+displacement. For a PC below the first key, they compare that key with
+its record to check for a forward shift. Every candidate must cover the
+original PC. Even if a stale predecessor or its neighbor already covers
+the PC, the retry can select a closer nested function. An unreadable
+record leaves a verified match intact.
+
+If the retry fails, a reader with record bounds scans the section.
+A reader with only the index can check each indexed record in tables
+of at most 1,024 entries. Ordinary gaps in a full index still
 cost a binary search and a few nearby entries.
 If the missed start fills the preceding window, a second binary search
 checks the first equal key for a covering FDE before a run of empty ones.

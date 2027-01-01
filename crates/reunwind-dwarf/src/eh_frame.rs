@@ -1077,6 +1077,19 @@ impl EhFrameHdr {
                 table_entry_size(table.encoding, bases.addr_size).ok_or(UnwindError::NoInfo)?;
             let mut probe = IndexProbe::default();
             let read = |idx| read_table_entry(mem, table, size, idx, &header_bases);
+            // Neighbor probes and a shifted retry often share a CIE.
+            let mut last_cie = None;
+            let mut decode = |key, addr| {
+                parse_fde_within(
+                    mem,
+                    addr,
+                    records.clone(),
+                    false,
+                    Some(key),
+                    bases,
+                    &mut last_cie,
+                )
+            };
             let result = search_entries_within(
                 table.count,
                 ip,
@@ -1084,30 +1097,36 @@ impl EhFrameHdr {
                 || Ok(Some(table.count)),
                 read,
                 |key, addr| {
-                    let fde = parse_fde_within(
-                        mem,
-                        addr,
-                        records.clone(),
-                        false,
-                        Some(key),
-                        bases,
-                        &mut None,
-                    )?;
+                    let fde = decode(key, addr)?;
                     probe.observe(key, &fde);
                     covering(fde, ip)
                 },
             );
             if probe.needs_retry(ip, &result) {
                 probe.check_first(mem, table.count, read, records.clone(), bases)?;
-                if scan_range.is_none()
-                    && let Some(shifted) = probe.shifted_ip(ip, bases.addr_size)
-                {
-                    let retry =
-                        search_stale_index(table.count, ip, shifted, read, mem, records, bases);
-                    return prefer_covering(result, retry);
-                }
-                if scan_range.is_some() && result.is_ok() {
-                    return prefer_covering(result, scan());
+                if let Some(shifted) = probe.shifted_ip(ip, bases.addr_size) {
+                    if scan_range.is_none() {
+                        let retry =
+                            search_stale_index(table.count, ip, shifted, read, mem, records, bases);
+                        return prefer_covering(result, retry);
+                    }
+                    // A local read can cost a syscall. Try the displaced
+                    // predecessor before walking the section. A miss may
+                    // mean the linker omitted a nearer record, so leave
+                    // enclosing neighbors to the bounded section walk.
+                    let retry = search_entries_within(
+                        table.count,
+                        shifted,
+                        false,
+                        || Ok(None),
+                        read,
+                        |key, addr| covering(decode(key, addr)?, ip),
+                    );
+                    return match retry {
+                        Err(UnwindError::StopUnwind) => Err(UnwindError::StopUnwind),
+                        Ok(_) => prefer_covering(result, retry),
+                        Err(_) => prefer_covering(result, scan()),
+                    };
                 }
             }
             // DEVIATION(eh-frame-hdr-scan-fallback, LSB 5.0 §10.6.2): A

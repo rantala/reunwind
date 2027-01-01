@@ -26,6 +26,7 @@ const LEN: u64 = 16;
 
 struct Image {
     bytes: Vec<u8>,
+    count: u64,
     order: ByteOrder,
     base: u64,
     header: u64,
@@ -43,6 +44,17 @@ impl Image {
         frame_first: bool,
         shift: i64,
     ) -> Self {
+        Self::with_count(order, width, format, frame_first, shift, COUNT)
+    }
+
+    fn with_count(
+        order: ByteOrder,
+        width: u8,
+        format: TableFormat,
+        frame_first: bool,
+        shift: i64,
+        count: u64,
+    ) -> Self {
         // On ELF32, the displacements cross address zero. On ELF64 the
         // full load bias must survive both the index and record reads.
         let base = if width == 4 {
@@ -50,15 +62,16 @@ impl Image {
         } else {
             0x5555_0000_0000
         };
-        let code = (base + 0x11000) & crate::address_mask(width);
-        let frame_size = (COUNT + 1) * RECORD;
-        let header_size = PREFIX + COUNT * format.entry_size();
+        let frame_size = (count + 1) * RECORD;
+        let header_size = PREFIX + count * format.entry_size();
+        let code = (base + 0x11000.max(frame_size + header_size)) & crate::address_mask(width);
         let (header, frame) = if frame_first {
             (base + frame_size, base)
         } else {
             (base, base + header_size)
         };
         let mut out = Self {
+            count,
             bytes: std::vec![0; (frame_size + header_size) as usize],
             order,
             base,
@@ -86,7 +99,7 @@ impl Image {
             ],
         );
         out.word(header + 4, frame.wrapping_sub(header + 4), 4);
-        out.word(header + 8, COUNT, 4);
+        out.word(header + 8, count, 4);
         // DWARF 5 §6.4.1. The FDE always has 4-byte PC and range fields.
         out.word(frame, RECORD - 4, 4);
         out.put(
@@ -103,7 +116,7 @@ impl Image {
                 DW_EH_PE_PCREL | DW_EH_PE_SDATA4,
             ],
         );
-        for i in 0..COUNT {
+        for i in 0..count {
             let start = code + STEP * i;
             let fde = frame + (i + 1) * RECORD;
             out.pair(i, start.wrapping_add_signed(shift), fde);
@@ -142,7 +155,7 @@ impl Image {
         search_remote_fde(
             mem,
             self.header + PREFIX,
-            COUNT,
+            self.count,
             self.header,
             self.format,
             ip,
@@ -154,7 +167,7 @@ impl Image {
         parse_eh_frame_hdr(
             &self.memory(),
             self.header,
-            self.header + PREFIX + COUNT * self.format.entry_size(),
+            self.header + PREFIX + self.count * self.format.entry_size(),
             &self.bases,
         )
         .unwrap()
@@ -348,6 +361,70 @@ impl MemoryAccess for Accesses<'_> {
         self.check()?;
         self.mem.read_u64(addr)
     }
+}
+
+#[test]
+fn bounded_shifted_lookup_retries_in_logarithmic_reads() {
+    // eh-frame-hdr-scan-fallback. Local memory may need a syscall per
+    // read. Avoid walking the section both when the first predecessor
+    // covers the PC and when it misses.
+    let count = if cfg!(miri) { 64 } else { 20_000 };
+    let image = Image::with_count(
+        ByteOrder::Little,
+        8,
+        TableFormat::Sdata4Segbase,
+        false,
+        8,
+        count,
+    );
+    let header = image.parsed();
+    let bounds = Some((image.frame, image.frame + (count + 1) * RECORD));
+    let mut access = Accesses {
+        mem: image.memory(),
+        count: Cell::new(0),
+        fail_at: 0,
+        error: UnwindError::StopUnwind,
+    };
+    // Two binary searches of two-word entries plus a fixed allowance
+    // for the neighbor window and decoding the selected CIEs and FDEs.
+    let budget = 4 * (count.ilog2() as usize + 1) + 80;
+    for (i, offset) in [(count - 1, 9), (count - 1, 1), (0, 1)] {
+        let start = image.code + i * STEP;
+        let ip = start + offset;
+        access.fail_at = 0;
+        let found = header.find_fde(&access, bounds, &image.bases, ip).unwrap();
+        assert_eq!((found.start_ip, found.end_ip), (start, start + LEN));
+        let reads = access.count.replace(0);
+        assert!(
+            reads <= budget,
+            "{reads} reads for {count} entries at {ip:#x}"
+        );
+        access.fail_at = reads;
+        assert_eq!(
+            header.find_fde(&access, bounds, &image.bases, ip),
+            Err(UnwindError::StopUnwind)
+        );
+        assert_eq!(access.count.replace(0), reads);
+    }
+}
+
+#[test]
+fn bounded_shifted_lookup_scans_when_the_index_omits_the_record() {
+    // eh-frame-hdr-scan-fallback. Keep the keys sorted, but make the
+    // final pair point at the preceding record instead of the last one.
+    let mut image = Image::new(ByteOrder::Little, 8, TableFormat::Sdata4Segbase, false, 8);
+    let last = image.code + STEP * (COUNT - 1);
+    image.pair(COUNT - 1, last + 8, image.frame + (COUNT - 1) * RECORD);
+    let mem = image.memory();
+    let header = image.parsed();
+    let bounds = Some((image.frame, image.frame + (COUNT + 1) * RECORD));
+    let ip = last + 1;
+    assert_eq!(
+        header.find_fde(&mem, None, &image.bases, ip),
+        Err(UnwindError::NoInfo)
+    );
+    let found = header.find_fde(&mem, bounds, &image.bases, ip).unwrap();
+    assert_eq!((found.start_ip, found.end_ip), (last, last + LEN));
 }
 
 #[test]

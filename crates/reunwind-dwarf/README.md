@@ -63,6 +63,13 @@ delegates pointer signing to `RegisterReader::aarch64_sign`. The default
 method returns `BadVersion`, so a reader that can sign must override it.
 Expressions with a 4-byte address size always reject the operation.
 
+An offset-only CFA update normally leaves an expression in force. For
+an AArch64 SVE epilogue, the evaluator recognizes an expression of the
+form `SP + VG * scale + fixed`. If the offset equals the fixed part and
+the code at the row boundary shows corresponding `ADDVL SP, SP, #n` and
+`ADD SP, SP, #fixed` instructions, the new rule is `SP + fixed`.
+A reader without access to the code keeps the expression.
+
 Reserved initial lengths from `0xfffffff0` through `0xfffffffe` return
 `BadFrame`. The escape `0xffffffff` introduces a 64-bit length.
 Extended-length `.eh_frame` records have four-byte CIE identifiers and

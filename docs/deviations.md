@@ -904,6 +904,14 @@ Both value-offset instructions restore a register to CFA plus the factored offse
 
 Code: `crates/reunwind-dwarf/src/cfi.rs`, `crates/reunwind-dwarf/src/frame.rs`
 
+## `aarch64-sve-epilogue` (DWARF 5 §6.4.2.2)
+
+Some AArch64 producers use an offset-only update to switch from a scalable CFA expression back to SP + fixed. Accept it only between matching ADDVL and ADD instructions. Otherwise retain the expression as usual.
+
+**Why:** libunwind ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) retains the full expression even after SP has been advanced, double counting the variable allocation in the caller's SP (observed in Gurobi 14). No VG value is needed once the scalable allocation has been released.
+
+Code: `crates/reunwind-dwarf/src/cfi.rs`
+
 ## `eh-frame-hdr-encodings` (LSB 5.0 §10.6.2)
 
 Decode both the pointer and table with their stated encodings (§10.5.1). Direct x86-64 range lookup recovers `eh-hdr-pcrel` where pinned libunwind fails. Both libraries handle `eh-hdr-datarel` in that API.

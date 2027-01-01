@@ -801,7 +801,19 @@ where
                         let off = read_uleb128(mem, &mut cur, Some(end))?;
                         let off_i64 = i64::try_from(off).map_err(|_| UnwindError::BadFrame)?;
                         cfa_offset = off_i64;
-                        state.cfa = with_cfa_offset(state.cfa, off_i64);
+                        state.cfa = match state.cfa {
+                            CfaRule::Expression { addr, len }
+                                if !is_cie
+                                    && sve_stack_restored(mem, fde, *loc, addr, len, off)? =>
+                            {
+                                // AADWARF64 §4.1: SP is column 31.
+                                CfaRule::RegisterOffset {
+                                    reg: 31,
+                                    offset: off_i64,
+                                }
+                            }
+                            cfa => with_cfa_offset(cfa, off_i64),
+                        };
                     }
                     DW_CFA_DEF_CFA_EXPRESSION => {
                         let len = read_uleb128(mem, &mut cur, Some(end))?;
@@ -940,6 +952,59 @@ where
     }
 
     Ok(0)
+}
+
+// DEVIATION(aarch64-sve-epilogue, DWARF 5 §6.4.2.2): Some AArch64
+// producers use an offset-only update to switch from a scalable CFA
+// expression back to SP + fixed. Accept it only between matching ADDVL
+// and ADD instructions. Otherwise retain the expression as usual.
+// Why: libunwind (commit 80cf9885) retains the full expression even
+// after SP has been advanced, double counting the variable allocation
+// in the caller's SP (observed in Gurobi 14). No VG value is needed
+// once the scalable allocation has been released.
+#[inline(never)]
+fn sve_stack_restored<M: MemoryAccess + ?Sized>(
+    mem: &M,
+    fde: &FdeInfo,
+    loc: u64,
+    addr: u64,
+    len: u64,
+    offset: u64,
+) -> Result<bool, UnwindError> {
+    // AADWARF64 §4.1 (LR = 30). Arm ARM DDI 0487, A64 instructions
+    // are four bytes. Both instructions must belong to this function.
+    if fde.cie.return_addr_reg != 30
+        || fde.cie.addr_size != 8
+        || !(10..=12).contains(&len)
+        || !(1..=0xfff).contains(&offset)
+        || loc % 4 != 0
+        || loc.saturating_sub(fde.start_ip) < 4
+        || fde.end_ip.saturating_sub(loc) < 4
+    {
+        return Ok(false);
+    }
+    let mut expr = [0; 12];
+    let expr = &mut expr[..len as usize];
+    let mut code = [0; 8];
+    let mut probe = || -> Result<bool, UnwindError> {
+        mem.read_bytes(addr, expr)?;
+        let Some(n) = crate::expr::sve_cfa_vector_lengths(expr, offset as u32) else {
+            return Ok(false);
+        };
+        // Arm ARM DDI 0487, "ADDVL" (positive imm6 in bits 10:5)
+        // and "ADD (immediate)" (unshifted imm12 in bits 21:10).
+        // Both use SP for both operands. A64 instructions are little endian.
+        let addvl = 0x043f_501fu32 | (n << 5);
+        let add = 0x9100_03ffu32 | ((offset as u32) << 10);
+        mem.read_bytes(loc - 4, &mut code)?;
+        Ok(code[..4] == addvl.to_le_bytes() && code[4..] == add.to_le_bytes())
+    };
+    // Metadata-only accessors need not supply code. Honor an explicit
+    // request to end the walk even on these optional reads.
+    match probe() {
+        Err(UnwindError::StopUnwind) => Err(UnwindError::StopUnwind),
+        result => Ok(result.unwrap_or(false)),
+    }
 }
 
 /// Apply `DW_CFA_def_cfa_offset` / `DW_CFA_def_cfa_offset_sf` to the CFA rule `cfa`.
@@ -1438,6 +1503,65 @@ mod tests {
             insns_start: insns,
             insns_end: insns + fde_insns.len() as u64,
         }
+    }
+
+    #[test]
+    fn sve_epilogue_requires_matching_instructions_and_expression() {
+        // aarch64-sve-epilogue. DWARF 5 §§2.5.1, 6.4.2 and AADWARF64 §4.1.
+        // SP + VG * 8 + 160, then two offset-only updates after ADDVL and ADD.
+        let program = [
+            0x0f, 11, 0x8f, 0, 0x92, 46, 0, 0x38, 0x1e, 0x23, 0xa0, 1, 0x22, 0x44, 0x0e, 0xa0, 1,
+            0x44, 0x0e, 0,
+        ];
+        let mut buf = [0; 64];
+        let mut fde = fde_in(&mut buf, &[], &program, -8, 30);
+        fde.start_ip = 0x7020;
+        fde.initial_location = fde.start_ip;
+        fde.end_ip = fde.start_ip + 12;
+        // Arm ARM DDI 0487, ADDVL SP, SP, #1 and ADD SP, SP, #160.
+        buf[32..36].copy_from_slice(&0x043f503fu32.to_le_bytes());
+        buf[36..40].copy_from_slice(&0x910283ffu32.to_le_bytes());
+        let bases = PointerBases::new_64(None);
+        let expr = CfaRule::Expression {
+            addr: 0x7002,
+            len: 11,
+        };
+        let mem = SliceMemory::new(0x7000, &buf);
+        let expected = [
+            expr,
+            CfaRule::RegisterOffset {
+                reg: 31,
+                offset: 160,
+            },
+            CfaRule::RegisterOffset { reg: 31, offset: 0 },
+        ];
+        let mut n = 0;
+        evaluate_cfi_ranges(&mem, &fde, &bases, |start, _, state| {
+            assert_eq!(state.cfa, expected[n]);
+            assert_eq!(
+                evaluate_cfi(&mem, &fde, start, &bases).unwrap().cfa,
+                state.cfa
+            );
+            n += 1;
+            0
+        })
+        .unwrap();
+        assert_eq!(n, expected.len());
+
+        // A different VG factor, offset, register or instruction cannot
+        // justify replacing an expression. A metadata-only reader also
+        // keeps the expression when it cannot supply the instructions.
+        for at in [5, 7, 10, 15, 32, 36] {
+            let mut changed = buf;
+            changed[at] ^= 1;
+            let mem = SliceMemory::new(0x7000, &changed);
+            assert_eq!(evaluate_cfi(&mem, &fde, 0x7028, &bases).unwrap().cfa, expr);
+        }
+        let short = SliceMemory::new(0x7000, &buf[..39]);
+        assert_eq!(
+            evaluate_cfi(&short, &fde, 0x7024, &bases).unwrap().cfa,
+            expr
+        );
     }
 
     #[test]

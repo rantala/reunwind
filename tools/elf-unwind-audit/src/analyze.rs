@@ -216,7 +216,7 @@ fn audit_elf(ctx: &mut Ctx, path: &Path, elf: &Elf, opts: &Opts) {
             ".gnu_debugdata" => feature("gnu_debugdata"),
             ".sframe" => feature("sframe"),
             ".ARM.exidx" => feature("arm_exidx"),
-            ".ARM.extab" => feature("arm_extab"),
+            _ if s.is_arm_extab() => feature("arm_extab"),
             ".gnu_debuglink" => feature("gnu_debuglink"),
             ".gnu_debugaltlink" => feature("gnu_debugaltlink"),
             ".symtab" => feature("symtab"),

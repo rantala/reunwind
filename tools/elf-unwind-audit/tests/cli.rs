@@ -104,13 +104,17 @@ fn elf64_sections(sections: &[(&[u8], u32, &[u8])]) -> Vec<u8> {
 /// A little-endian Arm shared object. One segment at address 0 holds `.text` (32 bytes at
 /// 0x100), `.ARM.exidx` at 0x120 and, if given, `.ARM.extab` at 0x160.
 fn arm_elf(exidx: &[u32], extab: Option<&[u32]>) -> Vec<u8> {
+    arm_elf_with_extra(exidx, extab, None)
+}
+
+fn arm_elf_with_extra(exidx: &[u32], extab: Option<&[u32]>, extra: Option<(u32, u32)>) -> Vec<u8> {
     let words = |words: &[u32]| {
         words
             .iter()
             .flat_map(|w| w.to_le_bytes())
             .collect::<Vec<_>>()
     };
-    let names = b"\0.text\0.ARM.exidx\0.ARM.extab\0.shstrtab\0";
+    let names = b"\0.text\0.ARM.exidx\0.ARM.extab\0.shstrtab\0.ARM.extab__lcxx_override\0";
     let extab = extab.map(words);
     let end = 0x160 + extab.as_ref().map_or(0, Vec::len) as u32;
     let mut out = b"\x7fELF\x01\x01\x01".to_vec();
@@ -120,7 +124,8 @@ fn arm_elf(exidx: &[u32], extab: Option<&[u32]>) -> Vec<u8> {
         out[at..at + data.len()].copy_from_slice(data);
     };
     put(16, &words(&[3 | 40 << 16, 1, 0, 52, 0x300, 0x0500_0000]));
-    put(40, &words(&[52 | 32 << 16, 1 | 40 << 16, 5 | 4 << 16]));
+    let count = if extra.is_some() { 6 } else { 5 };
+    put(40, &words(&[52 | 32 << 16, 1 | 40 << 16, count | 4 << 16]));
     // PT_LOAD: offset, vaddr, paddr, filesz, memsz, flags. The code ends the RX segment.
     put(52, &words(&[PT_LOAD, 0, 0, 0, 0x200, 0x200, 4, 4]));
     let exidx = words(exidx);
@@ -141,6 +146,13 @@ fn arm_elf(exidx: &[u32], extab: Option<&[u32]>) -> Vec<u8> {
     {
         put(0x300 + 40 * i, &words(header));
         put(0x300 + 40 * i + 24, &[0; 16]);
+    }
+    if let Some((flags, kind)) = extra {
+        put(end as usize, &words(&[0x80b0_b0b0]));
+        put(
+            0x300 + 40 * 5,
+            &words(&[39, kind, flags, end, end, 4, 0, 0, 4, 0]),
+        );
     }
     out
 }
@@ -401,6 +413,12 @@ fn arm_exidx_entries_are_checked() {
     let same = table(entry(0, 0x110, None), entry(1, 0x111, None));
     let extab = table(entry(0, 0x100, None), entry(1, 0x110, Some(0x160)));
     let one_more = Some(&[0x8101_b0b0, 0xb0b0_b0b0][..]);
+    // Put the second compact entry in a separate section immediately after the first.
+    // The entire range is readable in the segment even when a record crosses sections.
+    let split = |target, flags, kind| {
+        let index = table(entry(0, 0x100, None), entry(1, 0x110, Some(target)));
+        arm_elf_with_extra(&index, Some(&[0x8101_b0b0]), Some((flags, kind)))
+    };
     for (name, file, expected) in [
         ("inline", arm_elf(&inline, None), None),
         (
@@ -414,6 +432,22 @@ fn arm_exidx_entries_are_checked() {
             Some("anom:arm-exidx-duplicate-fn"),
         ),
         ("extab", arm_elf(&extab, one_more), None),
+        ("split", split(0x164, 2, 1), None),
+        (
+            "crosses",
+            split(0x160, 2, 1),
+            Some("anom:arm-extab-entry-truncated"),
+        ),
+        (
+            "nonalloc",
+            split(0x164, 0, 1),
+            Some("anom:arm-exidx-extab-pointer-outside-extab"),
+        ),
+        (
+            "nobits",
+            split(0x164, 2, 8),
+            Some("anom:arm-exidx-extab-pointer-outside-extab"),
+        ),
         (
             "short",
             arm_elf(&extab, one_more.map(|words| &words[..1])),

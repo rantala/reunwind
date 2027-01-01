@@ -96,7 +96,9 @@ pub fn audit_exidx(
             &[],
         );
     }
-    let extab = elf.section(".ARM.extab");
+    // Keep section boundaries even when the linker places tables back to back.
+    let mut extabs: Vec<_> = elf.sections.iter().filter(|s| s.is_arm_extab()).collect();
+    extabs.sort_unstable_by_key(|s| s.addr);
     let n = size / 8;
     ctx.count("n:exidx", n);
     let mut prev: Option<u64> = None;
@@ -182,8 +184,10 @@ pub fn audit_exidx(
             format!("inline:{k}")
         } else {
             let t = prel31(e + 4, w1);
+            let end = extabs.partition_point(|s| s.addr <= t);
+            let extab = extabs[..end].last().filter(|s| t < s.addr_end());
             match extab {
-                Some(x) if t < x.addr || t >= x.addr_end() => ctx.anom(
+                None if !extabs.is_empty() => ctx.anom(
                     "arm-exidx-extab-pointer-outside-extab",
                     e,
                     format!("entry {i}: -> {t:#x}"),
@@ -202,8 +206,8 @@ pub fn audit_exidx(
                     let words = u64::from(additional_words(h));
                     // Offset of the last word. Addresses are 32 bits, so this cannot overflow.
                     let last = t + 4 * words;
-                    if extab.is_some_and(|x| last.saturating_add(4) > x.addr_end())
-                        || img.read_u32(last).is_err()
+                    if extab.is_some_and(|x| last + 4 > x.addr_end())
+                        || img.slice(t, last + 4 - t).is_none()
                     {
                         ctx.anom(
                             "arm-extab-entry-truncated",

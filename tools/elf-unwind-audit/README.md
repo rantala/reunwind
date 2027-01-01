@@ -7,7 +7,9 @@ Command-line tool for inspecting ELF unwind metadata on Unix. Use `file`
 to print records for named binaries or `scan` to walk a directory tree.
 It decodes DWARF CFI in-process. It also checks Arm EHABI tables, executes
 their instructions and compares the result with any `.debug_frame` rows of the
-same functions. GNU `readelf`
+same functions. Each compact out-of-line entry must fit in one allocated,
+file-backed Arm exception table, including when a linker retains separate
+sections such as `.ARM.extab__lcxx_override`. GNU `readelf`
 and LLVM `llvm-dwarfdump` provide optional CFI row comparisons. Pass
 `--no-readelf --no-llvm` to use only the audit CLI's parsers.
 

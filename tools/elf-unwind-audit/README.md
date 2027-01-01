@@ -24,6 +24,9 @@ elf-unwind-audit scan --out audit-results /usr/bin
 ```
 
 A scan writes `records.tsv` and `summary.txt` under the output directory.
+By default `scan` skips byte-identical copies with the same GNU build ID.
+It keeps stripped and unstripped variants even when their IDs match.
+Pass `--no-dedup` to include copies. Hard links are always counted once.
 Use `--root DIR` to resolve debuginfo from a separate filesystem tree.
 The supervisor isolates files in worker processes and records failures and
 timeouts. The exit status is 1 if a file was not analyzed, a worker died or

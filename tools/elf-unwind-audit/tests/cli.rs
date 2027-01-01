@@ -1075,3 +1075,49 @@ fn empty_gnu_build_id_note_is_ignored_in_section_and_phdr() {
     let phdr_text = records(&dir.write("phdr", &phdr_file));
     assert!(!phdr_text.contains("build_id:0"), "{phdr_text}");
 }
+
+/// A post-link strip can change the unwind sections without replacing the GNU build ID.
+#[test]
+fn scan_only_deduplicates_identical_build_id_matches() {
+    let dir = TempDir::new("build-id");
+    let mut note = [4u32, 4, 3].map(u32::to_le_bytes).concat();
+    note.extend_from_slice(b"GNU\0abcd");
+    // gABI §4, section types SHT_NOTE and SHT_PROGBITS.
+    let with_frame = |byte| {
+        elf64_sections(&[
+            (b".note.gnu.build-id", 7, &note),
+            (b".debug_frame", 1, &[byte; 8]),
+        ])
+    };
+    let first = dir.write("first", &with_frame(1));
+    let second = dir.write("second", &with_frame(2));
+    let copy = dir.write("copy", &with_frame(2));
+    let stripped = dir.write(
+        "stripped",
+        &elf64_sections(&[(b".note.gnu.build-id", 7, &note)]),
+    );
+    for (name, dedup) in [("default", true), ("all", false)] {
+        let out = dir.0.join(name);
+        let mut args = vec!["scan", "--jobs", "3", "--out", out.to_str().unwrap()];
+        if !dedup {
+            args.push("--no-dedup");
+        }
+        let status = audit(&args, &[&first, &second, &copy, &stripped]);
+        assert!(
+            status.status.success(),
+            "{}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        let records = fs::read_to_string(out.join("records.tsv")).unwrap();
+        assert_eq!(
+            records.matches("dedup:skipped-same-build-id").count(),
+            usize::from(dedup),
+            "{records}"
+        );
+        assert_eq!(
+            records.lines().filter(|s| s.starts_with("F\t")).count(),
+            4 - usize::from(dedup),
+            "{records}"
+        );
+    }
+}

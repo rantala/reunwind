@@ -41,7 +41,8 @@ fn remote_elf32_table_wraps_the_relative_ip_and_fde_address() {
     // wrap when the signed offsets are added to the 32-bit segment base.
     let mut accessors = UnwAccessors::empty();
     accessors.access_mem = Some(read_elf32_word);
-    let mut space = UnwAddrSpace::new_remote(accessors, reunwind_core::ByteOrder::Little);
+    static CACHE: crate::cache::RsCache = crate::cache::RsCache::new();
+    let mut space = UnwAddrSpace::new_remote(accessors, reunwind_core::ByteOrder::Little, &CACHE);
     let mut di = reunwind_core::UnwDynInfo {
         next: core::ptr::null_mut(),
         prev: core::ptr::null_mut(),
@@ -89,7 +90,8 @@ fn host_mapped_debug_frame_keeps_target_byte_order_on_reparse() {
         0, 0, 0, 0, 1, 0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 16,
     ];
     let start = 0x1_0000_1000;
-    let mut space = UnwAddrSpace::<1>::new_remote(UnwAccessors::empty(), ByteOrder::Big);
+    static CACHE: crate::cache::RsCache = crate::cache::RsCache::new();
+    let mut space = UnwAddrSpace::<1>::new_remote(UnwAccessors::empty(), ByteOrder::Big, &CACHE);
     let mut di = UnwDynInfo {
         next: core::ptr::null_mut(),
         prev: core::ptr::null_mut(),
@@ -324,13 +326,17 @@ mod iteration {
     }
 
     fn run(registered: bool, change: Change) -> (c_int, usize) {
-        let mut space = UnwAddrSpace::new_local(UnwAccessors {
-            get_dyn_info_list_addr: Some(list),
-            find_proc_info: Some(find),
-            put_unwind_info: Some(put),
-            access_mem: Some(read),
-            ..UnwAccessors::empty()
-        });
+        static CACHE: crate::cache::RsCache = crate::cache::RsCache::new();
+        let mut space = UnwAddrSpace::new_local(
+            UnwAccessors {
+                get_dyn_info_list_addr: Some(list),
+                find_proc_info: Some(find),
+                put_unwind_info: Some(put),
+                access_mem: Some(read),
+                ..UnwAccessors::empty()
+            },
+            &CACHE,
+        );
         space.byte_order = ByteOrder::Little;
         let mut f = Fixture {
             list: UnwDynInfoList {
@@ -537,6 +543,7 @@ mod remote_dyn_name_stop {
     fn remote_dyn_proc_name_propagates_stop_unwind_without_fallback() {
         // Test byte-0 and mid-copy stops via an uncached second word spanning
         // `NAME_ADDR + 8` so AccessorMemory reads a fresh word after copying bytes.
+        static CACHE: crate::cache::RsCache = crate::cache::RsCache::new();
         let mut space = UnwAddrSpace::<1>::new_remote(
             UnwAccessors {
                 get_dyn_info_list_addr: Some(list_addr),
@@ -546,6 +553,7 @@ mod remote_dyn_name_stop {
                 ..UnwAccessors::empty()
             },
             ByteOrder::Little,
+            &CACHE,
         );
         for stop in [
             StopAt::ListAddr,
@@ -640,6 +648,7 @@ mod remote_dyn_name_stop {
             unsafe { out.write(word) };
             0
         }
+        static CACHE: crate::cache::RsCache = crate::cache::RsCache::new();
         let mut space = UnwAddrSpace::<1>::new_remote(
             UnwAccessors {
                 get_dyn_info_list_addr: Some(list_addr),
@@ -649,6 +658,7 @@ mod remote_dyn_name_stop {
                 ..UnwAccessors::empty()
             },
             ByteOrder::Little,
+            &CACHE,
         );
         let mut target = Target {
             stop: StopAt::None,
@@ -752,12 +762,16 @@ mod remote_dyn_name_stop {
             0
         }
 
-        let mut space = UnwAddrSpace::<1>::new_local(UnwAccessors {
-            get_dyn_info_list_addr: Some(local_list_addr),
-            find_proc_info: Some(local_find_pi),
-            access_mem: Some(local_mem),
-            ..UnwAccessors::empty()
-        });
+        static CACHE: crate::cache::RsCache = crate::cache::RsCache::new();
+        let mut space = UnwAddrSpace::<1>::new_local(
+            UnwAccessors {
+                get_dyn_info_list_addr: Some(local_list_addr),
+                find_proc_info: Some(local_find_pi),
+                access_mem: Some(local_mem),
+                ..UnwAccessors::empty()
+            },
+            &CACHE,
+        );
         let fde_addr = frame.as_ptr() as u64 + 20;
 
         // 1. Both `*dilap = 0` with rc = 0 and rc = -UNW_ENOINFO mean "no dynamic list":
@@ -901,12 +915,14 @@ mod remote_dyn_name_stop {
             0
         }
 
+        static CACHE: crate::cache::RsCache = crate::cache::RsCache::new();
         let mut space = UnwAddrSpace::<1>::new_remote(
             UnwAccessors {
                 access_mem: Some(read_image),
                 ..UnwAccessors::empty()
             },
             ByteOrder::Little,
+            &CACHE,
         );
         let mut pi = UnwProcInfo::default();
         // SAFETY: `space`, `pi`, and `mem_bytes` live through the call.
@@ -992,12 +1008,14 @@ mod remote_dyn_name_stop {
             0
         }
 
+        static CACHE: crate::cache::RsCache = crate::cache::RsCache::new();
         let mut space = UnwAddrSpace::<1>::new_remote(
             UnwAccessors {
                 access_mem: Some(read_stop),
                 ..UnwAccessors::empty()
             },
             ByteOrder::Little,
+            &CACHE,
         );
 
         // 1. Stop on first header read: must return -UNW_ESTOPUNWIND immediately without raw retry.
@@ -1106,7 +1124,8 @@ mod remote_dyn_name_stop {
 
 #[test]
 fn dwarf_find_unwind_table_rejects_image_larger_than_isize_max() {
-    let mut space = UnwAddrSpace::<1>::new_remote(UnwAccessors::empty(), ByteOrder::Little);
+    static CACHE: crate::cache::RsCache = crate::cache::RsCache::new();
+    let mut space = UnwAddrSpace::<1>::new_remote(UnwAccessors::empty(), ByteOrder::Little, &CACHE);
     let mut byte = 0u8;
     // SAFETY: `UnwElfDynInfo` holds only integers, raw pointers, and a C union.
     let mut edi: UnwElfDynInfo = unsafe { core::mem::zeroed() };

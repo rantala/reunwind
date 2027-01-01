@@ -1317,12 +1317,14 @@ mod regression_tests {
 
     #[test]
     fn set_reg_uses_aligned_write_word_and_preserves_dynamic_and_null_guards() {
+        static CACHE: reunwind_cabi_common::cache::RsCache =
+            reunwind_cabi_common::cache::RsCache::new();
         static SPACE: LocalSpace<{ crate::CURSOR_WORDS }, UnwFpreg, UnwWord> = {
             let mut acc = UnwAccessors::empty();
             acc.access_reg = Some(mock_reg);
             acc.access_mem = Some(mock_mem);
             acc.find_proc_info = Some(mock_find);
-            LocalSpace::new(acc)
+            LocalSpace::new(acc, &CACHE)
         };
         let method = AtomicI32::new(METHOD_DWARF | METHOD_EXIDX);
         let target = core::cell::UnsafeCell::new(MockTarget {
@@ -1434,12 +1436,14 @@ mod regression_tests {
             }
             0
         }
+        static CACHE: reunwind_cabi_common::cache::RsCache =
+            reunwind_cabi_common::cache::RsCache::new();
         static SPACE: LocalSpace<{ crate::CURSOR_WORDS }, UnwFpreg, UnwWord> = {
             let mut acc = UnwAccessors::empty();
             acc.access_reg = Some(mock_pc_reg);
             acc.access_mem = Some(mock_pc_mem);
             acc.resume = Some(mock_resume);
-            LocalSpace::new(acc)
+            LocalSpace::new(acc, &CACHE)
         };
         RESUME_CALLS.store(0, Ordering::Relaxed);
         let mut cursor = UnwCursor::default();

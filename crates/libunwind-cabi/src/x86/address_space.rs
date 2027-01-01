@@ -13,18 +13,24 @@ use reunwind_os::mem_validate;
 
 use super::{context, dynamic, metadata};
 
-static LOCAL: LocalSpace = LocalSpace::new(UnwAccessors {
-    find_proc_info: Some(metadata::local_find_proc_info),
-    put_unwind_info: Some(put_unwind_info),
-    get_dyn_info_list_addr: Some(dynamic::list_address),
-    access_mem: Some(access_mem),
-    access_reg: Some(context::access_reg),
-    access_fpreg: Some(context::access_fpreg),
-    resume: Some(context::resume),
-    get_proc_name: Some(metadata::local_get_proc_name),
-    get_elf_filename: Some(metadata::local_get_elf_filename),
-    ..UnwAccessors::empty()
-});
+static LOCAL_RS_CACHE: reunwind_cabi_common::cache::RsCache =
+    reunwind_cabi_common::cache::RsCache::new();
+
+static LOCAL: LocalSpace = LocalSpace::new(
+    UnwAccessors {
+        find_proc_info: Some(metadata::local_find_proc_info),
+        put_unwind_info: Some(put_unwind_info),
+        get_dyn_info_list_addr: Some(dynamic::list_address),
+        access_mem: Some(access_mem),
+        access_reg: Some(context::access_reg),
+        access_fpreg: Some(context::access_fpreg),
+        resume: Some(context::resume),
+        get_proc_name: Some(metadata::local_get_proc_name),
+        get_elf_filename: Some(metadata::local_get_elf_filename),
+        ..UnwAccessors::empty()
+    },
+    &LOCAL_RS_CACHE,
+);
 
 #[unsafe(no_mangle)]
 pub static _ULx86_local_addr_space: AtomicPtr<UnwAddrSpace> = AtomicPtr::new(LOCAL.as_ptr());

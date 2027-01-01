@@ -1077,7 +1077,9 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "calls inline assembly getcontext")]
     fn local_resume_rejects_zero_rip_and_rsp_without_modifying_context() {
-        let mut space = UnwAddrSpace::new_local(local_accessors());
+        static CACHE: reunwind_cabi_common::cache::RsCache =
+            reunwind_cabi_common::cache::RsCache::new();
+        let mut space = UnwAddrSpace::new_local(local_accessors(), &CACHE);
         let rip_off = REG_OFFSETS[X86_64Regnum::Rip as usize] as usize;
         let rsp_off = REG_OFFSETS[X86_64Regnum::Rsp as usize] as usize;
         let rbx_off = REG_OFFSETS[X86_64Regnum::Rbx as usize] as usize;

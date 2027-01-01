@@ -248,7 +248,8 @@ mod tests {
 
         let mut accessors = UnwAccessors::empty();
         accessors.access_mem = Some(read_word);
-        let mut space = UnwAddrSpace::new_remote(accessors, ByteOrder::Little);
+        static CACHE: crate::cache::RsCache = crate::cache::RsCache::new();
+        let mut space = UnwAddrSpace::new_remote(accessors, ByteOrder::Little, &CACHE);
         let space = &raw mut space;
         let status = core::cell::Cell::<c_int>::new(1);
         let arg = status.as_ptr().cast();

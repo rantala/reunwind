@@ -23,16 +23,32 @@ pub const RS_CACHE_SHARD_ENTRIES: usize = 8;
 /// Total entries in the fixed-size register-state cache (power of two).
 pub const RS_CACHE_ENTRIES: usize = RS_CACHE_SHARDS * RS_CACHE_SHARD_ENTRIES;
 
-/// Cached register-state entry for a single lookup PC.
+/// Compact lookup tag stored contiguously so shard probes scan 3 cache lines without touching
+/// the ~1 KiB [`RsCacheEntry`] rows.
 #[derive(Copy, Clone, Debug)]
-struct RsCacheEntry {
-    /// [`RsCache`] epoch whose lookup filled this entry. The entry is live only while this
-    /// equals the cache's current epoch; `0` marks a never-filled slot (epochs start at `1`).
+struct CacheKey {
+    /// [`RsCache`] epoch whose lookup filled this slot (`0` marks an empty slot; live epochs
+    /// start at `1`).
     epoch: u64,
     /// `0` for `UNW_CACHE_GLOBAL`, or the host thread pointer for `UNW_CACHE_PER_THREAD`.
     /// The callback argument in a space whose arguments are separate targets.
     thread_tag: u64,
     lookup_ip: u64,
+}
+
+impl CacheKey {
+    const fn empty() -> Self {
+        Self {
+            epoch: 0,
+            thread_tag: 0,
+            lookup_ip: 0,
+        }
+    }
+}
+
+/// Cached register-state payload for a single lookup PC.
+#[derive(Copy, Clone, Debug)]
+struct RsCacheEntry {
     start_ip: u64,
     end_ip: u64,
     lsda: u64,
@@ -46,9 +62,6 @@ struct RsCacheEntry {
 impl RsCacheEntry {
     const fn empty() -> Self {
         Self {
-            epoch: 0,
-            thread_tag: 0,
-            lookup_ip: 0,
             start_ip: 0,
             end_ip: 0,
             lsda: 0,
@@ -56,41 +69,105 @@ impl RsCacheEntry {
             gp: 0,
             flags: 0,
             format: 0,
-            cfi: CfiRegState::new(0, size_of::<u64>() as u8, false),
+            cfi: CfiRegState::new(0, 0, false),
+        }
+    }
+
+    #[inline]
+    fn proc_info(&self) -> UnwProcInfo {
+        UnwProcInfo {
+            start_ip: self.start_ip,
+            end_ip: self.end_ip,
+            lsda: self.lsda,
+            handler: self.handler,
+            gp: self.gp,
+            flags: self.flags,
+            format: self.format,
+            unwind_info_size: 0,
+            unwind_info: core::ptr::null_mut(),
+            extra: UnwTdepProcInfo::default(),
         }
     }
 }
 
-/// Independently locked shard of [`RsCache`] entries so threads avoid lock contention
-/// and signal-handler re-entrancy stays non-blocking (`try_lock`). Intentionally not
+/// Independently locked 8-way set-associative shard of [`RsCache`] entries so threads avoid lock
+/// contention and signal-handler re-entrancy stays non-blocking (`try_lock`). Intentionally not
 /// reset across `fork()`; see `docs/intended-behaviour.md`.
 #[derive(Debug)]
 struct RsCacheShard {
     locked: AtomicBool,
+    /// 7-bit binary Tree-PLRU state (bit 0 = root, bits 1..3 = inner nodes, bits 3..7 = leaves).
+    plru: UnsafeCell<u8>,
     /// Only reached through an [`RsCacheShardGuard`], i.e. while `locked` is held.
+    keys: UnsafeCell<[CacheKey; RS_CACHE_SHARD_ENTRIES]>,
     entries: UnsafeCell<[RsCacheEntry; RS_CACHE_SHARD_ENTRIES]>,
-    dyn_list: UnsafeCell<Option<DynListAddress>>,
+    dyn_list: UnsafeCell<DynListAddress>,
+}
+
+/// Update 7-bit binary Tree-PLRU so every ancestor of `way` points away from it.
+#[inline]
+fn plru_touch(bits: &mut u8, way: usize) {
+    let w = way as u8;
+    let b0 = ((w >> 2) & 1) ^ 1;
+    let n1 = 1 + ((w >> 2) & 1);
+    let b1 = ((w >> 1) & 1) ^ 1;
+    let n2 = 3 + ((w >> 1) & 3);
+    let b2 = (w & 1) ^ 1;
+    *bits = (*bits & !(1 | (1 << n1) | (1 << n2))) | b0 | (b1 << n1) | (b2 << n2);
+}
+
+/// Choose the pseudo-LRU victim way in `0..ways` (where `ways` is a power of two in `1..=8`).
+#[inline]
+fn plru_victim(bits: u8, ways: usize) -> usize {
+    match ways {
+        1 => 0,
+        2 => usize::from((bits >> 3) & 1),
+        4 => {
+            let b1 = (bits >> 1) & 1;
+            let b2 = (bits >> (3 + b1)) & 1;
+            usize::from((b1 << 1) | b2)
+        }
+        _ => {
+            let b0 = bits & 1;
+            let b1 = (bits >> (1 + b0)) & 1;
+            let b2 = (bits >> (3 + (b0 << 1) + b1)) & 1;
+            usize::from((b0 << 2) | (b1 << 1) | b2)
+        }
+    }
 }
 
 #[derive(Debug, Copy, Clone)]
 struct DynListAddress {
-    epoch: RsCacheEpoch,
+    /// Live epoch (`0` marks an empty slot).
+    epoch: u64,
     thread_tag: u64,
     address: u64,
 }
 
-// SAFETY: Both cells are only accessed through `RsCacheShardGuard`, which exists only while its
+impl DynListAddress {
+    const fn empty() -> Self {
+        Self {
+            epoch: 0,
+            thread_tag: 0,
+            address: 0,
+        }
+    }
+}
+
+// SAFETY: All cells are only accessed through `RsCacheShardGuard`, which exists only while its
 // creator owns `locked` (taken by a successful compare-exchange, never by waiting). A second
 // thread or a signal handler interrupting the owner fails `try_lock` and never touches
-// either cell. Both cells hold plain Copy data.
+// any cell. All cells hold plain Copy data.
 unsafe impl Sync for RsCacheShard {}
 
 impl RsCacheShard {
     const fn new() -> Self {
         Self {
             locked: AtomicBool::new(false),
+            plru: UnsafeCell::new(0),
+            keys: UnsafeCell::new([CacheKey::empty(); RS_CACHE_SHARD_ENTRIES]),
             entries: UnsafeCell::new([RsCacheEntry::empty(); RS_CACHE_SHARD_ENTRIES]),
-            dyn_list: UnsafeCell::new(None),
+            dyn_list: UnsafeCell::new(DynListAddress::empty()),
         }
     }
 
@@ -111,18 +188,87 @@ struct RsCacheShardGuard<'a> {
 }
 
 impl RsCacheShardGuard<'_> {
-    fn dyn_list(&mut self) -> &mut Option<DynListAddress> {
+    #[inline]
+    fn dyn_list(&mut self) -> &mut DynListAddress {
         // SAFETY: Only this guard holds the shard lock. The borrow cannot outlive it.
         unsafe { &mut *self.shard.dyn_list.get() }
     }
 
     #[inline]
-    fn entry_mut(&mut self, idx: usize) -> &mut RsCacheEntry {
-        // SAFETY: This guard owns `shard.locked` until it is dropped, so no other guard can
-        // exist and nothing else references `entries`; borrowing `&mut self` keeps the
-        // returned reference unique for as long as it lives.
-        let entries = unsafe { &mut *self.shard.entries.get() };
-        &mut entries[idx]
+    fn find_way(
+        &self,
+        ways: usize,
+        cur_epoch: u64,
+        thread_tag: u64,
+        lookup_ip: u64,
+    ) -> Option<usize> {
+        // SAFETY: This guard owns `shard.locked` until drop, so no concurrent writer exists.
+        let keys = unsafe { &*self.shard.keys.get() };
+        for (way, key) in keys[..ways].iter().enumerate() {
+            if key.epoch == cur_epoch && key.thread_tag == thread_tag && key.lookup_ip == lookup_ip
+            {
+                // SAFETY: This guard owns `shard.locked` exclusively until drop.
+                plru_touch(unsafe { &mut *self.shard.plru.get() }, way);
+                return Some(way);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn entry(&self, idx: usize) -> &RsCacheEntry {
+        // SAFETY: This guard owns `shard.locked` until drop, so no concurrent writer exists.
+        let entries = unsafe { &*self.shard.entries.get() };
+        &entries[idx]
+    }
+
+    #[inline]
+    fn store(
+        &mut self,
+        ways: usize,
+        cur_epoch: u64,
+        thread_tag: u64,
+        lookup_ip: u64,
+        entry: RsCacheEntry,
+    ) {
+        // SAFETY: This guard owns `shard.locked` exclusively until drop.
+        let (keys, entries, plru) = unsafe {
+            (
+                &mut *self.shard.keys.get(),
+                &mut *self.shard.entries.get(),
+                &mut *self.shard.plru.get(),
+            )
+        };
+        let mut stale = None;
+        let mut target = None;
+        for (way, key) in keys[..ways].iter().enumerate() {
+            if key.epoch == cur_epoch && key.thread_tag == thread_tag && key.lookup_ip == lookup_ip
+            {
+                target = Some(way);
+                break;
+            }
+            if stale.is_none() && key.epoch != cur_epoch {
+                stale = Some(way);
+            }
+        }
+        let way = if let Some(way) = target {
+            way
+        } else if let Some(way) = stale {
+            if way == 0 {
+                // Start Tree-PLRU state deterministically after a flush invalidates slot 0.
+                *plru = 0;
+            }
+            way
+        } else {
+            plru_victim(*plru, ways)
+        };
+        plru_touch(plru, way);
+        keys[way] = CacheKey {
+            epoch: cur_epoch,
+            thread_tag,
+            lookup_ip,
+        };
+        entries[way] = entry;
     }
 }
 
@@ -234,7 +380,7 @@ pub fn current_thread_tag() -> u64 {
     tp.max(1)
 }
 
-/// Lock-sharded, fixed-size `#![no_std]` DWARF register-state cache embedded in an address space.
+/// Lock-sharded, fixed-size `#![no_std]` DWARF register-state cache referenced by an address space.
 ///
 /// Supports both `UNW_CACHE_GLOBAL` (shared across threads, `thread_tag = 0`) and
 /// `UNW_CACHE_PER_THREAD` (entries keyed by thread pointer with zero `malloc` or TSD keys).
@@ -247,17 +393,25 @@ pub fn current_thread_tag() -> u64 {
 ///   older epoch without touching any shard;
 /// - an insert carries the epoch its lookup started under and is dropped if a flush happened
 ///   in between, so a lookup racing `dlclose` + `unw_flush_cache` cannot cache a stale row.
+///
+/// All fields start at zero so static caches live in `.bss` rather than `.data`.
 #[derive(Debug)]
 pub struct RsCache {
-    /// Current epoch, starting at `1` and advanced by every flush. A `u64` cannot wrap back
-    /// to the empty-slot value `0` in practice (it would take 2^64 flushes).
+    /// Flush counter starting at `0`; live epoch is `epoch.wrapping_add(1)` so empty slots
+    /// keep `epoch == 0`. A `u64` cannot wrap back to `0` in practice (2^64 flushes).
     epoch: AtomicU64,
-    /// Active slot count minus one (power of two, `unw_set_cache_size(3)`). It only steers
-    /// which slot a key maps to: every index is also masked with the fixed capacity, and hits
-    /// are checked against the full key, so lookups racing a resize stay in bounds and never
-    /// return another key's entry.
-    slot_mask: AtomicU32,
+    /// Active power-of-two slot count (`unw_set_cache_size(3)`), with `0` representing the
+    /// default [`RS_CACHE_ENTRIES`].
+    active_slots: AtomicU32,
     shards: [RsCacheShard; RS_CACHE_SHARDS],
+}
+
+// SplitMix64 finalizer (Steele, Lea, Flood, OOPSLA 2014).
+#[inline]
+const fn mix64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
 }
 
 // Publish the list state only after the epoch change. A signal interrupting
@@ -285,56 +439,61 @@ impl RsCache {
         publish_state(seen, count, || self.flush(0, 0));
     }
 
-    /// Create an empty register-state cache for crate-internal static
-    /// storage. Runtime address spaces initialize their embedded cache in
-    /// place with [`Self::init_at`], so all 128 slots stay off the stack.
-    pub(crate) const fn new() -> Self {
-        let mut cache = MaybeUninit::uninit();
-        // SAFETY: The slot is exclusive and init_at initializes every field.
-        unsafe {
-            Self::init_at(cache.as_mut_ptr());
-            cache.assume_init()
+    /// Create an empty, all-zero register-state cache so static instances live in `.bss`.
+    pub const fn new() -> Self {
+        Self {
+            epoch: AtomicU64::new(0),
+            active_slots: AtomicU32::new(0),
+            shards: [const { RsCacheShard::new() }; RS_CACHE_SHARDS],
         }
     }
 
-    // SAFETY: dst must point to exclusive, aligned storage for one cache.
-    pub(crate) const unsafe fn init_at(dst: *mut Self) {
-        // SAFETY: Project raw field pointers without borrowing the uninitialized
-        // cache. The loop writes every element of the shard array exactly once.
-        unsafe {
-            (&raw mut (*dst).epoch).write(AtomicU64::new(1));
-            (&raw mut (*dst).slot_mask).write(AtomicU32::new((RS_CACHE_ENTRIES - 1) as u32));
-            let mut index = 0;
-            while index < RS_CACHE_SHARDS {
-                (&raw mut (*dst).shards[index]).write(const { RsCacheShard::new() });
-                index += 1;
-            }
-        }
+    #[inline]
+    fn current_epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire).wrapping_add(1)
     }
 
     /// First shard of a thread's window. Global entries (tag zero) start at shard zero.
     #[inline]
     fn first_shard(thread_tag: u64) -> usize {
-        let hash = (thread_tag.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize;
-        hash & (RS_CACHE_SHARDS - 1)
+        if thread_tag == 0 {
+            0
+        } else {
+            (mix64(thread_tag) >> 60) as usize
+        }
     }
 
-    /// Map a key into the thread's window of the active slot count. The windows
-    /// of threads with different first shards stay disjoint up to eight slots.
-    /// Larger ones overlap, so that a single thread can fill the whole pool.
+    /// Map a key to its 8-way set-associative shard and active way count. Windows of threads
+    /// with distinct first shards stay disjoint up to eight slots; larger ones spread across
+    /// multiple shards so a single thread can use the full pool.
     #[inline]
     fn locate(&self, lookup_ip: u64, thread_tag: u64) -> (usize, usize) {
-        let h_ip = (lookup_ip.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize;
-        let mask = (self.slot_mask.load(Ordering::Relaxed) as usize) & (RS_CACHE_ENTRIES - 1);
-        let start = Self::first_shard(thread_tag) * RS_CACHE_SHARD_ENTRIES;
-        let slot = (start + (h_ip & mask)) & (RS_CACHE_ENTRIES - 1);
-        (slot / RS_CACHE_SHARD_ENTRIES, slot % RS_CACHE_SHARD_ENTRIES)
+        const {
+            assert!(RS_CACHE_SHARD_ENTRIES.is_power_of_two());
+        }
+        let raw = self.active_slots.load(Ordering::Relaxed);
+        let active = if raw == 0 {
+            RS_CACHE_ENTRIES
+        } else {
+            (raw as usize).min(RS_CACHE_ENTRIES)
+        };
+        let (ways, shard_mask) = if active <= RS_CACHE_SHARD_ENTRIES {
+            (active, 0)
+        } else {
+            (
+                RS_CACHE_SHARD_ENTRIES,
+                (active >> RS_CACHE_SHARD_ENTRIES.trailing_zeros()) - 1,
+            )
+        };
+        let shard_off = (mix64(lookup_ip) >> 60) as usize & shard_mask;
+        let shard_idx = (Self::first_shard(thread_tag) + shard_off) & (RS_CACHE_SHARDS - 1);
+        (shard_idx, ways)
     }
 
     /// Snapshot the current epoch; take it before the lookup whose result will be inserted.
     #[inline]
     pub fn epoch(&self) -> RsCacheEpoch {
-        RsCacheEpoch(self.epoch.load(Ordering::Acquire))
+        RsCacheEpoch(self.current_epoch())
     }
 
     /// The epoch and tag for a lookup, or `None` if caching is off. `target` is
@@ -377,12 +536,11 @@ impl RsCache {
             return fetch();
         };
         let shard = &self.shards[Self::first_shard(thread_tag)];
-        if let Some(mut guard) = shard.try_lock()
-            && let Some(hit) = *guard.dyn_list()
-            && hit.epoch == epoch
-            && hit.thread_tag == thread_tag
-        {
-            return Ok(Some(hit.address));
+        if let Some(mut guard) = shard.try_lock() {
+            let hit = *guard.dyn_list();
+            if hit.epoch == epoch.0 && hit.thread_tag == thread_tag {
+                return Ok(Some(hit.address));
+            }
         }
         let Some(address) = fetch()? else {
             return Ok(None);
@@ -390,11 +548,11 @@ impl RsCache {
         if let Some(mut guard) = shard.try_lock()
             && self.epoch() == epoch
         {
-            *guard.dyn_list() = Some(DynListAddress {
-                epoch,
+            *guard.dyn_list() = DynListAddress {
+                epoch: epoch.0,
                 thread_tag,
                 address,
-            });
+            };
         }
         Ok(Some(address))
     }
@@ -418,9 +576,14 @@ impl RsCache {
         if requested > RS_CACHE_ENTRIES {
             return Err(UnwindError::NoMem);
         }
-        let pow2 = requested.max(1).next_power_of_two();
-        let mask = (pow2 - 1) as u32;
-        if self.slot_mask.swap(mask, Ordering::Relaxed) != mask {
+        let pow2 = requested.max(1).next_power_of_two() as u32;
+        let prev = self.active_slots.swap(pow2, Ordering::Relaxed);
+        let effective_prev = if prev == 0 {
+            RS_CACHE_ENTRIES as u32
+        } else {
+            prev
+        };
+        if effective_prev != pow2 {
             self.flush(0, 0);
         }
         Ok(())
@@ -476,6 +639,34 @@ impl RsCache {
         Some((pi, unsafe { row.assume_init() }))
     }
 
+    /// Read only the cached [`UnwProcInfo`] without copying the ~1 KiB [`CfiRegState`].
+    pub fn read_proc_info(&self, lookup_ip: u64, thread_tag: u64) -> Option<UnwProcInfo> {
+        let (shard_idx, ways) = self.locate(lookup_ip, thread_tag);
+        let guard = self.shards[shard_idx].try_lock()?;
+        let cur_epoch = self.current_epoch();
+        let way = guard.find_way(ways, cur_epoch, thread_tag, lookup_ip)?;
+        Some(guard.entry(way).proc_info())
+    }
+
+    /// Inspect a cached row under the shard lock without copying the ~1 KiB [`CfiRegState`].
+    ///
+    /// `extract` must only read its arguments and return a small value (no callbacks, I/O, or
+    /// re-entrant cache accesses).
+    pub fn read_fast<R>(
+        &self,
+        lookup_ip: u64,
+        thread_tag: u64,
+        extract: impl FnOnce(&UnwProcInfo, &CfiRegState) -> R,
+    ) -> Option<R> {
+        let (shard_idx, ways) = self.locate(lookup_ip, thread_tag);
+        let guard = self.shards[shard_idx].try_lock()?;
+        let cur_epoch = self.current_epoch();
+        let way = guard.find_way(ways, cur_epoch, thread_tag, lookup_ip)?;
+        let entry = guard.entry(way);
+        let pi = entry.proc_info();
+        Some(extract(&pi, &entry.cfi))
+    }
+
     /// Copy a cached row straight from its slot to `row`. Initialize `row` and return
     /// the procedure only for a hit.
     fn read_into(
@@ -484,28 +675,12 @@ impl RsCache {
         thread_tag: u64,
         row: &mut MaybeUninit<CfiRegState>,
     ) -> Option<UnwProcInfo> {
-        let (shard_idx, entry_idx) = self.locate(lookup_ip, thread_tag);
-        let mut guard = self.shards[shard_idx].try_lock()?;
-        let cur_epoch = self.epoch.load(Ordering::Acquire);
-        let entry = guard.entry_mut(entry_idx);
-        if entry.epoch != cur_epoch
-            || entry.thread_tag != thread_tag
-            || entry.lookup_ip != lookup_ip
-        {
-            return None;
-        }
-        let pi = UnwProcInfo {
-            start_ip: entry.start_ip,
-            end_ip: entry.end_ip,
-            lsda: entry.lsda,
-            handler: entry.handler,
-            gp: entry.gp,
-            flags: entry.flags,
-            format: entry.format,
-            unwind_info_size: 0,
-            unwind_info: core::ptr::null_mut(),
-            extra: UnwTdepProcInfo::default(),
-        };
+        let (shard_idx, ways) = self.locate(lookup_ip, thread_tag);
+        let guard = self.shards[shard_idx].try_lock()?;
+        let cur_epoch = self.current_epoch();
+        let way = guard.find_way(ways, cur_epoch, thread_tag, lookup_ip)?;
+        let entry = guard.entry(way);
+        let pi = entry.proc_info();
         row.write(entry.cfi);
         Some(pi)
     }
@@ -550,26 +725,29 @@ impl RsCache {
         {
             return;
         }
-        let (shard_idx, entry_idx) = self.locate(lookup_ip, thread_tag);
+        let (shard_idx, ways) = self.locate(lookup_ip, thread_tag);
         let Some(mut guard) = self.shards[shard_idx].try_lock() else {
             return;
         };
-        if self.epoch.load(Ordering::Acquire) != snapshot.0 {
+        if self.current_epoch() != snapshot.0 {
             return;
         }
-        *guard.entry_mut(entry_idx) = RsCacheEntry {
-            epoch: snapshot.0,
+        guard.store(
+            ways,
+            snapshot.0,
             thread_tag,
             lookup_ip,
-            start_ip: pi.start_ip,
-            end_ip: pi.end_ip,
-            lsda: pi.lsda,
-            handler: pi.handler,
-            gp: pi.gp,
-            flags: pi.flags,
-            format: pi.format,
-            cfi: *cfi,
-        };
+            RsCacheEntry {
+                start_ip: pi.start_ip,
+                end_ip: pi.end_ip,
+                lsda: pi.lsda,
+                handler: pi.handler,
+                gp: pi.gp,
+                flags: pi.flags,
+                format: pi.format,
+                cfi: *cfi,
+            },
+        );
     }
 
     /// Flush cached entries for `[lo, hi)`, or everything when `lo == 0 && hi == 0`
@@ -584,6 +762,12 @@ impl RsCache {
         // Release: a lookup that observes the new epoch also observes what the flushing thread
         // changed before it (e.g. the policy stored by `unw_set_caching_policy`).
         self.epoch.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+impl Default for RsCache {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -854,16 +1038,24 @@ mod tests {
     fn rs_cache_per_thread_capacity_matches_global_mode() {
         let cache = RsCache::new();
         let cfi = CfiRegState::new(16, 8, false);
-        // One key per slot of the full pool.
-        let mut keys = [0u64; RS_CACHE_ENTRIES];
+        // Eight distinct keys per shard so every set-associative way is exercisable.
+        let mut buckets = [[0u64; RS_CACHE_SHARD_ENTRIES]; RS_CACHE_SHARDS];
+        let mut counts = [0usize; RS_CACHE_SHARDS];
         for ip in 1..100_000u64 {
-            let (shard, entry) = cache.locate(ip, 0);
-            let key = &mut keys[shard * RS_CACHE_SHARD_ENTRIES + entry];
-            if *key == 0 {
-                *key = ip;
+            let shard = (mix64(ip) >> 60) as usize;
+            if counts[shard] < RS_CACHE_SHARD_ENTRIES {
+                buckets[shard][counts[shard]] = ip;
+                counts[shard] += 1;
+                if counts.iter().all(|&c| c == RS_CACHE_SHARD_ENTRIES) {
+                    break;
+                }
             }
         }
-        assert!(keys.iter().all(|&ip| ip != 0));
+        assert!(counts.iter().all(|&c| c == RS_CACHE_SHARD_ENTRIES));
+        let mut keys = [0u64; RS_CACHE_ENTRIES];
+        for (i, key) in keys.iter_mut().enumerate() {
+            *key = buckets[i / RS_CACHE_SHARD_ENTRIES][i % RS_CACHE_SHARD_ENTRIES];
+        }
         let live = |tag| {
             let hits = keys.iter().filter(|&&ip| {
                 let hit = cache.get_for_thread(ip, tag);
@@ -878,7 +1070,11 @@ mod tests {
             }
         };
         // Tag zero is the global mode. The others start at different shards.
-        let tags = [0, 0x7f00_0001, 0x7f00_0002];
+        let tag1 = 0x7f00_0001u64;
+        let tag2 = (0x7f00_0002..)
+            .find(|&tag| RsCache::first_shard(tag) != RsCache::first_shard(tag1))
+            .expect("distinct shard for second thread tag");
+        let tags = [0, tag1, tag2];
         assert_ne!(RsCache::first_shard(tags[1]), RsCache::first_shard(tags[2]));
         for size in [1, 8, 16, RS_CACHE_ENTRIES, 4] {
             cache.set_size(size).unwrap();
@@ -945,27 +1141,27 @@ mod tests {
         let cache = RsCache::new();
         let cfi = CfiRegState::new(16, 8, false);
         cache.set_size(16).unwrap();
-        assert_eq!(cache.slot_mask.load(Ordering::Relaxed), 15);
+        assert_eq!(cache.active_slots.load(Ordering::Relaxed), 16);
         let epoch_before = cache.epoch();
         cache.insert(epoch_before, 0x1010, &test_pi(0x1000, 0x1040), &cfi);
         assert!(cache.get(0x1010).is_some());
 
         for oversized in [RS_CACHE_ENTRIES + 1, usize::MAX] {
             assert_eq!(cache.set_size(oversized), Err(UnwindError::NoMem));
-            assert_eq!(cache.slot_mask.load(Ordering::Relaxed), 15);
+            assert_eq!(cache.active_slots.load(Ordering::Relaxed), 16);
             assert_eq!(cache.epoch(), epoch_before);
             assert!(cache.get(0x1010).is_some());
         }
 
-        // Zero maps to one active slot (mask 0); exact maximum capacity succeeds.
+        // Zero maps to one active slot; exact maximum capacity succeeds.
         assert_eq!(cache.set_size(0), Ok(()));
-        assert_eq!(cache.slot_mask.load(Ordering::Relaxed), 0);
+        assert_eq!(cache.active_slots.load(Ordering::Relaxed), 1);
         assert!(cache.get(0x1010).is_none());
 
         assert_eq!(cache.set_size(RS_CACHE_ENTRIES), Ok(()));
         assert_eq!(
-            cache.slot_mask.load(Ordering::Relaxed),
-            (RS_CACHE_ENTRIES - 1) as u32
+            cache.active_slots.load(Ordering::Relaxed),
+            RS_CACHE_ENTRIES as u32
         );
         assert!(cache.get(0x1010).is_none());
     }
@@ -977,5 +1173,236 @@ mod tests {
         assert!(shard.try_lock().is_none());
         drop(guard);
         assert!(shard.try_lock().is_some());
+    }
+
+    #[test]
+    fn rs_cache_resets_victim_after_flush_so_global_and_per_thread_match() {
+        let cache = RsCache::new();
+        let cfi = CfiRegState::new(16, 8, false);
+        let run_two_passes = |thread_tag: u64| {
+            cache.flush(0, 0);
+            let mut misses = 0usize;
+            for _ in 0..2 {
+                misses = 0;
+                for i in 0..63u64 {
+                    let ip = 0x61ad_a25d_5b10 + i;
+                    let epoch = cache.epoch();
+                    if cache.get_for_thread(ip, thread_tag).is_none() {
+                        misses += 1;
+                        cache.insert_for_thread(epoch, ip, thread_tag, &test_pi(ip, ip + 1), &cfi);
+                    }
+                }
+            }
+            misses
+        };
+        // First global run fills shards and cycles Tree-PLRU across all 8 ways.
+        let global_misses = run_two_passes(0);
+        // Dirty Tree-PLRU state further with a distinct workload before testing per-thread tags.
+        let _ = run_two_passes(0);
+        for tag in [0u64, 1, 0x7fff_1234_5678, 0xdead_beef_cafe_babe] {
+            assert_eq!(run_two_passes(tag), global_misses, "tag={tag:#x}");
+        }
+    }
+
+    #[test]
+    fn rs_cache_stale_matching_key_still_resets_plru_after_flush() {
+        let shard = RsCacheShard::new();
+        let make_entry = |id: u64| RsCacheEntry {
+            start_ip: id,
+            end_ip: id + 1,
+            lsda: 0,
+            handler: 0,
+            gp: 0,
+            flags: 0,
+            format: 0,
+            cfi: CfiRegState::new(16, 8, false),
+        };
+        let ways = 2usize;
+        let mut guard = shard.try_lock().unwrap();
+        // Epoch 1: insert A, B, C so C replaces A and Tree-PLRU points to slot 1.
+        guard.store(ways, 1, 0, 0x100, make_entry(1));
+        guard.store(ways, 1, 0, 0x200, make_entry(2));
+        guard.store(ways, 1, 0, 0x300, make_entry(3));
+        // Epoch 2 (after flush): reuse stale key C, then insert B, then D.
+        // C must take the stale slot-0 branch and reset PLRU to 0 so D evicts C, not B.
+        guard.store(ways, 2, 0, 0x300, make_entry(30));
+        guard.store(ways, 2, 0, 0x200, make_entry(20));
+        guard.store(ways, 2, 0, 0x400, make_entry(40));
+        // SAFETY: Guard owns shard lock exclusively.
+        let keys = unsafe { &*shard.keys.get() };
+        assert_eq!(keys[0].lookup_ip, 0x400);
+        assert_eq!(keys[0].epoch, 2);
+        assert_eq!(keys[1].lookup_ip, 0x200);
+        assert_eq!(keys[1].epoch, 2);
+    }
+
+    #[test]
+    fn plru_state_machine_never_evicts_just_touched_way() {
+        for bits in 0..=u8::MAX {
+            for ways in [1usize, 2, 4, 8] {
+                assert!(plru_victim(bits, ways) < ways);
+            }
+            for ways in [2usize, 4, 8] {
+                for way in 0..ways {
+                    let mut state = bits;
+                    plru_touch(&mut state, way);
+                    assert_ne!(
+                        plru_victim(state, ways),
+                        way,
+                        "ways={ways} way={way} bits={bits:#04x}"
+                    );
+                }
+            }
+            for way in 0..8usize {
+                let mut state = bits;
+                plru_touch(&mut state, way);
+                let v1 = plru_victim(state, 8);
+                plru_touch(&mut state, v1);
+                let v2 = plru_victim(state, 8);
+                plru_touch(&mut state, v2);
+                let v3 = plru_victim(state, 8);
+                assert!(
+                    v1 != way && v2 != way && v3 != way,
+                    "8-way PLRU evicted touched way={way} within 3 inserts from bits={bits:#04x}: \
+                     v1={v1} v2={v2} v3={v3}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rs_cache_plru_protects_recently_hit_entry_across_all_read_paths() {
+        let cache = RsCache::new();
+        let cfi = CfiRegState::new(16, 8, false);
+        let mut shard0_ips = [0u64; 36];
+        let mut found = 0usize;
+        for ip in 1..100_000u64 {
+            if (mix64(ip) >> 60) == 0 {
+                shard0_ips[found] = ip;
+                found += 1;
+                if found == shard0_ips.len() {
+                    break;
+                }
+            }
+        }
+        assert_eq!(found, shard0_ips.len());
+
+        // `ways = 1` replaces slot 0 cleanly.
+        cache.set_size(1).unwrap();
+        let (s0, w1) = cache.locate(shard0_ips[0], 0);
+        assert_eq!((s0, w1), (0, 1));
+        cache.insert(
+            cache.epoch(),
+            shard0_ips[0],
+            &test_pi(shard0_ips[0], 1),
+            &cfi,
+        );
+        cache.insert(
+            cache.epoch(),
+            shard0_ips[1],
+            &test_pi(shard0_ips[1], 1),
+            &cfi,
+        );
+        assert!(cache.get(shard0_ips[0]).is_none());
+        assert!(cache.get(shard0_ips[1]).is_some());
+
+        for (size, ways) in [(2usize, 2usize), (4, 4), (RS_CACHE_ENTRIES, 8)] {
+            cache.set_size(size).unwrap();
+            for read_path in 0..3u8 {
+                for hot_pos in 0..ways {
+                    cache.flush(0, 0);
+                    // Fill shard 0 and cycle 4 extra entries so PLRU leaves a non-zero tree state.
+                    for &ip in &shard0_ips[..ways + 4] {
+                        assert_eq!(cache.locate(ip, 0), (0, ways));
+                        cache.insert(cache.epoch(), ip, &test_pi(ip, 1), &cfi);
+                    }
+                    // Pick the key actually occupying `hot_pos` (under Tree-PLRU, cycling 4 extra
+                    // keys replaces scattered ways rather than 0..4 in FIFO order).
+                    let hot_ip = {
+                        let guard = cache.shards[0].try_lock().unwrap();
+                        // SAFETY: Guard owns shard lock exclusively.
+                        unsafe { (*guard.shard.keys.get())[hot_pos].lookup_ip }
+                    };
+                    let hit = match read_path {
+                        0 => cache.get(hot_ip).is_some(),
+                        1 => cache.read_proc_info(hot_ip, 0).is_some(),
+                        _ => cache
+                            .read_fast_with_epoch(hot_ip, 0, |p, _| p.start_ip)
+                            .is_some(),
+                    };
+                    assert!(hit, "expected hot_ip to be resident before touch");
+
+                    let new_ip = shard0_ips[ways + 4];
+                    cache.insert(cache.epoch(), new_ip, &test_pi(new_ip, 1), &cfi);
+                    assert!(
+                        cache.get(hot_ip).is_some(),
+                        "read_path={read_path} ways={ways} hot_pos={hot_pos} evicted just-hit entry"
+                    );
+                    assert!(cache.get(new_ip).is_some());
+                }
+            }
+        }
+
+        // Reproduce test_mixed_flush.c when walk()'s P1 and walk_again()'s P2 share shard 0.
+        cache.set_size(RS_CACHE_ENTRIES).unwrap();
+        cache.flush(0, 0);
+        let p1 = shard0_ips[0];
+        let p2 = shard0_ips[1];
+        let fillers = &shard0_ips[2..34];
+        let touch_or_insert = |ip: u64| {
+            let epoch = cache.epoch();
+            if cache.get(ip).is_none() {
+                cache.insert(epoch, ip, &test_pi(ip, 1), &cfi);
+                false
+            } else {
+                true
+            }
+        };
+        for &fill in fillers {
+            let _ = touch_or_insert(p1);
+            let _ = touch_or_insert(fill);
+        }
+        // walk_again() #1
+        let _ = touch_or_insert(p1);
+        let _ = touch_or_insert(p2);
+        // walk_again() #2 must hit both frames with zero misses.
+        assert!(touch_or_insert(p1), "P1 was self-evicted by P2");
+        assert!(touch_or_insert(p2), "P2 missed on second walk_again()");
+    }
+
+    #[test]
+    fn rs_cache_read_proc_info_and_read_fast_behavior() {
+        let cache = RsCache::new();
+        let mut cfi = CfiRegState::new(16, 8, false);
+        cfi.set_reg_rule(1, reunwind_dwarf::RegRule::Offset(-8))
+            .unwrap();
+        let pi = test_pi(0x4000, 0x4080);
+        let epoch = cache.epoch();
+        cache.insert_for_thread(epoch, 0x4020, 7, &pi, &cfi);
+
+        // Hit with matching thread tag.
+        let hit = cache.read_proc_info(0x4020, 7).expect("cache hit");
+        assert_eq!(
+            (hit.start_ip, hit.end_ip, hit.gp),
+            (pi.start_ip, pi.end_ip, pi.gp)
+        );
+        assert_eq!(
+            cache.read_fast(0x4020, 7, |p, r| (p.start_ip, r.reg_rule(1))),
+            Some((0x4000, reunwind_dwarf::RegRule::Offset(-8)))
+        );
+        // Miss on wrong thread tag.
+        assert!(cache.read_proc_info(0x4020, 8).is_none());
+        assert_eq!(cache.read_fast(0x4020, 8, |p, _| p.start_ip), None);
+        // Nonblocking None while shard lock is held.
+        let (shard_idx, _) = cache.locate(0x4020, 7);
+        let shard = &cache.shards[shard_idx];
+        let held = shard.try_lock().unwrap();
+        assert!(cache.read_proc_info(0x4020, 7).is_none());
+        assert_eq!(cache.read_fast(0x4020, 7, |p, _| p.start_ip), None);
+        drop(held);
+        // Miss after flush.
+        cache.flush(0, 0);
+        assert!(cache.read_proc_info(0x4020, 7).is_none());
+        assert_eq!(cache.read_fast(0x4020, 7, |p, _| p.start_ip), None);
     }
 }

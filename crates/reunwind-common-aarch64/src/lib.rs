@@ -21,9 +21,9 @@ pub const CURSOR_WORDS: usize = 250;
 /// These markers identify the two-word CursorHeader. Older local libraries
 /// used RUALOC64 followed immediately by frame data instead of a space pointer.
 #[cfg(target_arch = "aarch64")]
-pub const LOCAL_CURSOR_MAGIC: u64 = u64::from_le_bytes(*b"RUALOC02");
+pub const LOCAL_CURSOR_MAGIC: u64 = u64::from_le_bytes(*b"RUALOC03");
 #[cfg(target_arch = "aarch64")]
-pub const GENERIC_LOCAL_CURSOR_MAGIC: u64 = u64::from_le_bytes(*b"RUAGEN02");
+pub const GENERIC_LOCAL_CURSOR_MAGIC: u64 = u64::from_le_bytes(*b"RUAGEN03");
 
 /// Callback table passed to `unw_create_addr_space`.
 pub type UnwAccessors = reunwind_cabi_common::abi::UnwAccessors<CURSOR_WORDS>;

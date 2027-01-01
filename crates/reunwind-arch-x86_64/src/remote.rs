@@ -1613,7 +1613,9 @@ mod tests {
 
     fn search_debug_frame(section: &mut [u64; 6], ip: u64) -> (c_int, UnwProcInfo) {
         // Model a remote provider that owns its host slice through lookup.
-        let mut space = crate::abi::UnwAddrSpace::new_local(UnwAccessors::empty());
+        static CACHE: reunwind_cabi_common::cache::RsCache =
+            reunwind_cabi_common::cache::RsCache::new();
+        let mut space = crate::abi::UnwAddrSpace::new_local(UnwAccessors::empty(), &CACHE);
         space.is_local = false;
         let mut di = UnwDynInfo {
             next: core::ptr::null_mut(),
@@ -1763,7 +1765,9 @@ mod tests {
 
     #[test]
     fn resume_installs_registers_after_frame_pointer_step() {
-        let mut space = crate::abi::UnwAddrSpace::new_local(resume_accessors());
+        static CACHE: reunwind_cabi_common::cache::RsCache =
+            reunwind_cabi_common::cache::RsCache::new();
+        let mut space = crate::abi::UnwAddrSpace::new_local(resume_accessors(), &CACHE);
         space.is_local = false;
         let caller_rbp = RESUME_STACK_BASE + 0x180;
         let return_ip = 0x401234;
@@ -1859,7 +1863,9 @@ mod tests {
                 Ok(u64::MAX)
             }
         }
-        let mut space = crate::abi::UnwAddrSpace::new_local(resume_accessors());
+        static CACHE: reunwind_cabi_common::cache::RsCache =
+            reunwind_cabi_common::cache::RsCache::new();
+        let mut space = crate::abi::UnwAddrSpace::new_local(resume_accessors(), &CACHE);
         space.is_local = false;
         let mut bank = ResumeBank {
             regs: [0; NUM_REGS],
@@ -1950,7 +1956,9 @@ mod tests {
         let mut acc = UnwAccessors::empty();
         acc.access_mem = Some(access_mem);
         acc.access_reg = Some(access_reg);
-        let mut space = crate::abi::UnwAddrSpace::new_local(acc);
+        static CACHE: reunwind_cabi_common::cache::RsCache =
+            reunwind_cabi_common::cache::RsCache::new();
+        let mut space = crate::abi::UnwAddrSpace::new_local(acc, &CACHE);
         space.is_local = false;
         let mem = core::cell::UnsafeCell::new(AlignedMem {
             bytes: core::array::from_fn(|i| 0xa0 + i as u8),
@@ -2029,7 +2037,9 @@ mod tests {
             UnwindError::NoInfo.to_c_return()
         }
         acc.find_proc_info = Some(no_info);
-        let mut space = crate::abi::UnwAddrSpace::new_local(acc);
+        static CACHE: reunwind_cabi_common::cache::RsCache =
+            reunwind_cabi_common::cache::RsCache::new();
+        let mut space = crate::abi::UnwAddrSpace::new_local(acc, &CACHE);
         space.is_local = false;
 
         // Case 1: signal-interrupted null call advances to caller and clears after_sigframe.

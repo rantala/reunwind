@@ -36,8 +36,10 @@ pub struct SyncAddrSpacePtr(pub UnwAddrSpacePtr);
 // SAFETY: Points to static local address space storage for the lifetime of the library.
 unsafe impl Sync for SyncAddrSpacePtr {}
 
+static LOCAL_RS_CACHE: reunwind_arch_x86_64::RsCache = reunwind_arch_x86_64::RsCache::new();
+
 static LOCAL_ADDR_SPACE_STORAGE: SyncAddrSpace = SyncAddrSpace(UnsafeCell::new(
-    UnwAddrSpace::new_local(local::local_accessors()),
+    UnwAddrSpace::new_local(local::local_accessors(), &LOCAL_RS_CACHE),
 ));
 
 /// Public pointer to the local address space (`unw_local_addr_space` under `UNW_LOCAL_ONLY`).

@@ -1299,12 +1299,14 @@ mod tests {
             0
         }
 
+        static CACHE: reunwind_cabi_common::cache::RsCache =
+            reunwind_cabi_common::cache::RsCache::new();
         static SPACE: LocalSpace<{ crate::CURSOR_WORDS }, UnwFpreg, UnwWord> = {
             let mut acc = UnwAccessors::empty();
             acc.access_reg = Some(mock_reg);
             acc.access_mem = Some(mock_mem);
             acc.resume = Some(mock_resume);
-            LocalSpace::new(acc)
+            LocalSpace::new(acc, &CACHE)
         };
 
         let mut target = MockTarget {
@@ -1421,11 +1423,13 @@ mod tests {
             0
         }
 
+        static CACHE: reunwind_cabi_common::cache::RsCache =
+            reunwind_cabi_common::cache::RsCache::new();
         static SPACE: LocalSpace<{ crate::CURSOR_WORDS }, UnwFpreg, UnwWord> = {
             let mut acc = UnwAccessors::empty();
             acc.access_reg = Some(mock_reg);
             acc.access_mem = Some(mock_mem);
-            LocalSpace::new(acc)
+            LocalSpace::new(acc, &CACHE)
         };
 
         let mut target = MockTarget { mem: [0; 0x300] };
@@ -1543,11 +1547,13 @@ mod tests {
             unsafe { *val = 0x2000 };
             0
         }
+        static MEM_CACHE: reunwind_cabi_common::cache::RsCache =
+            reunwind_cabi_common::cache::RsCache::new();
         static MEM_SPACE: LocalSpace<{ crate::CURSOR_WORDS }, UnwFpreg, UnwWord> = {
             let mut acc = UnwAccessors::empty();
             acc.access_reg = Some(mock_reg);
             acc.access_mem = Some(mock_mem);
-            LocalSpace::new(acc)
+            LocalSpace::new(acc, &MEM_CACHE)
         };
         let mut cursor = UnwCursor::default();
         // SAFETY: Static address space and valid cursor storage.

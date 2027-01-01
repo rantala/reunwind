@@ -18,18 +18,24 @@ use reunwind_os::phdr::RawIteratePhdrFunc;
 
 use super::metadata::{local_find_proc_info, local_get_elf_filename, local_get_proc_name};
 
-pub(super) static LOCAL: LocalSpace = LocalSpace::new(UnwAccessors {
-    find_proc_info: Some(local_find_proc_info),
-    put_unwind_info: Some(put_unwind_info),
-    access_mem: Some(access_mem),
-    access_reg: Some(access_reg),
-    access_fpreg: Some(access_fpreg),
-    resume: Some(resume),
-    get_dyn_info_list_addr: Some(super::dynamic::list_address),
-    get_proc_name: Some(local_get_proc_name),
-    get_elf_filename: Some(local_get_elf_filename),
-    ..UnwAccessors::empty()
-});
+static LOCAL_RS_CACHE: reunwind_cabi_common::cache::RsCache =
+    reunwind_cabi_common::cache::RsCache::new();
+
+pub(super) static LOCAL: LocalSpace = LocalSpace::new(
+    UnwAccessors {
+        find_proc_info: Some(local_find_proc_info),
+        put_unwind_info: Some(put_unwind_info),
+        access_mem: Some(access_mem),
+        access_reg: Some(access_reg),
+        access_fpreg: Some(access_fpreg),
+        resume: Some(resume),
+        get_dyn_info_list_addr: Some(super::dynamic::list_address),
+        get_proc_name: Some(local_get_proc_name),
+        get_elf_filename: Some(local_get_elf_filename),
+        ..UnwAccessors::empty()
+    },
+    &LOCAL_RS_CACHE,
+);
 
 /// `unw_local_addr_space` with `UNW_LOCAL_ONLY` (libunwind-common.h).
 #[unsafe(export_name = local_symbol!("local_addr_space"))]
@@ -79,46 +85,56 @@ pub(super) unsafe fn step(
     cursor: &mut LocalCursor,
     space: UnwAddrSpacePtr,
 ) -> Result<bool, UnwindError> {
-    // SAFETY: Borrow only synchronized fields. No cache lock spans an accessor callback.
-    let (cache, policy, seen) = unsafe {
-        (
-            UnwAddrSpace::cache(space),
-            &(*space).caching_policy,
-            &(*space).dyn_list_key,
-        )
-    };
-    // DEVIATION(dyn-registration-flushes-cache, _U_dyn_cancel man page): Check
-    // the shared JIT list generation before using either native local cache.
-    cache.sync_dyn_list(seen, reunwind_cabi_common::registry::DynListState::own());
+    // SAFETY: `is_own` validates nullability, `ADDR_SPACE_MAGIC`, and the live
+    // `rs_cache` layout before reading cache or policy fields.
+    let own_space = unsafe { UnwAddrSpace::is_own(space) };
+    if own_space {
+        // SAFETY: `is_own(space)` succeeded above. Borrow only synchronized fields;
+        // no cache lock spans an accessor callback.
+        let (cache, seen) = unsafe { (UnwAddrSpace::cache(space), &(*space).dyn_list_key) };
+        // DEVIATION(dyn-registration-flushes-cache, _U_dyn_cancel man page): Check
+        // the shared JIT list generation before using either native local cache.
+        cache.sync_dyn_list(seen, reunwind_cabi_common::registry::DynListState::own());
+    }
     // SAFETY: The cursor's address space supplies its iterator.
     let hook = unsafe { local_hook(space) };
+    let fetch = |ip: u64| {
+        let (fde, bases, info) = if let Some(entry) = super::dynamic::lookup(ip, 0, hook)? {
+            let (fde, bases) = entry.dwarf.ok_or(UnwindError::NoInfo)?;
+            (fde, bases, entry.info)
+        } else {
+            // SAFETY: The installed iterator follows the public setter contract.
+            match unsafe { super::metadata::loaded_fde(ip, hook, 0) } {
+                Err(UnwindError::BadVersion) => return Err(UnwindError::NoInfo),
+                result => result?,
+            }
+        };
+        let row = reunwind_dwarf::evaluate_cfi(&LocalMemory, &fde, ip, &bases)?;
+        Ok((info, row, true))
+    };
+    let note_source = |info: &reunwind_cabi_common::abi::UnwProcInfo| {
+        if info.flags & UNW_PI_FLAG_DEBUG_FRAME != 0 {
+            FrameSource::DebugFrame.note();
+        } else {
+            FrameSource::EhFrame.note();
+        }
+    };
     let step = |cursor: &mut LocalCursor| {
         cursor.step_with(|ip| {
+            if !own_space {
+                let (info, row, _) = fetch(ip)?;
+                note_source(&info);
+                return Ok(row);
+            }
+            // SAFETY: `is_own(space)` succeeded above.
+            let (cache, policy) = unsafe { (UnwAddrSpace::cache(space), &(*space).caching_policy) };
             cache.lookup_or_fetch(
                 policy,
                 reunwind_cabi_common::abi::CacheTarget::UNKEYED,
                 ip,
-                || {
-                    let (fde, bases, info) =
-                        if let Some(entry) = super::dynamic::lookup(ip, 0, hook)? {
-                            let (fde, bases) = entry.dwarf.ok_or(UnwindError::NoInfo)?;
-                            (fde, bases, entry.info)
-                        } else {
-                            // SAFETY: The installed iterator follows the public setter contract.
-                            match unsafe { super::metadata::loaded_fde(ip, hook, 0) } {
-                                Err(UnwindError::BadVersion) => return Err(UnwindError::NoInfo),
-                                result => result?,
-                            }
-                        };
-                    let row = reunwind_dwarf::evaluate_cfi(&LocalMemory, &fde, ip, &bases)?;
-                    Ok((info, row, true))
-                },
+                || fetch(ip),
                 |info, row| {
-                    if info.flags & UNW_PI_FLAG_DEBUG_FRAME != 0 {
-                        FrameSource::DebugFrame.note();
-                    } else {
-                        FrameSource::EhFrame.note();
-                    }
+                    note_source(&info);
                     *row
                 },
             )

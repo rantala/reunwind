@@ -34,6 +34,14 @@ pub unsafe fn create_addr_space<const N: usize, W: CAbiWord, F: Copy>(
     unsafe { create_addr_space_ordered(acc, byteorder, ByteOrder::Little) }
 }
 
+/// Mapped layout of a dynamically allocated remote address space and its trailing `.bss`-like
+/// zero-initialized cache.
+#[repr(C)]
+struct RemoteSpace<const N: usize, W: CAbiWord, F: Copy> {
+    space: UnwAddrSpace<N, W, F>,
+    cache: crate::cache::RsCache,
+}
+
 /// Allocate an address space for a fixed-endian target. Zero selects the target default
 /// (unw_create_addr_space(3)); explicit orders must match that architecture.
 ///
@@ -51,14 +59,18 @@ pub unsafe fn create_addr_space_ordered<const N: usize, W: CAbiWord, F: Copy>(
     if acc.is_null() || (byteorder != 0 && byteorder != order) {
         return core::ptr::null_mut();
     }
-    let Some(ptr) = alloc_zeroed::<UnwAddrSpace<N, W, F>>() else {
+    let Some(remote) = alloc_zeroed::<RemoteSpace<N, W, F>>() else {
         return core::ptr::null_mut();
     };
-    // Initialize directly in the mapping. A by-value constructor can put
-    // the entire cache on the caller's stack even in optimized builds.
-    // SAFETY: acc is readable and ptr is fresh, aligned storage for one address space.
-    unsafe { UnwAddrSpace::init_remote_at(ptr, *acc, target_order) };
-    ptr
+    // Initialize directly in the mapping. All-zero bytes are a valid `RsCache`, so the trailing
+    // cache pages stay untouched until first use.
+    // SAFETY: `acc` is readable and `remote` is fresh, aligned, zeroed storage for one `RemoteSpace`.
+    unsafe {
+        let space = &raw mut (*remote).space;
+        let cache = &raw const (*remote).cache;
+        UnwAddrSpace::init_remote_at(space, *acc, target_order, cache);
+        space
+    }
 }
 
 /// Release a remote address space.
@@ -79,7 +91,7 @@ pub unsafe fn destroy_addr_space<const N: usize, W: CAbiWord, F: Copy>(
         // DEVIATION(foreign-addr-space, unw_create_addr_space man page): Leave a foreign
         // space to its owner.
         if UnwAddrSpace::is_own(as_ptr) && !(*as_ptr).is_local {
-            free_mapped(as_ptr);
+            free_mapped(as_ptr.cast::<RemoteSpace<N, W, F>>());
         }
     }
 }
@@ -939,7 +951,8 @@ mod tests {
         fn check<W: CAbiWord>() {
             let mut accessors = UnwAccessors::empty();
             accessors.access_mem = Some(record::<W>);
-            let mut space = UnwAddrSpace::new_remote(accessors, ByteOrder::Little);
+            static CACHE: crate::cache::RsCache = crate::cache::RsCache::new();
+            let mut space = UnwAddrSpace::new_remote(accessors, ByteOrder::Little, &CACHE);
             let mut log = Log {
                 calls: [0; 4],
                 count: 0,
@@ -1017,7 +1030,8 @@ mod tests {
             let word: u64 = value.into();
             let mut accessors = UnwAccessors::empty();
             accessors.access_mem = Some(access_mem::<W>);
-            let mut space = UnwAddrSpace::new_remote(accessors, order);
+            static CACHE: crate::cache::RsCache = crate::cache::RsCache::new();
+            let mut space = UnwAddrSpace::new_remote(accessors, order, &CACHE);
             for offset in 0..=size {
                 for reject in [None, Some(BASE), Some(BASE + size as u64)] {
                     let mut target = Target {
@@ -1082,7 +1096,8 @@ mod tests {
                 }
                 let mut acc = UnwAccessors::<1, W>::empty();
                 acc.access_mem = Some(panic_on_call::<W>);
-                let mut guard_space = UnwAddrSpace::new_local(acc);
+                static GUARD_CACHE: crate::cache::RsCache = crate::cache::RsCache::new();
+                let mut guard_space = UnwAddrSpace::new_local(acc, &GUARD_CACHE);
                 guard_space.byte_order = order;
                 // SAFETY: `guard_space` and `called` stay live through `write_word`.
                 let guard_mem = unsafe {
@@ -1131,7 +1146,8 @@ mod tests {
 
         let mut accessors = UnwAccessors::empty();
         accessors.access_mem = Some(access_mem);
-        let mut space = UnwAddrSpace::new_remote(accessors, ByteOrder::Little);
+        static CACHE: crate::cache::RsCache = crate::cache::RsCache::new();
+        let mut space = UnwAddrSpace::new_remote(accessors, ByteOrder::Little, &CACHE);
         let mut calls = Cell::new(0);
         // SAFETY: The address space and callback counter remain live for all reads.
         let memory = unsafe {
@@ -1149,7 +1165,8 @@ mod tests {
     #[test]
     fn name_lookup_rejects_null_buffer_with_positive_len() {
         let mut accessors = UnwAccessors::empty();
-        let mut space = UnwAddrSpace::new_remote(accessors, ByteOrder::Little);
+        static CACHE: crate::cache::RsCache = crate::cache::RsCache::new();
+        let mut space = UnwAddrSpace::new_remote(accessors, ByteOrder::Little, &CACHE);
         let _ = &mut accessors;
         // SAFETY: `space` is live; the null buffer must be rejected before any callback.
         let rc = unsafe {
@@ -1178,7 +1195,8 @@ mod tests {
         }
         let mut accessors = UnwAccessors::empty();
         accessors.find_proc_info = Some(find_pi);
-        let mut space = UnwAddrSpace::new_remote(accessors, ByteOrder::Little);
+        static CACHE: crate::cache::RsCache = crate::cache::RsCache::new();
+        let mut space = UnwAddrSpace::new_remote(accessors, ByteOrder::Little, &CACHE);
         // SAFETY: All fields admit zero (integers, null pointer, POD extra).
         let mut pi: UnwProcInfo = unsafe { core::mem::zeroed() };
         // SAFETY: `space` and `pi` are live for the call.
@@ -1198,22 +1216,28 @@ mod tests {
         use crate::cache::RS_CACHE_ENTRIES;
         use reunwind_dwarf::CfiRegState;
 
-        // Build one space at a time: two of them overflow a test thread's stack.
-        let builders: [fn() -> UnwAddrSpace<1, UnwWord, UnwFpreg>; 2] = [
-            || UnwAddrSpace::new_local(UnwAccessors::empty()),
-            || UnwAddrSpace::new_remote(UnwAccessors::empty(), ByteOrder::Little),
-        ];
-        for build in builders {
-            let space = &mut build();
+        let mut acc = UnwAccessors::<1, UnwWord, UnwFpreg>::empty();
+        for is_local in [true, false] {
+            let mut local_space;
+            let space = if is_local {
+                static LOCAL_CACHE: crate::cache::RsCache = crate::cache::RsCache::new();
+                local_space = UnwAddrSpace::new_local(acc, &LOCAL_CACHE);
+                &raw mut local_space
+            } else {
+                // SAFETY: `acc` is a readable accessor table.
+                unsafe { create_addr_space_ordered(&mut acc, 0, ByteOrder::Little) }
+            };
+            assert!(!space.is_null());
             // SAFETY: `space` is a live address space for the duration of this loop.
             unsafe {
                 assert_eq!(set_cache_size(space, 16, 0), 0);
                 // SAFETY: All fields admit zero (integers, null pointer, POD extra).
                 let pi: UnwProcInfo = core::mem::zeroed();
                 let row = CfiRegState::new(16, 8, false);
-                let epoch = space.rs_cache.epoch();
-                space.rs_cache.insert(epoch, 0x2000, &pi, &row);
-                assert!(space.rs_cache.get(0x2000).is_some());
+                let cache = UnwAddrSpace::cache(space);
+                let epoch = cache.epoch();
+                cache.insert(epoch, 0x2000, &pi, &row);
+                assert!(cache.get(0x2000).is_some());
 
                 for oversized in [RS_CACHE_ENTRIES + 1, usize::MAX] {
                     // Null handle and invalid flag take precedence over size errors.
@@ -1233,12 +1257,15 @@ mod tests {
                         set_cache_size(space, oversized, 0),
                         UnwindError::NoMem.to_c_return()
                     );
-                    assert_eq!(space.rs_cache.epoch(), epoch);
-                    assert!(space.rs_cache.get(0x2000).is_some());
+                    assert_eq!(cache.epoch(), epoch);
+                    assert!(cache.get(0x2000).is_some());
                 }
                 assert_eq!(set_cache_size(space, 0, 0), 0);
-                assert!(space.rs_cache.get(0x2000).is_none());
+                assert!(cache.get(0x2000).is_none());
                 assert_eq!(set_cache_size(space, RS_CACHE_ENTRIES, 0), 0);
+                if !is_local {
+                    destroy_addr_space(space);
+                }
             }
         }
     }
@@ -1254,12 +1281,14 @@ mod tests {
         type Space = UnwAddrSpace<1, UnwWord, UnwFpreg>;
 
         let start = core::mem::offset_of!(Space, owner_magic) + size_of::<u64>();
-        let mut space = Space::new_remote(UnwAccessors::empty(), ByteOrder::Little);
-        let as_ptr: *mut Space = &raw mut space;
+        let mut acc = UnwAccessors::<1, UnwWord, UnwFpreg>::empty();
+        // SAFETY: `acc` is a readable accessor table.
+        let as_ptr = unsafe { create_addr_space_ordered(&mut acc, 0, ByteOrder::Little) };
+        assert!(!as_ptr.is_null());
         // SAFETY: All fields admit zero (integers, null pointer, POD extra).
         let pi: UnwProcInfo = unsafe { core::mem::zeroed() };
         let row = CfiRegState::new(16, 8, false);
-        // SAFETY: `space` is live, and the foreign range belongs to it.
+        // SAFETY: `as_ptr` is live, and the foreign range belongs to it.
         unsafe {
             for word in 0..8 {
                 for _ in 0..2 {
@@ -1275,6 +1304,7 @@ mod tests {
             let list = core::slice::from_raw_parts(list, FOREIGN_FLUSH_BYTES - start - 32);
             assert!(list.iter().all(|byte| *byte == 0));
             assert!(UnwAddrSpace::is_own(as_ptr));
+            destroy_addr_space(as_ptr);
         }
     }
 
@@ -1284,9 +1314,10 @@ mod tests {
         use crate::abi::TargetHandle;
         use reunwind_dwarf::CfiRegState;
         type Space = UnwAddrSpace<1, UnwWord, UnwFpreg>;
-        let none = UnwAccessors::<1, UnwWord, UnwFpreg>::empty();
-        let mut remote = Space::new_remote(none, ByteOrder::NATIVE);
-        let remote: *mut Space = &mut remote;
+        let mut none = UnwAccessors::<1, UnwWord, UnwFpreg>::empty();
+        // SAFETY: `none` is a readable accessor table.
+        let remote = unsafe { create_addr_space_ordered(&mut none, 0, ByteOrder::NATIVE) };
+        assert!(!remote.is_null());
         let row = |column| {
             Ok((
                 crate::abi::UnwProcInfo::default(),
@@ -1298,9 +1329,9 @@ mod tests {
         // SAFETY: The spaces outlive the calls. The arguments are never dereferenced.
         unsafe {
             let cached = |space: *mut Space, arg, fetched| {
+                let cache = UnwAddrSpace::cache(space);
                 let space = &*space;
-                space
-                    .rs_cache
+                cache
                     .lookup_or_fetch(
                         &space.caching_policy,
                         space.cache_target(arg),
@@ -1335,19 +1366,19 @@ mod tests {
                 assert_eq!(cached(remote, null, 64), 64);
                 assert_eq!(cached(remote, null, 80), 80);
                 assert_eq!(
-                    (*remote)
-                        .rs_cache
+                    UnwAddrSpace::cache(remote)
                         .lookup_context(&(*remote).caching_policy, (*remote).cache_target(null)),
                     None
                 );
             }
+            destroy_addr_space(remote);
 
-            let mut local = Space::new_local(none);
+            static LOCAL_CACHE: crate::cache::RsCache = crate::cache::RsCache::new();
+            let mut local = Space::new_local(none, &LOCAL_CACHE);
             let local: *mut Space = &mut local;
             TargetHandle::default().claim(local);
             assert_eq!(
-                (*local)
-                    .rs_cache
+                UnwAddrSpace::cache(local)
                     .lookup_context(
                         &(*local).caching_policy,
                         (*local).cache_target(core::ptr::null_mut())
@@ -1432,5 +1463,33 @@ mod tests {
         }
         assert!(forwards.enter(7).is_none());
         drop(guards);
+    }
+
+    #[test]
+    fn rejects_previous_ruaspc02_layout_without_dereferencing_rs_cache() {
+        const SIZE: usize = size_of::<UnwAddrSpace<1, UnwWord, UnwFpreg>>();
+        #[repr(C, align(16))]
+        struct OldSpace([u8; SIZE]);
+        let mut old = OldSpace([0x5a; SIZE]);
+        let magic_off = core::mem::offset_of!(UnwAddrSpace<1, UnwWord, UnwFpreg>, owner_magic);
+        old.0[magic_off..magic_off + 8].copy_from_slice(b"RUASPC02");
+        let as_ptr = old
+            .0
+            .as_mut_ptr()
+            .cast::<UnwAddrSpace<1, UnwWord, UnwFpreg>>();
+        // SAFETY: `old` is a live writable buffer sized to `UnwAddrSpace` with
+        // an older magic and non-null garbage bytes where `rs_cache` now lives.
+        unsafe {
+            assert!(!UnwAddrSpace::is_own(as_ptr));
+            flush_cache(as_ptr, 0, 0);
+            assert_eq!(
+                set_caching_policy(as_ptr, 1),
+                UnwindError::Invalid.to_c_return()
+            );
+            assert_eq!(
+                set_cache_size(as_ptr, 16, 0),
+                UnwindError::Invalid.to_c_return()
+            );
+        }
     }
 }

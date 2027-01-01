@@ -21,9 +21,11 @@ for the address space so its register-state cache stays off the thread stack.
     use std::{ffi::c_void, ptr};
     use reunwind_arch_x86_64::{UNW_TDEP_CURSOR_LEN, UnwFpreg, local};
     use reunwind_cabi_common::abi::LocalSpace;
+    use reunwind_cabi_common::cache::RsCache;
 
+    static CACHE: RsCache = RsCache::new();
     static SPACE: LocalSpace<UNW_TDEP_CURSOR_LEN, UnwFpreg> =
-        LocalSpace::new(local::local_accessors());
+        LocalSpace::new(local::local_accessors(), &CACHE);
     let mut frames = [ptr::null_mut::<c_void>(); 8];
     // SAFETY: The address space lives for the call and the array has eight writable slots.
     let count = unsafe {

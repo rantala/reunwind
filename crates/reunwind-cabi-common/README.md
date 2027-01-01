@@ -53,18 +53,18 @@ template object.
 
 ## Address-space storage
 
-Each address space embeds a 128-slot register-state cache.
-`unw_set_cache_size` rejects requests above 128 slots with `-UNW_ENOMEM`
-without changing or flushing the active cache. Use
-`LocalSpace::new` or `LocalSpace::new_arm` in a static initializer.
-The local and generic Arm libraries each have their own static instance.
-A Rust `const fn` can still run at runtime when called outside a constant
-context.
+Each address space uses a 128-slot 8-way set-associative register-state
+cache. `unw_set_cache_size` rejects requests above 128 slots with
+`-UNW_ENOMEM` without changing or flushing the active cache. Pair
+`LocalSpace::new` or `LocalSpace::new_arm` with a separate static
+`RsCache::new()` so the zero-initialized cache lives in `.bss` rather than
+`.data`. The local and generic Arm libraries each have their own static
+instance. A Rust `const fn` can still run at runtime when called outside a
+constant context.
 
-For remote unwinding, `unw_create_addr_space` initializes one shard at a
-time directly in the anonymous mapping. By-value remote-space and cache
-construction is crate-internal, so runtime callers cannot put the entire
-cache on their stack.
+For remote unwinding, `unw_create_addr_space` maps the address space and its
+trailing zero-initialized cache together, so the cache pages stay untouched
+until first use and never live on the caller's stack.
 
 The space also reserves zeroed storage where libunwind's `unw_flush_cache`
 writes, because link order can hand that function a space of this library.

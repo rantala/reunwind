@@ -33,9 +33,9 @@ pub type UnwCursor = reunwind_cabi_common::abi::UnwCursor<CURSOR_WORDS>;
 
 /// Private cursor tags used by the native local and generic libraries.
 #[cfg(target_arch = "loongarch64")]
-pub const LOCAL_CURSOR_MAGIC: u64 = u64::from_le_bytes(*b"RULALOC1");
+pub const LOCAL_CURSOR_MAGIC: u64 = u64::from_le_bytes(*b"RULALOC2");
 #[cfg(target_arch = "loongarch64")]
-pub const GENERIC_LOCAL_CURSOR_MAGIC: u64 = u64::from_le_bytes(*b"RULAGEN1");
+pub const GENERIC_LOCAL_CURSOR_MAGIC: u64 = u64::from_le_bytes(*b"RULAGEN2");
 
 #[cfg(target_arch = "loongarch64")]
 pub mod native {

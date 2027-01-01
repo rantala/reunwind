@@ -13,6 +13,9 @@ use reunwind_os::mem_validate;
 
 use super::{context, dynamic, metadata};
 
+static LOCAL_RS_CACHE: reunwind_cabi_common::cache::RsCache =
+    reunwind_cabi_common::cache::RsCache::new();
+
 static LOCAL: LocalSpace = LocalSpace::new_arm(
     UnwAccessors {
         find_proc_info: Some(metadata::local_find_proc_info),
@@ -26,6 +29,7 @@ static LOCAL: LocalSpace = LocalSpace::new_arm(
         get_elf_filename: Some(metadata::local_get_elf_filename),
         ..UnwAccessors::empty()
     },
+    &LOCAL_RS_CACHE,
     &super::_Uarm_unwind_method,
 );
 

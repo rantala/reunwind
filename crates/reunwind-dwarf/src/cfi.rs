@@ -797,22 +797,28 @@ where
                         let reg = read_uleb128(mem, &mut cur, Some(end))?;
                         state.cfa = with_cfa_register(reg, cfa_offset);
                     }
-                    DW_CFA_DEF_CFA_OFFSET => {
-                        let off = read_uleb128(mem, &mut cur, Some(end))?;
-                        let off_i64 = unsigned_cfa_offset(off)?;
-                        cfa_offset = off_i64;
+                    DW_CFA_DEF_CFA_OFFSET | DW_CFA_DEF_CFA_OFFSET_SF => {
+                        cfa_offset = if op == DW_CFA_DEF_CFA_OFFSET {
+                            unsigned_cfa_offset(read_uleb128(mem, &mut cur, Some(end))?)?
+                        } else {
+                            read_sleb128(mem, &mut cur, Some(end))?
+                                .checked_mul(fde.cie.data_align_factor)
+                                .ok_or(UnwindError::BadFrame)?
+                        };
                         state.cfa = match state.cfa {
                             CfaRule::Expression { addr, len }
                                 if !is_cie
-                                    && sve_stack_restored(mem, fde, *loc, addr, len, off)? =>
+                                    && sve_stack_restored(
+                                        mem, fde, *loc, addr, len, cfa_offset,
+                                    )? =>
                             {
                                 // AADWARF64 §4.1: SP is column 31.
                                 CfaRule::RegisterOffset {
                                     reg: 31,
-                                    offset: off_i64,
+                                    offset: cfa_offset,
                                 }
                             }
-                            cfa => with_cfa_offset(cfa, off_i64),
+                            cfa => with_cfa_offset(cfa, cfa_offset),
                         };
                     }
                     DW_CFA_DEF_CFA_EXPRESSION => {
@@ -850,14 +856,6 @@ where
                             .ok_or(UnwindError::BadFrame)?;
                         cfa_offset = off;
                         state.cfa = CfaRule::RegisterOffset { reg, offset: off };
-                    }
-                    DW_CFA_DEF_CFA_OFFSET_SF => {
-                        let fact = read_sleb128(mem, &mut cur, Some(end))?;
-                        let off = fact
-                            .checked_mul(fde.cie.data_align_factor)
-                            .ok_or(UnwindError::BadFrame)?;
-                        cfa_offset = off;
-                        state.cfa = with_cfa_offset(state.cfa, off);
                     }
                     // DEVIATION(dw-cfa-val-offset, DWARF 5 §6.4.2.3): Both value-offset
                     // instructions restore a register to CFA plus the factored offset.
@@ -980,7 +978,7 @@ fn sve_stack_restored<M: MemoryAccess + ?Sized>(
     loc: u64,
     addr: u64,
     len: u64,
-    offset: u64,
+    offset: i64,
 ) -> Result<bool, UnwindError> {
     // AADWARF64 §4.1 (LR = 30). Arm ARM DDI 0487, A64 instructions
     // are four bytes. Both instructions must belong to this function.
@@ -1558,6 +1556,16 @@ mod tests {
         })
         .unwrap();
         assert_eq!(n, expected.len());
+
+        // DWARF 5 §6.4.2.2: def_cfa_offset_sf -20 times -8 is also 160.
+        // Use a nop to keep the subsequent instruction at the same offset.
+        let mut factored = buf;
+        factored[14..17].copy_from_slice(&[DW_CFA_DEF_CFA_OFFSET_SF, 0x6c, DW_CFA_NOP]);
+        for (factor, rule) in [(0x6c, expected[1]), (0x14, expr), (0, expr), (0x6b, expr)] {
+            factored[15] = factor;
+            let mem = SliceMemory::new(0x7000, &factored);
+            assert_eq!(evaluate_cfi(&mem, &fde, 0x7024, &bases).unwrap().cfa, rule);
+        }
 
         // A different VG factor, offset, register or instruction cannot
         // justify replacing an expression. A metadata-only reader also

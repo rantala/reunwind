@@ -67,7 +67,9 @@ Expressions with a 4-byte address size always reject the operation.
 
 An offset-only CFA update normally leaves an expression in force. For
 an AArch64 SVE epilogue, the evaluator recognizes an expression of the
-form `SP + VG * scale + fixed`. If the offset equals the fixed part and
+form `SP + VG * scale + fixed`. It checks both `DW_CFA_def_cfa_offset`
+and `DW_CFA_def_cfa_offset_sf` after scaling the signed operand by the
+CIE data alignment factor. If the offset equals the fixed part and
 the code at the row boundary shows corresponding `ADDVL SP, SP, #n` and
 `ADD SP, SP, #fixed` instructions, the new rule is `SP + fixed`.
 A reader without access to the code keeps the expression.

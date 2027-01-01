@@ -261,23 +261,17 @@ impl Cursor {
         if self.libunwind_remote {
             locations[PSTATE as usize] = self.locations[PSTATE as usize];
         }
-        for (index, location) in locations[..=PC as usize].iter_mut().enumerate() {
-            let reg = index as u64;
-            // AAPCS64 §6.1.1 and AADWARF64 §4.2–4.3: default to the caller's
-            // SP (the CFA), preserve the callee-saved GPRs, and use the incoming
-            // link register for a leaf when unwinding from a captured activation.
-            let default = match reg {
-                SP => RegisterLocation::Val(rules.cfa()),
-                19..=FP => self.locations[index],
-                // libunwind remote cursors also retain volatile GPRs without a CFI rule.
-                0..=18 if self.libunwind_remote => self.locations[index],
-                LR if self.libunwind_remote || (self.activation && row.return_addr_reg == LR) => {
-                    self.locations[index]
-                }
-                _ => RegisterLocation::Null,
-            };
-            *location = recover(reg, default)?;
+        // AAPCS64 §6.1.1 and AADWARF64 §4.2–4.3: default to the caller's
+        // SP (the CFA), preserve the callee-saved GPRs, and use the incoming
+        // link register for a leaf when unwinding from a captured activation.
+        if self.libunwind_remote {
+            locations[..=18].copy_from_slice(&self.locations[..=18]);
         }
+        locations[19..=FP as usize].copy_from_slice(&self.locations[19..=FP as usize]);
+        if self.libunwind_remote || (self.activation && row.return_addr_reg == LR) {
+            locations[LR as usize] = self.locations[LR as usize];
+        }
+        locations[SP as usize] = RegisterLocation::Val(rules.cfa());
 
         let mut fp = self.fp;
         let mut wide_fp = self.wide_fp;
@@ -291,41 +285,60 @@ impl Cursor {
             }
             wide_fp = 0;
         }
-        // DEVIATION(aarch64-fpreg-width, AADWARF64 §4.1): Keep DWARF
-        // memory saves at D-register width on both local and remote walks.
-        // Why: libunwind (commit 80cf9885) transfers more than the
-        // saved 64 bits and can overwrite the neighboring save.
-        for (reg, _) in row.reg_rules() {
-            let v = vector_column(reg);
-            let Some(i) = fp_index(v) else { continue };
-            // DEVIATION(aarch64-z-alias, AADWARF64 §4.1): Use the low 128
-            // bits of a Z spill if no separate V rule describes this lane.
-            // Why: libunwind (commit 80cf9885) ignores Z8–Z15 saves, so
-            // unw_get_fpreg and resume can use the callee's register.
-            if v != reg && row.reg_rule(v) != RegRule::Default {
-                continue;
+        let mut ra_sign_rule = RegRule::Default;
+        // Apply explicit rules in one pass over the sparse sorted row so ordinary
+        // frames never probe all 34 GPRs; Z-register aliases still check their V rule.
+        for (reg, rule) in row.reg_rules() {
+            if reg <= PC {
+                let slot = &mut locations[reg as usize];
+                *slot = rules.apply_rule_with(
+                    reg,
+                    rule,
+                    Ok(*slot),
+                    |source| self.dwarf_location(source),
+                    Ok,
+                )??;
+            } else if reg == RA_SIGN_STATE {
+                ra_sign_rule = rule;
+            } else if let Some(i) = {
+                let v = vector_column(reg);
+                fp_index(v).map(|i| (v, i))
+            } {
+                let (v, i) = i;
+                // DEVIATION(aarch64-fpreg-width, AADWARF64 §4.1): Keep DWARF
+                // memory saves at D-register width on both local and remote walks.
+                // Why: libunwind (commit 80cf9885) transfers more than the
+                // saved 64 bits and can overwrite the neighboring save.
+                // DEVIATION(aarch64-z-alias, AADWARF64 §4.1): Use the low 128
+                // bits of a Z spill if no separate V rule describes this lane.
+                // Why: libunwind (commit 80cf9885) ignores Z8–Z15 saves, so
+                // unw_get_fpreg and resume can use the callee's register.
+                if v != reg && row.reg_rule(v) != RegRule::Default {
+                    continue;
+                }
+                let default = Ok((fp[i], if wide_fp & (1 << i) != 0 { 16 } else { 8 }));
+                let (location, width) = rules.apply_rule_with(
+                    reg,
+                    rule,
+                    default,
+                    |source| match self.fpreg_location(vector_column(source)) {
+                        Ok(slot) => Ok(slot),
+                        Err(_) => self.dwarf_location(source).map(|loc| (loc, 8)),
+                    },
+                    |loc| {
+                        Ok((
+                            loc,
+                            if reg != v && matches!(loc, RegisterLocation::Mem(_)) {
+                                16
+                            } else {
+                                8
+                            },
+                        ))
+                    },
+                )??;
+                fp[i] = location;
+                wide_fp = (wide_fp & !(1 << i)) | (u32::from(width == 16) << i);
             }
-            let default = Ok((fp[i], if wide_fp & (1 << i) != 0 { 16 } else { 8 }));
-            let (location, width) = rules.register_with(
-                reg,
-                default,
-                |source| match self.fpreg_location(vector_column(source)) {
-                    Ok(slot) => Ok(slot),
-                    Err(_) => self.dwarf_location(source).map(|loc| (loc, 8)),
-                },
-                |loc| {
-                    Ok((
-                        loc,
-                        if reg != v && matches!(loc, RegisterLocation::Mem(_)) {
-                            16
-                        } else {
-                            8
-                        },
-                    ))
-                },
-            )??;
-            fp[i] = location;
-            wide_fp = (wide_fp & !(1 << i)) | (u32::from(width == 16) << i);
         }
 
         let ra = locations[row.return_addr_reg as usize];
@@ -342,10 +355,16 @@ impl Cursor {
             // `-mbranch-protection=pac-ret+pc`, which the pin rejects.
             // Why: libunwind's SP toggle (commit f67ef286) alone cannot describe
             // a saved signing state. Leaving PAC bits in PC breaks the next lookup.
-            let signed = if row.reg_rule(RA_SIGN_STATE) == RegRule::Default {
+            let signed = if ra_sign_rule == RegRule::Default {
                 row.ra_sign_state.is_signed()
             } else {
-                let state = recover(RA_SIGN_STATE, RegisterLocation::Val(0))?;
+                let state = rules.apply_rule_with(
+                    RA_SIGN_STATE,
+                    ra_sign_rule,
+                    Ok(RegisterLocation::Val(0)),
+                    |source| self.dwarf_location(source),
+                    Ok,
+                )??;
                 // DWARF 5 §6.4.2.3. An explicit undefined rule removes
                 // the initial signing state. Never guess whether to strip PAC.
                 if state == RegisterLocation::Null {

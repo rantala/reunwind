@@ -112,7 +112,7 @@ struct Handle<'a> {
     threads: Threads<'a>,
     files: List<target::Mappings<'a>, 32>,
     // The lower bound excludes any higher-priority interval preceding the lookup.
-    last_files: [Cell<Option<(u64, FileMapping<'a>)>>; 4],
+    last_files: [Cell<Option<(u64, FileMapping<'a>)>>; 32],
     next_file: Cell<usize>,
     // Native Linux cores normally keep process and thread records in one PT_NOTE.
     thread_area: Option<NoteAreas>,
@@ -184,7 +184,10 @@ impl<'a> Handle<'a> {
     }
 
     fn mapping(&self, ip: u64) -> Option<FileMapping<'_>> {
-        for (lower, m) in self.last_files.iter().filter_map(Cell::get) {
+        for slot in &self.last_files {
+            let Some((lower, m)) = slot.get() else {
+                break;
+            };
             if (lower..m.end).contains(&ip) {
                 return Some(m);
             }
@@ -450,7 +453,7 @@ pub unsafe extern "C" fn _UCD_create(filename: *const c_char) -> *mut c_void {
             core,
             threads,
             files,
-            last_files: Default::default(),
+            last_files: [const { Cell::new(None) }; 32],
             next_file: Cell::new(0),
             thread_area: None,
             file_area: None,
@@ -892,7 +895,8 @@ unsafe fn reload(arg: *mut c_void, headers: *const CorePhdr, count: u32, threads
         }
         h.files = list;
         h.file_area = Some(selection);
-        h.last_files = Default::default();
+        h.last_files = [const { Cell::new(None) }; 32];
+        h.next_file.set(0);
     }
     0
 }

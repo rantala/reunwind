@@ -70,7 +70,9 @@ pointers. DWARF64 `.debug_frame` uses eight bytes for both fields.
 Header counts and FDE lengths retain their encoded width on ELF32.
 A caller-supplied index must contain every declared pair. With record
 bounds, `EhFrameHdr::find_fde` verifies an enclosing match by scanning
-for a nearer covering FDE omitted from the index. Ordinary gaps in a
+for a nearer covering FDE omitted from the index. It also scans on a miss
+when a decoded FDE disagrees with its index key. A caller supplying
+only the index has no bounds for either scan. Ordinary gaps in a
 full index still require only a binary search and a few nearby entries.
 If the missed start fills the preceding window, a second binary search
 checks the first equal key for a covering FDE before a run of empty ones.

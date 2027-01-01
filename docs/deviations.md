@@ -552,6 +552,14 @@ The last executed pop determines the caller's save slot (Intel SDM Vol. 2, POP).
 
 Code: `crates/reunwind-arch-x86_64/src/fallback.rs`
 
+## `eh-frame-hdr-scan-fallback` (LSB 5.0 §10.6.2)
+
+If a missed index disagrees with its records, retry with object bounds.
+
+**Why:** The predecessor selected by libunwind ([commit f020b240](https://github.com/libunwind/libunwind/commit/f020b240)) can point to an earlier function in a shifted index.
+
+Code: `crates/reunwind-arch-x86_64/src/local.rs`, `crates/reunwind-dwarf/src/eh_frame.rs`
+
 ## `overlapping-fdes` (DWARF 5 §6.4.1)
 
 Select the greatest covering start, breaking ties in section order. After the nearest entry misses, check an enclosing match against the mapped .eh_frame section. If the section is unavailable, report no unwind information. Interop impact: a function keeps its rows after a nested FDE, and a wider record omitted from the index can supply the correct rows. Callers such as perf that supply only an index lack bounds for a scan.
@@ -895,14 +903,6 @@ Both value-offset instructions restore a register to CFA plus the factored offse
 **Why:** libunwind added DW_CFA_val_expression in [commit 4eb880e1](https://github.com/libunwind/libunwind/commit/4eb880e1) without adding either value-offset instruction to its CFI dispatcher.
 
 Code: `crates/reunwind-dwarf/src/cfi.rs`, `crates/reunwind-dwarf/src/frame.rs`
-
-## `eh-frame-hdr-scan-fallback` (LSB 5.0 §10.6.2)
-
-After a miss above the last declared entry, also search the entries between it and .eh_frame. If that section comes first, search those that the header declares.
-
-**Why:** A caller such as perf passes a short count on unchecked, and libunwind's search ([commit f020b240](https://github.com/libunwind/libunwind/commit/f020b240)) stops there. Unused slots that LLD leaves are zero, so they end the sorted part. The lookup costs one more read otherwise.
-
-Code: `crates/reunwind-dwarf/src/eh_frame.rs`
 
 ## `eh-frame-hdr-encodings` (LSB 5.0 §10.6.2)
 

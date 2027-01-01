@@ -4,7 +4,7 @@
 /* x86-64 .eh_frame_hdr fixture for the local libunwind.so.11. It supplies
    unw_get_proc_info_in_range directly, bypassing perf, which discards the table
    encoding, with independently encoded pointers and table pairs
-   (`eh-frame-hdr-encodings`), swapped entries (`eh-frame-hdr-scan-fallback`), nested
+   (`eh-frame-hdr-encodings`), swapped and shifted keys (`eh-frame-hdr-scan-fallback`), nested
    and duplicate-start records (`overlapping-fdes`), an index with fewer pairs
    than it declares, raw extended-length records, and readable FDEs or CIEs
    before the advertised start of .eh_frame. Also check a custom iterator
@@ -201,6 +201,15 @@ static void custom_got(void)
     unw_set_iterate_phdr_function(unw_local_addr_space, custom_headers);
     unw_proc_info_t pi = {0};
     unw_word_t start = (unw_word_t)image + NEXT;
+    assert(unw_get_proc_info_by_ip(unw_local_addr_space, start + 1, &pi, NULL) == 0);
+    assert(pi.start_ip == start && pi.end_ip == start + LENGTH);
+    assert(pi.gp == (unw_word_t)image + GOT);
+    /* eh-frame-hdr-scan-fallback: the local iterator supplies object
+       bounds. The table alone cannot justify scanning past its end. */
+    relative(12, CODE + LENGTH, DATAREL);
+    relative(20, NEXT + LENGTH, DATAREL);
+    assert(lookup_image(HEADER) == -UNW_ENOINFO);
+    memset(&pi, 0, sizeof(pi));
     assert(unw_get_proc_info_by_ip(unw_local_addr_space, start + 1, &pi, NULL) == 0);
     assert(pi.start_ip == start && pi.end_ip == start + LENGTH);
     assert(pi.gp == (unw_word_t)image + GOT);

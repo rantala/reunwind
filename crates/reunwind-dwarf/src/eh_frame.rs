@@ -208,6 +208,32 @@ pub fn search_remote_unwind_table<M: MemoryAccess + ?Sized, T>(
     addr_size: u8,
     mut resolve: impl FnMut(u64) -> Result<T, UnwindError>,
 ) -> Result<T, UnwindError> {
+    search_remote_unwind_table_with_key(
+        mem,
+        table_data,
+        entry_count,
+        base,
+        format,
+        ip,
+        addr_size,
+        |_, addr| resolve(addr),
+    )
+}
+
+/// Like [search_remote_unwind_table], passing the indexed start and the FDE
+/// address to `resolve`. A caller with independent record bounds can detect
+/// a stale key by comparing it with the FDE's actual start.
+#[allow(clippy::too_many_arguments)]
+pub fn search_remote_unwind_table_with_key<M: MemoryAccess + ?Sized, T>(
+    mem: &M,
+    table_data: u64,
+    entry_count: u64,
+    base: u64,
+    format: TableFormat,
+    ip: u64,
+    addr_size: u8,
+    mut resolve: impl FnMut(u64, u64) -> Result<T, UnwindError>,
+) -> Result<T, UnwindError> {
     if !matches!(addr_size, 4 | 8) {
         return Err(UnwindError::Invalid);
     }
@@ -294,7 +320,7 @@ fn search_undeclared_entries<T>(
     ip: u64,
     header: impl FnOnce() -> Result<Option<(u64, u64)>, UnwindError>,
     read: impl Fn(u64) -> Result<(u64, u64), UnwindError>,
-    mut resolve: impl FnMut(u64) -> Result<T, UnwindError>,
+    mut resolve: impl FnMut(u64, u64) -> Result<T, UnwindError>,
 ) -> Result<T, UnwindError> {
     // DEVIATION(eh-frame-hdr-scan-fallback, LSB 5.0 §10.6.2): After a miss above the last
     // declared entry, also search the entries between it and .eh_frame. If that section comes
@@ -339,14 +365,14 @@ fn search_undeclared_entries<T>(
         let mid = lo + (hi - lo) / 2;
         match read(mid) {
             Ok(entry) if is_real_slot(entry) && (last..=ip).contains(&entry.0) => {
-                candidate = Some(entry.1);
+                candidate = Some(entry);
                 lo = mid + 1;
             }
             Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
             _ => hi = mid,
         }
     }
-    match candidate.map(&mut resolve) {
+    match candidate.map(|(key, addr)| resolve(key, addr)) {
         // These entries are a guess, so a bad record is still a miss.
         None | Some(Err(UnwindError::NoInfo)) => Err(UnwindError::NoInfo),
         Some(Err(error)) if error != UnwindError::StopUnwind => Err(UnwindError::NoInfo),
@@ -400,9 +426,16 @@ pub fn search_entries<T>(
     ip: u64,
     complete: bool,
     read: impl Fn(u64) -> Result<(u64, u64), UnwindError>,
-    resolve: impl FnMut(u64) -> Result<T, UnwindError>,
+    mut resolve: impl FnMut(u64) -> Result<T, UnwindError>,
 ) -> Result<T, UnwindError> {
-    search_entries_within(count, ip, complete, || Ok(Some(count)), read, resolve)
+    search_entries_within(
+        count,
+        ip,
+        complete,
+        || Ok(Some(count)),
+        read,
+        |_, addr| resolve(addr),
+    )
 }
 
 /// As in [search_entries]. `extent` returns how many of the entries are known to belong to the
@@ -413,7 +446,7 @@ fn search_entries_within<T>(
     complete: bool,
     extent: impl FnOnce() -> Result<Option<u64>, UnwindError>,
     read: impl Fn(u64) -> Result<(u64, u64), UnwindError>,
-    mut resolve: impl FnMut(u64) -> Result<T, UnwindError>,
+    mut resolve: impl FnMut(u64, u64) -> Result<T, UnwindError>,
 ) -> Result<T, UnwindError> {
     let (mut lo, mut hi) = (0, count);
     let mut candidate = None;
@@ -429,8 +462,8 @@ fn search_entries_within<T>(
             lo = mid + 1;
         }
     }
-    if let Some((_, addr)) = candidate {
-        match resolve(addr) {
+    if let Some((start, addr)) = candidate {
+        match resolve(start, addr) {
             Err(UnwindError::NoInfo) => {}
             result => return result,
         }
@@ -468,7 +501,7 @@ fn search_neighbors<T>(
     insertion: u64,
     (candidate, successor): (Option<(u64, u64)>, Option<u64>),
     read: impl Fn(u64) -> Result<(u64, u64), UnwindError>,
-    mut resolve: impl FnMut(u64) -> Result<T, UnwindError>,
+    mut resolve: impl FnMut(u64, u64) -> Result<T, UnwindError>,
     sorted: &mut bool,
 ) -> Result<T, UnwindError> {
     // DEVIATION(eh-frame-hdr-scan-fallback, LSB 5.0 §10.6.2): On a miss,
@@ -525,7 +558,7 @@ fn search_neighbors<T>(
         if candidate.is_some_and(|(_, tried)| tried == addr) {
             continue;
         }
-        match resolve(addr) {
+        match resolve(start, addr) {
             Err(UnwindError::NoInfo) => {}
             // An enclosing record is a guess. Only a nearer entry, which
             // replaces the candidate, can report that its record is bad.
@@ -562,7 +595,7 @@ fn search_neighbors<T>(
         if let Some(addr) = first
             && addr != tried
         {
-            match resolve(addr) {
+            match resolve(key, addr) {
                 Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
                 Err(_) => {}
                 ok => return ok,
@@ -580,7 +613,7 @@ fn search_unsorted<T>(
     candidate: Option<(u64, u64)>,
     extent: Option<u64>,
     read: impl Fn(u64) -> Result<(u64, u64), UnwindError>,
-    mut resolve: impl FnMut(u64) -> Result<T, UnwindError>,
+    mut resolve: impl FnMut(u64, u64) -> Result<T, UnwindError>,
 ) -> Result<T, UnwindError> {
     // DEVIATION(eh-frame-hdr-scan-fallback, LSB 5.0 §10.6.2): Read the whole index when a miss
     // shows that it is not sorted there, to find an entry that is far from its place.
@@ -598,7 +631,9 @@ fn search_unsorted<T>(
         }
     }
     match nearest {
-        Some((start, addr)) if candidate.is_none_or(|(tried, _)| tried < start) => resolve(addr),
+        Some((start, addr)) if candidate.is_none_or(|(tried, _)| tried < start) => {
+            resolve(start, addr)
+        }
         _ => Err(UnwindError::NoInfo),
     }
 }
@@ -830,14 +865,17 @@ impl EhFrameHdr {
             let size =
                 table_entry_size(table.encoding, bases.addr_size).ok_or(UnwindError::NoInfo)?;
             let mut first_start = None;
-            let result = search_entries(
+            let mut stale = false;
+            let result = search_entries_within(
                 table.count,
                 ip,
                 table.is_complete(),
+                || Ok(Some(table.count)),
                 |idx| read_table_entry(mem, table, size, idx, &header_bases),
-                |addr| {
+                |key, addr| {
                     let fde =
                         parse_fde_within(mem, addr, records.clone(), false, bases, &mut None)?;
+                    stale |= key != fde.start_ip;
                     first_start.get_or_insert(fde.start_ip);
                     (fde.start_ip..fde.end_ip)
                         .contains(&ip)
@@ -848,7 +886,10 @@ impl EhFrameHdr {
             // DEVIATION(eh-frame-hdr-scan-fallback, LSB 5.0 §10.6.2): A
             // short count can leave a sorted index with a complete pair
             // unaccounted for. Only scan intact records for a missing or
-            // suspect index. Ordinary gaps in a full table are final.
+            // suspect index. A key that disagrees with its FDE is also
+            // evidence of a stale index, even when sorted and full.
+            // Why: libunwind (commit f020b240) trusts those keys and
+            // misses functions in some linked SwiftShader libraries.
             match result {
                 // DEVIATION(overlapping-fdes, DWARF 5 §6.4.1): A compact
                 // index may hide a wider FDE at the missed start. Verify an
@@ -860,7 +901,7 @@ impl EhFrameHdr {
                 }
                 Ok(fde) => return Ok(fde),
                 Err(UnwindError::NoInfo)
-                    if table.count != 0 && table.declared_count == table.capacity =>
+                    if !stale && table.count != 0 && table.declared_count == table.capacity =>
                 {
                     return Err(UnwindError::NoInfo);
                 }

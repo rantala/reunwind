@@ -9,7 +9,7 @@
    (`overlapping-fdes`), an index with fewer pairs
    than it declares, raw extended-length records, and readable FDEs or CIEs
    before the advertised start of .eh_frame. Also check a custom iterator
-   with its own PT_DYNAMIC, nested ranges under shifted keys, and a PLT
+   with its own PT_DYNAMIC, two nested functions under shifted keys, and a PLT
    step after a failed index retry.
    scripts/diff-test.sh runs it against reunwind and, with --pinned,
    against the pinned reference: the pin returns -UNW_EINVAL for a pcrel table and
@@ -29,7 +29,7 @@
    the 12-byte prefix. The CIE and FDEs lie outside the supplied index. */
 enum {
     PCREL = 0x1b, DATAREL = 0x3b, UDATA4 = 3,
-    HEADER = 28, FRAME = 32, FIRST = FRAME + 20, SECOND = FIRST + 20,
+    HEADER = 28, FRAME = 36, FIRST = FRAME + 20, SECOND = FIRST + 20,
     CODE = 128, NEXT = 160, LENGTH = 16
 };
 static _Alignas(8) unsigned char image[224];
@@ -183,15 +183,43 @@ static void truncated_index(void)
 enum { DYNAMIC = 192, GOT = 112 };
 static int custom_headers(unw_iterate_phdr_callback_t callback, void *arg)
 {
+    /* LSB Core 5.0 §10.6.2. The test image has two or three pairs. */
+    size_t size = 12 + 8 * image[8];
     Elf64_Phdr ph[] = {
         {.p_type = PT_LOAD, .p_memsz = sizeof(image), .p_flags = PF_R | PF_X},
-        {.p_type = PT_GNU_EH_FRAME, .p_filesz = HEADER, .p_memsz = HEADER},
+        {.p_type = PT_GNU_EH_FRAME, .p_filesz = size, .p_memsz = size},
         {.p_type = PT_DYNAMIC, .p_vaddr = DYNAMIC, .p_memsz = 2 * sizeof(Elf64_Dyn)},
     };
     struct dl_phdr_info info = {
         .dlpi_addr = (uintptr_t)image, .dlpi_phdr = ph, .dlpi_phnum = 3,
     };
     return callback(&info, sizeof(info), arg);
+}
+
+/* overlapping-fdes, eh-frame-hdr-scan-fallback. The middle record
+   has ended, and its predecessor encloses both nested functions. */
+static void shifted_neighbors(void)
+{
+    memset(image, 0, sizeof(image));
+    assert(lookup(PCREL, DATAREL, 0, HEADER) == 0);
+    image[8] = 3;
+    image[FIRST + 12] = NEXT + LENGTH - CODE;
+    relative(SECOND + 8, CODE + LENGTH, PCREL);
+    int third = SECOND + 20;
+    memcpy(image + third, image + SECOND, 20);
+    image[third + 4] = third + 4 - FRAME;
+    relative(third + 8, NEXT, PCREL);
+    for (int i = 0; i < 3; ++i) {
+        relative(12 + i * 8, CODE + (i + 1) * LENGTH, DATAREL);
+        relative(16 + i * 8, FIRST + i * 20, DATAREL);
+    }
+    unw_set_iterate_phdr_function(unw_local_addr_space, custom_headers);
+    unw_proc_info_t pi = {0};
+    unw_word_t start = (unw_word_t)image + NEXT;
+    assert(unw_get_proc_info_by_ip(unw_local_addr_space, start + 1, &pi, NULL) == 0);
+    assert(pi.start_ip == start && pi.end_ip == start + LENGTH);
+    unw_set_iterate_phdr_function(unw_local_addr_space, NULL);
+    assert(lookup_image(HEADER + 8) == 0);
 }
 
 static void custom_got(void)
@@ -301,6 +329,7 @@ int main(int argc, char **argv)
         relative(4, FIRST, PCREL);
         assert(lookup_image(HEADER) == -UNW_EBADFRAME);
         extended_records();
+        shifted_neighbors();
         custom_got();
         retry_miss_preserves_plt_step();
     }

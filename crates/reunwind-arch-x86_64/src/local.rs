@@ -499,7 +499,7 @@ unsafe fn find_phdr_proc_info(
     // looking at an earlier function or below the first key.
     let retry = match &indexed {
         Err(UnwindError::NoInfo) => stale || (first_start.is_none() && hdr.fde_count != 0),
-        Ok(fde) => stale && fde.start_ip < ip && first_start == Some(fde.start_ip),
+        Ok(fde) => stale && fde.start_ip < ip,
         Err(_) => false,
     };
     if retry {

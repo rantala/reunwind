@@ -90,8 +90,8 @@ displacement to retry the binary search. For a PC below the first key,
 they compare that key with its record to check for a forward shift.
 If the retry fails, they check each indexed record in tables of at most
 1,024 entries. Both retries require a known index extent and a record
-covering the original PC. If a stale predecessor already covers the PC,
-the retry can select a closer nested function. An unreadable record
+covering the original PC. If a stale predecessor or its neighbor already
+covers the PC, the retry can select a closer nested function. An unreadable record
 leaves the verified match intact. Ordinary gaps in a full index still
 cost a binary search and a few nearby entries.
 If the missed start fills the preceding window, a second binary search

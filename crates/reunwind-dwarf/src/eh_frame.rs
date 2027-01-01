@@ -285,13 +285,9 @@ impl IndexProbe {
     fn needs_retry(&self, ip: u64, result: &Result<FdeInfo, UnwindError>) -> bool {
         match result {
             Err(UnwindError::NoInfo) => self.first_start.is_none() || self.displacement.is_some(),
-            // A shifted predecessor can cover the PC and still hide a
-            // nested record. Nothing can start closer than an exact hit.
-            Ok(fde) => {
-                self.displacement.is_some()
-                    && fde.start_ip < ip
-                    && self.first_start == Some(fde.start_ip)
-            }
+            // Either the predecessor or an enclosing neighbor can hide
+            // a nested function. Only an exact start rules out a closer one.
+            Ok(fde) => self.displacement.is_some() && fde.start_ip < ip,
             Err(_) => false,
         }
     }

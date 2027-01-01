@@ -289,6 +289,27 @@ fn shifted_enclosing_hit_does_not_hide_a_nested_record() {
     }
 }
 
+#[test]
+fn shifted_neighbor_does_not_hide_the_next_nested_function() {
+    // overlapping-fdes, eh-frame-hdr-scan-fallback. At the second nested
+    // function the predecessor points to the first, which has ended.
+    // Searching back a key finds the outer function, also a stale hit.
+    let mut image = Image::new(ByteOrder::Little, 8, TableFormat::Sdata4Segbase, false, 16);
+    image.word(image.frame + RECORD + 12, 3 * STEP, 4);
+    let second = image.code + 2 * STEP;
+    let mem = image.memory();
+    let header = image.parsed();
+    let size = (COUNT + 1) * RECORD;
+    for pc in [second, second + 1, second + LEN - 1] {
+        let expected = scan_section_for_fde(&mem, image.frame, size, false, 0, &image.bases, pc);
+        assert_eq!(expected.unwrap().start_ip, second);
+        for bounds in [Some((image.frame, image.frame + size)), None] {
+            assert_eq!(header.find_fde(&mem, bounds, &image.bases, pc), expected);
+        }
+        assert_eq!(image.remote(&mem, pc), expected);
+    }
+}
+
 // Inject a failure at any single target access, including reads of the
 // header, table pairs, FDEs, CIEs and the speculative retry.
 struct Accesses<'a> {

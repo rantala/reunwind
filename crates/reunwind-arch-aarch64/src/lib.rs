@@ -25,6 +25,7 @@ mod leaf;
 ))]
 pub mod local;
 mod signal;
+pub use signal::definitely_not_signal_trampoline;
 
 /// Offset of x0 in the platform's `unw_context_t` and `ucontext_t`.
 pub const CONTEXT_GPRS: usize = context::UCONTEXT_GPRS as usize;

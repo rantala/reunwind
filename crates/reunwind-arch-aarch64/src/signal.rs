@@ -225,3 +225,41 @@ pub(super) fn read_instruction(
     memory.read_bytes(address, &mut bytes)?;
     Ok(u32::from_le_bytes(bytes))
 }
+
+/// Return `true` only when `pc` is definitely not inside the AArch64 signal trampoline.
+///
+/// Unreadable code or any instruction matching an entry of `TRAMPOLINE` returns `false`
+/// so callers fall back to full `Cursor::signal_trampoline` classification (including
+/// partial-match `-UNW_ENOINFO` handling).
+pub fn definitely_not_signal_trampoline(pc: u64, memory: &dyn MemoryAccess) -> bool {
+    if pc == 0 || !pc.is_multiple_of(INSN_SIZE) {
+        return true;
+    }
+    match read_instruction(memory, pc) {
+        Ok(insn) => !TRAMPOLINE.contains(&insn),
+        Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reunwind_core::SliceMemory;
+
+    #[test]
+    fn definitely_not_signal_trampoline_classifies_conservatively() {
+        let nop = 0xd503_201fu32.to_le_bytes();
+        let mem_nop = SliceMemory::new(0x1000, &nop);
+        assert!(definitely_not_signal_trampoline(0, &mem_nop));
+        assert!(definitely_not_signal_trampoline(0x1002, &mem_nop));
+        assert!(definitely_not_signal_trampoline(0x1000, &mem_nop));
+        // Unreadable address must fall back (false).
+        assert!(!definitely_not_signal_trampoline(0x2000, &mem_nop));
+        // Every word in TRAMPOLINE must fall back (false).
+        for &word in &TRAMPOLINE {
+            let bytes = word.to_le_bytes();
+            let mem = SliceMemory::new(0x1000, &bytes);
+            assert!(!definitely_not_signal_trampoline(0x1000, &mem));
+        }
+    }
+}

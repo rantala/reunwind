@@ -232,7 +232,8 @@ for cpu in max cortex-a53; do
 done
 
 fixture="$stage/bin/test-aarch64-backtrace"
-"$cc" -std=gnu11 -O2 -Wall -Wextra -Werror -fno-optimize-sibling-calls -fasynchronous-unwind-tables \
+# PIE lets dladdr compare the library's backtrace aliases directly.
+"$cc" -std=gnu11 -O2 -fPIE -pie -Wall -Wextra -Werror -fno-optimize-sibling-calls -fasynchronous-unwind-tables \
     -I"$stage/include" tests/c-abi/test_aarch64_backtrace.c -L"$stage/lib" -lunwind -ldl -o "$fixture"
 run "$stage/lib" "$fixture" --dump >"$stage/backtrace-rust.txt"
 if [[ -n "${REF_AARCH64_NATIVE_LIBDIR:-}" ]]; then

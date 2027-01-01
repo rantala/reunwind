@@ -281,11 +281,15 @@ else
         -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind-aarch64 -o "$tmp/a64-remote"
     "$tmp/a64-remote"
     for name in metadata fpreg signal_fpreg local_only tables plt pac backtrace; do
-        gcc -std=gnu11 -O2 -Wall -Wextra -Werror -fno-optimize-sibling-calls \
+        # Compare backtrace and unw_backtrace in the library, bypassing their
+        # distinct PLT entries in a non-PIE executable.
+        flags=()
+        if [[ $name == backtrace ]]; then flags=(-fPIE -pie); fi
+        gcc -std=gnu11 -O2 "${flags[@]}" -Wall -Wextra -Werror -fno-optimize-sibling-calls \
             -fasynchronous-unwind-tables -pthread -DUNW_LOCAL_ONLY= -I"$STAGE/include" \
             "tests/c-abi/test_aarch64_$name.c" -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" \
-            -lunwind -ldl -o "$tmp/a64-$name"
-        "$tmp/a64-$name"
+            -lunwind -ldl -o "$tmp/test-aarch64-$name"
+        "$tmp/test-aarch64-$name"
     done
     for name in cache reg_state dynamic; do
         for variant in local generic; do

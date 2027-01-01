@@ -165,7 +165,9 @@ Run `./scripts/verify-aarch64-native.sh` with the same cross tools and the
 Rust `aarch64-unknown-linux-gnu` target to build the native local and generic
 libraries. It stages both in `target/aarch64-native-stage/lib`
 and exercises local initialization, stepping, register access, frame metadata,
-backtraces, and ordinary and signal-frame resume under QEMU. It checks custom
+backtraces, and ordinary and signal-frame resume under QEMU. The backtrace
+fixture uses PIE so `dladdr` can compare the addresses of `backtrace` and
+`unw_backtrace` in the shared library. The verifier checks custom
 program-header iterators, all three caching policies, cache resizing, and
 invalidation. It compares procedure bounds and GP before and after unlinking
 a DSO with separate ELF header and code mappings. The verifier checks debug-frame discovery in separate debuginfo,

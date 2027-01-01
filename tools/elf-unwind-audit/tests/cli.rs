@@ -1025,6 +1025,7 @@ fn nonzero_oracle_exit_does_not_flush_partial_fde_or_report_missing() {
     let exe = std::env::current_exe().unwrap();
     // Send real FDE headers without CIE defaults. The first FDE has no
     // rows, the second exceeds the row budget and the third is cut off.
+    // Use readelf's `exp` CFA marker so the rows are valid on every test host.
     let script = r#"#!/bin/sh
 readelf "$@" | awk '
     /^Contents of the \.eh_frame section:/ { on = 1; print }
@@ -1033,7 +1034,7 @@ readelf "$@" | awk '
         if (++n == 3) exit
         if (n == 2) {
             print "   LOC CFA"
-            for (i = 0; i < 4097; ++i) print "0000000000001000 rsp+8"
+            for (i = 0; i < 4097; ++i) print "0000000000001000 exp"
         }
     }'
 exit 2

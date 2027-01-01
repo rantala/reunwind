@@ -25,6 +25,13 @@ else
     runner=("$qemu" -L "$sysroot")
     how="under QEMU"
     export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER="${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER:-$qemu}"
+    # QEMU user mode before v8.2.9 (including Ubuntu 24.04's
+    # 1:8.2.2+ds-0ubuntu1.20) emulates /proc/self/maps without mmap_lock in
+    # open_self_maps_1(), racing with concurrent guest mmaps and crashing in
+    # open_self_maps_2() on NULL->last (offset 0x20; fixed in QEMU commit
+    # bbd5630a75 / v8.2.9 backport dad762774e). Match scripts/cargo-test-qemu.sh
+    # by serializing Rust test threads under QEMU.
+    export RUST_TEST_THREADS="${RUST_TEST_THREADS:-1}"
 fi
 build_dir="${CARGO_TARGET_DIR:-"$ROOT/target"}/aarch64-checks"
 mkdir -p "$build_dir"

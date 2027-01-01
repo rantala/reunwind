@@ -7,11 +7,34 @@ use libfuzzer_sys::fuzz_target;
 use reunwind_core::{ByteOrder, SliceMemory};
 use reunwind_dwarf::eh_frame::{visit_section_fdes, CieInfo, FdeInfo};
 use reunwind_dwarf::pe::DW_EH_PE_OMIT;
-use reunwind_dwarf::{evaluate_cfi, evaluate_cfi_ranges, PointerBases};
+use reunwind_dwarf::{
+    evaluate_cfi, evaluate_cfi_ranges, CfiRegState, FrameRules, PointerBases, RegisterLocation,
+};
 
 const BASE: u64 = 0x5_0000;
 const CODE_BASE: u64 = 0x1000;
 const MAX_INPUT: usize = 16384;
+
+fn extra_index(col: u64) -> Option<usize> {
+    usize::try_from(col.checked_sub(64)?)
+        .ok()
+        .filter(|&i| i < 8)
+}
+
+fn apply_row(mem: &SliceMemory<'_>, row: &CfiRegState, bias: u64) {
+    let mut row = *row;
+    row.expression_bias = bias;
+    let regs = [0x8000u64; 32];
+    let locations = [RegisterLocation::Reg(0); 32];
+    let extra = [RegisterLocation::Null; 8];
+    if let Ok(rules) = FrameRules::new(&row, mem, mem, &regs, &locations) {
+        let rules = rules.with_extra_columns(&extra, extra_index);
+        let mut next = locations;
+        let _ = rules.apply_registers(&mut next);
+        let mut next_extra = extra;
+        let _ = rules.apply_extra_registers(&mut next_extra);
+    }
+}
 
 fuzz_target!(|data: &[u8]| {
     if data.len() > MAX_INPUT {
@@ -31,8 +54,16 @@ fuzz_target!(|data: &[u8]| {
         let mut fdes = 0usize;
         let len = data.len() as u64;
         let _ = visit_section_fdes(&mem, BASE, len, is_debug, 0, &bases, |fde| {
-            let _ = evaluate_cfi(&mem, &fde, fde.start_ip, &bases);
-            let _ = evaluate_cfi(&mem, &fde, fde.end_ip.saturating_sub(1), &bases);
+            let bias = if is_debug { 0x1_0000 } else { 0 };
+            if let Ok(row) = evaluate_cfi(&mem, &fde, fde.start_ip, &bases) {
+                apply_row(&mem, &row, 0);
+                if bias != 0 {
+                    apply_row(&mem, &row, bias);
+                }
+            }
+            if let Ok(row) = evaluate_cfi(&mem, &fde, fde.end_ip.saturating_sub(1), &bases) {
+                apply_row(&mem, &row, bias);
+            }
             let mut rows = 0usize;
             let _ = evaluate_cfi_ranges(&mem, &fde, &bases, |_, _, _| {
                 rows += 1;
@@ -79,10 +110,18 @@ fuzz_target!(|data: &[u8]| {
             insns_start: BASE + split as u64,
             insns_end: BASE + program.len() as u64,
         };
+        let bias = if selector & 0x10 != 0 { 0x1_0000 } else { 0 };
         // Bounded: interpreter walks each byte once; remember-state depth 8,
         // register rules capped at 72 entries.
-        let _ = evaluate_cfi(&prog_mem, &fde, CODE_BASE, &bases);
-        let _ = evaluate_cfi(&prog_mem, &fde, CODE_BASE + 0x200, &bases);
+        if let Ok(row) = evaluate_cfi(&prog_mem, &fde, CODE_BASE, &bases) {
+            apply_row(&prog_mem, &row, 0);
+            if bias != 0 {
+                apply_row(&prog_mem, &row, bias);
+            }
+        }
+        if let Ok(row) = evaluate_cfi(&prog_mem, &fde, CODE_BASE + 0x200, &bases) {
+            apply_row(&prog_mem, &row, bias);
+        }
         let mut rows = 0usize;
         let _ = evaluate_cfi_ranges(&prog_mem, &fde, &bases, |_, _, _| {
             rows += 1;

@@ -57,6 +57,10 @@ pub const ALTERNATE_RETURN_COLUMN: u64 = 64;
 /// The read-only vector register size is in bytes (ISA 20260120 §31.3.6).
 pub const VLENB: u64 = 4096 + 0xc22;
 
+/// Shadow stack pointer CSR (`ssp`, CSR 0x011 + 4096; RISC-V psABI, DWARF Register Numbers,
+/// RISC-V Unprivileged ISA, Zicfiss).
+pub const SSP: u64 = 4096 + 0x011;
+
 /// x0–x31 (RISC-V psABI, Integer Register Convention).
 const NUM_GPRS: usize = 32;
 /// `zero` (x0) is hardwired to 0 (RISC-V psABI, Integer Register Convention).
@@ -94,6 +98,9 @@ pub struct Cursor {
     // Captured floating-point sources are available to explicit DWARF
     // rules even when the public cursor starts with GPRs alone.
     captured_fp: u32,
+    // Zicfiss shadow stack pointer (CSR ssp, column 4113) for the current frame.
+    // Defaults to the captured register in frame 0 and is cleared unless CFI updates it.
+    ssp: RegisterLocation,
 }
 
 impl Cursor {
@@ -116,6 +123,7 @@ impl Cursor {
             activation: true,
             returned_via_t0: false,
             captured_fp: u32::MAX,
+            ssp: RegisterLocation::Reg(SSP as UnwRegnum),
         })
     }
 
@@ -272,6 +280,7 @@ impl Cursor {
         self.pc_location = location;
         self.pc = pc;
         self.captured_fp = 0;
+        self.ssp = RegisterLocation::Null;
         self.activation = false;
         self.returned_via_t0 = false;
         Ok(pc != 0)
@@ -406,8 +415,25 @@ impl Cursor {
         } else {
             ra
         };
+        let ssp = match rules.register_with(
+            SSP,
+            RegisterLocation::Null,
+            |source| current.source(source),
+            core::convert::identity,
+        ) {
+            Ok(loc) => loc,
+            Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+            Err(_) => RegisterLocation::Null,
+        };
         if ra == RegisterLocation::Null {
-            return self.finish_step(locations, 0, pc_location, self.sp, false);
+            return self.finish_step(
+                locations,
+                RegisterLocation::Null,
+                0,
+                pc_location,
+                self.sp,
+                false,
+            );
         }
         let pc = match ra {
             RegisterLocation::Mem(address) => read_saved_pc(address)?,
@@ -420,7 +446,7 @@ impl Cursor {
         if !remote && !row.is_signal_frame && return_column < NUM_GPRS as u64 {
             locations[return_column as usize] = RegisterLocation::Null;
         }
-        let stepped = self.finish_step(locations, pc, pc_location, sp, row.is_signal_frame)?;
+        let stepped = self.finish_step(locations, ssp, pc, pc_location, sp, row.is_signal_frame)?;
         self.captured_fp = captured_fp;
         self.returned_via_t0 = return_column == T0 && !row.is_signal_frame;
         Ok(stepped)
@@ -429,6 +455,7 @@ impl Cursor {
     fn finish_step(
         &mut self,
         mut locations: [RegisterLocation; NUM_REGS],
+        ssp: RegisterLocation,
         pc: u64,
         pc_location: RegisterLocation,
         sp: u64,
@@ -450,6 +477,7 @@ impl Cursor {
             activation,
             returned_via_t0: false,
             captured_fp: 0,
+            ssp,
         };
         Ok(pc != 0 || activation)
     }
@@ -474,6 +502,9 @@ struct FrameRegisters<'a> {
 
 impl FrameRegisters<'_> {
     fn source(&self, reg: u64) -> RegisterLocation {
+        if reg == SSP {
+            return self.cursor.ssp;
+        }
         // DEVIATION(riscv-fp-register-source, DWARF 5 §6.4.1): Use
         // captured f0–f31 for explicit rules in the initial frame.
         // Why: libunwind (commit 80cf9885) loses a return address saved

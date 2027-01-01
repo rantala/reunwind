@@ -414,3 +414,55 @@ the initial value as a fallback could put a signed address in the PC.
 [The cursor](../crates/reunwind-arch-aarch64/src/lib.rs) reports
 `-UNW_EBADFRAME` without advancing. A missing or zero return address
 still ends the walk without requiring the signing state.
+
+## Full ELF parsers require section header 0 for extended numbering
+
+`Elf64File::parse` and `Elf32File::parse` require a readable section header 0
+when `e_phnum == PN_XNUM`, `e_shnum == 0 && e_shoff != 0`, or
+`e_shstrndx == SHN_XINDEX` (System V gABI Ch. 4–5), because section header 0
+holds the authoritative extended count or index. Live memory headers without
+section tables use `Elf64Header::parse_live`, which handles `SHN_XINDEX`
+without section headers. Truncated images without extended numbering still
+parse, with individual header reads failing when out of bounds.
+
+Code: [`Elf64File::parse`](../crates/reunwind-elf/src/lib.rs),
+[`Elf32File::parse`](../crates/reunwind-elf/src/elf32.rs)
+
+## File-backed ELF mappings assume the file is not truncated in place
+
+`MappedElf::map_file` maps regular files with `MAP_PRIVATE` instead of copying
+entire binaries and separate debuginfo files into anonymous memory, matching
+libunwind and keeping large debuginfo lookups fast and low-memory. If an
+external process truncates the underlying inode in place (rather than replacing
+it via unlink and rename) between `fstat`/`mmap` and parsing, reading past the
+new EOF raises `SIGBUS`, bypassing `mem_validate`.
+
+Code: [`MappedElf::map_file`](../crates/reunwind-os/src/maps.rs)
+
+## Custom locks are not reset across `fork()`
+
+`DYN_INFO_LOCK`, `RsCacheShard`, and `ActiveForwards` do not register
+`pthread_atfork` handlers. Under POSIX.1-2017 `fork(2)`, a child forked from a
+multithreaded process may only call async-signal-safe functions before `exec`,
+and all unwind read paths (`dyn_try_read`, `RsCacheShard::try_lock`,
+`ActiveForwards::enter`) are nonblocking and never wait on these locks.
+`_U_dyn_register` and `_U_dyn_cancel` are not async-signal-safe. Registering
+`pthread_atfork` would match neither libunwind nor `libc`-free initialization
+and can allocate via `__register_atfork` or complicate `libc_nonshared.a`
+linkage and DSO unloading.
+
+Code: [`DYN_INFO_LOCK`](../crates/reunwind-cabi-common/src/registry.rs),
+[`RsCacheShard`](../crates/reunwind-cabi-common/src/cache.rs),
+[`ActiveForwards`](../crates/reunwind-cabi-common/src/addr_space.rs)
+
+## Decompressed `.debug_frame` sections are retained for process lifetime
+
+The ELF discovery C ABI has no release callback, so valid decompressed
+`.debug_frame` sections and valid MiniDebugInfo streams (including those with
+no `.debug_frame`) stay cached for the life of the process; evicting returned
+`&'static [u8]` buffers would cause use-after-free, and dropping valid empty
+MiniDebugInfo keys would re-decompress `.gnu_debugdata` on every repeat lookup.
+Negative-cache entries for damaged inputs are capped by `MAX_NEGATIVE_ENTRIES`
+so arbitrary corrupt inputs cannot grow the list without bound.
+
+Code: [`HEAD`](../crates/reunwind-cabi-common/src/decoded.rs)

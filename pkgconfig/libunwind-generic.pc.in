@@ -7,7 +7,7 @@ includedir=${prefix}/include
 
 Name: libunwind-generic
 Description: reunwind drop-in compatible libunwind generic library
-Version: 1.11.0
+Version: 1.11-dev
 Requires: libunwind
 Libs: -L${libdir} -lunwind-@ARCH@
 Cflags: -I${includedir}

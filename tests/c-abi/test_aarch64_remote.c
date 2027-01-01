@@ -43,8 +43,9 @@
 
    Vectors (`aarch64-fpreg-width`, `aarch64-z-alias`):
    - Live V8 is distinguished from an eight-byte DWARF spill and a 16-byte
-     Linux FPSIMD slot. D8-D15 edits leave the adjacent words intact, and an
-     undersized FPSIMD record is rejected.
+     Linux FPSIMD slot (including a sample truncated immediately after the
+     528-byte FPSIMD record). D8-D15 edits leave the adjacent words intact, and
+     an undersized FPSIMD record is rejected.
    - All V8-V15 aliases of Z spills support read, write and resume, including
      bytes beyond the host's long double payload.
 
@@ -201,6 +202,7 @@ struct fixture {
     bool stop_proc_name;
     bool stop_dyn_list;
     bool zero_signal_pc;
+    bool truncate_after_fpsimd;
     unw_word_t stop_mem_addr;
 };
 
@@ -223,6 +225,8 @@ static int access_mem(unw_addr_space_t as, unw_word_t addr, unw_word_t *value,
         return 0;
     }
 #else
+    if (fixture->truncate_after_fpsimd && addr >= SIGNAL_FRAME_ADDR + 592 + 528)
+        return -UNW_EINVAL;
     if (addr >= SIGNAL_FRAME_ADDR + 592 &&
         addr <= SIGNAL_FRAME_ADDR + 592 + sizeof(fixture->fpsimd) - 8)
         slot = &fixture->fpsimd[(addr - (SIGNAL_FRAME_ADDR + 592)) / 8];
@@ -1078,6 +1082,18 @@ static void check_signal_vectors(unw_addr_space_t as)
     f.regs[UNW_AARCH64_SP] = SIGNAL_FRAME_ADDR;
     assert(unw_init_remote(&c, as, &f) == 0 && unw_step(&c) == 1);
     assert(unw_get_reg(&c, UNW_AARCH64_VG, &vg) == -UNW_EBADREG);
+
+    /* A perf sample truncated right after a complete 528-byte FPSIMD record still recovers V8. */
+    memset(f.fpsimd, 0, sizeof(f.fpsimd));
+    f.fpsimd[0] = (UINT64_C(528) << 32) | 0x46508001;
+    f.fpsimd[2 + 8 * 2] = 0x1122334455667788ULL;
+    f.fpsimd[2 + 8 * 2 + 1] = 0x99aabbccddeeff00ULL;
+    f.truncate_after_fpsimd = true;
+    f.regs[UNW_AARCH64_PC] = TRAMPOLINE_ADDR;
+    f.regs[UNW_AARCH64_SP] = SIGNAL_FRAME_ADDR;
+    assert(unw_init_remote(&c, as, &f) == 0 && unw_step(&c) == 1);
+    assert(unw_get_fpreg(&c, UNW_AARCH64_V8, &v) == 0);
+    assert(memcmp(&v, &f.fpsimd[2 + 8 * 2], 16) == 0);
 #endif
 }
 

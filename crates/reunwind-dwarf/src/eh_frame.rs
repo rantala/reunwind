@@ -1232,7 +1232,7 @@ fn parse_fde_within<M: MemoryAccess + ?Sized>(
         .ok_or(UnwindError::BadFrame)?;
     let end_ip = start_ip
         .checked_add(addr_range)
-        .filter(|&end| end <= crate::address_mask(cie.addr_size))
+        .filter(|&end| end <= crate::address_mask(cie.addr_size).saturating_add(1))
         .ok_or(UnwindError::BadFrame)?;
 
     fde_bases.func_base = Some(start_ip);
@@ -1374,38 +1374,55 @@ pub fn visit_section_fdes<M: MemoryAccess + ?Sized>(
             Err(e) => return Err(e),
         };
 
-        if read_cie_reference(mem, &mut hdr_cur, rec_end, is_debug_frame, is_dwarf64)?.is_some() {
-            let mut fde = match parse_fde_within(
-                mem,
-                rec_start,
-                section_start..section_end,
-                is_debug_frame,
-                bases,
-                &mut last_cie,
-            ) {
-                Ok(fde) => fde,
-                Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
-                // As in libunwind (commit 10cd681a), skip a `.debug_frame` FDE that cannot be
-                // parsed, such as one whose CIE pointer leaves the section.
-                Err(_) if is_debug_frame => {
-                    cur = rec_end;
-                    continue;
+        match read_cie_reference(mem, &mut hdr_cur, rec_end, is_debug_frame, is_dwarf64) {
+            Ok(Some(_)) => {
+                let mut fde = match parse_fde_within(
+                    mem,
+                    rec_start,
+                    section_start..section_end,
+                    is_debug_frame,
+                    bases,
+                    &mut last_cie,
+                ) {
+                    Ok(fde) => fde,
+                    Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+                    // As in libunwind (commit 10cd681a), skip a `.debug_frame` FDE that cannot be
+                    // parsed, such as one whose CIE pointer leaves the section.
+                    Err(_) if is_debug_frame => {
+                        cur = rec_end;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                if is_debug_frame {
+                    fde.expression_bias = ip_load_offset;
                 }
-                Err(e) => return Err(e),
-            };
-            if is_debug_frame {
-                fde.expression_bias = ip_load_offset;
+                if ip_load_offset != 0 {
+                    // DWARF 5 §6.4.1 and System V gABI Ch. 5, Base Address.
+                    // Relocate at the same width used to decode this FDE, preserving
+                    // an exclusive end_ip == 2^32 on 32-bit images.
+                    let mask = crate::address_mask(fde.cie.addr_size);
+                    let range = fde.end_ip - fde.start_ip;
+                    fde.start_ip = fde.start_ip.wrapping_add(ip_load_offset) & mask;
+                    fde.end_ip = fde
+                        .start_ip
+                        .checked_add(range)
+                        .filter(|&end| end <= mask.saturating_add(1))
+                        .unwrap_or_else(|| fde.end_ip.wrapping_add(ip_load_offset) & mask);
+                }
+                if !visit(fde) {
+                    return Ok(());
+                }
             }
-            if ip_load_offset != 0 {
-                // DWARF 5 §6.4.1 and System V gABI Ch. 5, Base Address.
-                // Relocate at the same width used to decode this FDE.
-                let mask = crate::address_mask(fde.cie.addr_size);
-                fde.start_ip = fde.start_ip.wrapping_add(ip_load_offset) & mask;
-                fde.end_ip = fde.end_ip.wrapping_add(ip_load_offset) & mask;
+            Ok(None) => {}
+            Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+            // Skip a `.debug_frame` record shorter than its CIE reference, matching
+            // the skip behavior for later malformed FDEs (commit 10cd681a).
+            Err(_) if is_debug_frame => {
+                cur = rec_end;
+                continue;
             }
-            if !visit(fde) {
-                return Ok(());
-            }
+            Err(e) => return Err(e),
         }
 
         cur = rec_end;
@@ -2743,6 +2760,154 @@ mod tests {
         assert_eq!(
             visit_section_fdes(&stop_fde, 0x6000, 48, true, 0, &bases, |_| true),
             Err(UnwindError::StopUnwind)
+        );
+
+        // 4. visit_section_fdes in .debug_frame: StopUnwind during read_cie_reference.
+        let stop_cie_ref = StopAt {
+            inner: SliceMemory::new(0x6000, &df),
+            stop_from: 0x6018,
+        };
+        assert_eq!(
+            visit_section_fdes(&stop_cie_ref, 0x6000, 48, true, 0, &bases, |_| true),
+            Err(UnwindError::StopUnwind)
+        );
+    }
+
+    #[test]
+    fn fde_end_ip_allows_exact_32bit_limit_and_rejects_overflow() {
+        use crate::pe::DW_EH_PE_UDATA4;
+
+        // .debug_frame CIE (version 4, addr_size = 4, udata4 FDE encoding).
+        let mut df = std::vec::Vec::new();
+        df.extend_from_slice(&12u32.to_le_bytes()); // CIE length
+        df.extend_from_slice(&0xffff_ffffu32.to_le_bytes()); // CIE ID
+        df.extend_from_slice(&[4, 0, 4, 0, 1, 0x78, 14, 0]); // v4, "", addr=4, seg=0, caf=1, daf=-8, ra=14, nop
+
+        let fde_at = df.len() as u64;
+        df.extend_from_slice(&12u32.to_le_bytes()); // FDE length
+        df.extend_from_slice(&0u32.to_le_bytes()); // CIE pointer -> 0
+        df.extend_from_slice(&0xffff_0000u32.to_le_bytes()); // initial_location
+        df.extend_from_slice(&0x1_0000u32.to_le_bytes()); // range -> end_ip == 0x1_0000_0000
+
+        let bases32 = PointerBases {
+            addr_size: 4,
+            ..PointerBases::new_64(None)
+        };
+        let mem = SliceMemory::new(0x1000, &df);
+        let fde = scan_section_for_fde(
+            &mem,
+            0x1000,
+            df.len() as u64,
+            true,
+            0,
+            &bases32,
+            0xffff_ffff,
+        )
+        .unwrap();
+        assert_eq!((fde.start_ip, fde.end_ip), (0xffff_0000, 0x1_0000_0000));
+
+        // Relocation reaching exactly 2^32 preserves exclusive end_ip == 0x1_0000_0000.
+        let mut df_rel = df[..fde_at as usize].to_vec();
+        df_rel.extend_from_slice(&12u32.to_le_bytes());
+        df_rel.extend_from_slice(&0u32.to_le_bytes());
+        df_rel.extend_from_slice(&0x1000u32.to_le_bytes());
+        df_rel.extend_from_slice(&0x1000u32.to_le_bytes());
+        let mem_rel = SliceMemory::new(0x1000, &df_rel);
+        let relocated = scan_section_for_fde(
+            &mem_rel,
+            0x1000,
+            df_rel.len() as u64,
+            true,
+            0xffff_e000,
+            &bases32,
+            0xffff_ffff,
+        )
+        .unwrap();
+        assert_eq!(
+            (relocated.start_ip, relocated.end_ip),
+            (0xffff_f000, 0x1_0000_0000)
+        );
+
+        // 32-bit FDE exceeding 2^32 by 1 is rejected.
+        let mut df_over = df.clone();
+        df_over[fde_at as usize + 12..fde_at as usize + 16]
+            .copy_from_slice(&0x1_0001u32.to_le_bytes());
+        let mem_over = SliceMemory::new(0x1000, &df_over);
+        let mut last_cie = None;
+        assert_eq!(
+            parse_fde_within(
+                &mem_over,
+                0x1000 + fde_at,
+                0x1000..0x1000 + df_over.len() as u64,
+                true,
+                &bases32,
+                &mut last_cie,
+            ),
+            Err(UnwindError::BadFrame)
+        );
+
+        // 64-bit FDE overflowing u64::MAX is still rejected.
+        let mut eh64 = std::vec::Vec::new();
+        eh64.extend_from_slice(&16u32.to_le_bytes()); // CIE length
+        eh64.extend_from_slice(&0u32.to_le_bytes()); // CIE ID = 0 (.eh_frame)
+        eh64.extend_from_slice(&[1, b'z', b'R', 0, 1, 0x78, 16, 1, DW_EH_PE_UDATA4, 0, 0, 0]);
+        let eh_fde_at = eh64.len();
+        eh64.extend_from_slice(&20u32.to_le_bytes());
+        eh64.extend_from_slice(&((eh_fde_at + 4) as u32).to_le_bytes());
+        eh64.extend_from_slice(&(u64::MAX - 0xf).to_le_bytes());
+        eh64.extend_from_slice(&0x10u64.to_le_bytes());
+        // Switch CIE R encoding to udata8 (0x04) so 64-bit initial_location and range are read.
+        eh64[16] = 0x04;
+        let bases64 = PointerBases::new_64(None);
+        let mem64 = SliceMemory::new(0x2000, &eh64);
+        let mut last_cie = None;
+        assert_eq!(
+            parse_fde_within(
+                &mem64,
+                0x2000 + eh_fde_at as u64,
+                0x2000..0x2000 + eh64.len() as u64,
+                false,
+                &bases64,
+                &mut last_cie,
+            ),
+            Err(UnwindError::BadFrame)
+        );
+    }
+
+    #[test]
+    fn debug_frame_scan_skips_short_cie_reference_records() {
+        let mut df = std::vec::Vec::new();
+        // Valid CIE at offset 0 (length 12, DWARF32, addr_size = 8).
+        df.extend_from_slice(&12u32.to_le_bytes());
+        df.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        df.extend_from_slice(&[4, 0, 8, 0, 1, 0x78, 16, 0]);
+        // Short DWARF32 record (length 2 < 4-byte CIE reference).
+        df.extend_from_slice(&2u32.to_le_bytes());
+        df.extend_from_slice(&[0, 0]);
+        // Short DWARF64 record (length 4 < 8-byte CIE reference).
+        df.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        df.extend_from_slice(&4u64.to_le_bytes());
+        df.extend_from_slice(&[0; 4]);
+        // Valid FDE referencing CIE at offset 0 covering [0x4000, 0x4040).
+        df.extend_from_slice(&20u32.to_le_bytes());
+        df.extend_from_slice(&0u32.to_le_bytes());
+        df.extend_from_slice(&0x4000u64.to_le_bytes());
+        df.extend_from_slice(&0x40u64.to_le_bytes());
+
+        let bases = PointerBases::new_64(None);
+        let mem = SliceMemory::new(0x1000, &df);
+        let fde =
+            scan_section_for_fde(&mem, 0x1000, df.len() as u64, true, 0, &bases, 0x4010).unwrap();
+        assert_eq!((fde.start_ip, fde.end_ip), (0x4000, 0x4040));
+
+        // In .eh_frame, a short record still returns BadFrame.
+        let mut eh = std::vec::Vec::new();
+        eh.extend_from_slice(&2u32.to_le_bytes());
+        eh.extend_from_slice(&[0, 0]);
+        let eh_mem = SliceMemory::new(0x1000, &eh);
+        assert_eq!(
+            visit_section_fdes(&eh_mem, 0x1000, eh.len() as u64, false, 0, &bases, |_| true),
+            Err(UnwindError::BadFrame)
         );
     }
 }

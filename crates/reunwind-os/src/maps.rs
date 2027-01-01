@@ -244,6 +244,9 @@ impl MappedElf {
         let _errno = crate::errno::ErrnoGuard::save();
         let id = FileId::of_descriptor(fd.raw())?;
         let size = id.size;
+        // File-backed MAP_PRIVATE matches libunwind and avoids copying large
+        // binaries/debuginfo into RAM; assumes files are replaced atomically,
+        // not truncated in place. See docs/intended-behaviour.md.
         // SAFETY: fd holds the checked regular file through mmap(2).
         // The mapping keeps its own reference after the descriptor closes.
         let ptr = unsafe {

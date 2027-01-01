@@ -136,12 +136,14 @@ impl LocalCursor {
         row: &CfiRegState,
         expr_memory: &dyn reunwind_core::MemoryAccess,
     ) -> Result<bool, UnwindError> {
+        let signal = (row.is_signal_frame && self.is_signal_frame().unwrap_or(false))
+            .then(|| self.frame.sp());
         let stepped =
             self.frame
                 .apply_row::<true>(row, expr_memory, &LocalMemory, &self.context, true)?;
         // The LoongArch64 unw_resume ABI uses rt_sigreturn only for the
         // interrupted frame. Older callers resume with the current signal mask.
-        self.signal_frame = None;
+        self.signal_frame = if stepped { signal } else { None };
         Ok(stepped)
     }
 

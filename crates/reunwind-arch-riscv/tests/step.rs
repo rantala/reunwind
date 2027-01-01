@@ -690,3 +690,204 @@ fn zicfiss_missing_ssp_stops_cleanly_without_falling_back_to_ra() {
         assert_eq!((cursor.pc(), cursor.sp()), (0x1000, 0x8000));
     }
 }
+
+#[test]
+fn zicfiss_ssp_expression_recovers_ra_from_shadow_stack() {
+    use reunwind_arch_riscv::SSP;
+
+    // DW_CFA_expression ra: DW_OP_bregx 4113 (ssp, CSR 0x011 + 4096), 0.
+    const SSP_EXPR: [u8; 4] = [0x92, 0x91, 0x20, 0x00];
+    struct SspRegs {
+        inner: Registers,
+        ssp: u64,
+    }
+    impl RegisterReader for SspRegs {
+        fn read_dwarf_reg(&self, reg: u64) -> Result<u64, UnwindError> {
+            if reg == SSP {
+                Ok(self.ssp)
+            } else {
+                self.inner.read_dwarf_reg(reg)
+            }
+        }
+    }
+
+    let registers = SspRegs {
+        inner: captured(0x1000, 0x8000, 0x2004),
+        ssp: 0x9000,
+    };
+    let expr_mem = SliceMemory::new(0x400, &SSP_EXPR);
+    let shadow_stack = words(&[0x3334]);
+    let stack_mem = SliceMemory::new(0x9000, &shadow_stack);
+
+    let mut frame_row = row(SP, 16);
+    frame_row
+        .set_reg_rule(
+            RA,
+            RegRule::Expression {
+                addr: 0x400,
+                len: SSP_EXPR.len() as u64,
+            },
+        )
+        .unwrap();
+
+    for is_remote in [false, true] {
+        let mut cursor = Cursor::new(&registers).unwrap();
+        let res = if is_remote {
+            cursor.step_dwarf_remote(&frame_row, &expr_mem, &stack_mem, &registers)
+        } else {
+            cursor.step_dwarf(&frame_row, &expr_mem, &stack_mem, &registers)
+        };
+        assert_eq!(res, Ok(true));
+        assert_eq!((cursor.pc(), cursor.sp()), (0x3334, 0x8010));
+
+        // Without an ssp update rule, the next frame must not reuse the captured ssp.
+        let repeat = if is_remote {
+            cursor.step_dwarf_remote(&frame_row, &expr_mem, &stack_mem, &registers)
+        } else {
+            cursor.step_dwarf(&frame_row, &expr_mem, &stack_mem, &registers)
+        };
+        assert_eq!(repeat, Err(UnwindError::BadReg));
+        assert_eq!((cursor.pc(), cursor.sp()), (0x3334, 0x8010));
+    }
+}
+
+#[test]
+fn zicfiss_tracks_ssp_across_frames_with_explicit_rules_and_stops_when_omitted() {
+    use reunwind_arch_riscv::SSP;
+
+    // DW_OP_bregx 4113 (ssp, CSR 0x011 + 4096), 0 / +8.
+    const EXPR_MEM: [u8; 8] = [0x92, 0x91, 0x20, 0x00, 0x92, 0x91, 0x20, 0x08];
+    struct SspRegs {
+        inner: Registers,
+        ssp: Result<u64, UnwindError>,
+    }
+    impl RegisterReader for SspRegs {
+        fn read_dwarf_reg(&self, reg: u64) -> Result<u64, UnwindError> {
+            if reg == SSP {
+                self.ssp
+            } else {
+                self.inner.read_dwarf_reg(reg)
+            }
+        }
+    }
+
+    let expr_mem = SliceMemory::new(0x400, &EXPR_MEM);
+    let shadow_stack = words(&[0x3334, 0x4444]);
+    let stack_mem = SliceMemory::new(0x9000, &shadow_stack);
+    let registers = SspRegs {
+        inner: captured(0x1000, 0x8000, 0x2004),
+        ssp: Ok(0x9000),
+    };
+
+    let mut frame0 = row(SP, 16);
+    frame0
+        .set_reg_rule(
+            RA,
+            RegRule::Expression {
+                addr: 0x400,
+                len: 4,
+            },
+        )
+        .unwrap();
+    frame0
+        .set_reg_rule(
+            SSP,
+            RegRule::ValExpression {
+                addr: 0x404,
+                len: 4,
+            },
+        )
+        .unwrap();
+
+    let mut same_ssp_row = row(SP, 16);
+    same_ssp_row
+        .set_reg_rule(
+            RA,
+            RegRule::Expression {
+                addr: 0x400,
+                len: 4,
+            },
+        )
+        .unwrap();
+    same_ssp_row.set_reg_rule(SSP, RegRule::SameValue).unwrap();
+
+    let mut no_ssp_row = row(SP, 16);
+    no_ssp_row
+        .set_reg_rule(
+            RA,
+            RegRule::Expression {
+                addr: 0x400,
+                len: 4,
+            },
+        )
+        .unwrap();
+
+    // Explicit val_expression advances ssp to 0x9008, then omitted ssp stops step 3.
+    for is_remote in [false, true] {
+        let mut cursor = Cursor::new(&registers).unwrap();
+        let step = |cursor: &mut Cursor, r: &CfiRegState| {
+            if is_remote {
+                cursor.step_dwarf_remote(r, &expr_mem, &stack_mem, &registers)
+            } else {
+                cursor.step_dwarf(r, &expr_mem, &stack_mem, &registers)
+            }
+        };
+        assert_eq!(step(&mut cursor, &frame0), Ok(true));
+        assert_eq!((cursor.pc(), cursor.sp()), (0x3334, 0x8010));
+        assert_eq!(step(&mut cursor, &no_ssp_row), Ok(true));
+        assert_eq!((cursor.pc(), cursor.sp()), (0x4444, 0x8020));
+        assert_eq!(step(&mut cursor, &no_ssp_row), Err(UnwindError::BadReg));
+        assert_eq!((cursor.pc(), cursor.sp()), (0x4444, 0x8020));
+    }
+
+    // DW_CFA_same_value 4113 preserves ssp across a frame that did not push a return address.
+    let mut cursor = Cursor::new(&registers).unwrap();
+    assert_eq!(
+        cursor.step_dwarf(&same_ssp_row, &expr_mem, &stack_mem, &registers),
+        Ok(true)
+    );
+    assert_eq!((cursor.pc(), cursor.sp()), (0x3334, 0x8010));
+    assert_eq!(
+        cursor.step_dwarf(&frame0, &expr_mem, &stack_mem, &registers),
+        Ok(true)
+    );
+    assert_eq!((cursor.pc(), cursor.sp()), (0x3334, 0x8020));
+
+    // On an ordinary stack-saved ra row, a BadReg when evaluating ssp's val_expression is
+    // non-fatal, while StopUnwind propagates.
+    let ordinary_stack = words(&[0, 0x5554]);
+    let ordinary_mem = SliceMemory::new(0x8000, &ordinary_stack);
+    let mut ordinary_row = row(SP, 16);
+    ordinary_row.set_reg_rule(RA, RegRule::Offset(-8)).unwrap();
+    ordinary_row
+        .set_reg_rule(
+            SSP,
+            RegRule::ValExpression {
+                addr: 0x404,
+                len: 4,
+            },
+        )
+        .unwrap();
+
+    let missing_ssp = SspRegs {
+        inner: captured(0x1000, 0x8000, 0x2004),
+        ssp: Err(UnwindError::BadReg),
+    };
+    let mut cursor = Cursor::new(&missing_ssp).unwrap();
+    assert_eq!(
+        cursor.step_dwarf(&ordinary_row, &expr_mem, &ordinary_mem, &missing_ssp),
+        Ok(true)
+    );
+    assert_eq!((cursor.pc(), cursor.sp()), (0x5554, 0x8010));
+
+    let stop_ssp = SspRegs {
+        inner: captured(0x1000, 0x8000, 0x2004),
+        ssp: Err(UnwindError::StopUnwind),
+    };
+    let mut cursor = Cursor::new(&stop_ssp).unwrap();
+    assert_eq!(
+        cursor.step_dwarf(&ordinary_row, &expr_mem, &ordinary_mem, &stop_ssp),
+        Err(UnwindError::StopUnwind)
+    );
+    assert_eq!((cursor.pc(), cursor.sp()), (0x1000, 0x8000));
+}

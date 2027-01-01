@@ -21,6 +21,7 @@ pub(super) struct Fd(c_int);
 
 impl Drop for Fd {
     fn drop(&mut self) {
+        let _errno = ErrnoGuard::save();
         // SAFETY: Each successful open transfers one descriptor to this owner.
         unsafe { sys::close(self.0) };
     }
@@ -41,5 +42,27 @@ impl Fd {
         return Self::regular(libc::AT_FDCWD, path, 0, path);
         #[cfg(target_os = "freebsd")]
         return Self::from_result(sys::open(path, FLAGS)).ok();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drop_and_failed_open_preserve_errno() {
+        // SAFETY: `errno::slot` returns the calling thread's valid `errno` location.
+        unsafe { *crate::errno::slot() = 1234 };
+        drop(Fd(-1));
+        assert_eq!(errno(), 1234);
+
+        assert!(Fd::open(c"/nonexistent/reunwind-path").is_none());
+        assert_eq!(errno(), 1234);
+
+        // SAFETY: Valid NUL-terminated static C string.
+        let opened =
+            unsafe { crate::maps::MappedElf::open_file(c"/nonexistent/reunwind-path".as_ptr()) };
+        assert!(opened.is_none());
+        assert_eq!(errno(), 1234);
     }
 }

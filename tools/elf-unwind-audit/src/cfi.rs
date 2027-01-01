@@ -539,19 +539,34 @@ pub fn walk_ops(prog: &[u8], ctx: &ProgCtx) -> OpStats {
                         need!(prog.get(pos..pos + seg));
                         pos += seg;
                     }
-                    let size = enc_size(ctx.fde_enc, ctx.addr_size).filter(|&s| s > 0);
-                    let (Some(size), 0x00 | 0x10) = (size, ctx.fde_enc & 0x70) else {
+                    let appl = ctx.fde_enc & 0xf0;
+                    if !matches!(appl, 0x00 | 0x10) {
                         st.set_loc_unsupported = Some(ctx.fde_enc);
                         break;
-                    };
-                    let bytes = need!(prog.get(pos..pos + size));
-                    let mut raw = need!(ctx.endian.unsigned(bytes));
-                    if ctx.fde_enc & 0x08 != 0 && size < 8 {
-                        let shift = 64 - 8 * size as u32;
-                        raw = (((raw << shift) as i64) >> shift) as u64;
                     }
-                    let new = if ctx.fde_enc & 0x70 == 0x10 {
-                        (ctx.prog_addr + pos as u64).wrapping_add(raw)
+                    let field_pos = pos;
+                    let raw = match ctx.fde_enc & 0x0f {
+                        0x01 => need!(uleb(prog, &mut pos)),
+                        0x09 => need!(sleb(prog, &mut pos)) as u64,
+                        _ => {
+                            let Some(size) =
+                                enc_size(ctx.fde_enc, ctx.addr_size).filter(|&s| s > 0)
+                            else {
+                                st.set_loc_unsupported = Some(ctx.fde_enc);
+                                break;
+                            };
+                            let bytes = need!(prog.get(pos..pos + size));
+                            let mut val = need!(ctx.endian.unsigned(bytes));
+                            if ctx.fde_enc & 0x08 != 0 && size < 8 {
+                                let shift = 64 - 8 * size as u32;
+                                val = (((val << shift) as i64) >> shift) as u64;
+                            }
+                            pos += size;
+                            val
+                        }
+                    };
+                    let new = if appl == 0x10 {
+                        (ctx.prog_addr + field_pos as u64).wrapping_add(raw)
                     } else {
                         raw
                     };
@@ -560,7 +575,6 @@ pub fn walk_ops(prog: &[u8], ctx: &ProgCtx) -> OpStats {
                     } else {
                         new
                     };
-                    pos += size;
                     if ctx.is_cie {
                         st.cie_advances = true;
                     } else {
@@ -1054,5 +1068,55 @@ mod tests {
         );
         assert!(stats.truncated.is_none());
         assert_eq!(stats.past_end, Some((0xffff_fff0, 0x13)));
+    }
+
+    #[test]
+    fn set_loc_supports_leb128_and_rejects_indirect() {
+        let base_ctx = |fde_enc, start_loc, end_loc, prog_addr| ProgCtx {
+            endian: ByteOrder::Little,
+            is_cie: false,
+            code_align: 1,
+            fde_enc,
+            addr_size: 8,
+            segment_size: 0,
+            start_loc,
+            end_loc,
+            cfa_reg_defined: true,
+            prog_addr,
+        };
+
+        // DW_EH_PE_uleb128 (0x01): set_loc 0x120; def_cfa_offset 16.
+        let prog_u = [0x01, 0xa0, 0x02, 0x0e, 0x10];
+        let st_u = walk_ops(&prog_u, &base_ctx(0x01, 0x100, 0x110, 0x1000));
+        assert_eq!(st_u.set_loc_unsupported, None);
+        assert_eq!(st_u.truncated, None);
+        assert_eq!(st_u.ops.get("def_cfa_offset"), Some(&1));
+        assert_eq!(st_u.past_end, Some((0x1000, 0x120)));
+
+        // DW_EH_PE_sleb128 (0x09): set_loc 0x10; def_cfa_offset 16 (backwards from 0x100).
+        let prog_s = [0x01, 0x10, 0x0e, 0x10];
+        let st_s = walk_ops(&prog_s, &base_ctx(0x09, 0x100, 0x200, 0x1000));
+        assert_eq!(st_s.set_loc_unsupported, None);
+        assert_eq!(st_s.truncated, None);
+        assert_eq!(st_s.ops.get("def_cfa_offset"), Some(&1));
+        assert_eq!(st_s.loc_backwards, Some(0x1000));
+
+        // DW_EH_PE_pcrel | DW_EH_PE_sleb128 (0x19): field_pos = 1, prog_addr = 0x1000,
+        // offset = -0x10 (0x70) -> new = 0x1001 - 0x10 = 0x0ff1 (backwards from 0x1000).
+        let prog_ps = [0x01, 0x70, 0x0e, 0x10];
+        let st_ps = walk_ops(&prog_ps, &base_ctx(0x19, 0x1000, 0x1100, 0x1000));
+        assert_eq!(st_ps.set_loc_unsupported, None);
+        assert_eq!(st_ps.truncated, None);
+        assert_eq!(st_ps.ops.get("def_cfa_offset"), Some(&1));
+        assert_eq!(st_ps.loc_backwards, Some(0x1000));
+
+        // Truncated LEB128 operand reports truncated rather than set_loc_unsupported.
+        let st_trunc = walk_ops(&[0x01, 0x80], &base_ctx(0x01, 0x100, 0x200, 0x1000));
+        assert_eq!(st_trunc.set_loc_unsupported, None);
+        assert_eq!(st_trunc.truncated, Some((0x01, 0x1000)));
+
+        // Indirect encoding (0x80) is unsupported.
+        let st_ind = walk_ops(&[0x01, 0x10], &base_ctx(0x80, 0x100, 0x200, 0x1000));
+        assert_eq!(st_ind.set_loc_unsupported, Some(0x80));
     }
 }

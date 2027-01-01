@@ -32,6 +32,10 @@ fn glibc_lookup(ip: u64) -> Option<EhFrameHdrMatch> {
     let addr: usize;
     // SAFETY: Load the GOT slot without dlsym or lazy binding (AMD64 psABI
     // §3.5.2). An unresolved STB_WEAK reference is zero (gABI Ch. 4).
+    // `@GOTPCREL` emits `R_X86_64_GLOB_DAT`, which is resolved eagerly in shared
+    // objects and PIEs, and `libunwind.so.11` enforces `-z now`. Static non-PIE
+    // consumers linking `libunwind.a` without `-z now` must not introduce a
+    // lazy canonical PLT stub for `_dl_find_object`.
     unsafe {
         core::arch::asm!(
             ".weak _dl_find_object",

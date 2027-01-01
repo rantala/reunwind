@@ -386,9 +386,12 @@ pub unsafe fn find_eh_frame_hdr_for_ip_with(
 ) -> Option<EhFrameHdrMatch> {
     // glibc and FreeBSD's rtld hold loader locks across dl_iterate_phdr callbacks. A
     // signal handler must be able to unwind meanwhile.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(target_pointer_width = "64")]
     if custom_iter.is_none() {
+        #[cfg(target_arch = "x86_64")]
         return x86_64::find(ip);
+        #[cfg(not(target_arch = "x86_64"))]
+        return parse_eh_frame_segment(live::find(ip)?);
     }
     // SAFETY: Forwards the caller's iterator.
     unsafe { search_segment(ip, PT_GNU_EH_FRAME, custom_iter, parse_eh_frame_segment) }

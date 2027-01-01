@@ -134,6 +134,85 @@ fn unwinds_native_contexts() {
     generic_save_location_tracks_pstate_and_vectors_and_narrow_fp_slot();
     restores_vg_without_a_live_vector_length();
     signs_pointers_through_local_cursor_and_dwarf_row();
+    apply_dwarf_row_captures_signal_frame_only_at_trampoline();
+}
+
+fn apply_dwarf_row_captures_signal_frame_only_at_trampoline() {
+    #[cfg(target_os = "linux")]
+    let trampoline: [u32; 2] = [0xd280_1168, 0xd400_0001];
+    #[cfg(target_os = "freebsd")]
+    let trampoline: [u32; 4] = [0x9100_03e0, 0x9101_4000, 0xd280_3428, 0xd400_0001];
+    let nops: [u32; 4] = [0xd503_201f; 4];
+
+    // Layout mirrors Linux rt_sigframe (siginfo 128 + ucontext 464 + __reserved 4096)
+    // and is large enough for FreeBSD sigframe (siginfo 80 + ucontext_t 960).
+    #[repr(C, align(16))]
+    struct SigFrame([u8; 128 + 464 + 4096]);
+    let mut frame = SigFrame([0; 128 + 464 + 4096]);
+    let frame_addr = frame.0.as_ptr() as u64;
+    let return_pc = 0x2004u64;
+    frame.0[..8].copy_from_slice(&return_pc.to_ne_bytes());
+    #[cfg(target_os = "linux")]
+    let expected_fp_base = {
+        // Install a valid 528-byte FPSIMD record at offset 592 followed by zero terminator.
+        frame.0[592..596].copy_from_slice(&0x4650_8001u32.to_le_bytes());
+        frame.0[596..600].copy_from_slice(&528u32.to_le_bytes());
+        Some(frame_addr + 592 + 16)
+    };
+    #[cfg(target_os = "freebsd")]
+    let expected_fp_base = {
+        // Set _MC_FP_VALID (1) in mc_flags at siginfo (80) + uc_mcontext (16) + gpregs (272) + fpregs (528).
+        const FLAGS: usize = 80 + 16 + 34 * 8 + 528;
+        frame.0[FLAGS..FLAGS + 4].copy_from_slice(&1u32.to_ne_bytes());
+        Some(frame_addr + (80 + 16 + 34 * 8) as u64)
+    };
+
+    let mut row = CfiRegState::new(LR, 8, true);
+    row.cfa = CfaRule::RegisterOffset { reg: SP, offset: 0 };
+    row.set_reg_rule(LR, RegRule::Offset(0)).unwrap();
+    let empty = SliceMemory::new(0x400, &[]);
+
+    // 1. At a real signal trampoline, signal_frame and fp_base are captured.
+    let mut ctx = Context([0; SIZE]);
+    set(&mut ctx.0, SP, frame_addr);
+    set(&mut ctx.0, PC, trampoline.as_ptr() as u64);
+    let mut cursor = LocalCursor::from_libunwind_context(ctx.0.as_ptr() as u64, false).unwrap();
+    assert_eq!(cursor.signal_frame_address(), None);
+    assert_eq!(cursor.apply_dwarf_row_with_expr(&row, &empty), Ok(true));
+    assert_eq!(cursor.pc(), return_pc);
+    assert_eq!(cursor.signal_frame_address(), Some(frame_addr));
+    assert_eq!(cursor.signal_fpreg_base(), expected_fp_base);
+
+    // 2. At an ordinary instruction, a signal-flagged row does NOT set signal_frame.
+    set(&mut ctx.0, PC, nops.as_ptr() as u64);
+    let mut non_sig = LocalCursor::from_libunwind_context(ctx.0.as_ptr() as u64, false).unwrap();
+    assert_eq!(non_sig.apply_dwarf_row_with_expr(&row, &empty), Ok(true));
+    assert_eq!(non_sig.pc(), return_pc);
+    assert_eq!(non_sig.signal_frame_address(), None);
+    assert_eq!(non_sig.signal_fpreg_base(), None);
+
+    // 3. At a signal trampoline with a malformed record before FPSIMD, apply_dwarf_row_with_expr
+    // still applies the row instead of failing with BadFrame (signal metadata is omitted).
+    #[cfg(target_os = "linux")]
+    {
+        let mut damaged = SigFrame([0; 128 + 464 + 4096]);
+        damaged.0[..8].copy_from_slice(&return_pc.to_ne_bytes());
+        damaged.0[592..596].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+        damaged.0[596..600].copy_from_slice(&12u32.to_le_bytes());
+        damaged.0[608..612].copy_from_slice(&0x4650_8001u32.to_le_bytes());
+        damaged.0[612..616].copy_from_slice(&528u32.to_le_bytes());
+        set(&mut ctx.0, SP, damaged.0.as_ptr() as u64);
+        set(&mut ctx.0, PC, trampoline.as_ptr() as u64);
+        let mut dam_cursor =
+            LocalCursor::from_libunwind_context(ctx.0.as_ptr() as u64, false).unwrap();
+        assert_eq!(dam_cursor.apply_dwarf_row_with_expr(&row, &empty), Ok(true));
+        assert_eq!(dam_cursor.pc(), return_pc);
+        assert_eq!(dam_cursor.signal_frame_address(), None);
+        assert_eq!(dam_cursor.signal_fpreg_base(), None);
+        core::hint::black_box(&damaged);
+    }
+
+    core::hint::black_box((&trampoline, &nops, &frame));
 }
 
 fn restores_vg_without_a_live_vector_length() {

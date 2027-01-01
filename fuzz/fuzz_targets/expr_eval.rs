@@ -5,10 +5,19 @@
 
 use libfuzzer_sys::fuzz_target;
 use reunwind_core::{ByteOrder, SliceMemory, UnwindError};
-use reunwind_dwarf::{eval_expression, AArch64SignKey, RegisterReader};
+use reunwind_dwarf::{
+    eval_expression, AArch64SignKey, CfaRule, CfiRegState, FrameRules, RegRule, RegisterLocation,
+    RegisterReader,
+};
 
 const BASE: u64 = 0x2_0000;
 const MAX_INPUT: usize = 4096;
+
+fn extra_index(col: u64) -> Option<usize> {
+    usize::try_from(col.checked_sub(64)?)
+        .ok()
+        .filter(|&i| i < 4)
+}
 
 struct FuzzRegs {
     values: [u64; 32],
@@ -80,4 +89,48 @@ fuzz_target!(|data: &[u8]| {
         program.len() as u64,
         None,
     );
+
+    let bias = if selector & 16 != 0 { 0x4000_0000 } else { 0 };
+    let locations = [RegisterLocation::Reg(0); 32];
+    let extra = [RegisterLocation::Null; 4];
+
+    let mut cfa_row = CfiRegState::new(16, addr_size, false);
+    cfa_row.expression_bias = bias;
+    cfa_row.cfa = CfaRule::Expression {
+        addr: BASE,
+        len: program.len() as u64,
+    };
+    let _ = FrameRules::new(&cfa_row, &mem, &mem, &regs, &locations);
+
+    let mut reg_row = CfiRegState::new(16, addr_size, false);
+    reg_row.expression_bias = bias;
+    reg_row.cfa = CfaRule::RegisterOffset { reg: 7, offset: 16 };
+    let _ = reg_row.set_reg_rule(
+        16,
+        RegRule::Expression {
+            addr: BASE,
+            len: program.len() as u64,
+        },
+    );
+    let _ = reg_row.set_reg_rule(
+        6,
+        RegRule::ValExpression {
+            addr: BASE,
+            len: program.len() as u64,
+        },
+    );
+    let _ = reg_row.set_reg_rule(
+        64,
+        RegRule::ValExpression {
+            addr: BASE,
+            len: program.len() as u64,
+        },
+    );
+    if let Ok(rules) = FrameRules::new(&reg_row, &mem, &mem, &regs, &locations) {
+        let rules = rules.with_extra_columns(&extra, extra_index);
+        let mut next = locations;
+        let _ = rules.apply_registers(&mut next);
+        let mut next_extra = extra;
+        let _ = rules.apply_extra_registers(&mut next_extra);
+    }
 });

@@ -250,7 +250,8 @@ rmdir "$extended_dir"
 if [[ -n ${REF_PTRACE_LIBDIR:-} ]]; then
     for so in libunwind-ptrace.so.0 libunwind-x86_64.so.11 libunwind.so.11; do
         test -f "$REF_PTRACE_LIBDIR/$so" || {
-            echo "Missing pinned library $so" >&2; exit 1
+            echo "Missing pinned library $so" >&2
+            exit 1
         }
     done
     cc -std=c11 -O2 tests/c-abi/test_ptrace.c tests/c-abi/x86_64_ptrace_frames.S \
@@ -278,6 +279,16 @@ ln -s libunwind-setjmp.so.0.0.0 "$STAGE/lib/libunwind-setjmp.so.0"
 ln -s libunwind-setjmp.so.0 "$STAGE/lib/libunwind-setjmp.so"
 cp "$TARGET_DIR/$PROFILE/libunwind_setjmp.a" "$STAGE/lib/libunwind-setjmp.a"
 sed "s|@PREFIX@|$STAGE|g" pkgconfig/libunwind-setjmp.pc.in >"$STAGE/lib/pkgconfig/libunwind-setjmp.pc"
+expected_pc_version="$(sed -n "s/^[[:space:]]*version:[[:space:]]*'\([^']*\)'.*/\1/p" "$UPSTREAM/meson.build" | head -n1)"
+test -n "$expected_pc_version"
+for pkg in libunwind libunwind-generic libunwind-coredump libunwind-ptrace libunwind-setjmp; do
+    actual_pc_version="$(PKG_CONFIG_LIBDIR="$STAGE/lib/pkgconfig" pkg-config --modversion "$pkg")"
+    if [ "$actual_pc_version" != "$expected_pc_version" ]; then
+        echo "ERROR: $pkg pkg-config version mismatch: expected '$expected_pc_version', got '$actual_pc_version'" >&2
+        exit 1
+    fi
+    PKG_CONFIG_LIBDIR="$STAGE/lib/pkgconfig" pkg-config --atleast-version=1.11 "$pkg"
+done
 "$ROOT/scripts/check-symbols.sh" --setjmp-x86_64 "$STAGE/lib/libunwind-setjmp.so.0"
 if command -v abidw >/dev/null; then
     "$ROOT/scripts/check-native-abi.sh" "$ABI_BASELINE/libunwind-setjmp.abi" \
@@ -555,7 +566,8 @@ objcopy --add-gnu-debuglink="$fixture.debug" "$fixture.stripped" "$fixture.split
 compress_frames() {
     objcopy --compress-debug-sections="$1" "$2" "$3"
     readelf -SW "$3" 2>/dev/null | grep -Eq '\.zdebug_frame|\.debug_frame .* C ' || {
-        echo "objcopy left .debug_frame of $2 uncompressed" >&2; exit 1
+        echo "objcopy left .debug_frame of $2 uncompressed" >&2
+        exit 1
     }
 }
 for format in zlib zlib-gnu zstd; do

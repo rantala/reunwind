@@ -137,13 +137,22 @@ impl LocalCursor {
         row: &CfiRegState,
         expr_memory: &dyn reunwind_core::MemoryAccess,
     ) -> Result<bool, UnwindError> {
+        let signal = if row.is_signal_frame {
+            self.cursor
+                .restorer(&LocalMemory)
+                .ok()
+                .flatten()
+                .map(|kind| (self.cursor.sp(), kind))
+        } else {
+            None
+        };
         let stepped =
             self.cursor
                 .step_dwarf_remote(row, expr_memory, &LocalMemory, &self.context)?;
         // Upstream Ltest-sig-first-insn (RESUME_THROUGH_TRAMPOLINE == 0 outside
         // x86/x86-64): only the immediately interrupted frame resumes via
         // sigreturn; stepping into a caller clears the signal frame.
-        self.signal = None;
+        self.signal = if stepped { signal } else { None };
         Ok(stepped)
     }
     /// Recover the caller using Linux signal-frame recovery or a row supplied by `lookup`.

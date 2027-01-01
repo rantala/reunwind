@@ -7,6 +7,6 @@ includedir=${prefix}/include
 
 Name: libunwind
 Description: reunwind drop-in compatible libunwind base library
-Version: 1.11.0
+Version: 1.11-dev
 Libs: -L${libdir} -lunwind
 Cflags: -I${includedir}

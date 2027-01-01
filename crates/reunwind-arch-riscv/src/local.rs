@@ -181,6 +181,7 @@ impl LocalCursor {
         row: &CfiRegState,
         expr_memory: &dyn reunwind_core::MemoryAccess,
     ) -> Result<bool, UnwindError> {
+        let signal = (row.is_signal_frame && self.is_signal_frame()).then(|| self.cursor.sp());
         // Local and generic ABI cursors both retain the location of untouched
         // registers and keep UNW_RISCV_PC's save location until a signal frame.
         let stepped =
@@ -189,7 +190,7 @@ impl LocalCursor {
         // Native RV64 resumes through the signal frame only at the interrupted
         // frame (libunwind's Ltest-sig-first-insn). Its callers are ordinary
         // psABI continuations, even when their registers reside on a signal stack.
-        self.signal_frame = None;
+        self.signal_frame = if stepped { signal } else { None };
         Ok(stepped)
     }
 

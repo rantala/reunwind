@@ -121,6 +121,8 @@ impl<'a> Elf32File<'a> {
         let shentsize = usize::from(read_u16_le(data, 46)?);
         // Section 0 is probed best-effort: a truncated image without extended
         // numbering must still parse (its header reads fail individually).
+        // When extended numbering is declared, section 0 is required.
+        // See docs/intended-behaviour.md.
         let sec0 = (shoff != 0 && shentsize >= SHDR_SIZE)
             .then(|| {
                 let base = usize::try_from(shoff).ok()?;
@@ -630,6 +632,25 @@ mod tests {
         // zero declares u32::MAX sections (System V gABI Ch. 4, e_shnum).
         assert!(elf.lookup_symbol(0x1000, 0).is_none());
         assert!(elf.lookup_proc_name(0x1000, 0).is_none());
+    }
+
+    #[test]
+    fn extended_counts_require_readable_section_zero() {
+        let base = elf_fixture();
+        // Truncate just before section header table at offset 0xc0.
+        let truncated = &base[..0xc0];
+        // Non-extended truncated image still parses.
+        assert!(Elf32File::parse(truncated).is_some());
+
+        // Each extended-numbering marker makes section header 0 authoritative.
+        for (offset, value) in [(44, PN_XNUM), (48, 0), (50, SHN_XINDEX)] {
+            let mut bytes = base;
+            put_u16(&mut bytes, offset, value);
+            assert!(
+                Elf32File::parse(&bytes[..0xc0]).is_none(),
+                "offset={offset} value={value:#x}"
+            );
+        }
     }
 
     /// ELF32 DYN with three program headers and three named sections (System V gABI Ch. 4–5).

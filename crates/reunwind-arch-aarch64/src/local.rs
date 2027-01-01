@@ -448,11 +448,29 @@ impl LocalCursor {
         row: &CfiRegState,
         expr_memory: &dyn reunwind_core::MemoryAccess,
     ) -> Result<bool, UnwindError> {
+        let signal = if row.is_signal_frame
+            && self
+                .cursor
+                .signal_trampoline(&LocalMemory, true)
+                .unwrap_or(false)
+        {
+            let frame = self.cursor.sp;
+            frame
+                .checked_add(SIGINFO_SIZE)
+                .and_then(|ucontext| signal_fp_base(&LocalMemory, ucontext).ok())
+                .map(|base| (frame, base))
+        } else {
+            None
+        };
         let stepped =
             self.cursor
                 .step_dwarf_with(row, expr_memory, &LocalMemory, &self.registers, |pc| {
                     Ok(strip_pac(pc))
                 })?;
+        if stepped && let Some((frame, base)) = signal {
+            self.signal_frame = Some(frame);
+            self.fp_base = base;
+        }
         self.stepped = true;
         Ok(stepped)
     }

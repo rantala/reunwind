@@ -7,5 +7,5 @@ fn main() {
     link_generic_library(Architecture::X86_64);
     // local_name calls _ULx86_64_get_proc_name_by_ip directly from its GOT slot;
     // enforce eager binding even if an external flag requests lazy PLT binding.
-    println!("cargo::rustc-cdylib-link-arg=-Wl,-z,now");
+    reunwind_cabi_build::linker_args(&["-z", "now"]);
 }

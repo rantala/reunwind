@@ -555,12 +555,24 @@ fn inspect_dso(
 /// RISC-V and in objects with a read-only dynamic section, and musl always does. An object that
 /// is only mapped as a file has link-time addresses too, so the caller must check that the
 /// function it finds is in an executable mapping.
-fn relocate_dynamic(val: u64, bias: i64, runtime: Range<u64>) -> Option<u64> {
-    if runtime.contains(&val) {
+fn relocate_dynamic_with(
+    val: u64,
+    bias: i64,
+    runtime: Range<u64>,
+    loader_relocates: bool,
+) -> Option<u64> {
+    if loader_relocates && runtime.contains(&val) {
         return Some(val);
     }
     val.checked_add_signed(bias)
         .filter(|addr| runtime.contains(addr))
+}
+
+fn relocate_dynamic(val: u64, bias: i64, runtime: Range<u64>) -> Option<u64> {
+    // musl never relocates PT_DYNAMIC pointers in place, and glibc on RISC-V
+    // sets DL_RO_DYN_SECTION so dynamic entries stay link-time addresses.
+    let loader_relocates = !cfg!(any(target_env = "musl", target_arch = "riscv64"));
+    relocate_dynamic_with(val, bias, runtime, loader_relocates)
 }
 
 struct DynSymbols {
@@ -743,13 +755,32 @@ mod tests {
     fn dynamic_pointers_resolve_with_and_without_relocation() {
         let bias = 0x7f00_0000;
         let runtime = 0x7f00_0000..0x7f10_0000;
-        // Relocated in place by glibc, or still the link-time address.
-        for val in [0x7f01_6580, 0x1_6580] {
-            assert_eq!(
-                relocate_dynamic(val, bias, runtime.clone()),
-                Some(0x7f01_6580)
-            );
-        }
+        let expect_relocated = !cfg!(any(target_env = "musl", target_arch = "riscv64"));
+        // Relocated in place by glibc (non-RISC-V), or still the link-time address.
+        assert_eq!(
+            relocate_dynamic_with(0x7f01_6580, bias, runtime.clone(), true),
+            Some(0x7f01_6580)
+        );
+        assert_eq!(
+            relocate_dynamic_with(0x7f01_6580, bias, runtime.clone(), false),
+            None
+        );
+        assert_eq!(
+            relocate_dynamic_with(0x1_6580, bias, runtime.clone(), true),
+            Some(0x7f01_6580)
+        );
+        assert_eq!(
+            relocate_dynamic_with(0x1_6580, bias, runtime.clone(), false),
+            Some(0x7f01_6580)
+        );
+        assert_eq!(
+            relocate_dynamic(0x7f01_6580, bias, runtime.clone()),
+            expect_relocated.then_some(0x7f01_6580)
+        );
+        assert_eq!(
+            relocate_dynamic(0x1_6580, bias, runtime.clone()),
+            Some(0x7f01_6580)
+        );
         // Outside the object, with and without the bias.
         for val in [0x10_0000, 0x7f10_0000, u64::MAX] {
             assert_eq!(relocate_dynamic(val, bias, runtime.clone()), None);
@@ -758,6 +789,21 @@ mod tests {
         assert_eq!(
             relocate_dynamic(0x9001_0000, -0x1000_0000, 0x8000_0000..0x8010_0000),
             Some(0x8001_0000)
+        );
+        // Small nonzero load bias where a link-time value already falls inside runtime range.
+        let small_bias = 0x1_0000;
+        let small_runtime = 0x1_0000..0x11_0000;
+        assert_eq!(
+            relocate_dynamic_with(0x2_0000, small_bias, small_runtime.clone(), true),
+            Some(0x2_0000)
+        );
+        assert_eq!(
+            relocate_dynamic_with(0x2_0000, small_bias, small_runtime.clone(), false),
+            Some(0x3_0000)
+        );
+        assert_eq!(
+            relocate_dynamic(0x2_0000, small_bias, small_runtime),
+            Some(if expect_relocated { 0x2_0000 } else { 0x3_0000 })
         );
     }
 

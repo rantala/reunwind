@@ -139,11 +139,14 @@ On an AArch64 host, both scripts run the programs directly and default to
 `AARCH64_QEMU` there to run them under QEMU or in a
 [virtual machine](#emulated-machines) instead.
 
-`verify-aarch64-native.sh` still uses QEMU user mode on such a host for two
-fixtures, on a CPU without SVE and on one with 256-byte vectors.
-`test_aarch64_live_vg.c` runs only there. `test_aarch64_signal_fpreg.c` also
-runs on the host. Without `qemu-aarch64` the script prints `SKIP` for these
-runs.
+`verify-aarch64-native.sh` still uses QEMU user mode on such a host for
+`test_aarch64_live_vg.c`, `test_aarch64_signal_fpreg.c` and
+`test_aarch64_pac.c`, on both `cortex-a53` (no SVE or PAC) and `max` (PAC
+and 256-byte SVE vectors). That keeps `extra_context` extended signal frames
+and pointer authentication tested even when the native arm64 runner uses
+16-byte SVE or lacks PAC. `test_aarch64_live_vg.c` runs only there;
+`test_aarch64_signal_fpreg.c` and `test_aarch64_pac.c` also run on the host.
+Without `qemu-aarch64` the script prints `SKIP` for these runs.
 
 For ordinary contexts, initialize the cursor on the capturing thread before
 changing its SVE vector length. The compact context lacks a VG slot, so the
@@ -320,7 +323,14 @@ See also the [open tooling items](../TODO.md#tooling-and-environment).
   `CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc`
   to test GNU ld.
 - [cargo-test-qemu.sh](../scripts/cargo-test-qemu.sh) passes its musl link
-  flags to doctests through `RUSTDOCFLAGS`.
+  flags to doctests through `RUSTDOCFLAGS` and defaults `RUST_TEST_THREADS=1`.
+  Ubuntu 24.04's `qemu-user` 8.2.2 lacks upstream QEMU commit `bbd5630a75`
+  (`v8.2.9`) and can crash with `QEMU internal SIGSEGV {code=MAPERR, addr=0x20}`
+  when test threads read `/proc/self/maps` concurrently.
+- LLD merges adjacent `.ARM.exidx` entries with identical unwind instructions,
+  so a live Arm lookup may return the start of an earlier function. On s390x,
+  a breakpoint trap advances PC to the next instruction, which falls outside
+  the FDE if placed at the end of a function.
 - `verify-aarch64-asan.sh` takes `AARCH64_ASAN_RUNTIME` and rejects a GCC
   14–16 cross `libasan.a` whose writable `real_strcat` object is in `.text`.
   See [Native AArch64 ASan](building.md#native-aarch64-asan).

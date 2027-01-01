@@ -519,8 +519,12 @@ Weekly scheduled runs are staggered across Saturday through Monday:
   without turning PR CI flaky:
   - Linux `master` `perf` on x86-64 (`perf test dwarf`, `verify-perf-fp.sh`,
     and `verify-perf-stack.sh`), native AArch64 (`perf test dwarf` plus a
-    `perf_fp.c` recording), and cross-arch replay via
-    `diff-remote-perf.sh aarch64`
+    `perf_fp.c` recording with `cycles:u` to sample the
+    [SVE vector length](perf-replay.md#vector-length)), and cross-arch
+    replay via `diff-remote-perf.sh aarch64`. On both native targets,
+    `perf test dwarf` checks perf's default unwinder, which can be libdw.
+    The recording checks explicitly select `--unwind-style=libunwind`
+    in `perf script` to exercise reunwind.
   - all seven real-kernel `qemu-vm.sh` guests built from Linux `master`,
     including `aarch64-max`, `loongarch64`, and `x86_64` running
     `coredump-records --live`

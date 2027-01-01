@@ -1,28 +1,30 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com> */
 
-/* x86-64 recording workload for verify-perf-fp.sh. Keep the same four
-   functions on the stack for DWARF, FP and deferred FP sampling. */
+/* Keep the same four functions on the stack for x86-64 DWARF, FP and
+   deferred FP sampling and for AArch64 DWARF recording and replay. */
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <stdint.h>
-#include <time.h>
+#include <sys/resource.h>
 
-static uint64_t now(void)
+static uint64_t user_time_us(void)
 {
-    struct timespec ts;
-    assert(!clock_gettime(CLOCK_MONOTONIC, &ts));
-    return (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+    /* Avoid clock_gettime samples in the vDSO, which is absent from the
+       symbol tree when replaying an AArch64 recording on x86-64. */
+    struct rusage usage;
+    assert(!getrusage(RUSAGE_SELF, &usage));
+    return (uint64_t)usage.ru_utime.tv_sec * 1000000 + usage.ru_utime.tv_usec;
 }
 
 __attribute__((noinline)) static void leaf(void)
 {
     volatile unsigned value = 1;
-    uint64_t until = now() + 250000000;
+    uint64_t until = user_time_us() + 250000;
     do {
         for (unsigned i = 0; i < 100000; ++i)
             value = value * 3 + 1;
-    } while (now() < until);
+    } while (user_time_us() < until);
 }
 
 __attribute__((noinline)) static void middle(void)

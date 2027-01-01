@@ -125,6 +125,13 @@ and comparison scripts below wrap the common scripts with `aarch64`.
 With `abidw`, the ABI check compares the SONAME and defined symbols
 with the remote subset of the upstream native AArch64 baseline.
 
+The weekly job builds perf with the flags below on both machines. It
+records [perf_fp.c](../tests/perf/perf_fp.c) with `-e cycles:u --delay 25`
+to sample VG and skip loader startup. The workload spins for 250 ms of
+user CPU time. It checks `getrusage` to avoid sampling the AArch64 vDSO,
+which the x86-64 host cannot supply. Copy the executable and libraries
+under their resolved paths in the symbol tree to match perf's MMAP records.
+
 Build `perf` against the staged headers and libraries. The extra flags are
 for Linux checkouts where the build probe defines `HAVE_LIBUNWIND_AARCH64_SUPPORT`
 and the arm64 backend checks `HAVE_LIBUNWIND_ARM64_SUPPORT`. The foreign

@@ -116,6 +116,11 @@ to report failures. Use a standalone `#![cfg(test)]` in integration test
 files whose helpers need the same exemption. Build scripts use scoped
 `#[expect]` attributes for failures that must stop the build.
 
+The by-value address space constructors allow `large_unopt_stack_frames`
+because the libraries initialize local spaces statically and only tests
+construct remote spaces by value. Runtime creation initializes the cache
+in place.
+
 Run Clippy with `--target` for each affected architecture. The host command
 checks foreign backends but skips code gated on another `target_arch`.
 For example, to check the native AArch64 libraries and tests, run
@@ -514,8 +519,12 @@ Weekly scheduled runs are staggered across Saturday through Monday:
   without turning PR CI flaky:
   - Linux `master` `perf` on x86-64 (`perf test dwarf`, `verify-perf-fp.sh`,
     and `verify-perf-stack.sh`), native AArch64 (`perf test dwarf` plus a
-    `perf_fp.c` recording), and cross-arch replay via
-    `diff-remote-perf.sh aarch64`
+    `perf_fp.c` recording with `cycles:u` to sample the
+    [SVE vector length](perf-replay.md#vector-length)), and cross-arch
+    replay via `diff-remote-perf.sh aarch64`. On both native targets,
+    `perf test dwarf` checks perf's default unwinder, which can be libdw.
+    The recording checks explicitly select `--unwind-style=libunwind`
+    in `perf script` to exercise reunwind.
   - all seven real-kernel `qemu-vm.sh` guests built from Linux `master`,
     including `aarch64-max`, `loongarch64`, and `x86_64` running
     `coredump-records --live`

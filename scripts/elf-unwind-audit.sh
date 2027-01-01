@@ -106,6 +106,8 @@ cleanup() {
         docker rm -f "$ctr" >/dev/null 2>&1 || true
     fi
     if [[ -n $tree && $keep -eq 0 ]]; then
+        # Images such as Fedora Rawhide ship read-only directories.
+        chmod -R u+w "$tree"
         rm -rf "$tree"
     fi
 }

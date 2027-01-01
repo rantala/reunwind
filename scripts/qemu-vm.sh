@@ -70,6 +70,8 @@ case "$guest" in
             CONFIG_ARCH_MULTI_V7=y
             CONFIG_ARCH_VIRT=y
             CONFIG_AEABI=y
+            # armhf glibc still calls the time32 futex syscall.
+            CONFIG_COMPAT_32BIT_TIME=y
             CONFIG_ARM_THUMB=y
             CONFIG_VFP=y
             CONFIG_VFPv3=y
@@ -89,7 +91,8 @@ case "$guest" in
         if [[ $guest == aarch64-64k ]]; then
             kernel_config=(CONFIG_ARM64_64K_PAGES=y)
         else
-            kernel_config=(CONFIG_COMPAT=y)
+            # The armhf compatibility tests use the same time32 futex as Armv7.
+            kernel_config=(CONFIG_COMPAT=y CONFIG_COMPAT_32BIT_TIME=y)
         fi
         if [[ $guest == aarch64-max ]]; then
             machine=(qemu-system-aarch64 -M "virt,acpi=off" -cpu max)
@@ -120,6 +123,8 @@ case "$guest" in
             CONFIG_MMU=y
             CONFIG_ARCH_VIRT=y
             CONFIG_FPU=y
+            # QEMU 8.2 describes the ISA only with the legacy riscv,isa property.
+            CONFIG_RISCV_ISA_FALLBACK=y
             CONFIG_RISCV_ISA_C=y
             CONFIG_RISCV_ISA_V=y
             CONFIG_RISCV_ISA_V_DEFAULT_ENABLE=y

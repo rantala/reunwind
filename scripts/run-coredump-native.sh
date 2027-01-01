@@ -46,9 +46,11 @@ LD_LIBRARY_PATH="$stage/lib" "$stage/check-memory"
 if [ -n "$ref" ]; then LD_LIBRARY_PATH="$ref" "$stage/check-memory" --reference; fi
 modes="plain signal sparse"
 [ "$arch" = arm ] || modes="$modes hdr"
+paca=0
 if [ "$arch" = aarch64 ]; then
-    # Linux elf_hwcaps: paca means that the CPU signs return addresses.
+    # Linux elf_hwcaps: paca means the CPU supports address authentication.
     if grep -qw paca /proc/cpuinfo; then
+        paca=1
         modes="$modes signed"
     else
         echo "SKIP: signed AArch64 frames (the CPU has no pointer authentication)"
@@ -106,7 +108,11 @@ for mode in $modes; do
     # The pinned library searches only the index, which this file does not have.
     if [ -n "$ref" ] && [ "$mode" != hdr ]; then
         set --
-        [ "$mode" != signed ] || set -- --reference-signed
+        # coredump-aarch64-pac-mask: libc can also sign return addresses
+        # on the path through raise() in the signal fixture.
+        if [ "$paca" = 1 ] && { [ "$mode" = signed ] || [ "$mode" = signal ]; }; then
+            set -- --reference-signed
+        fi
         if [ "$mode" = vdso ]; then
             # The pinned i386 walker can repeat a frame after the vDSO signal return.
             set -- --through-interrupt

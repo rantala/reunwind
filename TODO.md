@@ -145,8 +145,10 @@ The full verification of December 17, 2026 passed on x86-64
 and, under QEMU, on all six foreign targets with the workarounds in
 [cross-toolchain notes](docs/native-targets.md#cross-toolchain-notes).
 
-- [ ] Upgrade `ruzstd` and `miniz_oxide` in
-      [elf.rs](tools/elf-unwind-audit/src/elf.rs) once releases after
+- [ ] Upgrade `ruzstd` in [elf.rs](tools/elf-unwind-audit/src/elf.rs) and
+      `miniz_oxide` in [Cargo.toml](Cargo.toml) (used by both
+      [decoded.rs](crates/reunwind-cabi-common/src/decoded.rs) and
+      [elf.rs](tools/elf-unwind-audit/src/elf.rs)) once releases after
       `0.9.1` are published. zstd-rs `master` adds three unreleased
       decoder hardening commits (`d7f37b8` rejecting oversized compressed
       block bodies before buffer growth, `91a3a6e` enforcing the 128 KiB
@@ -154,9 +156,9 @@ and, under QEMU, on all six foreign targets with the workarounds in
       rejecting reserved `Symbol_Compression_Modes` bits per RFC 8878
       §3.1.1.3.2.1; `DEFAULT_MAX_WINDOW_SIZE` remains 128 MiB).
       miniz_oxide `master` adds two unreleased inflate fixes
-      (`cdd7ddd` `#204` and `27b9663` `#211`);
-      `decompress_to_vec_zlib_with_limit` sets
-      `TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF` and is unaffected by
+      (`cdd7ddd` `#204` and `27b9663` `#211`); both call sites use
+      `miniz_oxide::inflate::core::decompress` with
+      `TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF` and are unaffected by
       `#211`, so avoid wrapping-buffer `InflateState` mode for any
       streaming `.debug_frame` inflation until upgraded.
 

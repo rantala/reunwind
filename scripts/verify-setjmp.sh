@@ -46,6 +46,10 @@ elif [[ $profile != debug ]]; then
     echo "Unsupported REUNWIND_PROFILE $profile" >&2
     exit 1
 fi
+if [[ ! -f vendor/libunwind/meson.build ]]; then
+    echo "The libunwind submodule is required. Run git submodule update --init vendor/libunwind." >&2
+    exit 1
+fi
 cargo build --locked --target "$target" "${cargo_args[@]}" -p libunwind-setjmp-cabi -p libunwind-cabi -p "libunwind-cabi-$arch"
 build=$(realpath "${CARGO_TARGET_DIR:-target}")/$target/$profile
 out=$(realpath "${CARGO_TARGET_DIR:-target}")/setjmp/$target

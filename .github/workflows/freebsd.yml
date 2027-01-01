@@ -35,6 +35,7 @@ on:
       - 'include/**'
       - 'scripts/build-name-fixtures.sh'
       - 'scripts/check-symbols.sh'
+      - 'scripts/ci-fast-io.sh'
       - 'scripts/stage-headers.sh'
       - 'scripts/verify-freebsd.sh'
       - 'tests/c-abi/**'

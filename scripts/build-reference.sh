@@ -35,6 +35,10 @@ case "$arch" in
         exit 2
         ;;
 esac
+if [[ ! -f "$root/vendor/libunwind/meson.build" ]]; then
+    echo "The libunwind submodule is required. Run git submodule update --init vendor/libunwind." >&2
+    exit 1
+fi
 prefix=${CROSS_PREFIX:-$prefix}
 cc=${CC:-${prefix}gcc}
 if [[ -n ${CXX:-} ]]; then

@@ -8,6 +8,10 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 export PROGS=${PROGS:-$PWD/vendor/perf-backtrace-test-progs}
+if [[ ! -e "$PROGS/Makefile" ]]; then
+    echo "ERROR: no test programs in $PROGS. Run git submodule update --init vendor/perf-backtrace-test-progs or set PROGS." >&2
+    exit 1
+fi
 export OUT
 OUT=$(mktemp -d)
 trap 'rm -rf "$OUT"' EXIT

@@ -7,7 +7,7 @@ description = "LoongArch64 integer DWARF frame stepping for reunwind"
 version.workspace = true
 edition.workspace = true
 repository.workspace = true
-license = "MIT OR Apache-2.0"
+license.workspace = true
 rust-version.workspace = true
 
 [dependencies]

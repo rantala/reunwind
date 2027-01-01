@@ -76,6 +76,16 @@ for data; do
         exit 1
     fi
 done
+upstream="$root/vendor/libunwind"
+if [[ -z "$pinned" ]]; then
+    if [[ ! -e "$upstream/.git" || ! -f "$upstream/meson.build" ]]; then
+        echo "The libunwind submodule is required. Run git submodule update --init vendor/libunwind." >&2
+        exit 1
+    fi
+elif [[ -z "$perf" && ! -f "$upstream/meson.build" ]]; then
+    echo "The libunwind submodule is required. Run git submodule update --init vendor/libunwind." >&2
+    exit 1
+fi
 
 mkdir -p "$out"
 out=$(realpath "$out")
@@ -103,7 +113,6 @@ build_step() {
     fi
 }
 
-upstream="$root/vendor/libunwind"
 read -r -a usage_cc <<<"${CC:-cc}"
 build_step usage "${usage_cc[@]}" -std=c11 -O2 -Wall -Wextra -Werror \
     "$root/scripts/perf-bench-usage.c" -o "$out/perf-bench-usage"

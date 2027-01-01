@@ -8,6 +8,10 @@ set -euo pipefail
 }
 
 root=$(cd "$(dirname "$0")/.." && pwd)
+if [[ ! -f "$root/vendor/libunwind/meson.build" ]]; then
+    echo "The libunwind submodule is required. Run git submodule update --init vendor/libunwind." >&2
+    exit 1
+fi
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 cd "$root"

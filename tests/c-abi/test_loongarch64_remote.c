@@ -7,6 +7,8 @@
    - Without CFI the procedure start comes from get_proc_name, and the prologue scan
      recovers the caller SP, PC and saved fp (`loongarch64-prologue-scan`). Without
      get_proc_name the walk ends at that frame, as in pinned libunwind.
+   - An unmarked relative initial location requires an exact index match
+     (`loongarch64-implicit-pcrel`).
    - A get_proc_name stop returns its error (`fallback-stop-unwind`).
    - A signal trampoline whose saved PC is unreadable returns that error. After the
      step the IP is the saved PC, apart from `$ra` (`loongarch64-signal-ip`).
@@ -41,10 +43,20 @@
 
 /* DWARF 5 §6.4 and LoongArch DWARF ABI, "CIE": caller SP = r3 + 32.
    Save r22 and r1 at CFA - 32 and CFA - 24. LSB Core §10.5 pcrel/sdata4. */
-static const unsigned char eh_frame[] = {
+/* Include padding for the final aligned word in the longest variant. */
+static const unsigned char eh_frame[56] = {
     0x10,0,0,0, 0,0,0,0, 1,'z','R',0, 1,0x78,1,1, 0x1b,0x0c,3,32,
     0x14,0,0,0, 0x18,0,0,0, 0xe4,0xcf,0xff,0xff, 0,1,0,0,
     0,0x96,4,0x81,3,0,0,0, 0,0,0,0,0,0,0,0,
+};
+
+/* loongarch64-implicit-pcrel. DWARF 3 §6.4.1 and LoongArch DWARF ABI,
+   "CIE". No R augmentation, r3 + 0 initially. LSB Core 5.0 §10.6.1.2:
+   the signed eight-byte initial location is relative to EH + 28. */
+static const unsigned char relative_frame[sizeof(eh_frame)] = {
+    0x10,0,0,0, 0,0,0,0, 3,0,1,0x7c, 1,0x0c,3,0, 0,0,0,0,
+    0x1c,0,0,0, 0x18,0,0,0, 0xe4,0xcf,0xff,0xff, 0xff,0xff,0xff,0xff,
+    0,1,0,0, 0,0,0,0, 0x0e,32,0x96,8,0x81,6,0,0,
 };
 
 /* A leaf's CFA is the current SP and its caller PC is still in r1.
@@ -388,6 +400,27 @@ int main(int argc, char **argv)
     assert(get(&c, UNW_REG_IP) == CALLER && get(&c, UNW_REG_SP) == STACK + 32);
     assert(get(&c, 22) == 0x2222 && get(&c, 23) == 0x5353);
 
+    /* The pin reads the displacement as an absolute PC. Only a
+       matching index lets us decode and step from the relative range. */
+    struct capture relative = capture;
+    relative.cfi = relative_frame;
+    unw_flush_cache(as, 0, 0);
+    for (int last = 0; last <= 1; ++last) {
+        unw_word_t ip = last ? CALLER - 1 : CODE;
+        int rc = find(as, ip, &pi, 0, &relative);
+        if (pinned)
+            assert(rc == -UNW_ENOINFO);
+        else
+            assert(rc == 0 && pi.start_ip == CODE && pi.end_ip == CALLER);
+    }
+    if (!pinned) {
+        unw_cursor_t moved;
+        assert(unw_init_remote(&moved, as, &relative) == 0);
+        assert(unw_step(&moved) == 1);
+        assert(get(&moved, UNW_REG_IP) == CALLER && get(&moved, UNW_REG_SP) == STACK + 32);
+        assert(get(&moved, 22) == 0x2222);
+    }
+    unw_flush_cache(as, 0, 0);
     if (!pinned)
         check_ip(&c, &capture);
     capture.regs[UNW_LOONGARCH64_PC] = CALLER + 32;

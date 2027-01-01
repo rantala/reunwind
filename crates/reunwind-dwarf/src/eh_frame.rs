@@ -208,6 +208,32 @@ pub fn search_remote_unwind_table<M: MemoryAccess + ?Sized, T>(
     addr_size: u8,
     mut resolve: impl FnMut(u64) -> Result<T, UnwindError>,
 ) -> Result<T, UnwindError> {
+    search_remote_unwind_table_with_key(
+        mem,
+        table_data,
+        entry_count,
+        base,
+        format,
+        ip,
+        addr_size,
+        |_, addr| resolve(addr),
+    )
+}
+
+/// Like [search_remote_unwind_table], passing the indexed start and the FDE
+/// address to `resolve`. A caller with independent record bounds can detect
+/// a stale key by comparing it with the FDE's actual start.
+#[allow(clippy::too_many_arguments)]
+pub fn search_remote_unwind_table_with_key<M: MemoryAccess + ?Sized, T>(
+    mem: &M,
+    table_data: u64,
+    entry_count: u64,
+    base: u64,
+    format: TableFormat,
+    ip: u64,
+    addr_size: u8,
+    mut resolve: impl FnMut(u64, u64) -> Result<T, UnwindError>,
+) -> Result<T, UnwindError> {
     if !matches!(addr_size, 4 | 8) {
         return Err(UnwindError::Invalid);
     }
@@ -239,6 +265,206 @@ pub fn search_remote_unwind_table<M: MemoryAccess + ?Sized, T>(
         }
         result => result,
     }
+}
+
+#[derive(Default)]
+struct IndexProbe {
+    first_start: Option<u64>,
+    displacement: Option<u64>,
+}
+
+impl IndexProbe {
+    fn observe(&mut self, key: u64, fde: &FdeInfo) {
+        self.first_start.get_or_insert(fde.start_ip);
+        if key != fde.start_ip {
+            self.displacement
+                .get_or_insert(key.wrapping_sub(fde.start_ip));
+        }
+    }
+
+    fn needs_retry(&self, ip: u64, result: &Result<FdeInfo, UnwindError>) -> bool {
+        match result {
+            Err(UnwindError::NoInfo) => self.first_start.is_none() || self.displacement.is_some(),
+            // Either the predecessor or an enclosing neighbor can hide
+            // a nested function. Only an exact start rules out a closer one.
+            Ok(fde) => self.displacement.is_some() && fde.start_ip < ip,
+            Err(_) => false,
+        }
+    }
+
+    // DEVIATION(eh-frame-hdr-scan-fallback, LSB 5.0 §10.6.2): If
+    // every key moved forward, there may be no predecessor to compare.
+    // Why: libunwind (commit f020b240) misses the leading functions in
+    // this case. Try just the first pair to establish a displacement.
+    fn check_first<M: MemoryAccess + ?Sized>(
+        &mut self,
+        mem: &M,
+        count: u64,
+        read: impl FnOnce(u64) -> Result<(u64, u64), UnwindError>,
+        records: core::ops::Range<u64>,
+        bases: &PointerBases,
+    ) -> Result<(), UnwindError> {
+        if self.first_start.is_some() || count == 0 {
+            return Ok(());
+        }
+        let first = read(0).and_then(|(key, addr)| {
+            let fde = parse_fde_within(mem, addr, records, false, Some(key), bases, &mut None)?;
+            Ok((key, fde))
+        });
+        match first {
+            Ok((key, fde)) => self.observe(key, &fde),
+            Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+            // An unreadable speculative record leaves the original miss intact.
+            Err(_) => {}
+        }
+        Ok(())
+    }
+
+    fn shifted_ip(&self, ip: u64, addr_size: u8) -> Option<u64> {
+        self.displacement
+            .map(|delta| ip.wrapping_add(delta) & crate::address_mask(addr_size))
+    }
+}
+
+/// Look up and parse a covering FDE in target memory. Unlike the low-level
+/// [search_remote_unwind_table], this can compare index keys with decoded
+/// record starts. A stale key permits a bounded retry within the index.
+pub fn search_remote_fde<M: MemoryAccess + ?Sized>(
+    mem: &M,
+    table_data: u64,
+    entry_count: u64,
+    base: u64,
+    format: TableFormat,
+    ip: u64,
+    bases: &PointerBases,
+) -> Result<FdeInfo, UnwindError> {
+    let mut probe = IndexProbe::default();
+    let result = search_remote_unwind_table_with_key(
+        mem,
+        table_data,
+        entry_count,
+        base,
+        format,
+        ip,
+        bases.addr_size,
+        |key, addr| {
+            let fde = parse_fde_within(mem, addr, 0..u64::MAX, false, Some(key), bases, &mut None)?;
+            probe.observe(key, &fde);
+            covering(fde, ip)
+        },
+    );
+    if entry_count == 0 || !probe.needs_retry(ip, &result) {
+        return result;
+    }
+    let Some((frame, capacity)) = index_header(mem, table_data, base, format, bases.addr_size)?
+    else {
+        return result;
+    };
+    let mask = crate::address_mask(bases.addr_size);
+    let end = if frame < base {
+        base
+    } else {
+        mask.saturating_add(1)
+    };
+    let read = |idx| {
+        read_segbased_entry(
+            mem,
+            table_data,
+            format.entry_size(),
+            base,
+            format,
+            mask,
+            idx,
+        )
+    };
+    let count = entry_count.min(capacity);
+    probe.check_first(mem, count, read, frame..end, bases)?;
+    let shifted = probe
+        .shifted_ip(ip, bases.addr_size)
+        .ok_or(UnwindError::NoInfo)?;
+    let retry = search_stale_index(count, ip, shifted, read, mem, frame..end, bases);
+    prefer_covering(result, retry)
+}
+
+// DEVIATION(overlapping-fdes, DWARF 5 §6.4.1): Keep the greatest
+// covering start, breaking ties in section order. A speculative read
+// failure cannot erase an already verified match.
+fn prefer_covering(
+    original: Result<FdeInfo, UnwindError>,
+    retry: Result<FdeInfo, UnwindError>,
+) -> Result<FdeInfo, UnwindError> {
+    match (original, retry) {
+        (_, Err(UnwindError::StopUnwind)) => Err(UnwindError::StopUnwind),
+        (Ok(old), Ok(new)) if nearer(&new, &old) => Ok(new),
+        (Ok(old), _) => Ok(old),
+        (_, result) => result,
+    }
+}
+
+fn nearer(fde: &FdeInfo, old: &FdeInfo) -> bool {
+    fde.start_ip > old.start_ip || (fde.start_ip == old.start_ip && fde.fde_addr < old.fde_addr)
+}
+
+fn covering(fde: FdeInfo, ip: u64) -> Result<FdeInfo, UnwindError> {
+    (fde.start_ip..fde.end_ip)
+        .contains(&ip)
+        .then_some(fde)
+        .ok_or(UnwindError::NoInfo)
+}
+
+// An accessor may need a syscall for each word. Never turn a large
+// caller-supplied count into a linear number of speculative FDE decodes.
+const MAX_STALE_SCAN: u64 = 1024;
+
+#[inline(never)]
+fn search_stale_index<M: MemoryAccess + ?Sized>(
+    count: u64,
+    ip: u64,
+    probe: u64,
+    read: impl Fn(u64) -> Result<(u64, u64), UnwindError>,
+    mem: &M,
+    records: core::ops::Range<u64>,
+    bases: &PointerBases,
+) -> Result<FdeInfo, UnwindError> {
+    // DEVIATION(eh-frame-hdr-scan-fallback, LSB 5.0 §10.6.2): Try the
+    // observed key displacement as a search hint only. Check every
+    // candidate against the original PC. A few keys may have moved
+    // independently, so also try the indexed records in small tables.
+    // Why: libunwind (commit f020b240) assumes valid keys. SwiftShader
+    // has sorted, stale keys but intact FDE pointers. Without section
+    // bounds we must never advance from one record to the next by length.
+    let mut last_cie = None;
+    let mut resolve = |key, addr| {
+        let fde = parse_fde_within(
+            mem,
+            addr,
+            records.clone(),
+            false,
+            Some(key),
+            bases,
+            &mut last_cie,
+        )?;
+        covering(fde, ip)
+    };
+    match search_entries_within(count, probe, false, || Ok(None), &read, &mut resolve) {
+        hit @ (Ok(_) | Err(UnwindError::StopUnwind)) => return hit,
+        Err(_) if count > MAX_STALE_SCAN => return Err(UnwindError::NoInfo),
+        Err(_) => {}
+    }
+    let mut best: Option<FdeInfo> = None;
+    for idx in 0..count {
+        let fde = match read(idx).and_then(|(key, addr)| resolve(key, addr)) {
+            Ok(fde) => fde,
+            Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+            Err(_) => continue,
+        };
+        // DEVIATION(overlapping-fdes, DWARF 5 §6.4.1): Use the closest
+        // covering start, breaking ties in section order.
+        if best.is_none_or(|old| nearer(&fde, &old)) {
+            best = Some(fde);
+        }
+    }
+    best.ok_or(UnwindError::NoInfo)
 }
 
 /// Return the start of `.eh_frame` and a bound on the number of index entries, if the
@@ -294,7 +520,7 @@ fn search_undeclared_entries<T>(
     ip: u64,
     header: impl FnOnce() -> Result<Option<(u64, u64)>, UnwindError>,
     read: impl Fn(u64) -> Result<(u64, u64), UnwindError>,
-    mut resolve: impl FnMut(u64) -> Result<T, UnwindError>,
+    mut resolve: impl FnMut(u64, u64) -> Result<T, UnwindError>,
 ) -> Result<T, UnwindError> {
     // DEVIATION(eh-frame-hdr-scan-fallback, LSB 5.0 §10.6.2): After a miss above the last
     // declared entry, also search the entries between it and .eh_frame. If that section comes
@@ -339,14 +565,14 @@ fn search_undeclared_entries<T>(
         let mid = lo + (hi - lo) / 2;
         match read(mid) {
             Ok(entry) if is_real_slot(entry) && (last..=ip).contains(&entry.0) => {
-                candidate = Some(entry.1);
+                candidate = Some(entry);
                 lo = mid + 1;
             }
             Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
             _ => hi = mid,
         }
     }
-    match candidate.map(&mut resolve) {
+    match candidate.map(|(key, addr)| resolve(key, addr)) {
         // These entries are a guess, so a bad record is still a miss.
         None | Some(Err(UnwindError::NoInfo)) => Err(UnwindError::NoInfo),
         Some(Err(error)) if error != UnwindError::StopUnwind => Err(UnwindError::NoInfo),
@@ -400,9 +626,16 @@ pub fn search_entries<T>(
     ip: u64,
     complete: bool,
     read: impl Fn(u64) -> Result<(u64, u64), UnwindError>,
-    resolve: impl FnMut(u64) -> Result<T, UnwindError>,
+    mut resolve: impl FnMut(u64) -> Result<T, UnwindError>,
 ) -> Result<T, UnwindError> {
-    search_entries_within(count, ip, complete, || Ok(Some(count)), read, resolve)
+    search_entries_within(
+        count,
+        ip,
+        complete,
+        || Ok(Some(count)),
+        read,
+        |_, addr| resolve(addr),
+    )
 }
 
 /// As in [search_entries]. `extent` returns how many of the entries are known to belong to the
@@ -413,7 +646,7 @@ fn search_entries_within<T>(
     complete: bool,
     extent: impl FnOnce() -> Result<Option<u64>, UnwindError>,
     read: impl Fn(u64) -> Result<(u64, u64), UnwindError>,
-    mut resolve: impl FnMut(u64) -> Result<T, UnwindError>,
+    mut resolve: impl FnMut(u64, u64) -> Result<T, UnwindError>,
 ) -> Result<T, UnwindError> {
     let (mut lo, mut hi) = (0, count);
     let mut candidate = None;
@@ -429,8 +662,8 @@ fn search_entries_within<T>(
             lo = mid + 1;
         }
     }
-    if let Some((_, addr)) = candidate {
-        match resolve(addr) {
+    if let Some((start, addr)) = candidate {
+        match resolve(start, addr) {
             Err(UnwindError::NoInfo) => {}
             result => return result,
         }
@@ -468,7 +701,7 @@ fn search_neighbors<T>(
     insertion: u64,
     (candidate, successor): (Option<(u64, u64)>, Option<u64>),
     read: impl Fn(u64) -> Result<(u64, u64), UnwindError>,
-    mut resolve: impl FnMut(u64) -> Result<T, UnwindError>,
+    mut resolve: impl FnMut(u64, u64) -> Result<T, UnwindError>,
     sorted: &mut bool,
 ) -> Result<T, UnwindError> {
     // DEVIATION(eh-frame-hdr-scan-fallback, LSB 5.0 §10.6.2): On a miss,
@@ -510,6 +743,7 @@ fn search_neighbors<T>(
             _ => None,
         };
     }
+    let leftmost = nearby[0];
     // DEVIATION(overlapping-fdes, DWARF 5 §6.4.1): When a nested FDE ends
     // before the PC, continue with the entries before it, greatest start
     // first, so the rest of an enclosing function keeps its rows.
@@ -524,7 +758,7 @@ fn search_neighbors<T>(
         if candidate.is_some_and(|(_, tried)| tried == addr) {
             continue;
         }
-        match resolve(addr) {
+        match resolve(start, addr) {
             Err(UnwindError::NoInfo) => {}
             // An enclosing record is a guess. Only a nearer entry, which
             // replaces the candidate, can report that its record is bad.
@@ -532,6 +766,40 @@ fn search_neighbors<T>(
                 if error != UnwindError::StopUnwind
                     && candidate.is_some_and(|(nearest, _)| start <= nearest) => {}
             result => return result,
+        }
+    }
+    // DEVIATION(overlapping-fdes, DWARF 5 §6.4.1): A covering FDE can
+    // precede many empty ones with the same start, as in Geekbench 4.
+    // Why: libunwind (commit f020b240) takes the last predecessor. If
+    // the whole left window shares its key, try the first equal entry
+    // too. Binary search keeps even an all-empty index logarithmic.
+    if *sorted
+        && insertion > NEIGHBORS
+        && let (Some((key, tried)), Some((left, _))) = (candidate, leftmost)
+        && key == left
+    {
+        let (mut lo, mut hi) = (0, insertion - NEIGHBORS);
+        let mut first = None;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match read(mid) {
+                Ok((start, _)) if start < key => lo = mid + 1,
+                Ok((start, addr)) if start == key => {
+                    first = Some(addr);
+                    hi = mid;
+                }
+                Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+                _ => return Err(UnwindError::NoInfo),
+            }
+        }
+        if let Some(addr) = first
+            && addr != tried
+        {
+            match resolve(key, addr) {
+                Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+                Err(_) => {}
+                ok => return ok,
+            }
         }
     }
     Err(UnwindError::NoInfo)
@@ -545,7 +813,7 @@ fn search_unsorted<T>(
     candidate: Option<(u64, u64)>,
     extent: Option<u64>,
     read: impl Fn(u64) -> Result<(u64, u64), UnwindError>,
-    mut resolve: impl FnMut(u64) -> Result<T, UnwindError>,
+    mut resolve: impl FnMut(u64, u64) -> Result<T, UnwindError>,
 ) -> Result<T, UnwindError> {
     // DEVIATION(eh-frame-hdr-scan-fallback, LSB 5.0 §10.6.2): Read the whole index when a miss
     // shows that it is not sorted there, to find an entry that is far from its place.
@@ -563,7 +831,9 @@ fn search_unsorted<T>(
         }
     }
     match nearest {
-        Some((start, addr)) if candidate.is_none_or(|(tried, _)| tried < start) => resolve(addr),
+        Some((start, addr)) if candidate.is_none_or(|(tried, _)| tried < start) => {
+            resolve(start, addr)
+        }
         _ => Err(UnwindError::NoInfo),
     }
 }
@@ -785,6 +1055,17 @@ impl EhFrameHdr {
             return Err(UnwindError::BadFrame);
         }
         let records = self.eh_frame_ptr..end;
+        let scan = || {
+            scan_section_for_fde(
+                mem,
+                records.start,
+                records.end - records.start,
+                false,
+                0,
+                bases,
+                ip,
+            )
+        };
         let table_error = if let Some(table) = &self.table {
             // LSB Core 5.0 §10.6.2. Only the index uses the header as
             // its data base. For example, i386 FDEs use the object's GOT.
@@ -794,38 +1075,82 @@ impl EhFrameHdr {
             };
             let size =
                 table_entry_size(table.encoding, bases.addr_size).ok_or(UnwindError::NoInfo)?;
-            let mut first_start = None;
-            let result = search_entries(
+            let mut probe = IndexProbe::default();
+            let read = |idx| read_table_entry(mem, table, size, idx, &header_bases);
+            // Neighbor probes and a shifted retry often share a CIE.
+            let mut last_cie = None;
+            let mut decode = |key, addr| {
+                parse_fde_within(
+                    mem,
+                    addr,
+                    records.clone(),
+                    false,
+                    Some(key),
+                    bases,
+                    &mut last_cie,
+                )
+            };
+            let result = search_entries_within(
                 table.count,
                 ip,
                 table.is_complete(),
-                |idx| read_table_entry(mem, table, size, idx, &header_bases),
-                |addr| {
-                    let fde =
-                        parse_fde_within(mem, addr, records.clone(), false, bases, &mut None)?;
-                    first_start.get_or_insert(fde.start_ip);
-                    (fde.start_ip..fde.end_ip)
-                        .contains(&ip)
-                        .then_some(fde)
-                        .ok_or(UnwindError::NoInfo)
+                || Ok(Some(table.count)),
+                read,
+                |key, addr| {
+                    let fde = decode(key, addr)?;
+                    probe.observe(key, &fde);
+                    covering(fde, ip)
                 },
             );
+            if probe.needs_retry(ip, &result) {
+                probe.check_first(mem, table.count, read, records.clone(), bases)?;
+                if let Some(shifted) = probe.shifted_ip(ip, bases.addr_size) {
+                    if scan_range.is_none() {
+                        let retry =
+                            search_stale_index(table.count, ip, shifted, read, mem, records, bases);
+                        return prefer_covering(result, retry);
+                    }
+                    // A local read can cost a syscall. Try the displaced
+                    // predecessor before walking the section. A miss may
+                    // mean the linker omitted a nearer record, so leave
+                    // enclosing neighbors to the bounded section walk.
+                    let retry = search_entries_within(
+                        table.count,
+                        shifted,
+                        false,
+                        || Ok(None),
+                        read,
+                        |key, addr| covering(decode(key, addr)?, ip),
+                    );
+                    return match retry {
+                        Err(UnwindError::StopUnwind) => Err(UnwindError::StopUnwind),
+                        Ok(_) => prefer_covering(result, retry),
+                        Err(_) => prefer_covering(result, scan()),
+                    };
+                }
+            }
             // DEVIATION(eh-frame-hdr-scan-fallback, LSB 5.0 §10.6.2): A
             // short count can leave a sorted index with a complete pair
             // unaccounted for. Only scan intact records for a missing or
-            // suspect index. Ordinary gaps in a full table are final.
+            // suspect index. A key that disagrees with its FDE is also
+            // evidence of a stale index, even when sorted and full.
+            // Why: libunwind (commit f020b240) trusts those keys and
+            // misses functions in some linked SwiftShader libraries.
             match result {
                 // DEVIATION(overlapping-fdes, DWARF 5 §6.4.1): A compact
                 // index may hide a wider FDE at the missed start. Verify an
                 // enclosing match when the caller supplied record bounds.
                 Ok(fde)
-                    if scan_range.is_some() && first_start.is_some_and(|s| fde.start_ip < s) =>
+                    if scan_range.is_some()
+                        && probe.first_start.is_some_and(|s| fde.start_ip < s) =>
                 {
                     UnwindError::NoInfo
                 }
                 Ok(fde) => return Ok(fde),
                 Err(UnwindError::NoInfo)
-                    if table.count != 0 && table.declared_count == table.capacity =>
+                    if probe.displacement.is_none()
+                        && table.count != 0
+                        && table.declared_count == table.capacity =>
                 {
                     return Err(UnwindError::NoInfo);
                 }
@@ -841,15 +1166,7 @@ impl EhFrameHdr {
         }
         // Keep a concrete index error if recovery fails. An index miss
         // alone must not hide a malformed or unreadable record.
-        match scan_section_for_fde(
-            mem,
-            records.start,
-            records.end - records.start,
-            false,
-            0,
-            bases,
-            ip,
-        ) {
+        match scan() {
             Err(e) if e != UnwindError::StopUnwind && table_error != UnwindError::NoInfo => {
                 Err(table_error)
             }
@@ -926,7 +1243,15 @@ pub fn parse_cie<M: MemoryAccess + ?Sized>(
     is_debug_frame: bool,
     bases: &PointerBases,
 ) -> Result<CieInfo, UnwindError> {
-    parse_cie_within(mem, cie_addr, u64::MAX, is_debug_frame, bases)
+    parse_cie_within(mem, cie_addr, u64::MAX, is_debug_frame, bases).map(|cie| cie.info)
+}
+
+#[derive(Copy, Clone)]
+struct ParsedCie {
+    info: CieInfo,
+    // Preserve the distinction between an omitted R and an explicit
+    // absolute encoding. Both normally decode as DW_EH_PE_absptr.
+    implicit_encoding: bool,
 }
 
 /// Parse a CIE at `cie_addr` whose record must end at or before `limit`, so that a corrupt
@@ -937,7 +1262,7 @@ fn parse_cie_within<M: MemoryAccess + ?Sized>(
     limit: u64,
     is_debug_frame: bool,
     bases: &PointerBases,
-) -> Result<CieInfo, UnwindError> {
+) -> Result<ParsedCie, UnwindError> {
     let mut cur = cie_addr;
     let (cie_end, is_dwarf64) = read_initial_length(mem, &mut cur, limit)?;
 
@@ -1118,7 +1443,7 @@ fn parse_cie_within<M: MemoryAccess + ?Sized>(
         }
     }
 
-    Ok(CieInfo {
+    let info = CieInfo {
         version,
         addr_size,
         segment_size,
@@ -1133,6 +1458,10 @@ fn parse_cie_within<M: MemoryAccess + ?Sized>(
         handler,
         initial_insns_start: cur,
         initial_insns_end: cie_end,
+    };
+    Ok(ParsedCie {
+        info,
+        implicit_encoding: matches!(aug, b"" | b"zPL"),
     })
 }
 
@@ -1155,6 +1484,7 @@ pub fn parse_fde<M: MemoryAccess + ?Sized>(
         fde_addr,
         bounds,
         debug_frame.is_some(),
+        None,
         bases,
         &mut None,
     )
@@ -1162,7 +1492,7 @@ pub fn parse_fde<M: MemoryAccess + ?Sized>(
 
 /// The last CIE a walk parsed, with its address. The FDEs of one input section
 /// usually share a CIE, so a walk need not decode it again for each of them.
-type LastCie = Option<(u64, CieInfo)>;
+type LastCie = Option<(u64, ParsedCie)>;
 
 // Bound the record bytes, leaving indirect pointer targets (such as a
 // personality slot in the GOT) in the caller's address space.
@@ -1171,6 +1501,7 @@ fn parse_fde_within<M: MemoryAccess + ?Sized>(
     fde_addr: u64,
     bounds: core::ops::Range<u64>,
     is_debug_frame: bool,
+    index_key: Option<u64>,
     bases: &PointerBases,
     last_cie: &mut LastCie,
 ) -> Result<FdeInfo, UnwindError> {
@@ -1199,9 +1530,9 @@ fn parse_fde_within<M: MemoryAccess + ?Sized>(
         (cie_addr, fde_addr)
     };
 
-    let cie = match *last_cie {
+    let parsed = match *last_cie {
         // The record must still end before the limit for this FDE.
-        Some((addr, cie)) if addr == cie_addr && cie.initial_insns_end <= cie_limit => cie,
+        Some((addr, cie)) if addr == cie_addr && cie.info.initial_insns_end <= cie_limit => cie,
         _ => {
             let cie = parse_cie_within(mem, cie_addr, cie_limit, is_debug_frame, bases)?;
             *last_cie = Some((cie_addr, cie));
@@ -1209,6 +1540,7 @@ fn parse_fde_within<M: MemoryAccess + ?Sized>(
         }
     };
 
+    let cie = parsed.info;
     let mut fde_bases = *bases;
     fde_bases.addr_size = cie.addr_size;
 
@@ -1222,9 +1554,37 @@ fn parse_fde_within<M: MemoryAccess + ?Sized>(
         }
     }
 
-    let start_ip =
+    let place = cur;
+    let initial_location =
         read_encoded_pointer(mem, &mut cur, Some(fde_end), cie.fde_encoding, &fde_bases)?
             .ok_or(UnwindError::BadFrame)?;
+    let mut start_ip = initial_location;
+    // DEVIATION(loongarch64-implicit-pcrel, LSB 5.0 §10.6.1.2): Some
+    // LoongArch64 objects store a signed PC-relative displacement with
+    // no R augmentation. Only relocate when the index independently
+    // gives exactly that address and the CIE matches the producer.
+    // Why: libunwind (commit 80cf9885) treats the field as absolute
+    // and misses these functions in WeChat. Keep the unindexed decode
+    // and the original CFI coordinate system intact.
+    if let Some(key) = index_key
+        && key != initial_location
+        && initial_location != 0
+        && parsed.implicit_encoding
+        // DWARF 3 §6.4.1 and LoongArch DWARF ABI, "CIE". These
+        // producers use code and data alignment factors 1 and -4.
+        && cie.version == 3 && cie.addr_size == 8
+        && cie.return_addr_reg == 1 && cie.code_align_factor == 1 && cie.data_align_factor == -4
+        && place.checked_add_signed(initial_location as i64) == Some(key)
+        && cie.initial_insns_end - cie.initial_insns_start >= 3
+    {
+        // DWARF 5 §6.4.2.2, DW_CFA_def_cfa r3, 0.
+        let mut cfa = [0; 3];
+        match mem.read_bytes(cie.initial_insns_start, &mut cfa) {
+            Ok(()) if cfa == [0x0c, 3, 0] => start_ip = key,
+            Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+            _ => {}
+        }
+    }
 
     // Address range uses only the value format nibble (no pcrel/datarel/indirect, LSB Core 5.0 §10.6.1).
     let range_enc = cie.fde_encoding & DW_EH_PE_FORMAT_MASK;
@@ -1264,7 +1624,7 @@ fn parse_fde_within<M: MemoryAccess + ?Sized>(
         fde_addr,
         start_ip,
         end_ip,
-        initial_location: start_ip,
+        initial_location,
         expression_bias: 0,
         lsda,
         cie,
@@ -1381,6 +1741,7 @@ pub fn visit_section_fdes<M: MemoryAccess + ?Sized>(
                     rec_start,
                     section_start..section_end,
                     is_debug_frame,
+                    None,
                     bases,
                     &mut last_cie,
                 ) {
@@ -1430,6 +1791,9 @@ pub fn visit_section_fdes<M: MemoryAccess + ?Sized>(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod index_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1589,6 +1953,87 @@ mod tests {
     }
 
     #[test]
+    fn displaced_records_are_bounded_by_the_index() {
+        // eh-frame-hdr-scan-fallback, overlapping-fdes. The first
+        // record is not indexed. The fifth record is truncated.
+        // List equal starts in reverse order, then an enclosing range.
+        let mut bytes = section_with(&[
+            (0x1042, 4),
+            (0x1000, 0x100),
+            (0x1040, 8),
+            (0x1040, 7),
+            (0x2000, 8),
+        ]);
+        bytes.pop();
+        let mem = SliceMemory::new(0, &bytes);
+        let bases = PointerBases::new_64(None);
+        let lookup = |ip, error| {
+            search_stale_index(
+                6,
+                ip,
+                0,
+                |i| match i {
+                    0 => Ok((1, 42)),
+                    1 => Ok((2, 117)),
+                    2 => Ok((3, 92)),
+                    3 => Ok((4, 67)),
+                    4 => Ok((5, 42)),
+                    5 => Err(error),
+                    _ => panic!("read past the index"),
+                },
+                &mem,
+                0..bytes.len() as u64,
+                &bases,
+            )
+        };
+        let best = lookup(0x1043, UnwindError::BadFrame).unwrap();
+        assert_eq!((best.start_ip, best.fde_addr), (0x1040, 67));
+        assert_eq!(
+            lookup(0x1048, UnwindError::BadFrame).unwrap().start_ip,
+            0x1000
+        );
+        assert_eq!(
+            lookup(0x1100, UnwindError::BadFrame),
+            Err(UnwindError::NoInfo)
+        );
+        assert_eq!(
+            lookup(0x1043, UnwindError::StopUnwind),
+            Err(UnwindError::StopUnwind)
+        );
+    }
+
+    #[test]
+    fn large_stale_indexes_only_retry_the_binary_search() {
+        use core::cell::Cell;
+        let bytes = section_with(&[(0x1000, 8)]);
+        let mem = SliceMemory::new(0, &bytes);
+        let bases = PointerBases::new_64(None);
+        for count in [MAX_STALE_SCAN + 1, u64::MAX] {
+            for ip in [0x1007, 0x1008] {
+                let reads = Cell::new(0);
+                let result = search_stale_index(
+                    count,
+                    ip,
+                    0x80,
+                    |i| {
+                        reads.set(reads.get() + 1);
+                        assert!(reads.get() <= count.ilog2() + 7);
+                        Ok((i, if i == 0x80 { 17 } else { 0 }))
+                    },
+                    &mem,
+                    0..bytes.len() as u64,
+                    &bases,
+                );
+                if ip < 0x1008 {
+                    assert_eq!(result.unwrap().start_ip, 0x1000);
+                } else {
+                    assert_eq!(result, Err(UnwindError::NoInfo));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn overlapping_fdes_resolve_to_the_nearest_covering_start() {
         // overlapping-fdes. The shapes come from Chrome and Edge: a function
         // inside a jump table, a table that runs into the next function, and
@@ -1622,10 +2067,7 @@ mod tests {
                 |i| Ok(index[i as usize]),
                 |addr| {
                     let fde = parse_fde(&mem, addr, None, &bases)?;
-                    (fde.start_ip..fde.end_ip)
-                        .contains(&ip)
-                        .then_some(fde)
-                        .ok_or(UnwindError::NoInfo)
+                    covering(fde, ip)
                 },
             )
         };
@@ -1912,6 +2354,84 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fde.start_ip, 0x1000 + 1_000_000 * 16);
+    }
+
+    #[test]
+    fn long_equal_starts_try_the_first_fde_in_logarithmic_reads() {
+        use core::cell::Cell;
+        // overlapping-fdes: a long function, eight or more empty records
+        // at its start, and a distinct successor. The last duplicate can
+        // also have a shorter, nonempty range of its own.
+        for count in [11, 1 << 20, u64::MAX] {
+            let find = |ip, complete, first| {
+                let reads = Cell::new(0);
+                search_entries(
+                    count,
+                    ip,
+                    complete,
+                    |i| {
+                        assert!(i < count);
+                        reads.set(reads.get() + 1);
+                        assert!(reads.get() <= 2 * (count.ilog2() + 1) + 6);
+                        let start = if i == 0 {
+                            0x1000
+                        } else if i == count - 1 {
+                            0x3000
+                        } else {
+                            0x2000
+                        };
+                        Ok((start, i))
+                    },
+                    |i| {
+                        if i == 1 {
+                            return first;
+                        }
+                        if i == count - 2 && ip == 0x2000 {
+                            return Ok(i);
+                        }
+                        Err(UnwindError::NoInfo)
+                    },
+                )
+            };
+            assert_eq!(find(0x2000, true, Ok(1)), Ok(count - 2));
+            assert_eq!(find(0x20ff, true, Ok(1)), Ok(1));
+            assert_eq!(find(0x20ff, false, Ok(1)), Err(UnwindError::NoInfo));
+            for err in [
+                UnwindError::NoInfo,
+                UnwindError::BadFrame,
+                UnwindError::StopUnwind,
+            ] {
+                let expected = if err == UnwindError::StopUnwind {
+                    err
+                } else {
+                    UnwindError::NoInfo
+                };
+                assert_eq!(find(0x2100, true, Err(err)), Err(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn equal_key_retry_handles_a_short_run_and_a_failed_lower_bound_read() {
+        // overlapping-fdes. Exactly one entry lies before the window
+        // of equal keys. It might belong to another function.
+        for (prefix, expected) in [
+            (Ok((0x1000, 0)), UnwindError::NoInfo),
+            (Err(UnwindError::BadFrame), UnwindError::NoInfo),
+            (Err(UnwindError::StopUnwind), UnwindError::StopUnwind),
+        ] {
+            let result = search_entries(
+                NEIGHBORS + 1,
+                0x2001,
+                true,
+                |i| if i == 0 { prefix } else { Ok((0x2000, i)) },
+                |i| {
+                    assert_ne!(i, 0);
+                    Err::<(), _>(UnwindError::NoInfo)
+                },
+            );
+            assert_eq!(result, Err(expected));
+        }
     }
 
     #[test]
@@ -2840,6 +3360,7 @@ mod tests {
                 0x1000 + fde_at,
                 0x1000..0x1000 + df_over.len() as u64,
                 true,
+                None,
                 &bases32,
                 &mut last_cie,
             ),
@@ -2867,6 +3388,7 @@ mod tests {
                 0x2000 + eh_fde_at as u64,
                 0x2000..0x2000 + eh64.len() as u64,
                 false,
+                None,
                 &bases64,
                 &mut last_cie,
             ),

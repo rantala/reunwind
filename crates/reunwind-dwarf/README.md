@@ -56,12 +56,23 @@ Both CFI evaluators check location changes against the FDE before
 delivering a row. An advance to the exclusive end closes the last row.
 A non-increasing `DW_CFA_set_loc` or an advance past the end returns
 `BadFrame`.
+Unsigned offsets in `DW_CFA_def_cfa` and `DW_CFA_def_cfa_offset` above
+`i64::MAX` return `BadFrame` when reached. Earlier rows remain usable.
 A register location or `DW_OP_stack_value` must end the expression.
 Composite locations are unsupported.
 `DW_OP_AARCH64_operation` (`DW_SUB_OP_AARCH64_sign`, AADWARF64 §4.5)
 delegates pointer signing to `RegisterReader::aarch64_sign`. The default
 method returns `BadVersion`, so a reader that can sign must override it.
 Expressions with a 4-byte address size always reject the operation.
+
+An offset-only CFA update normally leaves an expression in force. For
+an AArch64 SVE epilogue, the evaluator recognizes an expression of the
+form `SP + VG * scale + fixed`. It checks both `DW_CFA_def_cfa_offset`
+and `DW_CFA_def_cfa_offset_sf` after scaling the signed operand by the
+CIE data alignment factor. If the offset equals the fixed part and
+the code at the row boundary shows corresponding `ADDVL SP, SP, #n` and
+`ADD SP, SP, #fixed` instructions, the new rule is `SP + fixed`.
+A reader without access to the code keeps the expression.
 
 Reserved initial lengths from `0xfffffff0` through `0xfffffffe` return
 `BadFrame`. The escape `0xffffffff` introduces a 64-bit length.
@@ -70,8 +81,30 @@ pointers. DWARF64 `.debug_frame` uses eight bytes for both fields.
 Header counts and FDE lengths retain their encoded width on ELF32.
 A caller-supplied index must contain every declared pair. With record
 bounds, `EhFrameHdr::find_fde` verifies an enclosing match by scanning
-for a nearer covering FDE omitted from the index. Ordinary gaps in a
-full index still require only a binary search and a few nearby entries.
+for a nearer covering FDE omitted from the index.
+
+When a decoded FDE disagrees with its index key, `EhFrameHdr::find_fde`
+and `search_remote_fde` first retry the binary search using the observed
+displacement. For a PC below the first key, they compare that key with
+its record to check for a forward shift. Every candidate must cover the
+original PC. Even if a stale predecessor or its neighbor already covers
+the PC, the retry can select a closer nested function. An unreadable
+record leaves a verified match intact.
+
+If the retry fails, a reader with record bounds scans the section.
+A reader with only the index can check each indexed record in tables
+of at most 1,024 entries. Ordinary gaps in a full index still
+cost a binary search and a few nearby entries.
+If the missed start fills the preceding window, a second binary search
+checks the first equal key for a covering FDE before a run of empty ones.
+
+Some LoongArch64 records omit the `R` augmentation but store a relative
+initial location. Indexed lookup recognizes the version 3 CIE, its
+alignment factors and the initial CFA rule for r3, and requires the signed
+displacement from the field to land exactly on the index key. Standalone
+`parse_fde` retains the absolute interpretation. The original field stays
+available as `initial_location` for row evaluation.
+
 The reader supports CIE versions 1, 3 and 4. DWARF 5 uses CIE version 4
 (§7.24). Other versions return `BadVersion`.
 The CIE's address size governs relocation of both `.debug_frame`

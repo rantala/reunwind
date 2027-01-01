@@ -444,6 +444,7 @@ pub struct OpStats {
     pub loc_backwards: Option<u64>,
     pub regs_high: BTreeSet<u64>,
     pub cfa_offset_without_reg: Option<u64>,
+    pub cfa_offset_out_of_range: Option<(u64, u8, u64)>,
     pub cfa_offset_after_expr: Option<u64>,
     pub cfa_register_without_rule: Option<u64>,
     pub cfa_register_after_expr: Option<u64>,
@@ -656,9 +657,24 @@ pub fn walk_ops(prog: &[u8], ctx: &ProgCtx) -> OpStats {
                         st.cie_state_ops = true;
                     }
                 }
-                0x0c => {
-                    need!(uleb(prog, &mut pos));
-                    need!(uleb(prog, &mut pos));
+                0x0c | 0x0e => {
+                    // DWARF 5 §6.4.2.2. Both instructions give the offset
+                    // as an unsigned, unfactored ULEB128 operand.
+                    if op == 0x0c {
+                        need!(uleb(prog, &mut pos));
+                    }
+                    let offset = need!(uleb(prog, &mut pos));
+                    if i64::try_from(offset).is_err() {
+                        st.cfa_offset_out_of_range.get_or_insert((at, op, offset));
+                    }
+                    if op == 0x0e {
+                        if cfa_expr {
+                            st.cfa_offset_after_expr.get_or_insert(at);
+                        } else if !cfa_reg {
+                            st.cfa_offset_without_reg.get_or_insert(at);
+                        }
+                        continue;
+                    }
                     cfa_reg = true;
                     cfa_expr = false;
                 }
@@ -680,14 +696,6 @@ pub fn walk_ops(prog: &[u8], ctx: &ProgCtx) -> OpStats {
                     }
                     cfa_reg = true;
                     cfa_expr = false;
-                }
-                0x0e => {
-                    need!(uleb(prog, &mut pos));
-                    if cfa_expr {
-                        st.cfa_offset_after_expr.get_or_insert(at);
-                    } else if !cfa_reg {
-                        st.cfa_offset_without_reg.get_or_insert(at);
-                    }
                 }
                 0x13 => {
                     need!(sleb(prog, &mut pos));

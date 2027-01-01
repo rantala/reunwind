@@ -786,7 +786,7 @@ where
                     DW_CFA_DEF_CFA => {
                         let reg = read_uleb128(mem, &mut cur, Some(end))?;
                         let off = read_uleb128(mem, &mut cur, Some(end))?;
-                        let off_i64 = i64::try_from(off).map_err(|_| UnwindError::BadFrame)?;
+                        let off_i64 = unsigned_cfa_offset(off)?;
                         cfa_offset = off_i64;
                         state.cfa = CfaRule::RegisterOffset {
                             reg,
@@ -797,11 +797,29 @@ where
                         let reg = read_uleb128(mem, &mut cur, Some(end))?;
                         state.cfa = with_cfa_register(reg, cfa_offset);
                     }
-                    DW_CFA_DEF_CFA_OFFSET => {
-                        let off = read_uleb128(mem, &mut cur, Some(end))?;
-                        let off_i64 = i64::try_from(off).map_err(|_| UnwindError::BadFrame)?;
-                        cfa_offset = off_i64;
-                        state.cfa = with_cfa_offset(state.cfa, off_i64);
+                    DW_CFA_DEF_CFA_OFFSET | DW_CFA_DEF_CFA_OFFSET_SF => {
+                        cfa_offset = if op == DW_CFA_DEF_CFA_OFFSET {
+                            unsigned_cfa_offset(read_uleb128(mem, &mut cur, Some(end))?)?
+                        } else {
+                            read_sleb128(mem, &mut cur, Some(end))?
+                                .checked_mul(fde.cie.data_align_factor)
+                                .ok_or(UnwindError::BadFrame)?
+                        };
+                        state.cfa = match state.cfa {
+                            CfaRule::Expression { addr, len }
+                                if !is_cie
+                                    && sve_stack_restored(
+                                        mem, fde, *loc, addr, len, cfa_offset,
+                                    )? =>
+                            {
+                                // AADWARF64 §4.1: SP is column 31.
+                                CfaRule::RegisterOffset {
+                                    reg: 31,
+                                    offset: cfa_offset,
+                                }
+                            }
+                            cfa => with_cfa_offset(cfa, cfa_offset),
+                        };
                     }
                     DW_CFA_DEF_CFA_EXPRESSION => {
                         let len = read_uleb128(mem, &mut cur, Some(end))?;
@@ -838,14 +856,6 @@ where
                             .ok_or(UnwindError::BadFrame)?;
                         cfa_offset = off;
                         state.cfa = CfaRule::RegisterOffset { reg, offset: off };
-                    }
-                    DW_CFA_DEF_CFA_OFFSET_SF => {
-                        let fact = read_sleb128(mem, &mut cur, Some(end))?;
-                        let off = fact
-                            .checked_mul(fde.cie.data_align_factor)
-                            .ok_or(UnwindError::BadFrame)?;
-                        cfa_offset = off;
-                        state.cfa = with_cfa_offset(state.cfa, off);
                     }
                     // DEVIATION(dw-cfa-val-offset, DWARF 5 §6.4.2.3): Both value-offset
                     // instructions restore a register to CFA plus the factored offset.
@@ -940,6 +950,70 @@ where
     }
 
     Ok(0)
+}
+
+// DEVIATION(unsigned-cfa-offset, DWARF 5 §6.4.2.2): Reject a
+// DW_CFA_def_cfa or DW_CFA_def_cfa_offset operand that cannot fit
+// the signed CFA offset. Iteration stops at the offending instruction
+// after delivering any earlier rows.
+// Why: libunwind (commit 80cf9885) accepts these operands. Treating
+// a large unsigned value as negative can move the caller SP below
+// the current SP, as in some x86-64 CoreCLR epilogues.
+fn unsigned_cfa_offset(offset: u64) -> Result<i64, UnwindError> {
+    i64::try_from(offset).map_err(|_| UnwindError::BadFrame)
+}
+
+// DEVIATION(aarch64-sve-epilogue, DWARF 5 §6.4.2.2): Some AArch64
+// producers use an offset-only update to switch from a scalable CFA
+// expression back to SP + fixed. Accept it only between matching ADDVL
+// and ADD instructions. Otherwise retain the expression as usual.
+// Why: libunwind (commit 80cf9885) retains the full expression even
+// after SP has been advanced, double counting the variable allocation
+// in the caller's SP (observed in Gurobi 14). No VG value is needed
+// once the scalable allocation has been released.
+#[inline(never)]
+fn sve_stack_restored<M: MemoryAccess + ?Sized>(
+    mem: &M,
+    fde: &FdeInfo,
+    loc: u64,
+    addr: u64,
+    len: u64,
+    offset: i64,
+) -> Result<bool, UnwindError> {
+    // AADWARF64 §4.1 (LR = 30). Arm ARM DDI 0487, A64 instructions
+    // are four bytes. Both instructions must belong to this function.
+    if fde.cie.return_addr_reg != 30
+        || fde.cie.addr_size != 8
+        || !(10..=12).contains(&len)
+        || !(1..=0xfff).contains(&offset)
+        || loc % 4 != 0
+        || loc.saturating_sub(fde.start_ip) < 4
+        || fde.end_ip.saturating_sub(loc) < 4
+    {
+        return Ok(false);
+    }
+    let mut expr = [0; 12];
+    let expr = &mut expr[..len as usize];
+    let mut code = [0; 8];
+    let mut probe = || -> Result<bool, UnwindError> {
+        mem.read_bytes(addr, expr)?;
+        let Some(n) = crate::expr::sve_cfa_vector_lengths(expr, offset as u32) else {
+            return Ok(false);
+        };
+        // Arm ARM DDI 0487, "ADDVL" (positive imm6 in bits 10:5)
+        // and "ADD (immediate)" (unshifted imm12 in bits 21:10).
+        // Both use SP for both operands. A64 instructions are little endian.
+        let addvl = 0x043f_501fu32 | (n << 5);
+        let add = 0x9100_03ffu32 | ((offset as u32) << 10);
+        mem.read_bytes(loc - 4, &mut code)?;
+        Ok(code[..4] == addvl.to_le_bytes() && code[4..] == add.to_le_bytes())
+    };
+    // Metadata-only accessors need not supply code. Honor an explicit
+    // request to end the walk even on these optional reads.
+    match probe() {
+        Err(UnwindError::StopUnwind) => Err(UnwindError::StopUnwind),
+        result => Ok(result.unwrap_or(false)),
+    }
 }
 
 /// Apply `DW_CFA_def_cfa_offset` / `DW_CFA_def_cfa_offset_sf` to the CFA rule `cfa`.
@@ -1437,6 +1511,104 @@ mod tests {
             },
             insns_start: insns,
             insns_end: insns + fde_insns.len() as u64,
+        }
+    }
+
+    #[test]
+    fn sve_epilogue_requires_matching_instructions_and_expression() {
+        // aarch64-sve-epilogue. DWARF 5 §§2.5.1, 6.4.2 and AADWARF64 §4.1.
+        // SP + VG * 8 + 160, then two offset-only updates after ADDVL and ADD.
+        let program = [
+            0x0f, 11, 0x8f, 0, 0x92, 46, 0, 0x38, 0x1e, 0x23, 0xa0, 1, 0x22, 0x44, 0x0e, 0xa0, 1,
+            0x44, 0x0e, 0,
+        ];
+        let mut buf = [0; 64];
+        let mut fde = fde_in(&mut buf, &[], &program, -8, 30);
+        fde.start_ip = 0x7020;
+        fde.initial_location = fde.start_ip;
+        fde.end_ip = fde.start_ip + 12;
+        // Arm ARM DDI 0487, ADDVL SP, SP, #1 and ADD SP, SP, #160.
+        buf[32..36].copy_from_slice(&0x043f503fu32.to_le_bytes());
+        buf[36..40].copy_from_slice(&0x910283ffu32.to_le_bytes());
+        let bases = PointerBases::new_64(None);
+        let expr = CfaRule::Expression {
+            addr: 0x7002,
+            len: 11,
+        };
+        let mem = SliceMemory::new(0x7000, &buf);
+        let expected = [
+            expr,
+            CfaRule::RegisterOffset {
+                reg: 31,
+                offset: 160,
+            },
+            CfaRule::RegisterOffset { reg: 31, offset: 0 },
+        ];
+        let mut n = 0;
+        evaluate_cfi_ranges(&mem, &fde, &bases, |start, _, state| {
+            assert_eq!(state.cfa, expected[n]);
+            assert_eq!(
+                evaluate_cfi(&mem, &fde, start, &bases).unwrap().cfa,
+                state.cfa
+            );
+            n += 1;
+            0
+        })
+        .unwrap();
+        assert_eq!(n, expected.len());
+
+        // DWARF 5 §6.4.2.2: def_cfa_offset_sf -20 times -8 is also 160.
+        // Use a nop to keep the subsequent instruction at the same offset.
+        let mut factored = buf;
+        factored[14..17].copy_from_slice(&[DW_CFA_DEF_CFA_OFFSET_SF, 0x6c, DW_CFA_NOP]);
+        for (factor, rule) in [(0x6c, expected[1]), (0x14, expr), (0, expr), (0x6b, expr)] {
+            factored[15] = factor;
+            let mem = SliceMemory::new(0x7000, &factored);
+            assert_eq!(evaluate_cfi(&mem, &fde, 0x7024, &bases).unwrap().cfa, rule);
+        }
+
+        // A different VG factor, offset, register or instruction cannot
+        // justify replacing an expression. A metadata-only reader also
+        // keeps the expression when it cannot supply the instructions.
+        for at in [5, 7, 10, 15, 32, 36] {
+            let mut changed = buf;
+            changed[at] ^= 1;
+            let mem = SliceMemory::new(0x7000, &changed);
+            assert_eq!(evaluate_cfi(&mem, &fde, 0x7028, &bases).unwrap().cfa, expr);
+        }
+        let short = SliceMemory::new(0x7000, &buf[..39]);
+        assert_eq!(
+            evaluate_cfi(&short, &fde, 0x7024, &bases).unwrap().cfa,
+            expr
+        );
+
+        // An accessor can explicitly end the walk on the optional
+        // instruction read, even when all CFI bytes were available.
+        struct StopAtCode<'a>(SliceMemory<'a>);
+        impl MemoryAccess for StopAtCode<'_> {
+            fn read_u8(&self, addr: u64) -> Result<u8, UnwindError> {
+                if addr >= 0x7020 {
+                    return Err(UnwindError::StopUnwind);
+                }
+                self.0.read_u8(addr)
+            }
+            fn read_u16(&self, addr: u64) -> Result<u16, UnwindError> {
+                self.0.read_u16(addr)
+            }
+            fn read_u32(&self, addr: u64) -> Result<u32, UnwindError> {
+                self.0.read_u32(addr)
+            }
+            fn read_u64(&self, addr: u64) -> Result<u64, UnwindError> {
+                self.0.read_u64(addr)
+            }
+        }
+        factored[15] = 0x6c;
+        for bytes in [&buf, &factored] {
+            let stop = StopAtCode(SliceMemory::new(0x7000, bytes));
+            assert_eq!(
+                evaluate_cfi(&stop, &fde, 0x7024, &bases),
+                Err(UnwindError::StopUnwind)
+            );
         }
     }
 

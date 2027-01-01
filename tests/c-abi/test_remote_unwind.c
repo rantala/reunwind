@@ -5,7 +5,7 @@
  * same way Linux perf does (unw_create_addr_space + _Ux86_64_dwarf_search_unwind_table +
  * unw_init_remote + unw_step + unw_get_reg + unw_is_signal_frame), including:
  *   1. Multi-frame call chain crossing into libc's bsearch() and back (like perf dwarf-unwind),
- *      also with an index count of one and with a reversed index
+ *      also with a short count, reversed entries and uniformly shifted keys
  *      (`eh-frame-hdr-scan-fallback`).
  *   2. Hand-crafted DWARF expression (DW_CFA_expression) and out-of-range DW_CFA_register
  *      via upstream x64-test-dwarf-expressions.S.
@@ -268,8 +268,8 @@ static bool stop_requested(struct remote_ctx *ctx) {
     return ++ctx->calls == ctx->stop_call;
 }
 
-/* eh-frame-hdr-scan-fallback: hide all but the first index entry, or reverse the index. */
-static enum { INTACT, SHORT, REVERSED } index_damage;
+/* eh-frame-hdr-scan-fallback: short count, reversed pairs or stale keys. */
+static enum { INTACT, SHORT, REVERSED, SHIFTED } index_damage;
 static struct eh_hdr_lookup damaged_index;
 
 static int remote_find_proc_info(
@@ -358,6 +358,19 @@ static int remote_access_mem(
         return 0;
     }
     memcpy(valp, (const void *)(uintptr_t)addr, sizeof(*valp));
+    if (index_damage == SHIFTED) {
+        /* LSB Core 5.0 §10.6.2. Move only the key of each pair.
+           The callbacks may read aligned words that straddle two pairs. */
+        for (unsigned half = 0; half < 2; ++half) {
+            uint64_t at = addr + 4 * half - damaged_index.table_data;
+            if (at % 8 == 0 && at / 8 < damaged_index.fde_count) {
+                uint32_t key;
+                memcpy(&key, (char *)valp + 4 * half, sizeof(key));
+                key -= 0x490;
+                memcpy((char *)valp + 4 * half, &key, sizeof(key));
+            }
+        }
+    }
     return 0;
 }
 
@@ -2203,7 +2216,7 @@ int main(void) {
     test_fallback_stops();
 
     /* 1. Multi-frame unwind across libc's bsearch() (perf dwarf-unwind pattern). */
-    for (index_damage = INTACT; index_damage <= REVERSED; ++index_damage) {
+    for (index_damage = INTACT; index_damage <= SHIFTED; ++index_damage) {
         found_compare = found_krava_3 = found_krava_2 = found_krava_1 = found_main = 0;
         assert(krava_1() > 0);
         assert(found_compare);

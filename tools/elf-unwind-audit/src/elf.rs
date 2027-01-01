@@ -110,6 +110,16 @@ impl Section {
         self.sh_type != SHT_NOBITS && self.sh_type != 0
     }
 
+    /// EHABI32 "Object file format" permits separate exception tables. Linkers
+    /// can retain input section suffixes, including .ARM.extab__lcxx_override.
+    pub fn is_arm_extab(&self) -> bool {
+        self.is_alloc()
+            && self.has_file_data()
+            && self.name.strip_prefix(".ARM.extab").is_some_and(|suffix| {
+                suffix.is_empty() || suffix.starts_with('.') || suffix.starts_with("__")
+            })
+    }
+
     /// Exclusive end address, saturating on corrupt sizes.
     pub fn addr_end(&self) -> u64 {
         self.addr.saturating_add(self.size)

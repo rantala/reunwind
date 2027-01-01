@@ -13,8 +13,8 @@ use reunwind_core::{
 use reunwind_dwarf::pe::{DW_EH_PE_DATAREL, DW_EH_PE_SDATA4, DW_EH_PE_SDATA8};
 use reunwind_dwarf::{
     CfiRegState, DebugFrameSection, FdeInfo, PointerBases, TableFormat, evaluate_cfi,
-    evaluate_cfi_ranges, parse_eh_frame_hdr, parse_fde, scan_section_for_fde,
-    search_remote_unwind_table, search_unwind_table_sized_with,
+    evaluate_cfi_ranges, parse_eh_frame_hdr, parse_fde, scan_section_for_fde, search_remote_fde,
+    search_unwind_table_sized_with,
 };
 use reunwind_elf::Elf64File;
 use reunwind_os::{maps::MappedElf, mem_validate};
@@ -383,20 +383,18 @@ unsafe fn lookup_table_fde_ordered<W: CAbiWord, M: MemoryAccess>(
         } else {
             gp
         };
-        search_and_parse_fde(
-            &mem,
+        search_remote_fde(
             &mem,
             rti.table_data.into(),
             entry_count,
             base,
-            PointerBases {
+            table_fmt,
+            ip,
+            &PointerBases {
                 text_base,
                 addr_size: word_bytes as u8,
                 ..PointerBases::new_64(Some(data_base))
             },
-            table_fmt,
-            ip,
-            true,
         )
         .map(|fde| (fde, data_base, 0))
     } else if format == UnwDynInfoFormat::Table as i32 {
@@ -480,19 +478,26 @@ unsafe fn search_local_table<W: CAbiWord>(
     } else {
         gp
     };
-    let fde = search_and_parse_fde(
+    let bases = PointerBases {
+        addr_size,
+        ..PointerBases::new_64(Some(data_base))
+    };
+    let memory = HostMemory::new(byte_order);
+    let fde = search_unwind_table_sized_with(
         &table,
-        &HostMemory::new(byte_order),
         table_addr,
         table_bytes / 8,
         segbase,
-        PointerBases {
-            addr_size,
-            ..PointerBases::new_64(Some(data_base))
-        },
         TableFormat::Sdata4Segbase,
         ip,
-        false,
+        addr_size,
+        |addr| {
+            let fde = parse_fde(&memory, addr, None, &bases)?;
+            (fde.start_ip..fde.end_ip)
+                .contains(&ip)
+                .then_some(fde)
+                .ok_or(UnwindError::NoInfo)
+        },
     )?;
     Ok((fde, data_base, 0))
 }
@@ -703,58 +708,6 @@ fn is_dwarf_unwind_info(format: c_int) -> bool {
         || format == UnwDynInfoFormat::RemoteTable as c_int
         || format == UnwDynInfoFormat::RemoteTable64 as c_int
         || format == UnwDynInfoFormat::IpOffset as c_int
-}
-
-/// Binary-search a sorted `(start_ip, fde)` table in `table_mem` and parse the `.eh_frame`
-/// FDE it selects from `fde_mem` (LSB Core 5.0 §10.6.2). A table that is `in_target` can follow
-/// its `.eh_frame_hdr` header there.
-#[allow(clippy::too_many_arguments)]
-fn search_and_parse_fde<T, F>(
-    table_mem: &T,
-    fde_mem: &F,
-    table_data: u64,
-    entry_count: u64,
-    base: u64,
-    bases: PointerBases,
-    table_fmt: TableFormat,
-    ip: u64,
-    in_target: bool,
-) -> Result<FdeInfo, UnwindError>
-where
-    T: MemoryAccess + ?Sized,
-    F: MemoryAccess + ?Sized,
-{
-    let addr_size = bases.addr_size;
-    let covering = |fde_addr: u64| -> Result<FdeInfo, UnwindError> {
-        let fde = parse_fde(fde_mem, fde_addr, None, &bases)?;
-        if ip < fde.start_ip || ip >= fde.end_ip {
-            return Err(UnwindError::NoInfo);
-        }
-        Ok(fde)
-    };
-    if in_target {
-        search_remote_unwind_table(
-            table_mem,
-            table_data,
-            entry_count,
-            base,
-            table_fmt,
-            ip,
-            addr_size,
-            covering,
-        )
-    } else {
-        search_unwind_table_sized_with(
-            table_mem,
-            table_data,
-            entry_count,
-            base,
-            table_fmt,
-            ip,
-            addr_size,
-            covering,
-        )
-    }
 }
 
 /// Parse the FDE that a successful `find_proc_info` call described in `pi`, and evaluate it

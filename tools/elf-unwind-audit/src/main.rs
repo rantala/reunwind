@@ -12,7 +12,7 @@ mod oracle;
 mod regs;
 mod report;
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -50,7 +50,7 @@ options:
   --timeout SECS         oracle timeout per file (default 600)
   --oracle-max-size B    skip oracles for files larger than B bytes (default 1 GiB)
   --file-timeout SECS    kill a worker stuck on one file for this long (default 3600)
-  --no-dedup             do not skip files whose build-id was already seen
+  --no-dedup             keep identical copies with the same build ID
 exit status:
   0  every file was read. Findings, and files that are not valid ELF, are in the records
   1  a file was not analyzed, a worker died, input records were malformed, or writing failed
@@ -345,24 +345,49 @@ fn stderr_tail(p: &Path) -> String {
     String::from_utf8_lossy(tail).replace('\n', " | ")
 }
 
-/// Key under which files are deduplicated: the build-id, the ELF type, and whether the
-/// file carries loadable unwind data (a separate debug file shares its build-id).
-fn dedup_key(p: &Path) -> Option<String> {
-    let e = elf::Elf::open(p).ok()?;
-    let id = e.build_id()?;
-    if id.is_empty() {
-        return None;
+/// A stripped file can keep the original build ID. Compare contents only for
+/// matching IDs and lengths, without blocking workers handling other IDs.
+type Candidates = Arc<Mutex<Vec<PathBuf>>>;
+type SeenFiles = Mutex<HashMap<(Vec<u8>, u64), Candidates>>;
+
+fn is_duplicate(path: &Path, ids: &SeenFiles) -> bool {
+    let Ok(elf) = elf::Elf::open(path) else {
+        return false;
+    };
+    let Some(id) = elf.build_id().filter(|id| !id.is_empty()) else {
+        return false;
+    };
+    let candidates = ids
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry((id, elf.file_size))
+        .or_default()
+        .clone();
+    let mut paths = candidates.lock().unwrap_or_else(|e| e.into_inner());
+    // On a read error let the worker report the file as usual.
+    if paths
+        .iter()
+        .any(|other| same_contents(path, other, elf.file_size).unwrap_or(false))
+    {
+        return true;
     }
-    let has_eh = e.section(".eh_frame").is_some_and(|s| s.has_file_data());
-    let has_text = e.sections.iter().any(|s| s.is_exec() && s.has_file_data());
-    Some(format!(
-        "{}:{}:{}:{}:{}",
-        report::hex_digits(&id),
-        e.e_type,
-        e.machine,
-        has_eh,
-        has_text
-    ))
+    paths.push(path.to_owned());
+    false
+}
+
+fn same_contents(a: &Path, b: &Path, mut remaining: u64) -> std::io::Result<bool> {
+    let (mut a, mut b) = (File::open(a)?, File::open(b)?);
+    let (mut left, mut right) = ([0; 16384], [0; 16384]);
+    while remaining > 0 {
+        let n = remaining.min(left.len() as u64) as usize;
+        a.read_exact(&mut left[..n])?;
+        b.read_exact(&mut right[..n])?;
+        if left[..n] != right[..n] {
+            return Ok(false);
+        }
+        remaining -= n as u64;
+    }
+    Ok(a.read(&mut left[..1])? == 0 && b.read(&mut right[..1])? == 0)
 }
 
 fn scan(cli: &Cli) -> i32 {
@@ -389,7 +414,7 @@ fn scan(cli: &Cli) -> i32 {
     );
     let queue: Arc<Mutex<VecDeque<PathBuf>>> =
         Arc::new(Mutex::new(files.into_iter().map(|(p, _)| p).collect()));
-    let ids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let ids = Arc::new(SeenFiles::default());
     let (tx, rx) = mpsc::channel::<String>();
     for (key, value) in &collect_skipped {
         let _ = tx.send(
@@ -507,7 +532,7 @@ fn worker_thread(
     cli: &Cli,
     idx: usize,
     queue: &Mutex<VecDeque<PathBuf>>,
-    ids: &Mutex<HashSet<String>>,
+    ids: &SeenFiles,
     busy: &Busy,
     tx: &mpsc::Sender<String>,
 ) {
@@ -527,10 +552,7 @@ fn worker_thread(
         let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
         let Some(path) = next else { break };
         let shown = display_path(&path, cli.opts.root.as_deref());
-        if cli.dedup
-            && let Some(key) = dedup_key(&path)
-            && !ids.lock().unwrap_or_else(|e| e.into_inner()).insert(key)
-        {
+        if cli.dedup && is_duplicate(&path, ids) {
             if tx
                 .send(
                     Rec::Count {

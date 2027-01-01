@@ -8,9 +8,9 @@ use std::path::{Component, Path, PathBuf};
 
 use reunwind_core::{ByteOrder, MemoryAccess};
 use reunwind_dwarf::{
-    CfiRegState, DebugFrameSection, FdeInfo, PointerBases, TableFormat, evaluate_cfi,
-    evaluate_cfi_ranges, parse_cie, parse_fde, read_encoded_pointer, read_encoded_scalar,
-    search_unwind_table,
+    CfiRegState, DebugFrameSection, EhFrameHdr, FdeInfo, PointerBases, TableFormat, evaluate_cfi,
+    evaluate_cfi_ranges, parse_cie, parse_eh_frame_hdr, parse_fde, read_encoded_pointer,
+    read_encoded_scalar, search_remote_fde, search_unwind_table_sized,
 };
 
 use crate::cfi::{self, Kind, NRow, ProgCtx, RawRecord};
@@ -216,7 +216,7 @@ fn audit_elf(ctx: &mut Ctx, path: &Path, elf: &Elf, opts: &Opts) {
             ".gnu_debugdata" => feature("gnu_debugdata"),
             ".sframe" => feature("sframe"),
             ".ARM.exidx" => feature("arm_exidx"),
-            ".ARM.extab" => feature("arm_extab"),
+            _ if s.is_arm_extab() => feature("arm_extab"),
             ".gnu_debuglink" => feature("gnu_debuglink"),
             ".gnu_debugaltlink" => feature("gnu_debugaltlink"),
             ".symtab" => feature("symtab"),
@@ -386,6 +386,11 @@ fn audit_elf(ctx: &mut Ctx, path: &Path, elf: &Elf, opts: &Opts) {
     if let Some((addr, size)) = eh_extent {
         match img.slice(addr, size) {
             Some(bytes) => {
+                let index = hdr_addr
+                    .filter(|_| elf.machine == elf::EM_LOONGARCH && elf.is64)
+                    .and_then(|h| {
+                        parse_eh_frame_hdr(&img, h, h.checked_add(hdr_size)?, &bases).ok()
+                    });
                 let s = audit_cfi_section(
                     ctx,
                     elf,
@@ -395,6 +400,7 @@ fn audit_elf(ctx: &mut Ctx, path: &Path, elf: &Elf, opts: &Opts) {
                     bytes,
                     bases,
                     None,
+                    index,
                     &exec,
                     &syms,
                 );
@@ -446,6 +452,7 @@ fn audit_elf(ctx: &mut Ctx, path: &Path, elf: &Elf, opts: &Opts) {
                     bytes,
                     dbases,
                     Some(dbg),
+                    None,
                     &exec,
                     &syms,
                 );
@@ -457,7 +464,7 @@ fn audit_elf(ctx: &mut Ctx, path: &Path, elf: &Elf, opts: &Opts) {
 
     if let Some(h) = hdr_addr {
         let eh = sections.iter().find(|s| s.kind == Kind::Eh);
-        audit_eh_frame_hdr(ctx, &img, h, hdr_size, eh, &bases);
+        audit_eh_frame_hdr(ctx, &img, h, hdr_size, eh, &bases, &exec);
     }
 
     if elf.machine == elf::EM_ARM && !debug_only {
@@ -489,7 +496,8 @@ fn producers(data: &[u8]) -> BTreeSet<String> {
 }
 
 /// Build the loaded image: every `PT_LOAD` segment's file contents, except that executable
-/// sections are left as untouched zero pages (they are never read and would cost memory).
+/// sections are left as untouched zero pages. As with metadata-only readers,
+/// instruction-dependent SVE epilogue recovery is unavailable for those sections.
 /// Segments that cannot be loaded are left out and reported.
 fn build_image(ctx: &mut Ctx, elf: &Elf) -> Image {
     let mut img = Image::new(elf.endian);
@@ -685,6 +693,7 @@ fn audit_cfi_section(
     bytes: &[u8],
     bases: PointerBases,
     debug: Option<DebugFrameSection>,
+    index: Option<EhFrameHdr>,
     exec: &[(u64, u64)],
     syms: &Syms,
 ) -> CfiSection {
@@ -800,7 +809,27 @@ fn audit_cfi_section(
                     }
                 }
                 match parse_fde(img, addr + off, debug, &bases) {
-                    Ok(info) => {
+                    Ok(mut info) => {
+                        // DEVIATION(loongarch64-implicit-pcrel, LSB 5.0 §10.6.1.2): Probe
+                        // the possible relative start. Only the indexed decoder can
+                        // confirm it, and it must select this very record. The field
+                        // follows the initial length and four-byte CIE pointer.
+                        if let Some(header) = &index
+                            && info.cie.fde_encoding == reunwind_dwarf::pe::DW_EH_PE_ABSPTR
+                            && let Some(pc) = info
+                                .fde_addr
+                                .checked_add(if dwarf64 { 16 } else { 8 })
+                                .and_then(|place| {
+                                    place.checked_add_signed(info.initial_location as i64)
+                                })
+                            && let Ok(found) = header.find_fde(img, None, &bases, pc)
+                            && found.fde_addr == info.fde_addr
+                            && found.start_ip == pc
+                            && found.start_ip != info.start_ip
+                        {
+                            info = found;
+                            ctx.count("hdr:implicit-pcrel", 1);
+                        }
                         let live =
                             audit_fde(ctx, elf, img, kind, addr, off, &info, &bases, exec, syms);
                         fdes.push(FdeRec {
@@ -1129,6 +1158,17 @@ fn report_ops(ctx: &mut Ctx, kind: Kind, at: u64, st: &cfi::OpStats, prog: &[u8]
     for r in &st.regs_high {
         ctx.count(format!("{kn}:reg>=40:{r}"), 1);
     }
+    if let Some((a, op, offset)) = st.cfa_offset_out_of_range {
+        ctx.anom(
+            "cfa-offset-out-of-range",
+            a,
+            format!(
+                "{kn} {what} at {at:#x}: DW_CFA_{} {offset:#x} exceeds i64::MAX",
+                cfi::op_name(op)
+            ),
+            prog,
+        );
+    }
     if let Some(a) = st.cfa_offset_without_reg {
         ctx.anom(
             "cfa-offset-without-register-rule",
@@ -1394,6 +1434,7 @@ fn audit_eh_frame_hdr(
     hsize: u64,
     eh: Option<&CfiSection>,
     bases: &PointerBases,
+    exec: &[(u64, u64)],
 ) {
     let head = img.slice(hdr, 4.min(hsize)).unwrap_or(&[]);
     let Some(end) = hdr.checked_add(hsize) else {
@@ -1566,12 +1607,12 @@ fn audit_eh_frame_hdr(
                 format!("entry {i}: loc {loc:#x} fde {fde:#x}"),
                 &[],
             ),
-            Some(f) if f.info.start_ip != loc => ctx.anom(
+            Some(f) if f.info.initial_location != loc => ctx.anom(
                 "eh-frame-hdr-entry-loc-mismatch",
                 e,
                 format!(
                     "entry {i}: loc {loc:#x}, FDE initial location {:#x}",
-                    f.info.start_ip
+                    f.info.initial_location
                 ),
                 &[],
             ),
@@ -1602,23 +1643,47 @@ fn audit_eh_frame_hdr(
         .filter(|f| f.info.end_ip > f.info.start_ip && in_table.contains(&f.info.fde_addr))
     {
         for ip in [f.info.start_ip, f.info.end_ip - 1] {
-            let got = search_unwind_table(img, table, count, hdr, format, ip);
-            let ok = match got {
-                Ok(a) => by_addr
-                    .get(&a)
-                    .is_some_and(|g| g.info.start_ip <= ip && ip < g.info.end_ip),
-                Err(_) => false,
-            };
-            if !ok {
-                ctx.anom(
+            if !in_exec(exec, ip) {
+                // Already reported as an invalid range above. This cannot
+                // represent a sampled instruction pointer in this object.
+                ctx.count("hdr:search-outside-exec", 1);
+                continue;
+            }
+            // overlapping-fdes, DWARF 5 §6.4.1. This FDE covers the PC,
+            // so an earlier start cannot be the nearest match. A later
+            // start is valid at the last byte of an enclosing range.
+            let raw =
+                search_unwind_table_sized(img, table, count, hdr, format, ip, bases.addr_size);
+            if let Ok(addr) = raw
+                && let Some(candidate) = by_addr.get(&addr)
+                // Keep the baseline independent of index-assisted relocation.
+                && candidate.info.start_ip == candidate.info.initial_location
+                && candidate.info.start_ip >= f.info.start_ip
+                && (candidate.info.start_ip..candidate.info.end_ip).contains(&ip)
+            {
+                continue;
+            }
+            // On a miss, run the same record-aware lookup as remote unwinding.
+            match search_remote_fde(img, table, count, hdr, format, ip, bases) {
+                Err(error) => ctx.anom(
                     "rust-search_unwind_table-miss",
                     ip,
                     format!(
-                        "FDE@{:#x} [{:#x},{:#x}) -> {got:?}",
+                        "FDE@{:#x} [{:#x},{:#x}) candidate {raw:?}, remote {error:?}",
                         f.off, f.info.start_ip, f.info.end_ip
                     ),
                     &[],
-                );
+                ),
+                Ok(found) if found.start_ip < f.info.start_ip => ctx.anom(
+                    "rust-search_unwind_table-wrong-fde",
+                    ip,
+                    format!(
+                        "FDE@{:#x} [{:#x},{:#x}) remote returned [{:#x},{:#x})",
+                        f.off, f.info.start_ip, f.info.end_ip, found.start_ip, found.end_ip
+                    ),
+                    &[],
+                ),
+                Ok(_) => ctx.count("hdr:search-recovered", 1),
             }
         }
     }

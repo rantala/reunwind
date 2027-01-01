@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
 
-// Test initial VG and CFA for live and interrupted contexts (aarch64-signal-vg).
+// Test initial VG and CFA for live and interrupted contexts (aarch64-signal-vg)
+// and interruption during a scalable stack teardown with either offset
+// encoding (aarch64-sve-epilogue).
 #define UNW_LOCAL_ONLY
 #include <libunwind.h>
 
@@ -24,22 +26,36 @@ asm(".text\n.balign 4\nvg_frame:\n.cfi_startproc\n"
     ".cfi_escape 0x0f,8,0x8f,0,0x92,46,0,0x38,0x1e,0x22\n"
     ".cfi_same_value 30\nnop\nret\n.cfi_endproc\n");
 
-static void check(unsigned vl, int mode)
+// DWARF 5 §§2.5.1, 6.4.2.2 and AADWARF64 §4.1. The producer leaves
+// SP + VG * 8 + 32 in force across two offset-only updates. The code
+// proves that the variable part has been restored at the first update.
+#define VG_EPILOGUE(name, update)                                               \
+    extern char name[];                                                        \
+    asm(".text\n.balign 4\n.globl " #name "\n.hidden " #name "\n" #name ":\n"  \
+        ".cfi_startproc\n"                                                     \
+        ".cfi_escape 0x0f,10,0x8f,0,0x92,46,0,0x38,0x1e,0x23,32,0x22\n"        \
+        ".cfi_same_value 30\n.arch_extension sve\naddvl sp, sp, #1\n"           \
+        update "\nadd sp, sp, #32\n.cfi_def_cfa_offset 0\nret\n.cfi_endproc\n")
+
+VG_EPILOGUE(vg_epilogue, ".cfi_def_cfa_offset 32");
+// DWARF 5 §7.24, Table 7.29: DW_CFA_def_cfa_offset_sf -4 times -8 = 32.
+VG_EPILOGUE(vg_epilogue_sf, ".cfi_escape 0x13,0x7c");
+
+static void check_at(unsigned vl, int mode, uintptr_t pc, unsigned delta)
 {
     unw_cursor_t cursor;
     unw_word_t vg, sp, stack[64];
     unw_context_t live = {0};
     ucontext_t signal = {0};
-    const uintptr_t pc = (uintptr_t)vg_frame + 4;
     if (!mode) {
         assert(unw_getcontext(&live) == 0);
         CONTEXT_PC(&live) = pc;
-        CONTEXT_X(&live)[30] = (uintptr_t)check;
+        CONTEXT_X(&live)[30] = (uintptr_t)check_at;
         CONTEXT_SP(&live) = (uintptr_t)stack;
         assert(unw_init_local(&cursor, &live) == 0);
     } else {
         CONTEXT_PC(&signal) = pc;
-        CONTEXT_X(&signal)[30] = (uintptr_t)check;
+        CONTEXT_X(&signal)[30] = (uintptr_t)check_at;
         CONTEXT_SP(&signal) = (uintptr_t)stack;
 #ifdef __FreeBSD__
         // <machine/ucontext.h>: mc_ptr names a list that ARM64_CTX_END ends.
@@ -81,7 +97,20 @@ static void check(unsigned vl, int mode)
     }
     assert(unw_get_reg(&cursor, UNW_AARCH64_VG, &vg) == 0 && vg == vl / 8);
     assert(unw_step(&cursor) == 1);
-    assert(unw_get_reg(&cursor, UNW_REG_SP, &sp) == 0 && sp == (uintptr_t)stack + vl);
+    assert(unw_get_reg(&cursor, UNW_REG_SP, &sp) == 0 && sp == (uintptr_t)stack + delta);
+}
+
+static void check(unsigned vl, int mode)
+{
+    check_at(vl, mode, (uintptr_t)vg_frame + 4, vl);
+    if (mode && vl) {
+        const uintptr_t starts[] = {(uintptr_t)vg_epilogue, (uintptr_t)vg_epilogue_sf};
+        for (unsigned i = 0; i < sizeof starts / sizeof starts[0]; i++) {
+            check_at(vl, mode, starts[i], vl + 32);
+            check_at(vl, mode, starts[i] + 4, 32);
+            check_at(vl, mode, starts[i] + 8, 0);
+        }
+    }
 }
 
 int main(void)

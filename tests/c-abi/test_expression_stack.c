@@ -10,6 +10,8 @@
    31 set. Another has bit 32 set and would be RSP if truncated to 32 bits. An
    encoded_frame gives its caller's PC with GNU as `.cfi_val_encoded_addr`, for
    unw_step() and for a copied register state, which libunwind does not support.
+   The unsigned-cfa-offset case checks row iteration with an unsigned
+   offset outside the signed range. Only the pinned library accepts it.
    scripts/diff-test.sh also runs it with --pinned against the pinned reference, which
    rejects all three deep stacks with -UNW_EINVAL, completes both long expressions and
    reads RAX for the unknown registers. */
@@ -32,6 +34,7 @@ extern int column_99(void);
 extern int column_bit_31(void);
 extern int column_bit_32(void);
 extern int encoded_frame(void);
+extern int huge_offset(void);
 extern const char encoded_caller[];
 __asm__(".text\n"
         ".macro expr_frame name, pushes, nops\n"
@@ -76,6 +79,15 @@ __asm__(".text\n"
         "bregx_frame column_99,1,99\n"
         "bregx_frame column_bit_31,5,0x80,0x80,0x80,0x80,0x08\n"
         "bregx_frame column_bit_32,5,0x87,0x80,0x80,0x80,0x10\n"
+        /* DWARF 5 §§6.4.2.2, 7.6. DW_CFA_def_cfa_offset ULEB128(2^64 - 8).
+           Iterate from an earlier valid row without applying the wrapped rule. */
+        ".type huge_offset,@function\n"
+        "huge_offset:\n.cfi_startproc\n"
+        "sub $8,%rsp\n.cfi_def_cfa_offset 16\n"
+        "call inspect_offset\n"
+        "nop\n.cfi_escape 0x0e,0xf8,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x01\n"
+        "add $8,%rsp\n.cfi_def_cfa_offset 8\nret\n"
+        ".cfi_endproc\n.size huge_offset,.-huge_offset\n"
         /* DW_CFA_val_expression RIP, DW_OP_GNU_encoded_addr, pcrel | sdata4. */
         ".type encoded_frame,@function\n"
         "encoded_frame:\n"
@@ -129,6 +141,22 @@ static int save_state(void *token, void *row, size_t size, unw_word_t start, unw
     return 0;
 }
 
+int inspect_offset(void)
+{
+    unw_context_t ctx;
+    unw_cursor_t cursor;
+    assert(unw_getcontext(&ctx) == 0);
+    assert(unw_init_local(&cursor, &ctx) == 0);
+    assert(unw_step(&cursor) == 1);
+    struct state state = {0};
+    assert(unw_get_reg(&cursor, UNW_REG_IP, &state.pc) == 0);
+    --state.pc;
+    int rc = unw_reg_states_iterate(&cursor, save_state, &state);
+    assert(state.saved);
+    free(state.saved);
+    return rc;
+}
+
 int inspect_encoded(void)
 {
     unw_context_t ctx;
@@ -157,6 +185,8 @@ int main(int argc, char **argv)
 {
     /* dwarf-expression-stack: pinned libunwind exhausts its 64 slots. */
     int pinned = argc == 2 && !strcmp(argv[1], "--pinned");
+    /* unsigned-cfa-offset: earlier rows are delivered by both libraries. */
+    assert(huge_offset() == (pinned ? 0 : -UNW_EBADFRAME));
     assert(deep_frame() == (pinned ? -UNW_EINVAL : 1));
     assert(full_stack() == (pinned ? -UNW_EINVAL : 1));
     assert(over_stack() == (pinned ? -UNW_EINVAL : -UNW_EBADFRAME));

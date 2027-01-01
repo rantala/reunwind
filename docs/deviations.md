@@ -552,6 +552,14 @@ The last executed pop determines the caller's save slot (Intel SDM Vol. 2, POP).
 
 Code: `crates/reunwind-arch-x86_64/src/fallback.rs`
 
+## `eh-frame-hdr-scan-fallback` (LSB 5.0 §10.6.2)
+
+Retry suspect misses and shifted hits that could hide a nested FDE with the object's record bounds and pointer bases.
+
+**Why:** A forward shift can leave libunwind ([commit f020b240](https://github.com/libunwind/libunwind/commit/f020b240)) looking at an earlier function or below the first key.
+
+Code: `crates/reunwind-arch-x86_64/src/local.rs`, `crates/reunwind-dwarf/src/eh_frame.rs`
+
 ## `overlapping-fdes` (DWARF 5 §6.4.1)
 
 Select the greatest covering start, breaking ties in section order. After the nearest entry misses, check an enclosing match against the mapped .eh_frame section. If the section is unavailable, report no unwind information. Interop impact: a function keeps its rows after a nested FDE, and a wider record omitted from the index can supply the correct rows. Callers such as perf that supply only an index lack bounds for a scan.
@@ -896,13 +904,21 @@ Both value-offset instructions restore a register to CFA plus the factored offse
 
 Code: `crates/reunwind-dwarf/src/cfi.rs`, `crates/reunwind-dwarf/src/frame.rs`
 
-## `eh-frame-hdr-scan-fallback` (LSB 5.0 §10.6.2)
+## `unsigned-cfa-offset` (DWARF 5 §6.4.2.2)
 
-After a miss above the last declared entry, also search the entries between it and .eh_frame. If that section comes first, search those that the header declares.
+Reject a DW_CFA_def_cfa or DW_CFA_def_cfa_offset operand that cannot fit the signed CFA offset. Iteration stops at the offending instruction after delivering any earlier rows.
 
-**Why:** A caller such as perf passes a short count on unchecked, and libunwind's search ([commit f020b240](https://github.com/libunwind/libunwind/commit/f020b240)) stops there. Unused slots that LLD leaves are zero, so they end the sorted part. The lookup costs one more read otherwise.
+**Why:** libunwind ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) accepts these operands. Treating a large unsigned value as negative can move the caller SP below the current SP, as in some x86-64 CoreCLR epilogues.
 
-Code: `crates/reunwind-dwarf/src/eh_frame.rs`
+Code: `crates/reunwind-dwarf/src/cfi.rs`
+
+## `aarch64-sve-epilogue` (DWARF 5 §6.4.2.2)
+
+Some AArch64 producers use an offset-only update to switch from a scalable CFA expression back to SP + fixed. Accept it only between matching ADDVL and ADD instructions. Otherwise retain the expression as usual.
+
+**Why:** libunwind ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) retains the full expression even after SP has been advanced, double counting the variable allocation in the caller's SP (observed in Gurobi 14). No VG value is needed once the scalable allocation has been released.
+
+Code: `crates/reunwind-dwarf/src/cfi.rs`
 
 ## `eh-frame-hdr-encodings` (LSB 5.0 §10.6.2)
 
@@ -927,6 +943,14 @@ Without a leading 'z' a CIE has no augmentation data, and 'L', 'P' and 'R' may o
 **Why:** libunwind has read the 'L', 'P' and 'R' arguments regardless of 'z' since its initial revision ([commit 32f3a1e5](https://github.com/libunwind/libunwind/commit/32f3a1e5)), and added the ABI/tag pair together with 'S' ([commit 46b7b819](https://github.com/libunwind/libunwind/commit/46b7b819)) for `.eh_frame`, where the end of the 'z' augmentation data resets the FDE instruction start, so the extra read went unnoticed there.
 
 Code: `crates/reunwind-dwarf/src/eh_frame.rs`
+
+## `loongarch64-implicit-pcrel` (LSB 5.0 §10.6.1.2)
+
+Some LoongArch64 objects store a signed PC-relative displacement with no R augmentation. Only relocate when the index independently gives exactly that address and the CIE matches the producer.
+
+**Why:** libunwind ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) treats the field as absolute and misses these functions in WeChat. Keep the unindexed decode and the original CFI coordinate system intact.
+
+Code: `crates/reunwind-dwarf/src/eh_frame.rs`, `tools/elf-unwind-audit/src/analyze.rs`
 
 ## `dwarf-expression-stack` (DWARF 5 §2.5.1)
 

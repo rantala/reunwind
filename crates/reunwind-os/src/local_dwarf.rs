@@ -777,6 +777,32 @@ mod eh_hdr_tests {
     }
 
     #[test]
+    fn shifted_index_keys_recover_from_indexed_records() {
+        // eh-frame-hdr-scan-fallback: both keys were shifted forward
+        // after linking, but the FDE pointers and ranges are intact.
+        let shifted = SORTED.map(|(start, addr)| (start + 0x80, addr));
+        let buf = image((1, PCREL_SDATA4, DATAREL_SDATA4), 2, shifted);
+        let mem = SliceMemory::new(HDR, &buf);
+        let bases = PointerBases::new_64(Some(HDR));
+        let header = parse_eh_frame_hdr(&mem, HDR, HDR + HDR_SIZE, &bases).unwrap();
+        let bounds = Some((FRAME, HDR + buf.len() as u64));
+        for ip in [0x41100, 0x4113f] {
+            let fde = header.find_fde(&mem, bounds, &bases, ip).unwrap();
+            assert_eq!(header.find_fde(&mem, None, &bases, ip), Ok(fde));
+            assert_eq!((fde.start_ip, fde.end_ip), (0x41100, 0x41140));
+            let short = Some((FRAME, SORTED[1].1 + 19));
+            assert_eq!(
+                header.find_fde(&mem, short, &bases, ip),
+                Err(UnwindError::BadFrame)
+            );
+        }
+        assert_eq!(
+            header.find_fde(&mem, bounds, &bases, 0x41140),
+            Err(UnwindError::NoInfo)
+        );
+    }
+
+    #[test]
     fn full_index_gap_does_not_visit_unrelated_records() {
         // Poison the second FDE's length. A record scan for this gap
         // would fail with BadFrame. Sub-entry padding is not a short count.
@@ -788,10 +814,14 @@ mod eh_hdr_tests {
         for padding in [0, 4] {
             let parsed = parse_eh_frame_hdr(&mem, HDR, HDR + HDR_SIZE + padding, &bases).unwrap();
             let bounds = Some((FRAME, HDR + buf.len() as u64));
-            assert_eq!(
-                parsed.find_fde(&mem, bounds, &bases, 0x41080),
-                Err(UnwindError::NoInfo)
-            );
+            // Below the first key the first record alone verifies that
+            // key. Neither that probe nor the gap justifies a scan.
+            for ip in [0x40fff, 0x41080] {
+                assert_eq!(
+                    parsed.find_fde(&mem, bounds, &bases, ip),
+                    Err(UnwindError::NoInfo)
+                );
+            }
         }
     }
 

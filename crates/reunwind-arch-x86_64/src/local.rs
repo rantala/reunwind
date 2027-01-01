@@ -12,7 +12,9 @@ use reunwind_cabi_common::addr_space::AccessorMemory;
 use reunwind_core::{
     UnwDynInfoFormat, UnwDynOperation, UnwDynRegionInfo, UnwInitLocal2Flags, UnwRegnum, UnwindError,
 };
-use reunwind_dwarf::{PointerBases, TableFormat, parse_fde, search_remote_unwind_table};
+use reunwind_dwarf::{
+    PointerBases, TableFormat, eh_frame::search_remote_unwind_table_with_key, parse_fde,
+};
 use reunwind_os::local_dwarf::with_proc_name;
 use reunwind_os::maps::write_cstr_buf;
 use reunwind_os::{mem_validate, phdr};
@@ -457,7 +459,8 @@ unsafe fn find_phdr_proc_info(
     // PC-relative path. Only the index is relative to hdr.segbase.
     let mut bases = PointerBases::new_64(None);
     let mut first_start = None;
-    let indexed = search_remote_unwind_table(
+    let mut stale = false;
+    let indexed = search_remote_unwind_table_with_key(
         &mem,
         hdr.table_data,
         hdr.fde_count,
@@ -465,7 +468,7 @@ unsafe fn find_phdr_proc_info(
         table,
         ip,
         bases.addr_size,
-        |addr| {
+        |key, addr| {
             let fde = match parse_fde(&mem, addr, None, &bases) {
                 Err(UnwindError::Invalid) if bases.data_base.is_none() => {
                     // SAFETY: The same iterator and accessor remain live.
@@ -481,6 +484,7 @@ unsafe fn find_phdr_proc_info(
                 }
                 result => result?,
             };
+            stale |= key != fde.start_ip;
             first_start.get_or_insert(fde.start_ip);
             (fde.start_ip..fde.end_ip)
                 .contains(&ip)
@@ -488,6 +492,36 @@ unsafe fn find_phdr_proc_info(
                 .ok_or(UnwindError::NoInfo)
         },
     );
+    // DEVIATION(eh-frame-hdr-scan-fallback, LSB 5.0 §10.6.2): Retry
+    // suspect misses and shifted hits that could hide a nested FDE
+    // with the object's record bounds and pointer bases.
+    // Why: A forward shift can leave libunwind (commit f020b240)
+    // looking at an earlier function or below the first key.
+    let retry = match &indexed {
+        Err(UnwindError::NoInfo) => stale || (first_start.is_none() && hdr.fde_count != 0),
+        Ok(fde) => stale && fde.start_ip < ip,
+        Err(_) => false,
+    };
+    if retry {
+        // SAFETY: The caller keeps the same iterator and object live.
+        let found =
+            match unsafe { reunwind_os::local_dwarf::find_proc_fde_with_bases(ip, custom_iter) } {
+                Ok((fde, gp, _)) => Ok((fde, gp, 0)),
+                Err(UnwindError::StopUnwind) => Err(UnwindError::StopUnwind),
+                // This retry is speculative. An unrelated malformed record
+                // must not suppress the PLT and frame-pointer fallbacks.
+                Err(_) => indexed.map(|fde| (fde, bases.data_base.unwrap_or(hdr.segbase), 0)),
+            };
+        // SAFETY: The caller supplied writable output, as for the indexed path.
+        return unsafe {
+            reunwind_cabi_common::dwarf::write_table_proc_info(
+                pi,
+                format as c_int,
+                need_unwind_info,
+                found,
+            )
+        };
+    }
     // DEVIATION(overlapping-fdes, DWARF 5 §6.4.1): Select the greatest
     // covering start, breaking ties in section order. After the nearest
     // entry misses, check an enclosing match against the mapped .eh_frame

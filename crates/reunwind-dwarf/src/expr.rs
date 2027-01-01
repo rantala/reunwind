@@ -71,6 +71,32 @@ const DW_OP_GNU_ENCODED_ADDR: u8 = 0xf1;
 const DW_OP_AARCH64_OPERATION: u8 = 0xea;
 const DW_SUB_OP_AARCH64_SIGN: u64 = 0x00;
 
+/// Recognize SP + VG * scale + fixed, returning the number of whole
+/// vector lengths. DWARF 5 §2.5.1 and AADWARF64 §4.1 (SP = 31, VG = 46,
+/// one granule = 8 bytes). Accept only the exact, side-effect-free form.
+pub(crate) fn sve_cfa_vector_lengths(expr: &[u8], fixed: u32) -> Option<u32> {
+    let [DW_OP_BREG31, 0, DW_OP_BREGX, 46, 0, rest @ ..] = expr else {
+        return None;
+    };
+    let (scale, tail) = match rest {
+        [op @ DW_OP_LIT0..=DW_OP_LIT31, tail @ ..] => (*op - DW_OP_LIT0, tail),
+        [DW_OP_CONST1U, n, tail @ ..] => (*n, tail),
+        _ => return None,
+    };
+    let [DW_OP_MUL, DW_OP_PLUS_UCONST, offset @ .., DW_OP_PLUS] = tail else {
+        return None;
+    };
+    // DWARF 5 §7.6. An unshifted ADD immediate fits in two ULEB128 bytes.
+    let encoded = match offset {
+        [lo] if *lo < 128 => u32::from(*lo),
+        [lo, hi] if *lo >= 128 && (1..128).contains(hi) => {
+            u32::from(*lo & 127) | (u32::from(*hi) << 7)
+        }
+        _ => return None,
+    };
+    (encoded == fixed && scale != 0 && scale % 8 == 0).then_some(u32::from(scale / 8))
+}
+
 /// Pointer key signing operation for `DW_OP_AARCH64_operation` (`0xea`) sub-operation
 /// `DW_SUB_OP_AARCH64_sign` (`0x00`, AADWARF64 §4.5).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -684,6 +710,19 @@ mod tests {
                 .copied()
                 .ok_or(UnwindError::BadReg)
         }
+    }
+
+    #[test]
+    fn sve_cfa_requires_whole_vector_lengths_and_an_exact_offset() {
+        // DWARF 5 §2.5.1 and AADWARF64 §4.1. SP + VG * 120 + 496.
+        let mut expr = [0x8f, 0, 0x92, 46, 0, 0x08, 120, 0x1e, 0x23, 0xf0, 3, 0x22];
+        assert_eq!(sve_cfa_vector_lengths(&expr, 496), Some(15));
+        for n in 0..expr.len() {
+            assert_eq!(sve_cfa_vector_lengths(&expr[..n], 496), None);
+        }
+        assert_eq!(sve_cfa_vector_lengths(&expr, 497), None);
+        expr[6] = 119;
+        assert_eq!(sve_cfa_vector_lengths(&expr, 496), None);
     }
 
     #[test]

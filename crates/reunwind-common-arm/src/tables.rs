@@ -19,7 +19,7 @@ use reunwind_core::{
     MemoryAccess, SliceMemory, UnwDynInfoFormat, UnwDynInfoUnion, UnwDynRemoteTableInfo,
     UnwindError,
 };
-use reunwind_dwarf::{FdeInfo, PointerBases, TableFormat, parse_fde, search_remote_unwind_table};
+use reunwind_dwarf::{FdeInfo, PointerBases, TableFormat, search_remote_fde};
 use reunwind_elf::Elf32File;
 use reunwind_os::maps::MappedElf;
 
@@ -50,15 +50,14 @@ fn lookup_fde(
     format: TableFormat,
     ip: u64,
 ) -> Result<FdeInfo, UnwindError> {
-    let covering = |fde_addr: u64| -> Result<FdeInfo, UnwindError> {
-        let fde = parse_fde(memory, fde_addr, None, &pointer_bases(data_base))?;
-        if ip < fde.start_ip || ip >= fde.end_ip {
-            return Err(UnwindError::NoInfo);
-        }
-        Ok(fde)
-    };
-    search_remote_unwind_table(
-        memory, table_addr, count, start_base, format, ip, ADDR_SIZE, covering,
+    search_remote_fde(
+        memory,
+        table_addr,
+        count,
+        start_base,
+        format,
+        ip,
+        &pointer_bases(data_base),
     )
 }
 

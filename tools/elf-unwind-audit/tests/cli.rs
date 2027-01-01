@@ -104,13 +104,17 @@ fn elf64_sections(sections: &[(&[u8], u32, &[u8])]) -> Vec<u8> {
 /// A little-endian Arm shared object. One segment at address 0 holds `.text` (32 bytes at
 /// 0x100), `.ARM.exidx` at 0x120 and, if given, `.ARM.extab` at 0x160.
 fn arm_elf(exidx: &[u32], extab: Option<&[u32]>) -> Vec<u8> {
+    arm_elf_with_extra(exidx, extab, None)
+}
+
+fn arm_elf_with_extra(exidx: &[u32], extab: Option<&[u32]>, extra: Option<(u32, u32)>) -> Vec<u8> {
     let words = |words: &[u32]| {
         words
             .iter()
             .flat_map(|w| w.to_le_bytes())
             .collect::<Vec<_>>()
     };
-    let names = b"\0.text\0.ARM.exidx\0.ARM.extab\0.shstrtab\0";
+    let names = b"\0.text\0.ARM.exidx\0.ARM.extab\0.shstrtab\0.ARM.extab__lcxx_override\0";
     let extab = extab.map(words);
     let end = 0x160 + extab.as_ref().map_or(0, Vec::len) as u32;
     let mut out = b"\x7fELF\x01\x01\x01".to_vec();
@@ -120,7 +124,8 @@ fn arm_elf(exidx: &[u32], extab: Option<&[u32]>) -> Vec<u8> {
         out[at..at + data.len()].copy_from_slice(data);
     };
     put(16, &words(&[3 | 40 << 16, 1, 0, 52, 0x300, 0x0500_0000]));
-    put(40, &words(&[52 | 32 << 16, 1 | 40 << 16, 5 | 4 << 16]));
+    let count = if extra.is_some() { 6 } else { 5 };
+    put(40, &words(&[52 | 32 << 16, 1 | 40 << 16, count | 4 << 16]));
     // PT_LOAD: offset, vaddr, paddr, filesz, memsz, flags. The code ends the RX segment.
     put(52, &words(&[PT_LOAD, 0, 0, 0, 0x200, 0x200, 4, 4]));
     let exidx = words(exidx);
@@ -141,6 +146,13 @@ fn arm_elf(exidx: &[u32], extab: Option<&[u32]>) -> Vec<u8> {
     {
         put(0x300 + 40 * i, &words(header));
         put(0x300 + 40 * i + 24, &[0; 16]);
+    }
+    if let Some((flags, kind)) = extra {
+        put(end as usize, &words(&[0x80b0_b0b0]));
+        put(
+            0x300 + 40 * 5,
+            &words(&[39, kind, flags, end, end, 4, 0, 0, 4, 0]),
+        );
     }
     out
 }
@@ -401,6 +413,24 @@ fn arm_exidx_entries_are_checked() {
     let same = table(entry(0, 0x110, None), entry(1, 0x111, None));
     let extab = table(entry(0, 0x100, None), entry(1, 0x110, Some(0x160)));
     let one_more = Some(&[0x8101_b0b0, 0xb0b0_b0b0][..]);
+    // Put the second compact entry in a separate section immediately after the first.
+    // The entire range is readable in the segment even when a record crosses sections.
+    let split = |target, flags, kind| {
+        let index = table(entry(0, 0x100, None), entry(1, 0x110, Some(target)));
+        arm_elf_with_extra(&index, Some(&[0x8101_b0b0]), Some((flags, kind)))
+    };
+    // The extra section covers just the middle word of the larger one.
+    // Its start must not hide either a two-word entry or the final word.
+    let nested = |target| {
+        let index = table(entry(0, 0x100, None), entry(1, 0x110, Some(target)));
+        let words = [0x80b0_b0b0, 0x8101_b0b0, 0x80b0_b0b0];
+        let mut file = arm_elf_with_extra(&index, Some(&words), Some((2, 1)));
+        // System V gABI §4, Elf32_Shdr sh_addr and sh_offset.
+        let extra = 0x300 + 40 * 5;
+        file[extra + 12..extra + 16].copy_from_slice(&0x164u32.to_le_bytes());
+        file[extra + 16..extra + 20].copy_from_slice(&0x164u32.to_le_bytes());
+        file
+    };
     for (name, file, expected) in [
         ("inline", arm_elf(&inline, None), None),
         (
@@ -414,6 +444,24 @@ fn arm_exidx_entries_are_checked() {
             Some("anom:arm-exidx-duplicate-fn"),
         ),
         ("extab", arm_elf(&extab, one_more), None),
+        ("split", split(0x164, 2, 1), None),
+        ("nested", nested(0x164), None),
+        ("after-nested", nested(0x168), None),
+        (
+            "crosses",
+            split(0x160, 2, 1),
+            Some("anom:arm-extab-entry-truncated"),
+        ),
+        (
+            "nonalloc",
+            split(0x164, 0, 1),
+            Some("anom:arm-exidx-extab-pointer-outside-extab"),
+        ),
+        (
+            "nobits",
+            split(0x164, 2, 8),
+            Some("anom:arm-exidx-extab-pointer-outside-extab"),
+        ),
         (
             "short",
             arm_elf(&extab, one_more.map(|words| &words[..1])),
@@ -975,15 +1023,22 @@ fn cie_omitted_personality_is_counted_as_omitted() {
 fn nonzero_oracle_exit_does_not_flush_partial_fde_or_report_missing() {
     let dir = TempDir::new("oracle-nonzero");
     let exe = std::env::current_exe().unwrap();
-    // Print heading + first FDE header (with partial rows, no blank line terminator) then exit 2.
-    let script = concat!(
-        "#!/bin/sh\n",
-        "readelf -wN --debug-dump=frames-interp -- \"$2\" | awk '",
-        "/^Contents of the \\.eh_frame section:/ { on = 1 } ",
-        "on { print; if ($0 ~ / FDE /) n++; if (n == 2) exit 2 } ",
-        "END { exit 2 }'\n",
-        "exit 2\n",
-    );
+    // Send real FDE headers without CIE defaults. The first FDE has no
+    // rows, the second exceeds the row budget and the third is cut off.
+    // Use readelf's `exp` CFA marker so the rows are valid on every test host.
+    let script = r#"#!/bin/sh
+readelf "$@" | awk '
+    /^Contents of the \.eh_frame section:/ { on = 1; print }
+    on && / FDE / {
+        print
+        if (++n == 3) exit
+        if (n == 2) {
+            print "   LOC CFA"
+            for (i = 0; i < 4097; ++i) print "0000000000001000 exp"
+        }
+    }'
+exit 2
+"#;
     let tool = dir.write("readelf-fail", script.as_bytes());
     fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_elf-unwind-audit"))
@@ -997,6 +1052,17 @@ fn nonzero_oracle_exit_does_not_flush_partial_fde_or_report_missing() {
         text.contains("oracle:readelf-fail:nonzero-exit\t1"),
         "{text}"
     );
+    for counter in [
+        "fdes-recognized\t2",
+        "fdes-compared\t0",
+        "fde-without-rows\t1",
+        "fde-rows-truncated\t1",
+    ] {
+        assert!(
+            text.contains(&format!("oracle:readelf-fail:{counter}\n")),
+            "missing {counter}"
+        );
+    }
     assert!(!text.contains("fde-missing-in-oracle-output"), "{text}");
     assert!(!text.contains("no FDE recognized"), "{text}");
 }
@@ -1040,4 +1106,236 @@ fn empty_gnu_build_id_note_is_ignored_in_section_and_phdr() {
     );
     let phdr_text = records(&dir.write("phdr", &phdr_file));
     assert!(!phdr_text.contains("build_id:0"), "{phdr_text}");
+}
+
+/// A post-link strip can change the unwind sections without replacing the GNU build ID.
+#[test]
+fn scan_only_deduplicates_identical_build_id_matches() {
+    let dir = TempDir::new("build-id");
+    let mut note = [4u32, 4, 3].map(u32::to_le_bytes).concat();
+    note.extend_from_slice(b"GNU\0abcd");
+    // gABI §4, section types SHT_NOTE and SHT_PROGBITS.
+    let with_frame = |byte| {
+        elf64_sections(&[
+            (b".note.gnu.build-id", 7, &note),
+            (b".debug_frame", 1, &[byte; 8]),
+        ])
+    };
+    let first = dir.write("first", &with_frame(1));
+    let second = dir.write("second", &with_frame(2));
+    let copy = dir.write("copy", &with_frame(2));
+    let stripped = dir.write(
+        "stripped",
+        &elf64_sections(&[(b".note.gnu.build-id", 7, &note)]),
+    );
+    for (name, dedup) in [("default", true), ("all", false)] {
+        let out = dir.0.join(name);
+        let mut args = vec!["scan", "--jobs", "3", "--out", out.to_str().unwrap()];
+        if !dedup {
+            args.push("--no-dedup");
+        }
+        let status = audit(&args, &[&first, &second, &copy, &stripped]);
+        assert!(
+            status.status.success(),
+            "{}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        let records = fs::read_to_string(out.join("records.tsv")).unwrap();
+        assert_eq!(
+            records.matches("dedup:skipped-same-build-id").count(),
+            usize::from(dedup),
+            "{records}"
+        );
+        assert_eq!(
+            records.lines().filter(|s| s.starts_with("F\t")).count(),
+            4 - usize::from(dedup),
+            "{records}"
+        );
+    }
+}
+
+/// LSB Core 5.0 §§10.6.1–2. A nonempty record and an empty record share
+/// a start. Only the first covers either endpoint of the function.
+#[test]
+fn search_audit_distinguishes_recovered_endpoints_from_misses() {
+    let dir = TempDir::new("search");
+    let sample = |key: u32, start: u32| {
+        // Data-relative pairs and a PC-relative pointer to the adjacent frame section.
+        let mut data = vec![1, 0x1b, 3, 0x3b];
+        for word in [24, 2, key, 48, key, 68] {
+            data.extend_from_slice(&word.to_le_bytes());
+        }
+        // DWARF 5 §6.4.1. zR, RIP return column and CFA = RSP + 8.
+        data.extend_from_slice(&[
+            16, 0, 0, 0, 0, 0, 0, 0, 1, b'z', b'R', 0, 1, 0x78, 16, 1, 0x1b, 0x0c, 7, 8,
+        ]);
+        for len in [16, 0] {
+            let at = data.len() as u32;
+            for word in [16, at + 4 - 28, start - (at + 8), len, 0] {
+                data.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        data.resize(0x90, 0);
+        let mut file = elf64(
+            |at| {
+                vec![
+                    (PT_LOAD, at, 0x1000, 0x90, 0x90),
+                    (PT_GNU_EH_FRAME, at, 0x1000, 28, 28),
+                ]
+            },
+            2,
+            &data,
+        );
+        file[68] = 5; // gABI §5, PF_R | PF_X.
+        file
+    };
+    let recovered = records(&dir.write("duplicate", &sample(0x80, 0x80)));
+    assert!(recovered.contains("hdr:search-recovered\t2"), "{recovered}");
+    assert!(
+        !recovered.contains("rust-search_unwind_table-miss"),
+        "{recovered}"
+    );
+    for key in [0x70, 0x90] {
+        let shifted = records(&dir.write(&format!("shifted-{key}"), &sample(key, 0x80)));
+        assert!(shifted.contains("hdr:search-recovered\t2"), "{shifted}");
+        assert!(shifted.contains("anom:eh-frame-hdr-entry-loc-mismatch\t2"));
+        assert!(!shifted.contains("rust-search_unwind_table-miss"));
+    }
+    // A concrete error in the selected FDE must still be visible.
+    let mut broken = sample(0x80, 0x80);
+    let data = broken.last_chunk_mut::<0x90>().unwrap();
+    data[24..28].copy_from_slice(&0x200u32.to_le_bytes());
+    let missed = records(&dir.write("unreadable", &broken));
+    assert!(
+        missed.contains("anom:rust-search_unwind_table-miss\t2"),
+        "{missed}"
+    );
+    let outside = records(&dir.write("outside", &sample(0x120, 0x100)));
+    assert!(outside.contains("hdr:search-outside-exec\t2"), "{outside}");
+    assert!(
+        !outside.contains("rust-search_unwind_table-miss"),
+        "{outside}"
+    );
+}
+
+/// overlapping-fdes, eh-frame-hdr-scan-fallback. A predecessor or a
+/// neighboring record can cover the PC with the outer function's rows.
+#[test]
+fn search_audit_rejects_an_outer_function_for_a_nested_endpoint() {
+    let dir = TempDir::new("nested-search");
+    let sample = |keys: [u32; 3], outer_len| {
+        // LSB Core 5.0 §§10.6.1–2. Three data-relative pairs, a zR CIE
+        // and three PC-relative FDEs (DWARF 5 §6.4.1).
+        let mut data = vec![1, 0x1b, 3, 0x3b];
+        for word in [32, 3, keys[0], 56, keys[1], 76, keys[2], 96] {
+            data.extend(word.to_le_bytes());
+        }
+        data.extend([
+            16, 0, 0, 0, 0, 0, 0, 0, 1, b'z', b'R', 0, 1, 0x78, 16, 1, 0x1b, 0x0c, 7, 8,
+        ]);
+        for (start, len) in [(0x100, outer_len), (0x140, 16), (0x180, 16)] {
+            let at = data.len() as u32;
+            for word in [16, at + 4 - 36, start - (at + 8), len, 0] {
+                data.extend(word.to_le_bytes());
+            }
+        }
+        data.resize(0x200, 0);
+        let mut file = elf64(
+            |at| {
+                vec![
+                    (PT_LOAD, at, 0x1000, 0x200, 0x200),
+                    (PT_GNU_EH_FRAME, at, 0x1000, 36, 36),
+                ]
+            },
+            2,
+            &data,
+        );
+        file[68] = 5; // gABI §5, PF_R | PF_X.
+        file
+    };
+    // Both endpoints of the first nested function select the covering
+    // outer FDE in the raw search. All six endpoints need recovery.
+    let shifted = records(&dir.write("shifted", &sample([0x120, 0x160, 0x1a0], 0x100)));
+    assert!(shifted.contains("hdr:search-recovered\t6"), "{shifted}");
+    assert!(!shifted.contains("rust-search_unwind_table-"), "{shifted}");
+    // With only the last key shifted, neither the predecessor nor
+    // the enclosing neighbor reveals a displacement at the last start.
+    let hidden = records(&dir.write("hidden", &sample([0x100, 0x140, 0x1a0], 0x100)));
+    assert!(
+        hidden.contains("anom:rust-search_unwind_table-wrong-fde\t2"),
+        "{hidden}"
+    );
+    assert!(hidden.contains("hdr:search-recovered\t1"), "{hidden}");
+    // At the last byte of the outer range a later start can be correct.
+    let overlap = records(&dir.write("overlap", &sample([0x100, 0x140, 0x180], 0x88)));
+    assert!(!overlap.contains("rust-search_unwind_table-"), "{overlap}");
+    assert!(!overlap.contains("hdr:search-recovered"), "{overlap}");
+}
+
+/// loongarch64-implicit-pcrel. LSB Core 5.0 §§10.6.1–2 and LoongArch
+/// DWARF ABI, "CIE". Only the corrected range lies in executable memory.
+#[test]
+fn search_audit_checks_both_implicit_relative_endpoints() {
+    let dir = TempDir::new("implicit");
+    let mut data = vec![1, 0x1b, 3, 0x3b];
+    for word in [16u32, 1, 0x80, 36] {
+        data.extend(word.to_le_bytes());
+    }
+    data.extend([12, 0, 0, 0, 0, 0, 0, 0, 3, 0, 1, 0x7c, 1, 0x0c, 3, 0]);
+    data.extend(20u32.to_le_bytes());
+    data.extend(20u32.to_le_bytes());
+    data.extend((0x80u64 - 44).to_le_bytes());
+    data.extend(16u64.to_le_bytes());
+    data.resize(0x90, 0);
+    let mut file = elf64(
+        |at| {
+            vec![
+                (PT_LOAD, at, 0x1000, 0x90, 0x90),
+                (PT_GNU_EH_FRAME, at, 0x1000, 20, 20),
+            ]
+        },
+        2,
+        &data,
+    );
+    // System V gABI §§4–5, e_machine = EM_LOONGARCH and PF_R | PF_X.
+    file[18..20].copy_from_slice(&258u16.to_le_bytes());
+    file[68] = 5;
+    let out = records(&dir.write("relative", &file));
+    assert!(out.contains("hdr:implicit-pcrel\t1"), "{out}");
+    assert!(out.contains("anom:eh-frame-hdr-entry-loc-mismatch\t1"));
+    assert!(out.contains("hdr:search-recovered\t2"), "{out}");
+    assert!(!out.contains("hdr:search-outside-exec"));
+    assert!(!out.contains("rust-search_unwind_table-miss"));
+}
+
+#[test]
+fn distinguishes_large_unsigned_cfa_offsets_from_truncated_operands() {
+    // DWARF 5 §§6.4.2.2, 7.6. Test the unsigned operand of def_cfa and
+    // def_cfa_offset at the boundary of the evaluator's signed representation.
+    let dir = TempDir::new("unsigned-cfa");
+    let sample = |prefix: &[u8], operand: &[u8]| {
+        let mut cie = [0u32, u32::MAX].map(u32::to_le_bytes).concat();
+        cie.extend_from_slice(&[1, 0, 1, 0x78, 16, 0x0c, 7, 8]);
+        cie.extend_from_slice(prefix);
+        cie.extend_from_slice(operand);
+        let len = (cie.len() - 4) as u32;
+        cie[..4].copy_from_slice(&len.to_le_bytes());
+        records(&dir.write("offset", &elf64_sections(&[(b".debug_frame", 1, &cie)])))
+    };
+    for op in [&[0x0c, 7][..], &[0x0e]] {
+        let max = [0xff; 9];
+        let mut fitting = max;
+        fitting[8] = 0x7f;
+        let ok = sample(op, &fitting);
+        assert!(!ok.contains("cfa-offset-out-of-range"), "{ok}");
+        let short = sample(op, &max);
+        assert!(short.contains("cfa-truncated-operand"), "{short}");
+        assert!(!short.contains("cfa-offset-out-of-range"), "{short}");
+        let wrapped = sample(op, &[&max[..], &[1]].concat());
+        assert!(
+            wrapped.contains("anom:cfa-offset-out-of-range\t1"),
+            "{wrapped}"
+        );
+        assert!(wrapped.contains("0xffffffffffffffff"), "{wrapped}");
+    }
 }

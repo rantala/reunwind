@@ -419,6 +419,18 @@ fn arm_exidx_entries_are_checked() {
         let index = table(entry(0, 0x100, None), entry(1, 0x110, Some(target)));
         arm_elf_with_extra(&index, Some(&[0x8101_b0b0]), Some((flags, kind)))
     };
+    // The extra section covers just the middle word of the larger one.
+    // Its start must not hide either a two-word entry or the final word.
+    let nested = |target| {
+        let index = table(entry(0, 0x100, None), entry(1, 0x110, Some(target)));
+        let words = [0x80b0_b0b0, 0x8101_b0b0, 0x80b0_b0b0];
+        let mut file = arm_elf_with_extra(&index, Some(&words), Some((2, 1)));
+        // System V gABI §4, Elf32_Shdr sh_addr and sh_offset.
+        let extra = 0x300 + 40 * 5;
+        file[extra + 12..extra + 16].copy_from_slice(&0x164u32.to_le_bytes());
+        file[extra + 16..extra + 20].copy_from_slice(&0x164u32.to_le_bytes());
+        file
+    };
     for (name, file, expected) in [
         ("inline", arm_elf(&inline, None), None),
         (
@@ -433,6 +445,8 @@ fn arm_exidx_entries_are_checked() {
         ),
         ("extab", arm_elf(&extab, one_more), None),
         ("split", split(0x164, 2, 1), None),
+        ("nested", nested(0x164), None),
+        ("after-nested", nested(0x168), None),
         (
             "crosses",
             split(0x160, 2, 1),

@@ -99,6 +99,17 @@ pub fn audit_exidx(
     // Keep section boundaries even when the linker places tables back to back.
     let mut extabs: Vec<_> = elf.sections.iter().filter(|s| s.is_arm_extab()).collect();
     extabs.sort_unstable_by_key(|s| s.addr);
+    // Discard contained sections. The predecessor will then have the
+    // furthest end of any single table starting at or before the entry.
+    let mut furthest = None;
+    extabs.retain(|s| {
+        let end = s.addr_end();
+        if furthest.is_some_and(|prev| end <= prev) {
+            return false;
+        }
+        furthest = Some(end);
+        true
+    });
     let n = size / 8;
     ctx.count("n:exidx", n);
     let mut prev: Option<u64> = None;

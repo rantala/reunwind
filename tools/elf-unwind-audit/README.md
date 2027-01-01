@@ -9,7 +9,8 @@ It decodes DWARF CFI in-process. It also checks Arm EHABI tables, executes
 their instructions and compares the result with any `.debug_frame` rows of the
 same functions. Each compact out-of-line entry must fit in one allocated,
 file-backed Arm exception table, including when a linker retains separate
-sections such as `.ARM.extab__lcxx_override`. GNU `readelf`
+sections such as `.ARM.extab__lcxx_override`. If tables overlap, a complete
+entry in either table qualifies. GNU `readelf`
 and LLVM `llvm-dwarfdump` provide optional CFI row comparisons. Pass
 `--no-readelf --no-llvm` to use only the audit CLI's parsers.
 
@@ -40,10 +41,12 @@ which reunwind does not support. Counters that start with `skip:` give
 their number.
 
 For indexed, nonempty FDEs the audit checks the first and last byte at
-the target address width. `hdr:search-recovered` counts endpoints that
-the remote search finds after the binary predecessor misses, including
-retries using a stale key’s displacement. The original structural
-diagnostics for mismatched keys remain visible.
+the target address width. `hdr:search-recovered` counts endpoints where
+the remote lookup succeeds but a plain binary search and unassisted FDE
+decode do not supply a covering record. This includes stale key retries
+and LoongArch64 records whose start needs index-assisted relocation,
+even when the predecessor points to the right record. The original
+structural diagnostics for mismatched keys remain visible.
 `rust-search_unwind_table-miss` counts remaining failures in executable
 ranges. Other endpoints are counted under `hdr:search-outside-exec`.
 

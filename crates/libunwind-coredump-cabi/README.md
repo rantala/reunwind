@@ -86,8 +86,9 @@ Two cases need additional handling with the pinned reference.
 - AArch64 signed frames require a PAC-capable kernel and CPU. The Rust
   companion reads the selected thread's instruction mask from
   `NT_ARM_PAC_MASK`. The pinned companion leaves its mask callback unset.
-  The reference fixture supplies the mask from the core for the signed
-  comparison. [Tracked difference](../../docs/deviations.md#coredump-aarch64-pac-mask-aadwarf64-41)
+  On PAC-capable systems the reference fixture supplies the mask from the
+  core for both `signed` and `signal`, since libc can sign return addresses
+  on the way to `raise`. [Tracked difference](../../docs/deviations.md#coredump-aarch64-pac-mask-aadwarf64-41)
 - The i386 direct-syscall signal case compares through the workload entry.
   In the additional libc `raise` case, the pinned walker can repeat a frame
   after the interrupted vDSO instruction. That comparison runs through

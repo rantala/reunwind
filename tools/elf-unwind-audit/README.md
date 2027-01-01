@@ -52,6 +52,12 @@ each program that exceeds the evaluator's signed range. It reports the
 instruction address, opcode and operand separately from malformed or
 truncated LEB128 encodings.
 
+For each external tool, `fdes-recognized` counts distinct records in
+its output. `fdes-compared` counts records for which both decoders
+supplied in-range rows within the comparison budget. It includes
+disagreements. Expression comparisons check rule kinds only, and
+`fdes-with-uncompared-expressions` counts those records.
+
 ## Run from the checkout
 
 To inspect a file without installing the CLI or use the repository's

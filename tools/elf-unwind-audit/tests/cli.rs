@@ -1009,15 +1009,21 @@ fn cie_omitted_personality_is_counted_as_omitted() {
 fn nonzero_oracle_exit_does_not_flush_partial_fde_or_report_missing() {
     let dir = TempDir::new("oracle-nonzero");
     let exe = std::env::current_exe().unwrap();
-    // Print heading + first FDE header (with partial rows, no blank line terminator) then exit 2.
-    let script = concat!(
-        "#!/bin/sh\n",
-        "readelf -wN --debug-dump=frames-interp -- \"$2\" | awk '",
-        "/^Contents of the \\.eh_frame section:/ { on = 1 } ",
-        "on { print; if ($0 ~ / FDE /) n++; if (n == 2) exit 2 } ",
-        "END { exit 2 }'\n",
-        "exit 2\n",
-    );
+    // Send real FDE headers without CIE defaults. The first FDE has no
+    // rows, the second exceeds the row budget and the third is cut off.
+    let script = r#"#!/bin/sh
+readelf "$@" | awk '
+    /^Contents of the \.eh_frame section:/ { on = 1; print }
+    on && / FDE / {
+        print
+        if (++n == 3) exit
+        if (n == 2) {
+            print "   LOC CFA"
+            for (i = 0; i < 4097; ++i) print "0000000000001000 rsp+8"
+        }
+    }'
+exit 2
+"#;
     let tool = dir.write("readelf-fail", script.as_bytes());
     fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_elf-unwind-audit"))
@@ -1031,6 +1037,17 @@ fn nonzero_oracle_exit_does_not_flush_partial_fde_or_report_missing() {
         text.contains("oracle:readelf-fail:nonzero-exit\t1"),
         "{text}"
     );
+    for counter in [
+        "fdes-recognized\t2",
+        "fdes-compared\t0",
+        "fde-without-rows\t1",
+        "fde-rows-truncated\t1",
+    ] {
+        assert!(
+            text.contains(&format!("oracle:readelf-fail:{counter}\n")),
+            "missing {counter}"
+        );
+    }
     assert!(!text.contains("fde-missing-in-oracle-output"), "{text}");
     assert!(!text.contains("no FDE recognized"), "{text}");
 }

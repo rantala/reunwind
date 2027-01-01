@@ -604,7 +604,9 @@ pub fn compare_all(
         let name = Path::new(&bin)
             .file_name()
             .map_or_else(|| bin.clone(), |n| n.to_string_lossy().into_owned());
-        let mut seen: HashSet<(Kind, u64)> = HashSet::new();
+        // The header can be recognized even when no rows can be compared.
+        // Count each section offset once, including repeated oracle output.
+        let mut seen: HashMap<(Kind, u64), bool> = HashMap::new();
         let mut kinds_printed: HashSet<Kind> = HashSet::new();
         let mut last_seen = None;
         let mut re = ReadelfParser::new(elf.machine);
@@ -612,10 +614,10 @@ pub fn compare_all(
         let mut on_fde = |ctx: &mut Ctx, o: OFde| {
             let Some(kind) = o.kind else { return };
             kinds_printed.insert(kind);
-            seen.insert((kind, o.off));
+            let compared = seen.entry((kind, o.off)).or_default();
             last_seen = Some((kind, o.off));
             let rust = by_off.get(&(kind, o.off)).copied();
-            compare_fde(ctx, &name, o, rust, is_readelf);
+            *compared |= compare_fde(ctx, &name, o, rust, is_readelf);
         };
         let status = run_streaming(&bin, &args, opts.oracle_timeout, |line| {
             let done = if is_readelf {
@@ -657,7 +659,7 @@ pub fn compare_all(
             // Without the end of the output, only look before the last FDE printed.
             let expected = kinds_printed.contains(kind)
                 && (complete || last_seen.is_none_or(|(k, last)| k != *kind || *off < last));
-            if expected && !seen.contains(&(*kind, *off)) {
+            if expected && !seen.contains_key(&(*kind, *off)) {
                 ctx.diff(
                     &name,
                     "fde-missing-in-oracle-output",
@@ -668,7 +670,11 @@ pub fn compare_all(
                 );
             }
         }
-        ctx.count(format!("oracle:{name}:fdes-compared"), seen.len() as u64);
+        ctx.count(format!("oracle:{name}:fdes-recognized"), seen.len() as u64);
+        ctx.count(
+            format!("oracle:{name}:fdes-compared"),
+            seen.values().filter(|&&compared| compared).count() as u64,
+        );
     }
 }
 
@@ -682,13 +688,15 @@ fn first_words(s: &str) -> String {
         .join(" ")
 }
 
+/// Return whether both decoders supplied in-range rows for comparison.
+/// The counter includes differing rows and comparisons of expression kinds.
 fn compare_fde(
     ctx: &mut Ctx,
     oracle: &str,
     mut o: OFde,
     rust: Option<(&FdeRec, &Image, &PointerBases)>,
     readelf: bool,
-) {
+) -> bool {
     let kind = o.kind.unwrap_or(Kind::Eh);
     let Some((f, img, bases)) = rust else {
         ctx.diff(
@@ -699,7 +707,7 @@ fn compare_fde(
             o.start,
             format!("oracle pc [{:#x},{:#x})", o.start, o.end),
         );
-        return;
+        return false;
     };
     if let Some(n) = o.unmapped.first() {
         ctx.diff(
@@ -710,7 +718,7 @@ fn compare_fde(
             o.start,
             String::new(),
         );
-        return;
+        return false;
     }
     if (o.start, o.end) != (f.info.start_ip, f.info.end_ip) {
         // llvm-dwarfdump prints 32-bit pc values truncated to the address size.
@@ -725,12 +733,12 @@ fn compare_fde(
                 o.start, o.end, f.info.start_ip, f.info.end_ip
             ),
         );
-        return;
+        return false;
     }
     if o.rows_truncated {
         ctx.count(format!("oracle:{oracle}:fde-rows-truncated"), 1);
         ctx.count(format!("oracle:{oracle}:incomplete"), 1);
-        return;
+        return false;
     }
     let (rrows, rust_truncated) = match rust_rows(f, img, bases) {
         Ok(r) => r,
@@ -743,17 +751,17 @@ fn compare_fde(
                 o.start,
                 format!("oracle printed {} rows", o.rows.len()),
             );
-            return;
+            return false;
         }
     };
     if rust_truncated {
         ctx.count(format!("oracle:{oracle}:fde-rows-truncated"), 1);
         ctx.count(format!("oracle:{oracle}:incomplete"), 1);
-        return;
+        return false;
     }
     if o.rows.is_empty() {
         ctx.count(format!("oracle:{oracle}:fde-without-rows"), 1);
-        return;
+        return false;
     }
     let (lo, hi) = (f.info.start_ip, f.info.end_ip);
     let orig_len = o.rows.len();
@@ -811,6 +819,7 @@ fn compare_fde(
     if !o.unparsed.is_empty() {
         ctx.count(format!("oracle:{oracle}:unparsed-values"), 1);
     }
+    !rrows.is_empty() && !orows.is_empty()
 }
 
 /// Remove differences that come from how readelf prints a row.

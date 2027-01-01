@@ -356,30 +356,73 @@ unsafe fn copy_name_impl(
     let cap = buf_len - 1;
     let mut len = 0usize;
     let mut readable = false;
-    let complete = loop {
-        let Some(addr) = name_addr.checked_add(len as u64) else {
-            break false;
-        };
-        // Probe the first byte on each page so even a missing terminator
-        // before a guard page produces a truncated prefix. Direct reads
-        // rely on the registrant keeping the name live until cancellation.
-        let byte = if !pinned || len == 0 || addr.is_multiple_of(mem_validate::MIN_PAGE_SIZE) {
-            let Some(byte) = mem_validate::read_u8(addr) else {
+    let complete = if !pinned && !cfg!(miri) {
+        let mut chunk_buf = [0u8; 128];
+        loop {
+            let Some(addr) = name_addr.checked_add(len as u64) else {
                 break false;
             };
-            byte
-        } else {
-            // SAFETY: The pinned C string is live and no earlier byte was
-            // NUL. A volatile byte load cannot widen past the terminator.
-            unsafe { (addr as *const u8).read_volatile() }
-        };
-        readable = true;
-        if byte == 0 || len == cap {
-            break byte == 0;
+            let space_left = cap - len;
+            let remaining = space_left + 1;
+            let Some(page_end) = (addr & !(mem_validate::MIN_PAGE_SIZE - 1))
+                .checked_add(mem_validate::MIN_PAGE_SIZE)
+            else {
+                break false;
+            };
+            let page_avail = (page_end - addr) as usize;
+            let chunk = remaining.min(chunk_buf.len()).min(page_avail);
+            if !mem_validate::read(addr, &mut chunk_buf[..chunk]) {
+                break false;
+            }
+            readable = true;
+            let slice = &chunk_buf[..chunk];
+            if let Some(pos) = slice.iter().position(|&b| b == 0) {
+                let copy = pos.min(space_left);
+                // SAFETY: `copy <= space_left`, `buf` holds `buf_len` writable bytes, and
+                // `chunk_buf` is a disjoint stack buffer.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(slice.as_ptr(), buf.cast::<u8>().add(len), copy);
+                }
+                len += copy;
+                break pos <= space_left;
+            }
+            let copy = chunk.min(space_left);
+            // SAFETY: `copy <= space_left`, `buf` holds `buf_len` writable bytes, and
+            // `chunk_buf` is a disjoint stack buffer.
+            unsafe {
+                core::ptr::copy_nonoverlapping(slice.as_ptr(), buf.cast::<u8>().add(len), copy);
+            }
+            len += copy;
+            if chunk > space_left {
+                break false;
+            }
         }
-        // SAFETY: len < cap and the caller provides buf_len writable bytes.
-        unsafe { buf.cast::<u8>().add(len).write(byte) };
-        len += 1;
+    } else {
+        loop {
+            let Some(addr) = name_addr.checked_add(len as u64) else {
+                break false;
+            };
+            // Probe the first byte on each page so even a missing terminator
+            // before a guard page produces a truncated prefix. Direct reads
+            // rely on the registrant keeping the name live until cancellation.
+            let byte = if !pinned || len == 0 || addr.is_multiple_of(mem_validate::MIN_PAGE_SIZE) {
+                let Some(byte) = mem_validate::read_u8(addr) else {
+                    break false;
+                };
+                byte
+            } else {
+                // SAFETY: The pinned C string is live and no earlier byte was
+                // NUL. A volatile byte load cannot widen past the terminator.
+                unsafe { (addr as *const u8).read_volatile() }
+            };
+            readable = true;
+            if byte == 0 || len == cap {
+                break byte == 0;
+            }
+            // SAFETY: len < cap and the caller provides buf_len writable bytes.
+            unsafe { buf.cast::<u8>().add(len).write(byte) };
+            len += 1;
+        }
     };
     // An empty or unreadable name lets the caller try ELF lookup, whatever
     // the buffer size. A one-byte output still reports a readable,
@@ -492,5 +535,139 @@ mod tests {
         };
         assert_eq!(rc, Some(UnwindError::Success.to_c_return()));
         assert_eq!(off, 5);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "calls process_vm_readv")]
+    fn copy_name_batched_handles_exact_truncation_empty_one_byte_and_pages() {
+        // SAFETY: All fields admit zero, including null links and union storage.
+        let mut entry: UnwDynInfo = unsafe { core::mem::zeroed() };
+        entry.format = UnwDynInfoFormat::Dynamic as i32;
+
+        static NAME: &[u8] = b"abcdef\0";
+        entry.u.pi.name_ptr = NAME.as_ptr() as UnwWord;
+        let mut buf = [0u8; 7];
+        assert_eq!(
+            // SAFETY: writable 7-byte buffer and live static string.
+            unsafe {
+                copy_name(
+                    &entry,
+                    0,
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    core::ptr::null_mut(),
+                )
+            },
+            Some(UnwindError::Success.to_c_return())
+        );
+        assert_eq!(&buf, b"abcdef\0");
+
+        let mut trunc = [0u8; 4];
+        assert_eq!(
+            // SAFETY: writable 4-byte buffer and live static string.
+            unsafe {
+                copy_name(
+                    &entry,
+                    0,
+                    trunc.as_mut_ptr().cast(),
+                    trunc.len(),
+                    core::ptr::null_mut(),
+                )
+            },
+            Some(UnwindError::NoMem.to_c_return())
+        );
+        assert_eq!(&trunc, b"abc\0");
+
+        let mut one = [0xffu8; 1];
+        assert_eq!(
+            // SAFETY: writable 1-byte buffer and live static string.
+            unsafe {
+                copy_name(
+                    &entry,
+                    0,
+                    one.as_mut_ptr().cast(),
+                    one.len(),
+                    core::ptr::null_mut(),
+                )
+            },
+            Some(UnwindError::NoMem.to_c_return())
+        );
+        assert_eq!(&one, b"\0");
+
+        static EMPTY: &[u8] = b"\0";
+        entry.u.pi.name_ptr = EMPTY.as_ptr() as UnwWord;
+        assert_eq!(
+            // SAFETY: writable 7-byte buffer and live empty string.
+            unsafe {
+                copy_name(
+                    &entry,
+                    0,
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    core::ptr::null_mut(),
+                )
+            },
+            None
+        );
+
+        #[cfg(not(miri))]
+        {
+            use core::ffi::{c_int, c_long, c_void};
+            use reunwind_os::mmap_pool;
+
+            // POSIX <unistd.h> / Linux sysconf(3) (30) and FreeBSD <unistd.h> (47);
+            // PROT_NONE is 0 on both Linux and FreeBSD (<sys/mman.h>).
+            const PROT_NONE: c_int = 0;
+            const SC_PAGESIZE: c_int = if cfg!(target_os = "freebsd") { 47 } else { 30 };
+            unsafe extern "C" {
+                fn sysconf(name: c_int) -> c_long;
+                fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
+            }
+
+            // SAFETY: sysconf accepts the page size selector.
+            let page =
+                usize::try_from(unsafe { sysconf(SC_PAGESIZE) }).expect("positive page size");
+            let start = mmap_pool::alloc_bytes(3 * page).expect("three anonymous pages");
+            // SAFETY: `start` is an initialized writable mapping of three pages. Both `copy_name`
+            // calls pass a live `entry` whose `name_ptr` points at valid readable bytes (`cross`
+            // spans two writable pages; `tail` stops at the `PROT_NONE` guard page) and writable
+            // stack output buffers (`out`/`out2`) with accurate lengths and null `offp`.
+            unsafe {
+                let cross = start.add(page - 4);
+                cross.copy_from_nonoverlapping(c"12345678".to_bytes_with_nul().as_ptr(), 9);
+                entry.u.pi.name_ptr = cross as UnwWord;
+                let mut out = [0u8; 16];
+                assert_eq!(
+                    copy_name(
+                        &entry,
+                        0,
+                        out.as_mut_ptr().cast(),
+                        out.len(),
+                        core::ptr::null_mut(),
+                    ),
+                    Some(UnwindError::Success.to_c_return())
+                );
+                assert_eq!(&out[..9], b"12345678\0");
+
+                let guard = start.add(2 * page);
+                let tail = guard.sub(5);
+                core::ptr::write_bytes(tail, b'x', 5);
+                assert_eq!(mprotect(guard.cast(), page, PROT_NONE), 0);
+                entry.u.pi.name_ptr = tail as UnwWord;
+                let mut out2 = [0u8; 16];
+                assert_eq!(
+                    copy_name(
+                        &entry,
+                        0,
+                        out2.as_mut_ptr().cast(),
+                        out2.len(),
+                        core::ptr::null_mut(),
+                    ),
+                    Some(UnwindError::NoMem.to_c_return())
+                );
+                assert_eq!(&out2[..6], b"xxxxx\0");
+                mmap_pool::free_bytes(start, 3 * page);
+            }
+        }
     }
 }

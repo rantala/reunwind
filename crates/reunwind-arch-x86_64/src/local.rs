@@ -501,14 +501,21 @@ unsafe fn find_phdr_proc_info(
         && matches!(indexed, Err(UnwindError::NoInfo))
     {
         // SAFETY: The caller keeps the same iterator and object live.
-        let found = unsafe { reunwind_os::local_dwarf::find_proc_fde_with_bases(ip, custom_iter) };
+        let found =
+            match unsafe { reunwind_os::local_dwarf::find_proc_fde_with_bases(ip, custom_iter) } {
+                Ok((fde, gp, _)) => Ok((fde, gp, 0)),
+                Err(UnwindError::StopUnwind) => Err(UnwindError::StopUnwind),
+                // This retry is speculative. An unrelated malformed record
+                // must not suppress the PLT and frame-pointer fallbacks.
+                Err(_) => Err(UnwindError::NoInfo),
+            };
         // SAFETY: The caller supplied writable output, as for the indexed path.
         return unsafe {
             reunwind_cabi_common::dwarf::write_table_proc_info(
                 pi,
                 format as c_int,
                 need_unwind_info,
-                found.map(|(fde, gp, _)| (fde, gp, 0)),
+                found,
             )
         };
     }

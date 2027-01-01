@@ -9,7 +9,8 @@
    (`overlapping-fdes`), an index with fewer pairs
    than it declares, raw extended-length records, and readable FDEs or CIEs
    before the advertised start of .eh_frame. Also check a custom iterator
-   with its own PT_DYNAMIC. scripts/diff-test.sh runs it against reunwind and, with --pinned,
+   with its own PT_DYNAMIC and a PLT step after a failed index retry.
+   scripts/diff-test.sh runs it against reunwind and, with --pinned,
    against the pinned reference: the pin returns -UNW_EINVAL for a pcrel table and
    -UNW_ENOINFO for swapped entries and after a nested FDE, and the raw record
    and out-of-range FDE and CIE cases are skipped. */
@@ -20,6 +21,8 @@
 #include <libunwind.h>
 #include <stdint.h>
 #include <string.h>
+
+#include "x86_64_context.h"
 
 /* LSB Core 5.0 §§10.5.1, 10.6.1–2. Two signed four-byte pairs follow
    the 12-byte prefix. The CIE and FDEs lie outside the supplied index. */
@@ -223,6 +226,43 @@ static void custom_got(void)
     unw_set_iterate_phdr_function(unw_local_addr_space, NULL);
 }
 
+/* eh-frame-hdr-scan-fallback: an unrelated bad record encountered
+   only on a retry must not block unw_step's lazy PLT fallback. */
+static void retry_miss_preserves_plt_step(void)
+{
+    /* AMD64 psABI §5.3.1, Figure 5.2. The PLT stub occupies the gap
+       between the functions. Its return address is on top of the stack. */
+    static const unsigned char plt[16] = {0xff,0x25,0,0,0,0,0x68,0,0,0,0,0xe9};
+    memset(image, 0, sizeof(image));
+    assert(lookup(PCREL, DATAREL, 0, HEADER) == 0);
+    memcpy(image + CODE + LENGTH, plt, sizeof(plt));
+    image[SECOND + 20] = 0xff; /* Length extends beyond PT_LOAD. */
+    unw_set_iterate_phdr_function(unw_local_addr_space, custom_headers);
+    unw_proc_info_t pi = {0};
+    unw_word_t base = (unw_word_t)image, ip = base + CODE + LENGTH;
+    assert(unw_get_proc_info_by_ip(unw_local_addr_space, base + CODE - 1, &pi, NULL) == -UNW_ENOINFO);
+    relative(12, CODE + LENGTH, DATAREL);
+    relative(20, NEXT + LENGTH, DATAREL);
+    assert(unw_get_proc_info_by_ip(unw_local_addr_space, ip, &pi, NULL) == -UNW_ENOINFO);
+    assert(unw_get_proc_info_by_ip(unw_local_addr_space, base + CODE - 1, &pi, NULL) == -UNW_ENOINFO);
+
+    unw_word_t caller = base + NEXT, result;
+    unw_context_t ctx;
+    unw_cursor_t cursor;
+    assert(unw_getcontext(&ctx) == 0);
+    CONTEXT_REGS(&ctx)[REG_RIP] = ip;
+    CONTEXT_REGS(&ctx)[REG_RSP] = (unw_word_t)&caller;
+    assert(unw_init_local2(&cursor, &ctx, UNW_INIT_SIGNAL_FRAME) == 0);
+    assert(unw_step(&cursor) == 1);
+    assert(unw_get_reg(&cursor, UNW_REG_IP, &result) == 0 && result == caller);
+    assert(unw_get_reg(&cursor, UNW_REG_SP, &result) == 0 && result == (unw_word_t)(&caller + 1));
+
+    /* A damaged primary record still reports its own error. */
+    image[FIRST] = 4; /* The CIE pointer consumes the entire record. */
+    assert(unw_get_proc_info_by_ip(unw_local_addr_space, ip, &pi, NULL) == -UNW_EBADFRAME);
+    unw_set_iterate_phdr_function(unw_local_addr_space, NULL);
+}
+
 int main(int argc, char **argv)
 {
     int pinned = argc == 2 && !strcmp(argv[1], "--pinned");
@@ -253,6 +293,7 @@ int main(int argc, char **argv)
         assert(lookup_image(HEADER) == -UNW_EBADFRAME);
         extended_records();
         custom_got();
+        retry_miss_preserves_plt_step();
     }
     return 0;
 }

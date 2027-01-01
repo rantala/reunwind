@@ -814,10 +814,14 @@ mod eh_hdr_tests {
         for padding in [0, 4] {
             let parsed = parse_eh_frame_hdr(&mem, HDR, HDR + HDR_SIZE + padding, &bases).unwrap();
             let bounds = Some((FRAME, HDR + buf.len() as u64));
-            assert_eq!(
-                parsed.find_fde(&mem, bounds, &bases, 0x41080),
-                Err(UnwindError::NoInfo)
-            );
+            // Below the first key the first record alone verifies that
+            // key. Neither that probe nor the gap justifies a scan.
+            for ip in [0x40fff, 0x41080] {
+                assert_eq!(
+                    parsed.find_fde(&mem, bounds, &bases, ip),
+                    Err(UnwindError::NoInfo)
+                );
+            }
         }
     }
 

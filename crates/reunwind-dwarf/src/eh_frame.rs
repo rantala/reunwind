@@ -289,7 +289,7 @@ pub fn search_remote_fde<M: MemoryAccess + ?Sized>(
         ip,
         bases.addr_size,
         |key, addr| {
-            let fde = parse_fde(mem, addr, None, bases)?;
+            let fde = parse_fde_within(mem, addr, 0..u64::MAX, false, Some(key), bases, &mut None)?;
             if key != fde.start_ip {
                 shifted.get_or_insert(ip.wrapping_add(key.wrapping_sub(fde.start_ip)));
             }
@@ -359,25 +359,26 @@ fn search_stale_index<M: MemoryAccess + ?Sized>(
     // has sorted, stale keys but intact FDE pointers. Without section
     // bounds we must never advance from one record to the next by length.
     let mut last_cie = None;
-    let mut resolve = |addr| {
-        let fde = parse_fde_within(mem, addr, records.clone(), false, bases, &mut last_cie)?;
+    let mut resolve = |key, addr| {
+        let fde = parse_fde_within(
+            mem,
+            addr,
+            records.clone(),
+            false,
+            Some(key),
+            bases,
+            &mut last_cie,
+        )?;
         covering(fde, ip)
     };
-    match search_entries_within(
-        count,
-        probe,
-        false,
-        || Ok(None),
-        &read,
-        |_, addr| resolve(addr),
-    ) {
+    match search_entries_within(count, probe, false, || Ok(None), &read, &mut resolve) {
         hit @ (Ok(_) | Err(UnwindError::StopUnwind)) => return hit,
         Err(_) if count > MAX_STALE_SCAN => return Err(UnwindError::NoInfo),
         Err(_) => {}
     }
     let mut best: Option<FdeInfo> = None;
     for idx in 0..count {
-        let fde = match read(idx).and_then(|(_, addr)| resolve(addr)) {
+        let fde = match read(idx).and_then(|(key, addr)| resolve(key, addr)) {
             Ok(fde) => fde,
             Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
             Err(_) => continue,
@@ -1000,8 +1001,15 @@ impl EhFrameHdr {
                 || Ok(Some(table.count)),
                 |idx| read_table_entry(mem, table, size, idx, &header_bases),
                 |key, addr| {
-                    let fde =
-                        parse_fde_within(mem, addr, records.clone(), false, bases, &mut None)?;
+                    let fde = parse_fde_within(
+                        mem,
+                        addr,
+                        records.clone(),
+                        false,
+                        Some(key),
+                        bases,
+                        &mut None,
+                    )?;
                     if key != fde.start_ip {
                         shifted.get_or_insert(ip.wrapping_add(key.wrapping_sub(fde.start_ip)));
                     }
@@ -1141,7 +1149,15 @@ pub fn parse_cie<M: MemoryAccess + ?Sized>(
     is_debug_frame: bool,
     bases: &PointerBases,
 ) -> Result<CieInfo, UnwindError> {
-    parse_cie_within(mem, cie_addr, u64::MAX, is_debug_frame, bases)
+    parse_cie_within(mem, cie_addr, u64::MAX, is_debug_frame, bases).map(|cie| cie.info)
+}
+
+#[derive(Copy, Clone)]
+struct ParsedCie {
+    info: CieInfo,
+    // Preserve the distinction between an omitted R and an explicit
+    // absolute encoding. Both normally decode as DW_EH_PE_absptr.
+    implicit_encoding: bool,
 }
 
 /// Parse a CIE at `cie_addr` whose record must end at or before `limit`, so that a corrupt
@@ -1152,7 +1168,7 @@ fn parse_cie_within<M: MemoryAccess + ?Sized>(
     limit: u64,
     is_debug_frame: bool,
     bases: &PointerBases,
-) -> Result<CieInfo, UnwindError> {
+) -> Result<ParsedCie, UnwindError> {
     let mut cur = cie_addr;
     let (cie_end, is_dwarf64) = read_initial_length(mem, &mut cur, limit)?;
 
@@ -1333,7 +1349,7 @@ fn parse_cie_within<M: MemoryAccess + ?Sized>(
         }
     }
 
-    Ok(CieInfo {
+    let info = CieInfo {
         version,
         addr_size,
         segment_size,
@@ -1348,6 +1364,10 @@ fn parse_cie_within<M: MemoryAccess + ?Sized>(
         handler,
         initial_insns_start: cur,
         initial_insns_end: cie_end,
+    };
+    Ok(ParsedCie {
+        info,
+        implicit_encoding: matches!(aug, b"" | b"zPL"),
     })
 }
 
@@ -1370,6 +1390,7 @@ pub fn parse_fde<M: MemoryAccess + ?Sized>(
         fde_addr,
         bounds,
         debug_frame.is_some(),
+        None,
         bases,
         &mut None,
     )
@@ -1377,7 +1398,7 @@ pub fn parse_fde<M: MemoryAccess + ?Sized>(
 
 /// The last CIE a walk parsed, with its address. The FDEs of one input section
 /// usually share a CIE, so a walk need not decode it again for each of them.
-type LastCie = Option<(u64, CieInfo)>;
+type LastCie = Option<(u64, ParsedCie)>;
 
 // Bound the record bytes, leaving indirect pointer targets (such as a
 // personality slot in the GOT) in the caller's address space.
@@ -1386,6 +1407,7 @@ fn parse_fde_within<M: MemoryAccess + ?Sized>(
     fde_addr: u64,
     bounds: core::ops::Range<u64>,
     is_debug_frame: bool,
+    index_key: Option<u64>,
     bases: &PointerBases,
     last_cie: &mut LastCie,
 ) -> Result<FdeInfo, UnwindError> {
@@ -1414,9 +1436,9 @@ fn parse_fde_within<M: MemoryAccess + ?Sized>(
         (cie_addr, fde_addr)
     };
 
-    let cie = match *last_cie {
+    let parsed = match *last_cie {
         // The record must still end before the limit for this FDE.
-        Some((addr, cie)) if addr == cie_addr && cie.initial_insns_end <= cie_limit => cie,
+        Some((addr, cie)) if addr == cie_addr && cie.info.initial_insns_end <= cie_limit => cie,
         _ => {
             let cie = parse_cie_within(mem, cie_addr, cie_limit, is_debug_frame, bases)?;
             *last_cie = Some((cie_addr, cie));
@@ -1424,6 +1446,7 @@ fn parse_fde_within<M: MemoryAccess + ?Sized>(
         }
     };
 
+    let cie = parsed.info;
     let mut fde_bases = *bases;
     fde_bases.addr_size = cie.addr_size;
 
@@ -1437,9 +1460,37 @@ fn parse_fde_within<M: MemoryAccess + ?Sized>(
         }
     }
 
-    let start_ip =
+    let place = cur;
+    let initial_location =
         read_encoded_pointer(mem, &mut cur, Some(fde_end), cie.fde_encoding, &fde_bases)?
             .ok_or(UnwindError::BadFrame)?;
+    let mut start_ip = initial_location;
+    // DEVIATION(loongarch64-implicit-pcrel, LSB 5.0 §10.6.1.2): Some
+    // LoongArch64 objects store a signed PC-relative displacement with
+    // no R augmentation. Only relocate when the index independently
+    // gives exactly that address and the CIE matches the producer.
+    // Why: libunwind (commit 80cf9885) treats the field as absolute
+    // and misses these functions in WeChat. Keep the unindexed decode
+    // and the original CFI coordinate system intact.
+    if let Some(key) = index_key
+        && key != initial_location
+        && initial_location != 0
+        && parsed.implicit_encoding
+        // DWARF 3 §6.4.1 and LoongArch DWARF ABI, "CIE". These
+        // producers use code and data alignment factors 1 and -4.
+        && cie.version == 3 && cie.addr_size == 8
+        && cie.return_addr_reg == 1 && cie.code_align_factor == 1 && cie.data_align_factor == -4
+        && place.checked_add_signed(initial_location as i64) == Some(key)
+        && cie.initial_insns_end - cie.initial_insns_start >= 3
+    {
+        // DWARF 5 §6.4.2.2, DW_CFA_def_cfa r3, 0.
+        let mut cfa = [0; 3];
+        match mem.read_bytes(cie.initial_insns_start, &mut cfa) {
+            Ok(()) if cfa == [0x0c, 3, 0] => start_ip = key,
+            Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+            _ => {}
+        }
+    }
 
     // Address range uses only the value format nibble (no pcrel/datarel/indirect, LSB Core 5.0 §10.6.1).
     let range_enc = cie.fde_encoding & DW_EH_PE_FORMAT_MASK;
@@ -1479,7 +1530,7 @@ fn parse_fde_within<M: MemoryAccess + ?Sized>(
         fde_addr,
         start_ip,
         end_ip,
-        initial_location: start_ip,
+        initial_location,
         expression_bias: 0,
         lsda,
         cie,
@@ -1596,6 +1647,7 @@ pub fn visit_section_fdes<M: MemoryAccess + ?Sized>(
                     rec_start,
                     section_start..section_end,
                     is_debug_frame,
+                    None,
                     bases,
                     &mut last_cie,
                 ) {
@@ -1801,6 +1853,80 @@ mod tests {
             out.push(0);
         }
         out
+    }
+
+    #[test]
+    fn implicit_pcrel_requires_both_the_cie_and_the_exact_index_key() {
+        // loongarch64-implicit-pcrel. LSB Core 5.0 §§10.6.1–2 and
+        // LoongArch DWARF ABI, "CIE". Include a nonzero load bias.
+        const BASE: u64 = 0x5555_0000_0000;
+        const PC: u64 = BASE + 0x200;
+        let bases = PointerBases::new_64(Some(BASE));
+        for aug in [b"".as_slice(), b"zPL", b"zR"] {
+            let mut image = std::vec![1, 0x1b, 3, 0x3b, 16, 0, 0, 0, 1, 0, 0, 0];
+            image.extend(0x200u32.to_le_bytes());
+            image.extend(0u32.to_le_bytes());
+            let cie = image.len();
+            image.extend([0; 8]);
+            image.push(3);
+            image.extend(aug);
+            image.extend([0, 1, 0x7c, 1]);
+            let ra = image.len() - 1;
+            match aug {
+                b"zPL" => image.extend([6, 0x1b, 4, 0, 0, 0, 0x1b]),
+                b"zR" => image.extend([1, 0]),
+                _ => {}
+            }
+            let cfa = image.len();
+            image.extend([0x0c, 3, 0]);
+            let addr = image.len() as u32;
+            image[cie] = addr as u8 - cie as u8 - 4;
+            image[16..20].copy_from_slice(&addr.to_le_bytes());
+            let raw = PC - BASE - u64::from(addr) - 8;
+            image.extend((20u32 + u32::from(!aug.is_empty())).to_le_bytes());
+            image.extend((addr + 4 - cie as u32).to_le_bytes());
+            image.extend(raw.to_le_bytes());
+            image.extend(16u64.to_le_bytes());
+            if !aug.is_empty() {
+                image.push(0);
+            }
+            let lookup = |bytes: &[u8], ip| {
+                let mem = SliceMemory::new(BASE, bytes);
+                let found = search_remote_fde(
+                    &mem,
+                    BASE + 12,
+                    1,
+                    BASE,
+                    TableFormat::Sdata4Segbase,
+                    ip,
+                    &bases,
+                );
+                let hdr = parse_eh_frame_hdr(&mem, BASE, BASE + 20, &bases).unwrap();
+                assert_eq!(found, hdr.find_fde(&mem, None, &bases, ip));
+                found
+            };
+            let mem = SliceMemory::new(BASE, &image);
+            let standalone = parse_fde(&mem, BASE + u64::from(addr), None, &bases).unwrap();
+            assert_eq!(standalone.start_ip, raw);
+            if aug == b"zR" {
+                assert_eq!(lookup(&image, PC), Err(UnwindError::NoInfo));
+                continue;
+            }
+            for ip in [PC, PC + 15] {
+                let found = lookup(&image, ip).unwrap();
+                assert_eq!(
+                    (found.start_ip, found.end_ip, found.initial_location),
+                    (PC, PC + 16, raw)
+                );
+            }
+            assert_eq!(lookup(&image, PC + 16), Err(UnwindError::NoInfo));
+            assert!(lookup(&image[..image.len() - 1], PC).is_err());
+            for at in [12, ra, cfa + 1] {
+                image[at] ^= 1;
+                assert_eq!(lookup(&image, PC + 1), Err(UnwindError::NoInfo));
+                image[at] ^= 1;
+            }
+        }
     }
 
     #[test]
@@ -3181,6 +3307,7 @@ mod tests {
                 0x1000 + fde_at,
                 0x1000..0x1000 + df_over.len() as u64,
                 true,
+                None,
                 &bases32,
                 &mut last_cie,
             ),
@@ -3208,6 +3335,7 @@ mod tests {
                 0x2000 + eh_fde_at as u64,
                 0x2000..0x2000 + eh64.len() as u64,
                 false,
+                None,
                 &bases64,
                 &mut last_cie,
             ),

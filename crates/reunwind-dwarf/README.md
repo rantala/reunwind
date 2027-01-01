@@ -89,6 +89,14 @@ a known index extent and a record covering the original PC. Ordinary
 gaps in a full index still cost a binary search and a few nearby entries.
 If the missed start fills the preceding window, a second binary search
 checks the first equal key for a covering FDE before a run of empty ones.
+
+Some LoongArch64 records omit the `R` augmentation but store a relative
+initial location. Indexed lookup recognizes the version 3 CIE, its
+alignment factors and the initial CFA rule for r3, and requires the signed
+displacement from the field to land exactly on the index key. Standalone
+`parse_fde` retains the absolute interpretation. The original field stays
+available as `initial_location` for row evaluation.
+
 The reader supports CIE versions 1, 3 and 4. DWARF 5 uses CIE version 4
 (§7.24). Other versions return `BadVersion`.
 The CIE's address size governs relocation of both `.debug_frame`

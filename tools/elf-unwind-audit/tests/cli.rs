@@ -1198,6 +1198,42 @@ fn search_audit_distinguishes_recovered_endpoints_from_misses() {
     );
 }
 
+/// loongarch64-implicit-pcrel. LSB Core 5.0 §§10.6.1–2 and LoongArch
+/// DWARF ABI, "CIE". Only the corrected range lies in executable memory.
+#[test]
+fn search_audit_checks_both_implicit_relative_endpoints() {
+    let dir = TempDir::new("implicit");
+    let mut data = vec![1, 0x1b, 3, 0x3b];
+    for word in [16u32, 1, 0x80, 36] {
+        data.extend(word.to_le_bytes());
+    }
+    data.extend([12, 0, 0, 0, 0, 0, 0, 0, 3, 0, 1, 0x7c, 1, 0x0c, 3, 0]);
+    data.extend(20u32.to_le_bytes());
+    data.extend(20u32.to_le_bytes());
+    data.extend((0x80u64 - 44).to_le_bytes());
+    data.extend(16u64.to_le_bytes());
+    data.resize(0x90, 0);
+    let mut file = elf64(
+        |at| {
+            vec![
+                (PT_LOAD, at, 0x1000, 0x90, 0x90),
+                (PT_GNU_EH_FRAME, at, 0x1000, 20, 20),
+            ]
+        },
+        2,
+        &data,
+    );
+    // System V gABI §§4–5, e_machine = EM_LOONGARCH and PF_R | PF_X.
+    file[18..20].copy_from_slice(&258u16.to_le_bytes());
+    file[68] = 5;
+    let out = records(&dir.write("relative", &file));
+    assert!(out.contains("hdr:implicit-pcrel\t1"), "{out}");
+    assert!(out.contains("anom:eh-frame-hdr-entry-loc-mismatch\t1"));
+    assert!(out.contains("hdr:search-recovered\t2"), "{out}");
+    assert!(!out.contains("hdr:search-outside-exec"));
+    assert!(!out.contains("rust-search_unwind_table-miss"));
+}
+
 #[test]
 fn distinguishes_large_unsigned_cfa_offsets_from_truncated_operands() {
     // DWARF 5 §§6.4.2.2, 7.6. Test the unsigned operand of def_cfa and

@@ -8,9 +8,9 @@ use std::path::{Component, Path, PathBuf};
 
 use reunwind_core::{ByteOrder, MemoryAccess, UnwindError};
 use reunwind_dwarf::{
-    CfiRegState, DebugFrameSection, FdeInfo, PointerBases, TableFormat, evaluate_cfi,
-    evaluate_cfi_ranges, parse_cie, parse_fde, read_encoded_pointer, read_encoded_scalar,
-    search_remote_fde, search_unwind_table_sized,
+    CfiRegState, DebugFrameSection, EhFrameHdr, FdeInfo, PointerBases, TableFormat, evaluate_cfi,
+    evaluate_cfi_ranges, parse_cie, parse_eh_frame_hdr, parse_fde, read_encoded_pointer,
+    read_encoded_scalar, search_remote_fde, search_unwind_table_sized,
 };
 
 use crate::cfi::{self, Kind, NRow, ProgCtx, RawRecord};
@@ -386,6 +386,11 @@ fn audit_elf(ctx: &mut Ctx, path: &Path, elf: &Elf, opts: &Opts) {
     if let Some((addr, size)) = eh_extent {
         match img.slice(addr, size) {
             Some(bytes) => {
+                let index = hdr_addr
+                    .filter(|_| elf.machine == elf::EM_LOONGARCH && elf.is64)
+                    .and_then(|h| {
+                        parse_eh_frame_hdr(&img, h, h.checked_add(hdr_size)?, &bases).ok()
+                    });
                 let s = audit_cfi_section(
                     ctx,
                     elf,
@@ -395,6 +400,7 @@ fn audit_elf(ctx: &mut Ctx, path: &Path, elf: &Elf, opts: &Opts) {
                     bytes,
                     bases,
                     None,
+                    index,
                     &exec,
                     &syms,
                 );
@@ -446,6 +452,7 @@ fn audit_elf(ctx: &mut Ctx, path: &Path, elf: &Elf, opts: &Opts) {
                     bytes,
                     dbases,
                     Some(dbg),
+                    None,
                     &exec,
                     &syms,
                 );
@@ -686,6 +693,7 @@ fn audit_cfi_section(
     bytes: &[u8],
     bases: PointerBases,
     debug: Option<DebugFrameSection>,
+    index: Option<EhFrameHdr>,
     exec: &[(u64, u64)],
     syms: &Syms,
 ) -> CfiSection {
@@ -801,7 +809,27 @@ fn audit_cfi_section(
                     }
                 }
                 match parse_fde(img, addr + off, debug, &bases) {
-                    Ok(info) => {
+                    Ok(mut info) => {
+                        // DEVIATION(loongarch64-implicit-pcrel, LSB 5.0 §10.6.1.2): Probe
+                        // the possible relative start. Only the indexed decoder can
+                        // confirm it, and it must select this very record. The field
+                        // follows the initial length and four-byte CIE pointer.
+                        if let Some(header) = &index
+                            && info.cie.fde_encoding == reunwind_dwarf::pe::DW_EH_PE_ABSPTR
+                            && let Some(pc) = info
+                                .fde_addr
+                                .checked_add(if dwarf64 { 16 } else { 8 })
+                                .and_then(|place| {
+                                    place.checked_add_signed(info.initial_location as i64)
+                                })
+                            && let Ok(found) = header.find_fde(img, None, &bases, pc)
+                            && found.fde_addr == info.fde_addr
+                            && found.start_ip == pc
+                            && found.start_ip != info.start_ip
+                        {
+                            info = found;
+                            ctx.count("hdr:implicit-pcrel", 1);
+                        }
                         let live =
                             audit_fde(ctx, elf, img, kind, addr, off, &info, &bases, exec, syms);
                         fdes.push(FdeRec {
@@ -1579,12 +1607,12 @@ fn audit_eh_frame_hdr(
                 format!("entry {i}: loc {loc:#x} fde {fde:#x}"),
                 &[],
             ),
-            Some(f) if f.info.start_ip != loc => ctx.anom(
+            Some(f) if f.info.initial_location != loc => ctx.anom(
                 "eh-frame-hdr-entry-loc-mismatch",
                 e,
                 format!(
                     "entry {i}: loc {loc:#x}, FDE initial location {:#x}",
-                    f.info.start_ip
+                    f.info.initial_location
                 ),
                 &[],
             ),
@@ -1623,8 +1651,8 @@ fn audit_eh_frame_hdr(
             }
             let covers = |addr| {
                 let fde = &by_addr.get(&addr).ok_or(UnwindError::BadFrame)?.info;
-                (fde.start_ip..fde.end_ip)
-                    .contains(&ip)
+                // Keep the baseline independent of index-assisted relocation.
+                (fde.start_ip == fde.initial_location && (fde.start_ip..fde.end_ip).contains(&ip))
                     .then_some(())
                     .ok_or(UnwindError::NoInfo)
             };

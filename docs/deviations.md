@@ -944,6 +944,14 @@ Without a leading 'z' a CIE has no augmentation data, and 'L', 'P' and 'R' may o
 
 Code: `crates/reunwind-dwarf/src/eh_frame.rs`
 
+## `loongarch64-implicit-pcrel` (LSB 5.0 §10.6.1.2)
+
+Some LoongArch64 objects store a signed PC-relative displacement with no R augmentation. Only relocate when the index independently gives exactly that address and the CIE matches the producer.
+
+**Why:** libunwind ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) treats the field as absolute and misses these functions in WeChat. Keep the unindexed decode and the original CFI coordinate system intact.
+
+Code: `crates/reunwind-dwarf/src/eh_frame.rs`, `tools/elf-unwind-audit/src/analyze.rs`
+
 ## `dwarf-expression-stack` (DWARF 5 §2.5.1)
 
 Allow 128 slots on the expression stack. The pinned 64-slot stack rejects the 70-slot CFA in `stack_mid` and perf loses the chain.

@@ -46,6 +46,12 @@ retries using a stale key’s displacement. The original structural
 diagnostics for mismatched keys remain visible.
 `rust-search_unwind_table-miss` counts remaining failures in executable
 ranges. Other endpoints are counted under `hdr:search-outside-exec`.
+
+On LoongArch64, `hdr:implicit-pcrel` counts records whose relative start
+the index confirms even though the CIE lacks an `R` augmentation. Both
+endpoints are probed at the corrected addresses. The raw mismatch still
+appears in `eh-frame-hdr-entry-loc-mismatch`.
+
 These are metadata probes. The audit skips executable section contents,
 so it cannot confirm instruction-dependent SVE epilogue recovery.
 

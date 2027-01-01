@@ -493,10 +493,13 @@ unsafe fn find_phdr_proc_info(
         },
     );
     // DEVIATION(eh-frame-hdr-scan-fallback, LSB 5.0 §10.6.2): If a
-    // missed index disagrees with its records, retry with object bounds.
-    // Why: The predecessor selected by libunwind (commit f020b240)
-    // can point to an earlier function in a shifted index.
-    if stale && matches!(indexed, Err(UnwindError::NoInfo)) {
+    // missed index disagrees with its records or has no predecessor,
+    // retry with the object's record bounds and pointer bases.
+    // Why: A forward shift can leave libunwind (commit f020b240)
+    // looking at an earlier function or below the first key.
+    if (stale || (first_start.is_none() && hdr.fde_count != 0))
+        && matches!(indexed, Err(UnwindError::NoInfo))
+    {
         // SAFETY: The caller keeps the same iterator and object live.
         let found = unsafe { reunwind_os::local_dwarf::find_proc_fde_with_bases(ip, custom_iter) };
         // SAFETY: The caller supplied writable output, as for the indexed path.

@@ -83,9 +83,11 @@ for a nearer covering FDE omitted from the index. It also scans on a miss
 when a decoded FDE disagrees with its index key. A caller supplying
 only the index has no bounds for a section scan. In that case
 `EhFrameHdr::find_fde` and `search_remote_fde` use the observed key
-displacement to retry the binary search. If that fails, they check each
-indexed record in tables of at most 1,024 entries. Both retries require
-a known index extent and a record covering the original PC. Ordinary
+displacement to retry the binary search. For a PC below the first key,
+they compare that key with its record to check for a forward shift.
+If the retry fails, they check each indexed record in tables of at most
+1,024 entries. Both retries require a known index extent and a record
+covering the original PC. Ordinary
 gaps in a full index still cost a binary search and a few nearby entries.
 If the missed start fills the preceding window, a second binary search
 checks the first equal key for a covering FDE before a run of empty ones.

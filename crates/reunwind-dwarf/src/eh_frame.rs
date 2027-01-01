@@ -267,6 +267,55 @@ pub fn search_remote_unwind_table_with_key<M: MemoryAccess + ?Sized, T>(
     }
 }
 
+#[derive(Default)]
+struct IndexProbe {
+    first_start: Option<u64>,
+    displacement: Option<u64>,
+}
+
+impl IndexProbe {
+    fn observe(&mut self, key: u64, fde: &FdeInfo) {
+        self.first_start.get_or_insert(fde.start_ip);
+        if key != fde.start_ip {
+            self.displacement
+                .get_or_insert(key.wrapping_sub(fde.start_ip));
+        }
+    }
+
+    // DEVIATION(eh-frame-hdr-scan-fallback, LSB 5.0 §10.6.2): If
+    // every key moved forward, there may be no predecessor to compare.
+    // Why: libunwind (commit f020b240) misses the leading functions in
+    // this case. Try just the first pair to establish a displacement.
+    fn check_first<M: MemoryAccess + ?Sized>(
+        &mut self,
+        mem: &M,
+        count: u64,
+        read: impl FnOnce(u64) -> Result<(u64, u64), UnwindError>,
+        records: core::ops::Range<u64>,
+        bases: &PointerBases,
+    ) -> Result<(), UnwindError> {
+        if self.first_start.is_some() || count == 0 {
+            return Ok(());
+        }
+        let first = read(0).and_then(|(key, addr)| {
+            let fde = parse_fde_within(mem, addr, records, false, Some(key), bases, &mut None)?;
+            Ok((key, fde))
+        });
+        match first {
+            Ok((key, fde)) => self.observe(key, &fde),
+            Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+            // An unreadable speculative record leaves the original miss intact.
+            Err(_) => {}
+        }
+        Ok(())
+    }
+
+    fn shifted_ip(&self, ip: u64, addr_size: u8) -> Option<u64> {
+        self.displacement
+            .map(|delta| ip.wrapping_add(delta) & crate::address_mask(addr_size))
+    }
+}
+
 /// Look up and parse a covering FDE in target memory. Unlike the low-level
 /// [search_remote_unwind_table], this can compare index keys with decoded
 /// record starts. A stale key permits a bounded retry within the index.
@@ -279,7 +328,7 @@ pub fn search_remote_fde<M: MemoryAccess + ?Sized>(
     ip: u64,
     bases: &PointerBases,
 ) -> Result<FdeInfo, UnwindError> {
-    let mut shifted = None;
+    let mut probe = IndexProbe::default();
     let result = search_remote_unwind_table_with_key(
         mem,
         table_data,
@@ -290,15 +339,16 @@ pub fn search_remote_fde<M: MemoryAccess + ?Sized>(
         bases.addr_size,
         |key, addr| {
             let fde = parse_fde_within(mem, addr, 0..u64::MAX, false, Some(key), bases, &mut None)?;
-            if key != fde.start_ip {
-                shifted.get_or_insert(ip.wrapping_add(key.wrapping_sub(fde.start_ip)));
-            }
+            probe.observe(key, &fde);
             covering(fde, ip)
         },
     );
-    let (Err(UnwindError::NoInfo), Some(probe)) = (result, shifted) else {
+    if !matches!(result, Err(UnwindError::NoInfo))
+        || (probe.first_start.is_some() && probe.displacement.is_none())
+        || entry_count == 0
+    {
         return result;
-    };
+    }
     let Some((frame, capacity)) = index_header(mem, table_data, base, format, bases.addr_size)?
     else {
         return result;
@@ -309,25 +359,23 @@ pub fn search_remote_fde<M: MemoryAccess + ?Sized>(
     } else {
         mask.saturating_add(1)
     };
-    search_stale_index(
-        entry_count.min(capacity),
-        ip,
-        probe & mask,
-        |idx| {
-            read_segbased_entry(
-                mem,
-                table_data,
-                format.entry_size(),
-                base,
-                format,
-                mask,
-                idx,
-            )
-        },
-        mem,
-        frame..end,
-        bases,
-    )
+    let read = |idx| {
+        read_segbased_entry(
+            mem,
+            table_data,
+            format.entry_size(),
+            base,
+            format,
+            mask,
+            idx,
+        )
+    };
+    let count = entry_count.min(capacity);
+    probe.check_first(mem, count, read, frame..end, bases)?;
+    let shifted = probe
+        .shifted_ip(ip, bases.addr_size)
+        .ok_or(UnwindError::NoInfo)?;
+    search_stale_index(count, ip, shifted, read, mem, frame..end, bases)
 }
 
 fn covering(fde: FdeInfo, ip: u64) -> Result<FdeInfo, UnwindError> {
@@ -992,14 +1040,14 @@ impl EhFrameHdr {
             };
             let size =
                 table_entry_size(table.encoding, bases.addr_size).ok_or(UnwindError::NoInfo)?;
-            let mut first_start = None;
-            let mut shifted = None;
+            let mut probe = IndexProbe::default();
+            let read = |idx| read_table_entry(mem, table, size, idx, &header_bases);
             let result = search_entries_within(
                 table.count,
                 ip,
                 table.is_complete(),
                 || Ok(Some(table.count)),
-                |idx| read_table_entry(mem, table, size, idx, &header_bases),
+                read,
                 |key, addr| {
                     let fde = parse_fde_within(
                         mem,
@@ -1010,23 +1058,17 @@ impl EhFrameHdr {
                         bases,
                         &mut None,
                     )?;
-                    if key != fde.start_ip {
-                        shifted.get_or_insert(ip.wrapping_add(key.wrapping_sub(fde.start_ip)));
-                    }
-                    first_start.get_or_insert(fde.start_ip);
+                    probe.observe(key, &fde);
                     covering(fde, ip)
                 },
             );
-            if let (None, Err(UnwindError::NoInfo), Some(probe)) = (scan_range, result, shifted) {
-                return search_stale_index(
-                    table.count,
-                    ip,
-                    probe & crate::address_mask(bases.addr_size),
-                    |idx| read_table_entry(mem, table, size, idx, &header_bases),
-                    mem,
-                    records,
-                    bases,
-                );
+            if matches!(result, Err(UnwindError::NoInfo)) {
+                probe.check_first(mem, table.count, read, records.clone(), bases)?;
+                if scan_range.is_none()
+                    && let Some(shifted) = probe.shifted_ip(ip, bases.addr_size)
+                {
+                    return search_stale_index(table.count, ip, shifted, read, mem, records, bases);
+                }
             }
             // DEVIATION(eh-frame-hdr-scan-fallback, LSB 5.0 §10.6.2): A
             // short count can leave a sorted index with a complete pair
@@ -1040,13 +1082,14 @@ impl EhFrameHdr {
                 // index may hide a wider FDE at the missed start. Verify an
                 // enclosing match when the caller supplied record bounds.
                 Ok(fde)
-                    if scan_range.is_some() && first_start.is_some_and(|s| fde.start_ip < s) =>
+                    if scan_range.is_some()
+                        && probe.first_start.is_some_and(|s| fde.start_ip < s) =>
                 {
                     UnwindError::NoInfo
                 }
                 Ok(fde) => return Ok(fde),
                 Err(UnwindError::NoInfo)
-                    if shifted.is_none()
+                    if probe.displacement.is_none()
                         && table.count != 0
                         && table.declared_count == table.capacity =>
                 {
@@ -1699,6 +1742,9 @@ pub fn visit_section_fdes<M: MemoryAccess + ?Sized>(
 }
 
 #[cfg(test)]
+mod index_tests;
+
+#[cfg(test)]
 mod tests {
     extern crate std;
 
@@ -1856,97 +1902,32 @@ mod tests {
     }
 
     #[test]
-    fn implicit_pcrel_requires_both_the_cie_and_the_exact_index_key() {
-        // loongarch64-implicit-pcrel. LSB Core 5.0 §§10.6.1–2 and
-        // LoongArch DWARF ABI, "CIE". Include a nonzero load bias.
-        const BASE: u64 = 0x5555_0000_0000;
-        const PC: u64 = BASE + 0x200;
-        let bases = PointerBases::new_64(Some(BASE));
-        for aug in [b"".as_slice(), b"zPL", b"zR"] {
-            let mut image = std::vec![1, 0x1b, 3, 0x3b, 16, 0, 0, 0, 1, 0, 0, 0];
-            image.extend(0x200u32.to_le_bytes());
-            image.extend(0u32.to_le_bytes());
-            let cie = image.len();
-            image.extend([0; 8]);
-            image.push(3);
-            image.extend(aug);
-            image.extend([0, 1, 0x7c, 1]);
-            let ra = image.len() - 1;
-            match aug {
-                b"zPL" => image.extend([6, 0x1b, 4, 0, 0, 0, 0x1b]),
-                b"zR" => image.extend([1, 0]),
-                _ => {}
-            }
-            let cfa = image.len();
-            image.extend([0x0c, 3, 0]);
-            let addr = image.len() as u32;
-            image[cie] = addr as u8 - cie as u8 - 4;
-            image[16..20].copy_from_slice(&addr.to_le_bytes());
-            let raw = PC - BASE - u64::from(addr) - 8;
-            image.extend((20u32 + u32::from(!aug.is_empty())).to_le_bytes());
-            image.extend((addr + 4 - cie as u32).to_le_bytes());
-            image.extend(raw.to_le_bytes());
-            image.extend(16u64.to_le_bytes());
-            if !aug.is_empty() {
-                image.push(0);
-            }
-            let lookup = |bytes: &[u8], ip| {
-                let mem = SliceMemory::new(BASE, bytes);
-                let found = search_remote_fde(
-                    &mem,
-                    BASE + 12,
-                    1,
-                    BASE,
-                    TableFormat::Sdata4Segbase,
-                    ip,
-                    &bases,
-                );
-                let hdr = parse_eh_frame_hdr(&mem, BASE, BASE + 20, &bases).unwrap();
-                assert_eq!(found, hdr.find_fde(&mem, None, &bases, ip));
-                found
-            };
-            let mem = SliceMemory::new(BASE, &image);
-            let standalone = parse_fde(&mem, BASE + u64::from(addr), None, &bases).unwrap();
-            assert_eq!(standalone.start_ip, raw);
-            if aug == b"zR" {
-                assert_eq!(lookup(&image, PC), Err(UnwindError::NoInfo));
-                continue;
-            }
-            for ip in [PC, PC + 15] {
-                let found = lookup(&image, ip).unwrap();
-                assert_eq!(
-                    (found.start_ip, found.end_ip, found.initial_location),
-                    (PC, PC + 16, raw)
-                );
-            }
-            assert_eq!(lookup(&image, PC + 16), Err(UnwindError::NoInfo));
-            assert!(lookup(&image[..image.len() - 1], PC).is_err());
-            for at in [12, ra, cfa + 1] {
-                image[at] ^= 1;
-                assert_eq!(lookup(&image, PC + 1), Err(UnwindError::NoInfo));
-                image[at] ^= 1;
-            }
-        }
-    }
-
-    #[test]
     fn displaced_records_are_bounded_by_the_index() {
         // eh-frame-hdr-scan-fallback, overlapping-fdes. The first
-        // record is not indexed. The fourth record is truncated.
-        let mut bytes = section_with(&[(0x1042, 4), (0x1000, 0x100), (0x1040, 8), (0x2000, 8)]);
+        // record is not indexed. The fifth record is truncated.
+        // List equal starts in reverse order, then an enclosing range.
+        let mut bytes = section_with(&[
+            (0x1042, 4),
+            (0x1000, 0x100),
+            (0x1040, 8),
+            (0x1040, 7),
+            (0x2000, 8),
+        ]);
         bytes.pop();
         let mem = SliceMemory::new(0, &bytes);
         let bases = PointerBases::new_64(None);
         let lookup = |ip, error| {
             search_stale_index(
-                4,
+                6,
                 ip,
                 0,
                 |i| match i {
                     0 => Ok((1, 42)),
-                    1 => Ok((2, 92)),
-                    2 => Ok((3, 67)),
-                    3 => Err(error),
+                    1 => Ok((2, 117)),
+                    2 => Ok((3, 92)),
+                    3 => Ok((4, 67)),
+                    4 => Ok((5, 42)),
+                    5 => Err(error),
                     _ => panic!("read past the index"),
                 },
                 &mem,
@@ -1954,10 +1935,8 @@ mod tests {
                 &bases,
             )
         };
-        assert_eq!(
-            lookup(0x1043, UnwindError::BadFrame).unwrap().start_ip,
-            0x1040
-        );
+        let best = lookup(0x1043, UnwindError::BadFrame).unwrap();
+        assert_eq!((best.start_ip, best.fde_addr), (0x1040, 67));
         assert_eq!(
             lookup(0x1048, UnwindError::BadFrame).unwrap().start_ip,
             0x1000

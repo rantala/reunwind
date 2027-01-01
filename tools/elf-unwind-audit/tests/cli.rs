@@ -1180,12 +1180,17 @@ fn search_audit_distinguishes_recovered_endpoints_from_misses() {
         !recovered.contains("rust-search_unwind_table-miss"),
         "{recovered}"
     );
-    let shifted = records(&dir.write("shifted", &sample(0x70, 0x80)));
-    assert!(shifted.contains("hdr:search-recovered\t2"), "{shifted}");
-    assert!(shifted.contains("anom:eh-frame-hdr-entry-loc-mismatch\t2"));
-    assert!(!shifted.contains("rust-search_unwind_table-miss"));
-    // Below the very first key, there is no predecessor to prove a mismatch.
-    let missed = records(&dir.write("before-first", &sample(0x90, 0x80)));
+    for key in [0x70, 0x90] {
+        let shifted = records(&dir.write(&format!("shifted-{key}"), &sample(key, 0x80)));
+        assert!(shifted.contains("hdr:search-recovered\t2"), "{shifted}");
+        assert!(shifted.contains("anom:eh-frame-hdr-entry-loc-mismatch\t2"));
+        assert!(!shifted.contains("rust-search_unwind_table-miss"));
+    }
+    // A concrete error in the selected FDE must still be visible.
+    let mut broken = sample(0x80, 0x80);
+    let data = broken.last_chunk_mut::<0x90>().unwrap();
+    data[24..28].copy_from_slice(&0x200u32.to_le_bytes());
+    let missed = records(&dir.write("unreadable", &broken));
     assert!(
         missed.contains("anom:rust-search_unwind_table-miss\t2"),
         "{missed}"

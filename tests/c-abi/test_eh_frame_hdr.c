@@ -4,8 +4,9 @@
 /* x86-64 .eh_frame_hdr fixture for the local libunwind.so.11. It supplies
    unw_get_proc_info_in_range directly, bypassing perf, which discards the table
    encoding, with independently encoded pointers and table pairs
-   (`eh-frame-hdr-encodings`), swapped and shifted keys (`eh-frame-hdr-scan-fallback`), nested
-   and duplicate-start records (`overlapping-fdes`), an index with fewer pairs
+   (`eh-frame-hdr-encodings`), swapped pairs and keys shifted past the first PC
+   (`eh-frame-hdr-scan-fallback`), nested and duplicate-start records
+   (`overlapping-fdes`), an index with fewer pairs
    than it declares, raw extended-length records, and readable FDEs or CIEs
    before the advertised start of .eh_frame. Also check a custom iterator
    with its own PT_DYNAMIC. scripts/diff-test.sh runs it against reunwind and, with --pinned,
@@ -204,11 +205,17 @@ static void custom_got(void)
     assert(unw_get_proc_info_by_ip(unw_local_addr_space, start + 1, &pi, NULL) == 0);
     assert(pi.start_ip == start && pi.end_ip == start + LENGTH);
     assert(pi.gp == (unw_word_t)image + GOT);
-    /* eh-frame-hdr-scan-fallback: the local iterator supplies object
-       bounds. The table alone cannot justify scanning past its end. */
+    /* eh-frame-hdr-scan-fallback: only the local iterator supplies
+       the GOT needed to interpret these data-relative FDEs. */
     relative(12, CODE + LENGTH, DATAREL);
     relative(20, NEXT + LENGTH, DATAREL);
     assert(lookup_image(HEADER) == -UNW_ENOINFO);
+    memset(&pi, 0, sizeof(pi));
+    assert(unw_get_proc_info_by_ip(unw_local_addr_space, start + 1, &pi, NULL) == 0);
+    assert(pi.start_ip == start && pi.end_ip == start + LENGTH);
+    assert(pi.gp == (unw_word_t)image + GOT);
+    /* No predecessor when the first key moved above this PC. */
+    start = (unw_word_t)image + CODE;
     memset(&pi, 0, sizeof(pi));
     assert(unw_get_proc_info_by_ip(unw_local_addr_space, start + 1, &pi, NULL) == 0);
     assert(pi.start_ip == start && pi.end_ip == start + LENGTH);
@@ -226,6 +233,13 @@ int main(int argc, char **argv)
     assert(lookup(PCREL, PCREL, 0, HEADER) == (pinned ? -UNW_EINVAL : 0));
     /* eh-frame-hdr-scan-fallback: the binary predecessor misses NEXT. */
     assert(lookup(PCREL, DATAREL, 1, HEADER) == (pinned ? -UNW_ENOINFO : 0));
+    /* eh-frame-hdr-scan-fallback: both functions start before the
+       first shifted key. The index alone still names both FDEs. */
+    assert(lookup(PCREL, DATAREL, 0, HEADER) == 0);
+    relative(12, CODE + 64, DATAREL);
+    relative(20, NEXT + 64, DATAREL);
+    assert(lookup_at(CODE, HEADER) == (pinned ? -UNW_ENOINFO : 0));
+    assert(lookup_at(NEXT, HEADER) == (pinned ? -UNW_ENOINFO : 0));
     nested_records(pinned);
     equal_starts(pinned);
     truncated_index();

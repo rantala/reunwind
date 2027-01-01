@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
-use reunwind_core::{ByteOrder, MemoryAccess, UnwindError};
+use reunwind_core::{ByteOrder, MemoryAccess};
 use reunwind_dwarf::{
     CfiRegState, DebugFrameSection, EhFrameHdr, FdeInfo, PointerBases, TableFormat, evaluate_cfi,
     evaluate_cfi_ranges, parse_cie, parse_eh_frame_hdr, parse_fde, read_encoded_pointer,
@@ -1649,22 +1649,23 @@ fn audit_eh_frame_hdr(
                 ctx.count("hdr:search-outside-exec", 1);
                 continue;
             }
-            let covers = |addr| {
-                let fde = &by_addr.get(&addr).ok_or(UnwindError::BadFrame)?.info;
-                // Keep the baseline independent of index-assisted relocation.
-                (fde.start_ip == fde.initial_location && (fde.start_ip..fde.end_ip).contains(&ip))
-                    .then_some(())
-                    .ok_or(UnwindError::NoInfo)
-            };
+            // overlapping-fdes, DWARF 5 §6.4.1. This FDE covers the PC,
+            // so an earlier start cannot be the nearest match. A later
+            // start is valid at the last byte of an enclosing range.
             let raw =
                 search_unwind_table_sized(img, table, count, hdr, format, ip, bases.addr_size);
-            if raw.and_then(covers).is_ok() {
+            if let Ok(addr) = raw
+                && let Some(candidate) = by_addr.get(&addr)
+                // Keep the baseline independent of index-assisted relocation.
+                && candidate.info.start_ip == candidate.info.initial_location
+                && candidate.info.start_ip >= f.info.start_ip
+                && (candidate.info.start_ip..candidate.info.end_ip).contains(&ip)
+            {
                 continue;
             }
             // On a miss, run the same record-aware lookup as remote unwinding.
-            let result = search_remote_fde(img, table, count, hdr, format, ip, bases);
-            if let Err(error) = result {
-                ctx.anom(
+            match search_remote_fde(img, table, count, hdr, format, ip, bases) {
+                Err(error) => ctx.anom(
                     "rust-search_unwind_table-miss",
                     ip,
                     format!(
@@ -1672,9 +1673,17 @@ fn audit_eh_frame_hdr(
                         f.off, f.info.start_ip, f.info.end_ip
                     ),
                     &[],
-                );
-            } else {
-                ctx.count("hdr:search-recovered", 1);
+                ),
+                Ok(found) if found.start_ip < f.info.start_ip => ctx.anom(
+                    "rust-search_unwind_table-wrong-fde",
+                    ip,
+                    format!(
+                        "FDE@{:#x} [{:#x},{:#x}) remote returned [{:#x},{:#x})",
+                        f.off, f.info.start_ip, f.info.end_ip, found.start_ip, found.end_ip
+                    ),
+                    &[],
+                ),
+                Ok(_) => ctx.count("hdr:search-recovered", 1),
             }
         }
     }

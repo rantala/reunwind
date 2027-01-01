@@ -41,14 +41,18 @@ which reunwind does not support. Counters that start with `skip:` give
 their number.
 
 For indexed, nonempty FDEs the audit checks the first and last byte at
-the target address width. `hdr:search-recovered` counts endpoints where
+the target address width. A covering record must start at or after the
+start of the probed FDE. This rejects an outer function at a nested
+function's entry while allowing a nested function at the last byte
+of an outer one. `hdr:search-recovered` counts endpoints where
 the remote lookup succeeds but a plain binary search and unassisted FDE
 decode do not supply a covering record. This includes stale key retries
 and LoongArch64 records whose start needs index-assisted relocation,
 even when the predecessor points to the right record. The original
 structural diagnostics for mismatched keys remain visible.
-`rust-search_unwind_table-miss` counts remaining failures in executable
-ranges. Other endpoints are counted under `hdr:search-outside-exec`.
+`rust-search_unwind_table-miss` counts failed remote lookups in executable
+ranges. `rust-search_unwind_table-wrong-fde` flags a returned record that
+starts too early. Other endpoints are counted under `hdr:search-outside-exec`.
 
 On LoongArch64, `hdr:implicit-pcrel` counts records whose relative start
 the index confirms even though the CIE lacks an `R` augmentation. Both

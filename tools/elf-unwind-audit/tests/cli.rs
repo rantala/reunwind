@@ -1217,6 +1217,60 @@ fn search_audit_distinguishes_recovered_endpoints_from_misses() {
     );
 }
 
+/// overlapping-fdes, eh-frame-hdr-scan-fallback. A predecessor or a
+/// neighboring record can cover the PC with the outer function's rows.
+#[test]
+fn search_audit_rejects_an_outer_function_for_a_nested_endpoint() {
+    let dir = TempDir::new("nested-search");
+    let sample = |keys: [u32; 3], outer_len| {
+        // LSB Core 5.0 §§10.6.1–2. Three data-relative pairs, a zR CIE
+        // and three PC-relative FDEs (DWARF 5 §6.4.1).
+        let mut data = vec![1, 0x1b, 3, 0x3b];
+        for word in [32, 3, keys[0], 56, keys[1], 76, keys[2], 96] {
+            data.extend(word.to_le_bytes());
+        }
+        data.extend([
+            16, 0, 0, 0, 0, 0, 0, 0, 1, b'z', b'R', 0, 1, 0x78, 16, 1, 0x1b, 0x0c, 7, 8,
+        ]);
+        for (start, len) in [(0x100, outer_len), (0x140, 16), (0x180, 16)] {
+            let at = data.len() as u32;
+            for word in [16, at + 4 - 36, start - (at + 8), len, 0] {
+                data.extend(word.to_le_bytes());
+            }
+        }
+        data.resize(0x200, 0);
+        let mut file = elf64(
+            |at| {
+                vec![
+                    (PT_LOAD, at, 0x1000, 0x200, 0x200),
+                    (PT_GNU_EH_FRAME, at, 0x1000, 36, 36),
+                ]
+            },
+            2,
+            &data,
+        );
+        file[68] = 5; // gABI §5, PF_R | PF_X.
+        file
+    };
+    // Both endpoints of the first nested function select the covering
+    // outer FDE in the raw search. All six endpoints need recovery.
+    let shifted = records(&dir.write("shifted", &sample([0x120, 0x160, 0x1a0], 0x100)));
+    assert!(shifted.contains("hdr:search-recovered\t6"), "{shifted}");
+    assert!(!shifted.contains("rust-search_unwind_table-"), "{shifted}");
+    // With only the last key shifted, neither the predecessor nor
+    // the enclosing neighbor reveals a displacement at the last start.
+    let hidden = records(&dir.write("hidden", &sample([0x100, 0x140, 0x1a0], 0x100)));
+    assert!(
+        hidden.contains("anom:rust-search_unwind_table-wrong-fde\t2"),
+        "{hidden}"
+    );
+    assert!(hidden.contains("hdr:search-recovered\t1"), "{hidden}");
+    // At the last byte of the outer range a later start can be correct.
+    let overlap = records(&dir.write("overlap", &sample([0x100, 0x140, 0x180], 0x88)));
+    assert!(!overlap.contains("rust-search_unwind_table-"), "{overlap}");
+    assert!(!overlap.contains("hdr:search-recovered"), "{overlap}");
+}
+
 /// loongarch64-implicit-pcrel. LSB Core 5.0 §§10.6.1–2 and LoongArch
 /// DWARF ABI, "CIE". Only the corrected range lies in executable memory.
 #[test]

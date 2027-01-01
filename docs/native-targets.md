@@ -71,9 +71,9 @@ Ubuntu's `libc6:i386`, because its ptrace and coredump tests run on the host.
 QEMU user mode builds its own signal frames and has no ptrace. To check
 both against a real kernel, run the cross-built tests in a full-system VM.
 [`qemu-vm.sh`](../scripts/qemu-vm.sh) boots Ubuntu 24.04 kernels for Armv7,
-AArch64 with 4 KiB or 64 KiB pages, RV64 and s390x. No KVM is needed. It
-[builds a kernel](#guests-with-their-own-kernel) for LoongArch64 and for
-AArch64 with SME. For example, with the AArch64 cross tools and `qemu-system-aarch64`:
+AArch64 with 4 KiB or 64 KiB pages, RV64 and s390x. No KVM is needed. Set
+`KERNEL_SOURCE` to [build a kernel](#guests-with-their-own-kernel) for any
+guest, including `aarch64-max`, `loongarch64` and `x86_64`, which require it. For example, with the AArch64 cross tools and `qemu-system-aarch64`:
 
 ```sh
 ./scripts/qemu-vm.sh prepare aarch64
@@ -100,11 +100,14 @@ Linux 6.8 (RV64: 7.0). So did the vDSO lookups, with 4 KiB and 64 KiB pages.
 #### Guests with their own kernel
 
 Ubuntu has no LoongArch64 kernel, and its AArch64 kernels have SME disabled.
-For the `loongarch64` and `aarch64-max` guests, `prepare` builds a small
-kernel from `KERNEL_SOURCE` with the options in
-[`qemu-vm.config`](../scripts/qemu-vm.config). This takes about four minutes
-with four cores. The LoongArch64 guest also needs a static BusyBox and UEFI
-firmware, such as Ubuntu 25.04's `qemu-efi-loongarch64`. QEMU 8.2 accepts
+Setting `KERNEL_SOURCE` makes `prepare` build a minimal kernel for any guest
+(`arm`, `aarch64`, `aarch64-64k`, `aarch64-max`, `loongarch64`, `riscv64`,
+`s390x` or `x86_64`) with the shared options in
+[`qemu-vm.config`](../scripts/qemu-vm.config) and guest-specific options
+selected in `qemu-vm.sh`. Override the compiler with `KERNEL_CC`. This takes
+about four minutes with four cores. The `loongarch64` guest downloads Debian
+`sid`'s `busybox-static` automatically when `BUSYBOX` is unset, and needs UEFI
+firmware such as Ubuntu 25.04+'s `qemu-efi-loongarch64`. QEMU 8.2 accepts
 only the first 4 MiB of that file. The rest is padding.
 
 ```sh
@@ -488,9 +491,11 @@ per dump. It passes an anonymous sparse ELF file to the core reader
 through `/proc/self/fd`. The parent removes the socket even if the
 collector aborts or times out.
 
-Use a disposable x86-64 guest for the live test. The kernel setting below
-affects every process in that guest. Copy the staged `bin/coredump-records`
-and `lib/` into the guest, keep the executable unstripped and run these
+Use a disposable x86-64 guest (such as `qemu-vm.sh`'s `x86_64` guest built
+with `KERNEL_SOURCE` pointing to Linux 7.4 or newer) for the live test. The
+kernel setting below affects every process in that guest. Copy the staged
+`bin/coredump-records` and `lib/` into the guest (or pass the staging directory
+to `qemu-vm.sh start x86_64`), keep the executable unstripped and run these
 commands from the staging directory as root with a writable `/tmp`.
 
 ```sh

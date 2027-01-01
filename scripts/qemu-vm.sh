@@ -21,13 +21,15 @@
 #                                          ARM_COMPAT_RUNNER: LIBDIR PROGRAM
 #
 # Guests: arm, aarch64, aarch64-64k (64 KiB pages), aarch64-max (SVE and SME), loongarch64,
-# riscv64 and s390x. The aarch64 guest also runs armhf programs. Files are kept in QEMU_VM_DIR
-# (default: target/qemu-vm).
+# riscv64, s390x and x86_64. The aarch64 guest also runs armhf programs. Files are kept in
+# QEMU_VM_DIR (default: target/qemu-vm).
 # Needs curl, cpio, dpkg-deb, modprobe, zstd and the qemu-system emulator.
 #
-# Ubuntu has no kernel for aarch64-max and loongarch64. Set KERNEL_SOURCE to a Linux tree, and
-# for loongarch64 also BUSYBOX to a static LoongArch64 BusyBox. That guest boots with the
-# firmware in LOONGARCH64_EFI (default: /usr/share/qemu-efi-loongarch64/QEMU_EFI.fd).
+# Set KERNEL_SOURCE to a Linux tree to build a minimal kernel for any guest (required for
+# aarch64-max, loongarch64 and x86_64, which have no Ubuntu 24.04 port kernel here). Override
+# the compiler with KERNEL_CC. For loongarch64, BUSYBOX overrides the automatic Debian sid
+# busybox-static download, and LOONGARCH64_EFI sets the firmware (default:
+# /usr/share/qemu-efi-loongarch64/QEMU_EFI.fd).
 set -euo pipefail
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -36,7 +38,7 @@ die() {
     exit 1
 }
 usage() {
-    sed -n '8,31p' "${BASH_SOURCE[0]}" >&2
+    sed -n '8,32p' "${BASH_SOURCE[0]}" >&2
     exit 2
 }
 
@@ -47,8 +49,13 @@ shift 2
 
 console=ttyAMA0
 flavour=generic
+deb_mirror=${QEMU_VM_MIRROR:-http://ports.ubuntu.com}
+deb_suites=(noble-updates noble)
+require_kernel_source=0
+native_libs=()
 # To build the kernel: its name for the architecture, cross compiler and image.
 kernel_build=()
+kernel_config=()
 case "$guest" in
     arm)
         deb=armhf
@@ -56,6 +63,20 @@ case "$guest" in
         triplets=(arm-linux-gnueabihf)
         # Without highmem=off, this kernel finds no PCI bus.
         machine=(qemu-system-arm -M "virt,highmem=off,acpi=off" -cpu cortex-a15)
+        kernel_build=(arm "${KERNEL_CC:-arm-linux-gnueabihf-gcc}" arch/arm/boot/zImage)
+        kernel_config=(
+            CONFIG_MMU=y
+            CONFIG_ARCH_MULTIPLATFORM=y
+            CONFIG_ARCH_MULTI_V7=y
+            CONFIG_ARCH_VIRT=y
+            CONFIG_AEABI=y
+            CONFIG_ARM_THUMB=y
+            CONFIG_VFP=y
+            CONFIG_VFPv3=y
+            CONFIG_NEON=y
+            CONFIG_USE_OF=y
+            CONFIG_ARM_AMBA=y
+        )
         ;;
     aarch64 | aarch64-64k | aarch64-max)
         deb=arm64
@@ -64,19 +85,28 @@ case "$guest" in
         [[ $guest == aarch64-64k ]] && flavour=generic-64k
         # Cortex-A72 also runs AArch32 programs.
         machine=(qemu-system-aarch64 -M "virt,acpi=off" -cpu cortex-a72)
+        kernel_build=(arm64 "${KERNEL_CC:-aarch64-linux-gnu-gcc}" arch/arm64/boot/Image)
+        if [[ $guest == aarch64-64k ]]; then
+            kernel_config=(CONFIG_ARM64_64K_PAGES=y)
+        else
+            kernel_config=(CONFIG_COMPAT=y)
+        fi
         if [[ $guest == aarch64-max ]]; then
             machine=(qemu-system-aarch64 -M "virt,acpi=off" -cpu max)
-            kernel_build=(arm64 aarch64-linux-gnu-gcc arch/arm64/boot/Image)
+            require_kernel_source=1
         fi
         ;;
     loongarch64)
-        deb=
+        deb=loong64
+        deb_mirror=${QEMU_VM_DEBIAN_MIRROR:-https://deb.debian.org/debian}
+        deb_suites=(sid)
+        require_kernel_source=1
         user=qemu-loongarch64
         triplets=(loongarch64-linux-gnu)
         console=ttyS0
         machine=(qemu-system-loongarch64 -M virt -cpu max
             -bios "${LOONGARCH64_EFI:-/usr/share/qemu-efi-loongarch64/QEMU_EFI.fd}")
-        kernel_build=(loongarch "${LOONGARCH64_CC:-loongarch64-linux-gnu-gcc}"
+        kernel_build=(loongarch "${KERNEL_CC:-${LOONGARCH64_CC:-loongarch64-linux-gnu-gcc}}"
             arch/loongarch/boot/vmlinux.efi)
         ;;
     riscv64)
@@ -85,6 +115,15 @@ case "$guest" in
         triplets=(riscv64-linux-gnu)
         console=ttyS0
         machine=(qemu-system-riscv64 -M "virt,acpi=off" -cpu "rv64,v=true")
+        kernel_build=(riscv "${KERNEL_CC:-riscv64-linux-gnu-gcc}" arch/riscv/boot/Image)
+        kernel_config=(
+            CONFIG_MMU=y
+            CONFIG_ARCH_VIRT=y
+            CONFIG_FPU=y
+            CONFIG_RISCV_ISA_C=y
+            CONFIG_RISCV_ISA_V=y
+            CONFIG_RISCV_ISA_V_DEFAULT_ENABLE=y
+        )
         ;;
     s390x)
         deb=s390x
@@ -92,6 +131,31 @@ case "$guest" in
         triplets=(s390x-linux-gnu)
         console=ttysclp0
         machine=(qemu-system-s390x -M s390-ccw-virtio -cpu max)
+        kernel_build=(s390 "${KERNEL_CC:-s390x-linux-gnu-gcc}" arch/s390/boot/bzImage)
+        kernel_config=(
+            CONFIG_S390_GUEST=y
+            CONFIG_SCLP_TTY=y
+            CONFIG_SCLP_CONSOLE=y
+            CONFIG_SCLP_VT220_TTY=y
+            CONFIG_SCLP_VT220_CONSOLE=y
+        )
+        ;;
+    x86_64)
+        deb=amd64
+        deb_mirror=${QEMU_VM_MIRROR:-http://archive.ubuntu.com/ubuntu}
+        require_kernel_source=1
+        user=
+        triplets=()
+        native_libs=(/usr/lib/x86_64-linux-gnu)
+        console=ttyS0
+        machine=(qemu-system-x86_64 -M q35 -cpu max)
+        kernel_build=(x86_64 "${KERNEL_CC:-gcc}" arch/x86/boot/bzImage)
+        kernel_config=(
+            CONFIG_X86_64=y
+            CONFIG_IA32_EMULATION=y
+            CONFIG_PCI_DIRECT=y
+            CONFIG_SERIO=n
+        )
         ;;
     *) usage ;;
 esac
@@ -119,34 +183,40 @@ fetch() {
 }
 
 build_kernel() {
-    local arch=$1 cc=$2 image=$3 make
+    local arch=$1 cc=$2 image=$3 cross="" base_cc=${2##*/} make
     [[ -f ${KERNEL_SOURCE:-}/Kbuild ]] || die "set KERNEL_SOURCE to a Linux source tree"
+    [[ $base_cc == *-gcc* ]] && cross=${cc%gcc*}
     make=(make -s -C "$KERNEL_SOURCE" "O=$dir/build" "ARCH=$arch" "CC=$cc"
-        "CROSS_COMPILE=${cc%gcc*}")
+        "CROSS_COMPILE=$cross")
     mkdir -p "$dir/build"
-    "${make[@]}" "KCONFIG_ALLCONFIG=$repo/scripts/qemu-vm.config" allnoconfig
+    {
+        cat "$repo/scripts/qemu-vm.config"
+        ((${#kernel_config[@]} == 0)) || printf '%s\n' "${kernel_config[@]}"
+    } >"$dir/build/allconfig"
+    "${make[@]}" "KCONFIG_ALLCONFIG=$dir/build/allconfig" allnoconfig
     "${make[@]}" "-j$(nproc)" "${image##*/}"
     cp "$dir/build/$image" "$dir/kernel"
     version=$("${make[@]}" kernelrelease)
 }
 
 prepare() {
-    local mirror=${QEMU_VM_MIRROR:-http://ports.ubuntu.com} suite image version module
+    local mirror=$deb_mirror suite image version module
     local initrd="$dir/initrd"
     rm -rf "${dir:?}/root" "${dir:?}/initrd"
     mkdir -p "$initrd"/{bin,modules}
-    if [[ -n $deb ]]; then
-        for suite in noble-updates noble; do
+    # Another guest cannot run a LoongArch64 BusyBox.
+    if [[ $guest == loongarch64 && -n ${BUSYBOX:-} ]]; then
+        [[ -x $BUSYBOX ]] || die "BUSYBOX is not executable: $BUSYBOX"
+        cp "$BUSYBOX" "$initrd/bin/busybox"
+    else
+        for suite in "${deb_suites[@]}"; do
             curl -fsS --retry 3 "$mirror/dists/$suite/main/binary-$deb/Packages.xz" | xz -d
         done >"$dir/packages"
         fetch busybox-static
-        cp "$(find "$dir/root" -type f -name busybox)" "$initrd/bin/busybox"
-    else
-        [[ -x ${BUSYBOX:-} ]] || die "set BUSYBOX to a static BusyBox for $guest"
-        cp "$BUSYBOX" "$initrd/bin/busybox"
+        cp "$(find "$dir/root" -type f -path '*/bin/busybox' -print -quit)" "$initrd/bin/busybox"
     fi
     ln -s busybox "$initrd/bin/sh"
-    if ((${#kernel_build[@]})); then
+    if ((require_kernel_source)) || [[ -n ${KERNEL_SOURCE:-} ]]; then
         build_kernel "${kernel_build[@]}"
     else
         image=$(package_field "linux-image-$flavour" Depends |
@@ -199,6 +269,13 @@ while read -r path; do
     $b ln -s "$path/lib" "/lib/${path##*/}"
     files='ld-linux*'
 done </jobs/sysroots
+while read -r path; do
+    # Native multiarch library directory (for example /usr/lib/x86_64-linux-gnu).
+    $b ln -s "$path" "/lib/${path##*/}"
+    for file in "$path"/ld-linux*.so.*; do
+        [ -e "$file" ] && $b ln -s "$file" /lib/
+    done
+done </jobs/native-libs
 echo "guest: $($b uname -rm)"
 : >/jobs/ready
 while :; do
@@ -242,6 +319,12 @@ start() {
         echo "host /usr/$triplet" >>"$jobs/paths"
         echo "/usr/$triplet" >>"$jobs/sysroots"
     done
+    : >"$jobs/native-libs"
+    for path in "${native_libs[@]}"; do
+        [[ -d $path ]] || continue
+        echo "host $path" >>"$jobs/paths"
+        echo "$path" >>"$jobs/native-libs"
+    done
     "${machine[@]}" -m 1G -smp 2 -nodefaults -no-user-config -display none -no-reboot \
         -serial "file:$dir/console" -kernel "$dir/kernel" -initrd "$dir/initrd.cpio" \
         -append "console=$console quiet panic=-1 mitigations=off apparmor=0 audit=0 nokaslr cgroup_disable=memory rcupdate.rcu_expedited=1 nowatchdog" \
@@ -279,6 +362,7 @@ run() {
     local environment=() name status
     # The guest's CPU is fixed. Leave tests of other CPUs to qemu-user.
     if [[ " $* " == *" -cpu "* ]]; then
+        [[ -n $user ]] || die "-cpu is not supported on $guest"
         exec "$user" "$@"
     fi
     while (($#)); do

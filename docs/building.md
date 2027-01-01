@@ -425,7 +425,9 @@ the deviations refer to. Move it in a commit of its own:
 Use the initialized submodule to package or verify the public C headers.
 The `libunwind-cabi` archive includes the configured headers under `include/`.
 To stage headers from the checkout into an include directory, run
-`./scripts/stage-headers.sh <output-include-directory>`.
+`./scripts/stage-headers.sh <output-include-directory>`. Set
+`UPSTREAM_LIBUNWIND` to stage headers from another libunwind checkout instead
+of `vendor/libunwind`.
 
 Internal dependencies specify an exact release version alongside their local
 path. Update these versions together when preparing a release. On x86-64 Linux,
@@ -490,10 +492,54 @@ Linux v7.3 perf implicitly converts a `.debug_frame` table pointer to an
 integer. The job passes `-Wno-error=int-conversion` to perf so GCC 15
 reports the conversion as a warning.
 
-CI skips `verify-perf-container.sh` and the full Ubuntu Docker matrix. Their
-results depend on timing or need a person to judge the differences. The
-LoongArch64 and SME guests of `qemu-vm.sh` need a kernel build and are not
-in CI either.
+CI skips `verify-perf-container.sh` and the full Ubuntu Docker matrix on pull
+requests and pushes.
+
+Weekly scheduled runs are staggered across Saturday through Monday:
+
+- **Stability sweeps** re-run the pinned workflows to catch silent runner or
+  distribution drift: [checks.yml](../.github/workflows/checks.yml) (Saturday
+  02:41 UTC, skipping the static `scripts` job and keeping a rolling fuzz
+  corpus per shard merged with `-merge=1` and persisted as 30-day workflow
+  artifacts `fuzz-corpus-part-*` restored via the Actions API on `master`
+  runs),
+  [packages.yml](../.github/workflows/packages.yml) (Sunday 01:13 UTC),
+  [aarch64.yml](../.github/workflows/aarch64.yml) (Sunday 02:29 UTC),
+  [targets.yml](../.github/workflows/targets.yml) (Sunday 04:11 UTC),
+  [freebsd.yml](../.github/workflows/freebsd.yml) (Sunday 06:07 UTC), and
+  [miri.yml](../.github/workflows/miri.yml) (Monday 03:17 UTC, 256 Proptest
+  cases).
+- **Upstream watchtower** ([weekly-upstream.yml](../.github/workflows/weekly-upstream.yml),
+  Sunday 21:23 UTC) runs early-warning checks against moving external targets
+  without turning PR CI flaky:
+  - Linux `master` `perf` on x86-64 (`perf test dwarf`, `verify-perf-fp.sh`,
+    and `verify-perf-stack.sh`), native AArch64 (`perf test dwarf` plus a
+    `perf_fp.c` recording), and cross-arch replay via
+    `diff-remote-perf.sh aarch64`
+  - all seven real-kernel `qemu-vm.sh` guests built from Linux `master`,
+    including `aarch64-max`, `loongarch64`, and `x86_64` running
+    `coredump-records --live`
+  - clean-room upstream libunwind drift via
+    [check-upstream-libunwind.sh](../scripts/check-upstream-libunwind.sh),
+    comparing only `include/api/`, `src/abi/`, `tests/`, and `doc/`
+  - Rust `beta` Clippy, tests, docs, and release signal-stack smoke tests on
+    `beta` and `nightly`, plus FreeBSD Tier-3 nightly Clippy checks
+  - `cargo audit` on both lockfiles, an unlocked `cargo update` check, and a
+    watched-crate version table
+  - `elf-unwind-audit` on `ubuntu:devel`, `fedora:rawhide`, and `alpine:edge`
+    (x86-64), `ubuntu:devel` (AArch64), and `gcc:latest` (`amd64`, `arm64`,
+    `arm/v7`, and `s390x`)
+  - GCC 16 header and C ABI fixture checks inside `gcc:latest` via
+    [verify-gcc-container.sh](../scripts/verify-gcc-container.sh) on x86-64
+    and AArch64
+  - latest `strace` `master`, latest upstream Go, and `verify-musl-shared.sh`
+    under `alpine:edge`
+  - a curated `perf-ubuntu-matrix.sh` run on `26.04` and `devel` with
+    `EVENT=cpu-clock:u`
+  - deterministic x86-64 telemetry via
+    [collect-ci-telemetry.sh](../scripts/collect-ci-telemetry.sh)
+    (signal-stack bytes on `1.88.0`, `stable`, and `beta`, release binary
+    sizes, and `libunwind-ptrace` syscall counts)
 
 [Dependabot](../.github/dependabot.yml) opens weekly pull requests for the
 pinned actions in the workflows, once a release is a week old.

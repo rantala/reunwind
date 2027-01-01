@@ -10,7 +10,7 @@ use reunwind_core::{ByteOrder, MemoryAccess, UnwindError};
 use reunwind_dwarf::{
     CfiRegState, DebugFrameSection, FdeInfo, PointerBases, TableFormat, evaluate_cfi,
     evaluate_cfi_ranges, parse_cie, parse_fde, read_encoded_pointer, read_encoded_scalar,
-    search_remote_unwind_table, search_unwind_table_sized,
+    search_remote_fde, search_unwind_table_sized,
 };
 
 use crate::cfi::{self, Kind, NRow, ProgCtx, RawRecord};
@@ -1633,19 +1633,8 @@ fn audit_eh_frame_hdr(
             if raw.and_then(covers).is_ok() {
                 continue;
             }
-            // Only retry a missed endpoint. The remote API checks adjacent
-            // entries and the actual header extent without assuming it can
-            // scan the entire section. Reuse the records parsed above.
-            let result = search_remote_unwind_table(
-                img,
-                table,
-                count,
-                hdr,
-                format,
-                ip,
-                bases.addr_size,
-                covers,
-            );
+            // On a miss, run the same record-aware lookup as remote unwinding.
+            let result = search_remote_fde(img, table, count, hdr, format, ip, bases);
             if let Err(error) = result {
                 ctx.anom(
                     "rust-search_unwind_table-miss",

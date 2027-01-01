@@ -1180,7 +1180,12 @@ fn search_audit_distinguishes_recovered_endpoints_from_misses() {
         !recovered.contains("rust-search_unwind_table-miss"),
         "{recovered}"
     );
-    let missed = records(&dir.write("shifted", &sample(0x90, 0x80)));
+    let shifted = records(&dir.write("shifted", &sample(0x70, 0x80)));
+    assert!(shifted.contains("hdr:search-recovered\t2"), "{shifted}");
+    assert!(shifted.contains("anom:eh-frame-hdr-entry-loc-mismatch\t2"));
+    assert!(!shifted.contains("rust-search_unwind_table-miss"));
+    // Below the very first key, there is no predecessor to prove a mismatch.
+    let missed = records(&dir.write("before-first", &sample(0x90, 0x80)));
     assert!(
         missed.contains("anom:rust-search_unwind_table-miss\t2"),
         "{missed}"

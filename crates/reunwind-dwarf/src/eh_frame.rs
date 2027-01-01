@@ -267,6 +267,133 @@ pub fn search_remote_unwind_table_with_key<M: MemoryAccess + ?Sized, T>(
     }
 }
 
+/// Look up and parse a covering FDE in target memory. Unlike the low-level
+/// [search_remote_unwind_table], this can compare index keys with decoded
+/// record starts. A stale key permits a bounded retry within the index.
+pub fn search_remote_fde<M: MemoryAccess + ?Sized>(
+    mem: &M,
+    table_data: u64,
+    entry_count: u64,
+    base: u64,
+    format: TableFormat,
+    ip: u64,
+    bases: &PointerBases,
+) -> Result<FdeInfo, UnwindError> {
+    let mut shifted = None;
+    let result = search_remote_unwind_table_with_key(
+        mem,
+        table_data,
+        entry_count,
+        base,
+        format,
+        ip,
+        bases.addr_size,
+        |key, addr| {
+            let fde = parse_fde(mem, addr, None, bases)?;
+            if key != fde.start_ip {
+                shifted.get_or_insert(ip.wrapping_add(key.wrapping_sub(fde.start_ip)));
+            }
+            covering(fde, ip)
+        },
+    );
+    let (Err(UnwindError::NoInfo), Some(probe)) = (result, shifted) else {
+        return result;
+    };
+    let Some((frame, capacity)) = index_header(mem, table_data, base, format, bases.addr_size)?
+    else {
+        return result;
+    };
+    let mask = crate::address_mask(bases.addr_size);
+    let end = if frame < base {
+        base
+    } else {
+        mask.saturating_add(1)
+    };
+    search_stale_index(
+        entry_count.min(capacity),
+        ip,
+        probe & mask,
+        |idx| {
+            read_segbased_entry(
+                mem,
+                table_data,
+                format.entry_size(),
+                base,
+                format,
+                mask,
+                idx,
+            )
+        },
+        mem,
+        frame..end,
+        bases,
+    )
+}
+
+fn covering(fde: FdeInfo, ip: u64) -> Result<FdeInfo, UnwindError> {
+    (fde.start_ip..fde.end_ip)
+        .contains(&ip)
+        .then_some(fde)
+        .ok_or(UnwindError::NoInfo)
+}
+
+// An accessor may need a syscall for each word. Never turn a large
+// caller-supplied count into a linear number of speculative FDE decodes.
+const MAX_STALE_SCAN: u64 = 1024;
+
+#[inline(never)]
+fn search_stale_index<M: MemoryAccess + ?Sized>(
+    count: u64,
+    ip: u64,
+    probe: u64,
+    read: impl Fn(u64) -> Result<(u64, u64), UnwindError>,
+    mem: &M,
+    records: core::ops::Range<u64>,
+    bases: &PointerBases,
+) -> Result<FdeInfo, UnwindError> {
+    // DEVIATION(eh-frame-hdr-scan-fallback, LSB 5.0 §10.6.2): Try the
+    // observed key displacement as a search hint only. Check every
+    // candidate against the original PC. A few keys may have moved
+    // independently, so also try the indexed records in small tables.
+    // Why: libunwind (commit f020b240) assumes valid keys. SwiftShader
+    // has sorted, stale keys but intact FDE pointers. Without section
+    // bounds we must never advance from one record to the next by length.
+    let mut last_cie = None;
+    let mut resolve = |addr| {
+        let fde = parse_fde_within(mem, addr, records.clone(), false, bases, &mut last_cie)?;
+        covering(fde, ip)
+    };
+    match search_entries_within(
+        count,
+        probe,
+        false,
+        || Ok(None),
+        &read,
+        |_, addr| resolve(addr),
+    ) {
+        hit @ (Ok(_) | Err(UnwindError::StopUnwind)) => return hit,
+        Err(_) if count > MAX_STALE_SCAN => return Err(UnwindError::NoInfo),
+        Err(_) => {}
+    }
+    let mut best: Option<FdeInfo> = None;
+    for idx in 0..count {
+        let fde = match read(idx).and_then(|(_, addr)| resolve(addr)) {
+            Ok(fde) => fde,
+            Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+            Err(_) => continue,
+        };
+        // DEVIATION(overlapping-fdes, DWARF 5 §6.4.1): Use the closest
+        // covering start, breaking ties in section order.
+        if best.is_none_or(|old| {
+            fde.start_ip > old.start_ip
+                || (fde.start_ip == old.start_ip && fde.fde_addr < old.fde_addr)
+        }) {
+            best = Some(fde);
+        }
+    }
+    best.ok_or(UnwindError::NoInfo)
+}
+
 /// Return the start of `.eh_frame` and a bound on the number of index entries, if the
 /// header at `base` describes the table at `table_data` (LSB Core 5.0 §10.6.2).
 #[inline(never)]
@@ -865,7 +992,7 @@ impl EhFrameHdr {
             let size =
                 table_entry_size(table.encoding, bases.addr_size).ok_or(UnwindError::NoInfo)?;
             let mut first_start = None;
-            let mut stale = false;
+            let mut shifted = None;
             let result = search_entries_within(
                 table.count,
                 ip,
@@ -875,14 +1002,24 @@ impl EhFrameHdr {
                 |key, addr| {
                     let fde =
                         parse_fde_within(mem, addr, records.clone(), false, bases, &mut None)?;
-                    stale |= key != fde.start_ip;
+                    if key != fde.start_ip {
+                        shifted.get_or_insert(ip.wrapping_add(key.wrapping_sub(fde.start_ip)));
+                    }
                     first_start.get_or_insert(fde.start_ip);
-                    (fde.start_ip..fde.end_ip)
-                        .contains(&ip)
-                        .then_some(fde)
-                        .ok_or(UnwindError::NoInfo)
+                    covering(fde, ip)
                 },
             );
+            if let (None, Err(UnwindError::NoInfo), Some(probe)) = (scan_range, result, shifted) {
+                return search_stale_index(
+                    table.count,
+                    ip,
+                    probe & crate::address_mask(bases.addr_size),
+                    |idx| read_table_entry(mem, table, size, idx, &header_bases),
+                    mem,
+                    records,
+                    bases,
+                );
+            }
             // DEVIATION(eh-frame-hdr-scan-fallback, LSB 5.0 §10.6.2): A
             // short count can leave a sorted index with a complete pair
             // unaccounted for. Only scan intact records for a missing or
@@ -901,7 +1038,9 @@ impl EhFrameHdr {
                 }
                 Ok(fde) => return Ok(fde),
                 Err(UnwindError::NoInfo)
-                    if !stale && table.count != 0 && table.declared_count == table.capacity =>
+                    if shifted.is_none()
+                        && table.count != 0
+                        && table.declared_count == table.capacity =>
                 {
                     return Err(UnwindError::NoInfo);
                 }
@@ -1665,6 +1804,80 @@ mod tests {
     }
 
     #[test]
+    fn displaced_records_are_bounded_by_the_index() {
+        // eh-frame-hdr-scan-fallback, overlapping-fdes. The first
+        // record is not indexed. The fourth record is truncated.
+        let mut bytes = section_with(&[(0x1042, 4), (0x1000, 0x100), (0x1040, 8), (0x2000, 8)]);
+        bytes.pop();
+        let mem = SliceMemory::new(0, &bytes);
+        let bases = PointerBases::new_64(None);
+        let lookup = |ip, error| {
+            search_stale_index(
+                4,
+                ip,
+                0,
+                |i| match i {
+                    0 => Ok((1, 42)),
+                    1 => Ok((2, 92)),
+                    2 => Ok((3, 67)),
+                    3 => Err(error),
+                    _ => panic!("read past the index"),
+                },
+                &mem,
+                0..bytes.len() as u64,
+                &bases,
+            )
+        };
+        assert_eq!(
+            lookup(0x1043, UnwindError::BadFrame).unwrap().start_ip,
+            0x1040
+        );
+        assert_eq!(
+            lookup(0x1048, UnwindError::BadFrame).unwrap().start_ip,
+            0x1000
+        );
+        assert_eq!(
+            lookup(0x1100, UnwindError::BadFrame),
+            Err(UnwindError::NoInfo)
+        );
+        assert_eq!(
+            lookup(0x1043, UnwindError::StopUnwind),
+            Err(UnwindError::StopUnwind)
+        );
+    }
+
+    #[test]
+    fn large_stale_indexes_only_retry_the_binary_search() {
+        use core::cell::Cell;
+        let bytes = section_with(&[(0x1000, 8)]);
+        let mem = SliceMemory::new(0, &bytes);
+        let bases = PointerBases::new_64(None);
+        for count in [MAX_STALE_SCAN + 1, u64::MAX] {
+            for ip in [0x1007, 0x1008] {
+                let reads = Cell::new(0);
+                let result = search_stale_index(
+                    count,
+                    ip,
+                    0x80,
+                    |i| {
+                        reads.set(reads.get() + 1);
+                        assert!(reads.get() <= count.ilog2() + 7);
+                        Ok((i, if i == 0x80 { 17 } else { 0 }))
+                    },
+                    &mem,
+                    0..bytes.len() as u64,
+                    &bases,
+                );
+                if ip < 0x1008 {
+                    assert_eq!(result.unwrap().start_ip, 0x1000);
+                } else {
+                    assert_eq!(result, Err(UnwindError::NoInfo));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn overlapping_fdes_resolve_to_the_nearest_covering_start() {
         // overlapping-fdes. The shapes come from Chrome and Edge: a function
         // inside a jump table, a table that runs into the next function, and
@@ -1698,10 +1911,7 @@ mod tests {
                 |i| Ok(index[i as usize]),
                 |addr| {
                     let fde = parse_fde(&mem, addr, None, &bases)?;
-                    (fde.start_ip..fde.end_ip)
-                        .contains(&ip)
-                        .then_some(fde)
-                        .ok_or(UnwindError::NoInfo)
+                    covering(fde, ip)
                 },
             )
         };

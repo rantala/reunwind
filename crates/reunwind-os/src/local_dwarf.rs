@@ -777,7 +777,7 @@ mod eh_hdr_tests {
     }
 
     #[test]
-    fn shifted_index_keys_recover_only_with_record_bounds() {
+    fn shifted_index_keys_recover_from_indexed_records() {
         // eh-frame-hdr-scan-fallback: both keys were shifted forward
         // after linking, but the FDE pointers and ranges are intact.
         let shifted = SORTED.map(|(start, addr)| (start + 0x80, addr));
@@ -787,11 +787,8 @@ mod eh_hdr_tests {
         let header = parse_eh_frame_hdr(&mem, HDR, HDR + HDR_SIZE, &bases).unwrap();
         let bounds = Some((FRAME, HDR + buf.len() as u64));
         for ip in [0x41100, 0x4113f] {
-            assert_eq!(
-                header.find_fde(&mem, None, &bases, ip),
-                Err(UnwindError::NoInfo)
-            );
             let fde = header.find_fde(&mem, bounds, &bases, ip).unwrap();
+            assert_eq!(header.find_fde(&mem, None, &bases, ip), Ok(fde));
             assert_eq!((fde.start_ip, fde.end_ip), (0x41100, 0x41140));
             let short = Some((FRAME, SORTED[1].1 + 19));
             assert_eq!(

@@ -41,7 +41,9 @@ their number.
 
 For indexed, nonempty FDEs the audit checks the first and last byte at
 the target address width. `hdr:search-recovered` counts endpoints that
-the remote search finds after the binary predecessor misses.
+the remote search finds after the binary predecessor misses, including
+retries using a stale key’s displacement. The original structural
+diagnostics for mismatched keys remain visible.
 `rust-search_unwind_table-miss` counts remaining failures in executable
 ranges. Other endpoints are counted under `hdr:search-outside-exec`.
 These are metadata probes. The audit skips executable section contents,

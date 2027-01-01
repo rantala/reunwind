@@ -1581,6 +1581,35 @@ mod tests {
             evaluate_cfi(&short, &fde, 0x7024, &bases).unwrap().cfa,
             expr
         );
+
+        // An accessor can explicitly end the walk on the optional
+        // instruction read, even when all CFI bytes were available.
+        struct StopAtCode<'a>(SliceMemory<'a>);
+        impl MemoryAccess for StopAtCode<'_> {
+            fn read_u8(&self, addr: u64) -> Result<u8, UnwindError> {
+                if addr >= 0x7020 {
+                    return Err(UnwindError::StopUnwind);
+                }
+                self.0.read_u8(addr)
+            }
+            fn read_u16(&self, addr: u64) -> Result<u16, UnwindError> {
+                self.0.read_u16(addr)
+            }
+            fn read_u32(&self, addr: u64) -> Result<u32, UnwindError> {
+                self.0.read_u32(addr)
+            }
+            fn read_u64(&self, addr: u64) -> Result<u64, UnwindError> {
+                self.0.read_u64(addr)
+            }
+        }
+        factored[15] = 0x6c;
+        for bytes in [&buf, &factored] {
+            let stop = StopAtCode(SliceMemory::new(0x7000, bytes));
+            assert_eq!(
+                evaluate_cfi(&stop, &fde, 0x7024, &bases),
+                Err(UnwindError::StopUnwind)
+            );
+        }
     }
 
     #[test]

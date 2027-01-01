@@ -21,16 +21,19 @@ Run `cargo test --locked -p reunwind-dwarf --lib eh_frame::` without any
 external binaries. The [synthetic indexes](../crates/reunwind-dwarf/src/eh_frame/index_tests.rs)
 check 2,304 PCs against a section walk, including both endpoints of each
 function and the gaps on either side. Each case exercises remote lookup
-and the header lookup with and without section bounds. Other tests inject
-read failures and check the CIE and index evidence needed to relocate a
-LoongArch64 record.
+and the header lookup with and without section bounds. Separate cases
+cover a nested function hidden by a shifted key, failures while finding
+the first equal key, stops during SVE instruction reads and the CIE and
+index evidence needed to relocate a LoongArch64 record.
 
 On January 1, 2027, `cargo llvm-cov --locked -p reunwind-dwarf --lib --lcov`
-with Rust 1.101.0 and cargo-llvm-cov 0.9.4 recorded hits on all 187
-instrumented production lines added to `eh_frame.rs` for stale index
-recovery and implicit relative addresses. The whole production portion
-of that file had hits on 1,038 of 1,113 lines. These counts measure line
-coverage. They exclude the test modules and C fixtures.
+with Rust 1.101.0 and cargo-llvm-cov 0.9.4 recorded hits on all 286
+instrumented production lines added in `eh_frame.rs` and all 52 added
+in `cfi.rs` by the corpus fixes. The counts use the added lines in
+`git diff --unified=0` against the parent of the first corpus fix.
+Across the whole production portion of each file, the tests hit
+1,065 of 1,137 and 513 of 569 lines respectively. These counts measure
+line coverage and exclude the test modules and C fixtures.
 
 ## x86-64 with the C fixtures
 

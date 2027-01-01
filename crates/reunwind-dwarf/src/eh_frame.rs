@@ -2397,6 +2397,29 @@ mod tests {
     }
 
     #[test]
+    fn equal_key_retry_handles_a_short_run_and_a_failed_lower_bound_read() {
+        // overlapping-fdes. Exactly one entry lies before the window
+        // of equal keys. It might belong to another function.
+        for (prefix, expected) in [
+            (Ok((0x1000, 0)), UnwindError::NoInfo),
+            (Err(UnwindError::BadFrame), UnwindError::NoInfo),
+            (Err(UnwindError::StopUnwind), UnwindError::StopUnwind),
+        ] {
+            let result = search_entries(
+                NEIGHBORS + 1,
+                0x2001,
+                true,
+                |i| if i == 0 { prefix } else { Ok((0x2000, i)) },
+                |i| {
+                    assert_ne!(i, 0);
+                    Err::<(), _>(UnwindError::NoInfo)
+                },
+            );
+            assert_eq!(result, Err(expected));
+        }
+    }
+
+    #[test]
     fn large_index_gaps_cost_binary_search_plus_bounded_probes() {
         use core::cell::Cell;
         // The remote count may come straight from the recording. A

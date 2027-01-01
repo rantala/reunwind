@@ -347,7 +347,7 @@ registers with a number are unaffected. A register that CFI says was moved into
 one of them (`DW_CFA_register`) is unavailable in the caller.
 
 Code: [`apply_registers`](../crates/reunwind-dwarf/src/frame.rs),
-[`step_extended`](../crates/reunwind-arch-x86_64/src/remote.rs)
+[`compute_extended`](../crates/reunwind-arch-x86_64/src/remote.rs)
 
 ## s390x walks end at a frame without unwind information
 

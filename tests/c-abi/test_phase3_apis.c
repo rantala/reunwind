@@ -609,6 +609,43 @@ static void test_local_access_reg_errors(void) {
     assert(acc->access_reg(unw_local_addr_space, UNW_REG_IP, &val, 0, NULL) == -UNW_EINVAL);
 }
 
+__attribute__((noinline))
+static void check_copied_cursor_inner(void) {
+    unw_context_t uc;
+    unw_cursor_t c1, c2;
+    assert(unw_getcontext(&uc) == 0);
+    assert(unw_init_local(&c1, &uc) == 0);
+    assert(unw_step(&c1) > 0);
+    c2 = c1;
+    assert(unw_step(&c2) > 0);
+
+    unw_save_loc_t loc;
+    assert(unw_get_save_loc(&c2, UNW_REG_IP, &loc) == 0);
+    assert(loc.type == UNW_SLT_MEMORY);
+
+    unw_word_t orig = 0, got = 0;
+    assert(unw_get_reg(&c2, UNW_REG_IP, &orig) == 0);
+    assert(orig != 0);
+    unw_word_t updated = orig + 1;
+    assert(unw_set_reg(&c2, UNW_REG_IP, updated) == 0);
+
+    /* Stepping the original cursor after modifying the copy's saved return-address
+       slot must observe `updated`, never a stale prefetched word. */
+    assert(unw_step(&c1) > 0);
+    assert(unw_get_reg(&c1, UNW_REG_IP, &got) == 0);
+    assert(got == updated);
+
+    /* Restore the saved return address so our caller returns cleanly. */
+    assert(unw_set_reg(&c2, UNW_REG_IP, orig) == 0);
+}
+
+__attribute__((noinline))
+static void test_copied_cursor_stack_update(void) {
+    check_copied_cursor_inner();
+    /* Keep the call non-tail-called so this frame remains on the stack. */
+    __asm__ volatile("" : : : "memory");
+}
+
 int main(void) {
     test_names_and_files();
     test_local_access_reg_errors();
@@ -618,8 +655,9 @@ int main(void) {
     test_reg_states_iterate_and_apply();
     test_setcontext_direct();
     test_unw_resume();
+    test_copied_cursor_stack_update();
     test_phdr_hook_cache_and_flags();
     test_per_thread_cache();
-    printf("PASS: Phase 3 C ABI APIs (proc_name, elf_filename, get_elf_image, find_unwind_table, dyn, dyn_fp_fallback, reg_states, setcontext, resume, phdr_hook, cache_size, per_thread_cache)\n");
+    printf("PASS: Phase 3 C ABI APIs (proc_name, elf_filename, get_elf_image, find_unwind_table, dyn, dyn_fp_fallback, reg_states, setcontext, resume, copied_cursor, phdr_hook, cache_size, per_thread_cache)\n");
     return 0;
 }

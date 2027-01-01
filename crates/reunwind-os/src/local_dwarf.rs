@@ -14,7 +14,7 @@ use reunwind_dwarf::{
 pub use reunwind_elf::SymbolMatch;
 use reunwind_elf::{Elf64File, PT_GNU_EH_FRAME, PT_LOAD, dynamic_pltgot};
 
-pub use crate::mem_validate::{LocalMemory, LocalSection};
+pub use crate::mem_validate::{BufferedLocalMemory, LocalMemory, LocalSection};
 
 struct ObjectFrameHeader {
     start: u64,
@@ -235,7 +235,7 @@ fn live_frame_header(
         return Err(UnwindError::BadFrame);
     }
     let got = segment.dynamic.and_then(|(start, size)| {
-        let mem = LocalMemory;
+        let mem = BufferedLocalMemory::new();
         let ptr = dynamic_pltgot(size, |off| mem.read_u64(start.checked_add(off)?).ok())?;
         Some((ptr, segment.pltgot_is_relocated(ptr)))
     });
@@ -266,7 +266,7 @@ pub unsafe fn dwarf_row(
 ) -> Result<(FdeInfo, u64, CfiRegState), UnwindError> {
     // SAFETY: Forward the iterator contract.
     let (fde, gp, bases) = unsafe { find_proc_fde_with_bases(ip, hook) }?;
-    let mem = LocalMemory;
+    let mem = BufferedLocalMemory::new();
     let row = evaluate_cfi(&mem, &fde, ip, &bases)?;
     Ok((fde, gp, row))
 }
@@ -282,7 +282,7 @@ pub unsafe fn visit_dwarf_rows(
 ) -> Result<i32, UnwindError> {
     // SAFETY: Forward the iterator contract.
     let (fde, _, bases) = unsafe { find_proc_fde_with_bases(ip, hook) }?;
-    let mem = LocalMemory;
+    let mem = BufferedLocalMemory::new();
     evaluate_cfi_ranges(&mem, &fde, &bases, visit)
 }
 
@@ -359,7 +359,7 @@ fn find_local_fde(
         data_base: Some(header.start),
         ..*bases
     };
-    let mem = LocalMemory;
+    let mem = BufferedLocalMemory::new();
     match parse_eh_frame_hdr_if_supported(&mem, header.start, header.end, &header_bases)? {
         Some(parsed) => Ok((
             parsed.find_fde(&mem, Some(header.object), bases, ip)?,

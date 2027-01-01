@@ -416,6 +416,15 @@ impl LocalCursor {
             }
             return self.step_without_cfi();
         }
+        let lookup_ip = self.metadata_lookup_ip();
+        self.step_frame_after_cache(lookup_ip, lookup)
+    }
+
+    fn step_frame_after_cache(
+        &mut self,
+        lookup_ip: u64,
+        lookup: impl FnOnce(u64) -> Result<CfiRegState, UnwindError>,
+    ) -> Result<bool, UnwindError> {
         if self.cursor.signal_trampoline(&LocalMemory, true)? {
             let frame = self.cursor.sp;
             let ucontext = frame
@@ -431,7 +440,7 @@ impl LocalCursor {
         }
         // unw_init_local(3), DWARF 5 §6.4.4. The captured LR is still
         // available for a leaf even when the lookup uses the call site.
-        match lookup(self.metadata_lookup_ip()) {
+        match lookup(lookup_ip) {
             Ok(row) => self.apply_dwarf_row(&row),
             Err(UnwindError::NoInfo) => self.step_without_cfi(),
             Err(error) => Err(error),
@@ -440,13 +449,26 @@ impl LocalCursor {
 
     /// Apply a saved DWARF row with the same register and PAC rules as an ordinary step.
     pub fn apply_dwarf_row(&mut self, row: &CfiRegState) -> Result<bool, UnwindError> {
-        self.apply_dwarf_row_with_expr(row, &LocalMemory)
+        let window = core::cell::Cell::new(mem_validate::PageReadWindow::<256>::new());
+        let mem = WindowMemory(&window);
+        self.apply_dwarf_row_inner(row, &mem, &mem)
     }
 
     pub fn apply_dwarf_row_with_expr(
         &mut self,
         row: &CfiRegState,
         expr_memory: &dyn reunwind_core::MemoryAccess,
+    ) -> Result<bool, UnwindError> {
+        let window = core::cell::Cell::new(mem_validate::PageReadWindow::<256>::new());
+        let mem = WindowMemory(&window);
+        self.apply_dwarf_row_inner(row, expr_memory, &mem)
+    }
+
+    fn apply_dwarf_row_inner(
+        &mut self,
+        row: &CfiRegState,
+        expr_memory: &dyn reunwind_core::MemoryAccess,
+        stack_memory: &dyn reunwind_core::MemoryAccess,
     ) -> Result<bool, UnwindError> {
         let signal = if row.is_signal_frame
             && self
@@ -464,7 +486,7 @@ impl LocalCursor {
         };
         let stepped =
             self.cursor
-                .step_dwarf_with(row, expr_memory, &LocalMemory, &self.registers, |pc| {
+                .step_dwarf_with(row, expr_memory, stack_memory, &self.registers, |pc| {
                     Ok(strip_pac(pc))
                 })?;
         if stepped && let Some((frame, base)) = signal {
@@ -473,6 +495,45 @@ impl LocalCursor {
         }
         self.stepped = true;
         Ok(stepped)
+    }
+}
+
+struct WindowMemory<'a>(&'a core::cell::Cell<mem_validate::PageReadWindow<256>>);
+
+impl MemoryAccess for WindowMemory<'_> {
+    fn byte_order(&self) -> reunwind_core::ByteOrder {
+        reunwind_core::ByteOrder::NATIVE
+    }
+
+    fn read_u8(&self, addr: u64) -> Result<u8, UnwindError> {
+        let mut buf = [0u8; 1];
+        self.read_bytes(addr, &mut buf)?;
+        Ok(buf[0])
+    }
+
+    fn read_u16(&self, addr: u64) -> Result<u16, UnwindError> {
+        let mut buf = [0u8; 2];
+        self.read_bytes(addr, &mut buf)?;
+        Ok(u16::from_ne_bytes(buf))
+    }
+
+    fn read_u32(&self, addr: u64) -> Result<u32, UnwindError> {
+        let mut buf = [0u8; 4];
+        self.read_bytes(addr, &mut buf)?;
+        Ok(u32::from_ne_bytes(buf))
+    }
+
+    fn read_u64(&self, addr: u64) -> Result<u64, UnwindError> {
+        let mut buf = [0u8; 8];
+        self.read_bytes(addr, &mut buf)?;
+        Ok(u64::from_ne_bytes(buf))
+    }
+
+    fn read_bytes(&self, addr: u64, out: &mut [u8]) -> Result<(), UnwindError> {
+        let mut w = self.0.get();
+        let ok = w.read_bytes(addr, out);
+        self.0.set(w);
+        ok.then_some(()).ok_or(UnwindError::Invalid)
     }
 }
 

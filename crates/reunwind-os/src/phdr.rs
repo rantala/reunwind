@@ -270,7 +270,7 @@ pub struct EhFrameHdrMatch {
 struct LocalHdrMem {
     start: u64,
     end: u64,
-    inner: crate::mem_validate::LocalMemory,
+    inner: crate::mem_validate::BufferedLocalMemory,
 }
 
 impl LocalHdrMem {
@@ -278,7 +278,7 @@ impl LocalHdrMem {
         Some(Self {
             start,
             end: start.checked_add(memsz)?,
-            inner: crate::mem_validate::LocalMemory,
+            inner: crate::mem_validate::BufferedLocalMemory::new(),
         })
     }
 

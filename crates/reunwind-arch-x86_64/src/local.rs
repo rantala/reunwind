@@ -907,6 +907,22 @@ pub const fn local_accessors() -> UnwAccessors {
     }
 }
 
+const STOCK_LOCAL_ACCESSORS: UnwAccessors = local_accessors();
+
+/// Return `true` when `acc` still points to this library's default `access_mem` and
+/// `access_reg` callbacks, so direct `PageReadWindow` reads cannot skip caller-replaced
+/// accessors on `unw_local_addr_space`.
+#[inline]
+pub(crate) fn uses_stock_local_mem_and_reg(acc: &UnwAccessors) -> bool {
+    matches!(
+        (acc.access_mem, STOCK_LOCAL_ACCESSORS.access_mem),
+        (Some(a), Some(b)) if core::ptr::fn_addr_eq(a, b)
+    ) && matches!(
+        (acc.access_reg, STOCK_LOCAL_ACCESSORS.access_reg),
+        (Some(a), Some(b)) if core::ptr::fn_addr_eq(a, b)
+    )
+}
+
 /// Initialize a local unwind cursor from `uc` (`unw_init_local` / `unw_init_local2`).
 ///
 /// # Safety

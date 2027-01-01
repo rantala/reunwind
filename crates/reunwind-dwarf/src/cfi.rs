@@ -786,7 +786,7 @@ where
                     DW_CFA_DEF_CFA => {
                         let reg = read_uleb128(mem, &mut cur, Some(end))?;
                         let off = read_uleb128(mem, &mut cur, Some(end))?;
-                        let off_i64 = i64::try_from(off).map_err(|_| UnwindError::BadFrame)?;
+                        let off_i64 = unsigned_cfa_offset(off)?;
                         cfa_offset = off_i64;
                         state.cfa = CfaRule::RegisterOffset {
                             reg,
@@ -799,7 +799,7 @@ where
                     }
                     DW_CFA_DEF_CFA_OFFSET => {
                         let off = read_uleb128(mem, &mut cur, Some(end))?;
-                        let off_i64 = i64::try_from(off).map_err(|_| UnwindError::BadFrame)?;
+                        let off_i64 = unsigned_cfa_offset(off)?;
                         cfa_offset = off_i64;
                         state.cfa = match state.cfa {
                             CfaRule::Expression { addr, len }
@@ -952,6 +952,17 @@ where
     }
 
     Ok(0)
+}
+
+// DEVIATION(unsigned-cfa-offset, DWARF 5 §6.4.2.2): Reject a
+// DW_CFA_def_cfa or DW_CFA_def_cfa_offset operand that cannot fit
+// the signed CFA offset. Iteration stops at the offending instruction
+// after delivering any earlier rows.
+// Why: libunwind (commit 80cf9885) accepts these operands. Treating
+// a large unsigned value as negative can move the caller SP below
+// the current SP, as in some x86-64 CoreCLR epilogues.
+fn unsigned_cfa_offset(offset: u64) -> Result<i64, UnwindError> {
+    i64::try_from(offset).map_err(|_| UnwindError::BadFrame)
 }
 
 // DEVIATION(aarch64-sve-epilogue, DWARF 5 §6.4.2.2): Some AArch64

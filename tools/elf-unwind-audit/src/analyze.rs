@@ -1130,6 +1130,17 @@ fn report_ops(ctx: &mut Ctx, kind: Kind, at: u64, st: &cfi::OpStats, prog: &[u8]
     for r in &st.regs_high {
         ctx.count(format!("{kn}:reg>=40:{r}"), 1);
     }
+    if let Some((a, op, offset)) = st.cfa_offset_out_of_range {
+        ctx.anom(
+            "cfa-offset-out-of-range",
+            a,
+            format!(
+                "{kn} {what} at {at:#x}: DW_CFA_{} {offset:#x} exceeds i64::MAX",
+                cfi::op_name(op)
+            ),
+            prog,
+        );
+    }
     if let Some(a) = st.cfa_offset_without_reg {
         ctx.anom(
             "cfa-offset-without-register-rule",

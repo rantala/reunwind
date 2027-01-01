@@ -47,6 +47,11 @@ ranges. Other endpoints are counted under `hdr:search-outside-exec`.
 These are metadata probes. The audit skips executable section contents,
 so it cannot confirm instruction-dependent SVE epilogue recovery.
 
+`cfa-offset-out-of-range` identifies the first unsigned CFA offset in
+each program that exceeds the evaluator's signed range. It reports the
+instruction address, opcode and operand separately from malformed or
+truncated LEB128 encodings.
+
 ## Run from the checkout
 
 To inspect a file without installing the CLI or use the repository's

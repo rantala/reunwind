@@ -1175,3 +1175,35 @@ fn search_audit_distinguishes_recovered_endpoints_from_misses() {
         "{outside}"
     );
 }
+
+#[test]
+fn distinguishes_large_unsigned_cfa_offsets_from_truncated_operands() {
+    // DWARF 5 §§6.4.2.2, 7.6. Test the unsigned operand of def_cfa and
+    // def_cfa_offset at the boundary of the evaluator's signed representation.
+    let dir = TempDir::new("unsigned-cfa");
+    let sample = |prefix: &[u8], operand: &[u8]| {
+        let mut cie = [0u32, u32::MAX].map(u32::to_le_bytes).concat();
+        cie.extend_from_slice(&[1, 0, 1, 0x78, 16, 0x0c, 7, 8]);
+        cie.extend_from_slice(prefix);
+        cie.extend_from_slice(operand);
+        let len = (cie.len() - 4) as u32;
+        cie[..4].copy_from_slice(&len.to_le_bytes());
+        records(&dir.write("offset", &elf64_sections(&[(b".debug_frame", 1, &cie)])))
+    };
+    for op in [&[0x0c, 7][..], &[0x0e]] {
+        let max = [0xff; 9];
+        let mut fitting = max;
+        fitting[8] = 0x7f;
+        let ok = sample(op, &fitting);
+        assert!(!ok.contains("cfa-offset-out-of-range"), "{ok}");
+        let short = sample(op, &max);
+        assert!(short.contains("cfa-truncated-operand"), "{short}");
+        assert!(!short.contains("cfa-offset-out-of-range"), "{short}");
+        let wrapped = sample(op, &[&max[..], &[1]].concat());
+        assert!(
+            wrapped.contains("anom:cfa-offset-out-of-range\t1"),
+            "{wrapped}"
+        );
+        assert!(wrapped.contains("0xffffffffffffffff"), "{wrapped}");
+    }
+}

@@ -56,6 +56,8 @@ Both CFI evaluators check location changes against the FDE before
 delivering a row. An advance to the exclusive end closes the last row.
 A non-increasing `DW_CFA_set_loc` or an advance past the end returns
 `BadFrame`.
+Unsigned offsets in `DW_CFA_def_cfa` and `DW_CFA_def_cfa_offset` above
+`i64::MAX` return `BadFrame` when reached. Earlier rows remain usable.
 A register location or `DW_OP_stack_value` must end the expression.
 Composite locations are unsupported.
 `DW_OP_AARCH64_operation` (`DW_SUB_OP_AARCH64_sign`, AADWARF64 §4.5)

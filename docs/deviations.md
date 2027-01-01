@@ -904,6 +904,14 @@ Both value-offset instructions restore a register to CFA plus the factored offse
 
 Code: `crates/reunwind-dwarf/src/cfi.rs`, `crates/reunwind-dwarf/src/frame.rs`
 
+## `unsigned-cfa-offset` (DWARF 5 §6.4.2.2)
+
+Reject a DW_CFA_def_cfa or DW_CFA_def_cfa_offset operand that cannot fit the signed CFA offset. Iteration stops at the offending instruction after delivering any earlier rows.
+
+**Why:** libunwind ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) accepts these operands. Treating a large unsigned value as negative can move the caller SP below the current SP, as in some x86-64 CoreCLR epilogues.
+
+Code: `crates/reunwind-dwarf/src/cfi.rs`
+
 ## `aarch64-sve-epilogue` (DWARF 5 §6.4.2.2)
 
 Some AArch64 producers use an offset-only update to switch from a scalable CFA expression back to SP + fixed. Accept it only between matching ADDVL and ADD instructions. Otherwise retain the expression as usual.

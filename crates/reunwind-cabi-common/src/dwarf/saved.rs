@@ -382,14 +382,21 @@ mod tests {
         let mut pair_bytes = [0u8; size_of::<Header>()];
         write_header(&mut pair_bytes, &empty, UnwDynInfoFormat::Table as c_int, 0);
 
-        // Locate the two 16-byte RuleEntry slots without relying on private field offsets.
+        // Compare two 2-rule rows with the same `len` to locate the two 16-byte RuleEntry slots
+        // without relying on private field offsets.
+        let mut alt = CfiRegState::new(16, 8, false);
+        alt.set_reg_rule(11, RegRule::Offset(-8)).unwrap();
+        alt.set_reg_rule(21, RegRule::Offset(-16)).unwrap();
+        let mut alt_bytes = [0u8; size_of::<Header>()];
+        write_header(&mut alt_bytes, &alt, UnwDynInfoFormat::Table as c_int, 0);
+
         let diffs: [usize; 2] = core::array::from_fn(|k| {
             pair_bytes[..size_of::<CfiRegState>()]
                 .as_chunks::<16>()
                 .0
                 .iter()
                 .zip(
-                    empty_bytes[..size_of::<CfiRegState>()]
+                    alt_bytes[..size_of::<CfiRegState>()]
                         .as_chunks::<16>()
                         .0
                         .iter(),

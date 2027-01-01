@@ -116,6 +116,11 @@ to report failures. Use a standalone `#![cfg(test)]` in integration test
 files whose helpers need the same exemption. Build scripts use scoped
 `#[expect]` attributes for failures that must stop the build.
 
+The by-value address space constructors allow `large_unopt_stack_frames`
+because the libraries initialize local spaces statically and only tests
+construct remote spaces by value. Runtime creation initializes the cache
+in place.
+
 Run Clippy with `--target` for each affected architecture. The host command
 checks foreign backends but skips code gated on another `target_arch`.
 For example, to check the native AArch64 libraries and tests, run

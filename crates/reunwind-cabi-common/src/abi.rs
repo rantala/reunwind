@@ -160,6 +160,8 @@ pub struct UnwAddrSpace<const N: usize, W: CAbiWord = UnwWord, F: Copy = UnwFpre
 
 impl<const N: usize, W: CAbiWord, F: Copy> UnwAddrSpace<N, W, F> {
     /// Construct a static local address space instance with default Linux local accessors.
+    // The libraries evaluate this at compile time. Only tests build the cache on the stack.
+    #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
     pub const fn new_local(accessors: UnwAccessors<N, W, F>) -> Self {
         Self {
             accessors,
@@ -186,6 +188,7 @@ impl<const N: usize, W: CAbiWord, F: Copy> UnwAddrSpace<N, W, F> {
     /// [`crate::addr_space::create_addr_space_ordered`], which initializes
     /// the embedded cache in place and never puts it on the caller's stack.
     #[cfg(test)]
+    #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
     pub(crate) const fn new_remote(
         accessors: UnwAccessors<N, W, F>,
         byte_order: ByteOrder,
@@ -419,6 +422,8 @@ pub struct LocalSpace<const N: usize, F: Copy, W: CAbiWord = UnwWord>(
 unsafe impl<const N: usize, F: Copy, W: CAbiWord> Sync for LocalSpace<N, F, W> {}
 
 impl<const N: usize, F: Copy, W: CAbiWord> LocalSpace<N, F, W> {
+    // Like new_local, this wraps the embedded cache in a static initializer.
+    #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
     pub const fn new(accessors: UnwAccessors<N, W, F>) -> Self {
         Self(core::cell::UnsafeCell::new(UnwAddrSpace::new_local(
             accessors,
@@ -426,6 +431,7 @@ impl<const N: usize, F: Copy, W: CAbiWord> LocalSpace<N, F, W> {
     }
 
     #[cfg(target_arch = "arm")]
+    #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
     pub const fn new_arm(accessors: UnwAccessors<N, W, F>, method: &'static AtomicI32) -> Self {
         let mut local = Self::new(accessors);
         local.0.get_mut().arm_unwind_method = Some(method);

@@ -574,6 +574,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "reunwind-arch-ppc64"
+version = "0.1.0"
+dependencies = [
+ "reunwind-core",
+ "reunwind-dwarf",
+]
+
+[[package]]
 name = "reunwind-arch-riscv"
 version = "0.1.0"
 dependencies = [

@@ -424,6 +424,22 @@ Without CFI, scan up to 4 KiB of straight-line LA64 code from the procedure star
 
 Code: `crates/reunwind-arch-loongarch64/src/prologue.rs`
 
+## `ppc64-step-retry` (unw_step man page)
+
+Leave the cursor intact when reading a saved LR fails, so a retry uses the same CFA.
+
+**Why:** After -UNW_ESTOPUNWIND at CFA+16 the pinned libunwind ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) changes the sampled frame before returning.
+
+Code: `crates/reunwind-arch-ppc64/src/lib.rs`
+
+## `ppc64-sigtramp` (DWARF 5 §6.4.4)
+
+Recover the interrupted context at each instruction of the Linux trampoline, including bctrl.
+
+**Why:** Outside the handler's return PC libunwind ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) relies on CFI or the back chain, which can miss the interrupted PC. The vDSO row with VMX saves exceeds our fixed CFI rule capacity.
+
+Code: `crates/reunwind-arch-ppc64/src/linux.rs`
+
 ## `riscv-consumed-ra` (unw_step man page)
 
 End the walk when a frame without CFI inherits the link register that already supplied its own PC. A call sets ra to the address after it (RISC-V psABI, Integer Register Convention and Unprivileged ISA 20260120 §2.5.1), so ra holds no other caller here. libunwind reports the same frame a second time and then ends the walk.

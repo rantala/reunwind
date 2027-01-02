@@ -4,13 +4,16 @@
 /* x86-64-mold-plt: local and remote samples in a partially rewritten
    mold 3.2 PLT and in .plt.got (AMD64 psABI §5.2).
    Intel SDM Vol. 2: ENDBR64, PUSH,
-   MOV imm32 to R11D, JMP through the GOT or rel32, INT3 padding. */
+   MOV imm32 to R11D, JMP through the GOT or rel32, INT3 padding.
+   Intel APX Architecture Specification, JMPABS: D5 00 A1 imm64, which
+   glibc writes when a target is out of rel32 range. */
 #ifndef X86_64_MOLD_PLT_H
 #define X86_64_MOLD_PLT_H
 
 static const _Alignas(16) struct {
     unsigned char resolver[32], first[16], indirect[16], rewritten[16];
     unsigned char canonical[16], ibt_direct[16];
+    unsigned char absolute[16], after_absolute[16], ibt_absolute[16];
 } mold_plt = {
     .resolver = {
         0xf3, 0x0f, 0x1e, 0xfa, 0x41, 0x53, 0xff, 0x35, 0x34, 0x11, 0, 0, 0xff, 0x25, 0x36, 0x11,
@@ -21,6 +24,9 @@ static const _Alignas(16) struct {
     .rewritten = {0xe9, 5, 6, 7, 8, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc},
     .canonical = {0xf3, 0x0f, 0x1e, 0xfa, 0x41, 0xbb, 3, 0, 0, 0, 0xff, 0x25, 0xc0, 0x11, 0, 0},
     .ibt_direct = {0xf3, 0x0f, 0x1e, 0xfa, 0xe9, 1, 2, 3, 4, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc},
+    .absolute = {0xd5, 0, 0xa1, 1, 2, 3, 4, 5, 6, 7, 8, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc},
+    .after_absolute = {0xe9, 1, 2, 3, 4, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc},
+    .ibt_absolute = {0xf3, 0x0f, 0x1e, 0xfa, 0xd5, 0, 0xa1, 1, 2, 3, 4, 5, 6, 7, 8, 0xcc},
 };
 
 /* mold 3.2 uses separate 16-byte slots for ordinary and IFUNC jumps.
@@ -38,7 +44,8 @@ static const _Alignas(16) struct {
 static const unsigned char *const mold_entries[] = {
     mold_plt.first, mold_plt.indirect, mold_plt.indirect + 6, mold_plt.rewritten,
     mold_plt.canonical, mold_plt.canonical + 4, mold_plt.canonical + 10,
-    mold_plt.ibt_direct, mold_plt.ibt_direct + 4,
+    mold_plt.ibt_direct, mold_plt.ibt_direct + 4, mold_plt.absolute, mold_plt.after_absolute,
+    mold_plt.ibt_absolute, mold_plt.ibt_absolute + 4,
     mold_got.ordinary, mold_got.ifunc, mold_got.ifunc + 4,
     mold_got.pair, mold_got.pair + 8, mold_got.last,
 };

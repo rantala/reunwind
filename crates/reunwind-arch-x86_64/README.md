@@ -47,8 +47,9 @@ can recover the return address from the top of the stack. Canonical
 entries for address-taken functions start with `ENDBR64`, which is also
 a valid sampling point. For a direct jump rewritten by glibc, with or
 without that prefix, the decoder checks the preceding slot or the
-resolver header. The resolver itself changes the stack and is outside
-this fallback.
+resolver header. This covers both `JMP rel32` and, for a target out of
+its range on a CPU with APX, `JMPABS`. The resolver itself changes the
+stack and is outside this fallback.
 
 For mold 3.1 and 3.2 `.plt.got` entries, the decoder recognizes the
 indirect jump and, for IFUNCs, the preceding `ENDBR64`. It checks the

@@ -78,6 +78,11 @@ kernels and retain the existing paths where the interfaces are unavailable.
 
 ## Perf compatibility
 
+- [ ] **Check a live mold PLT entry rewritten to `JMPABS`.** glibc writes it
+      with `glibc.cpu.plt_rewrite=2` on a processor with APX when the target
+      is out of `JMP rel32` range. The decoder is tested on synthetic entries
+      only. Extend [test_mold_plt.c](tests/c-abi/test_mold_plt.c), which now
+      expects `JMP rel32`.
 - [ ] **Record the remaining `perf-backtrace-test-progs` fixtures.**
       `apx-edge` needs a processor with APX, `shstk-edge` one with CET and
       `edge-riscv64-zicfiss` one with Zicfiss. Judge the

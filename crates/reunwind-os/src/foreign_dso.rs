@@ -86,12 +86,9 @@ pub fn for_each_dso_symbol_pair(
         return;
     }
     let _errno = ErrnoGuard::save();
-    let Some(fd) = open_self_maps() else {
-        return;
-    };
     let mut candidates = [Candidate::EMPTY; MAX_CANDIDATES];
     let mut count = 0usize;
-    scan_maps(fd, |entry| {
+    scan_local_maps(|entry| {
         if entry.readable
             && entry.offset == 0
             && entry.end.saturating_sub(entry.start) >= EHDR_SIZE as u64
@@ -129,8 +126,6 @@ pub fn for_each_dso_symbol_pair(
             }
         }
     });
-    // SAFETY: `fd` was returned by `open_self_maps`.
-    unsafe { sys::close(fd) };
 
     for cand in &candidates[..count] {
         if cand.exec_mapped {
@@ -183,9 +178,9 @@ const fn clear_thumb_bit(addr: u64) -> u64 {
     }
 }
 
-fn open_self_maps() -> Option<c_int> {
+fn open_maps(path: &core::ffi::CStr) -> Option<c_int> {
     loop {
-        let fd = sys::open(c"/proc/self/maps", libc::O_RDONLY | libc::O_CLOEXEC);
+        let fd = sys::open(path, libc::O_RDONLY | libc::O_CLOEXEC);
         if fd >= 0 {
             return Some(fd);
         }
@@ -195,12 +190,37 @@ fn open_self_maps() -> Option<c_int> {
     }
 }
 
-/// Scan `/proc/self/maps` lines, invoking `visit` on every file-backed mapping line.
-fn scan_maps(fd: c_int, mut visit: impl FnMut(MapEntry)) {
+/// Scan `/proc/self/maps` lines, falling back to `/proc/thread-self/maps` when
+/// `/proc/self/maps` cannot be opened or is empty after the thread-group leader exits.
+fn scan_local_maps(mut visit: impl FnMut(MapEntry)) {
+    // DEVIATION(proc-thread-self-fallback, unw_get_proc_name man page): Fall back to
+    // /proc/thread-self/{maps,exe,root} for local lookups when /proc/self/maps is
+    // empty or /proc/self/{exe,root} cannot be opened after the thread-group leader
+    // exits via pthread_exit(3). libunwind reads only /proc/self/maps and fails local
+    // symbol and filename lookups in surviving threads with -UNW_ENOINFO.
+    // Why: libunwind's Linux map scanner (commit 80cf9885) formats only /proc/self/maps
+    // for local lookups, which resolves to the zombie leader's torn-down mm.
+    let saw_bytes = open_maps(c"/proc/self/maps").is_some_and(|fd| {
+        let saw = scan_maps(fd, &mut visit);
+        // SAFETY: `fd` was returned by `open_maps`.
+        unsafe { sys::close(fd) };
+        saw
+    });
+    if !saw_bytes && let Some(fd) = open_maps(c"/proc/thread-self/maps") {
+        scan_maps(fd, &mut visit);
+        // SAFETY: `fd` was returned by `open_maps`.
+        unsafe { sys::close(fd) };
+    }
+}
+
+/// Scan a maps descriptor, invoking `visit` on every file-backed mapping line.
+/// Returns `true` if at least one byte was read.
+fn scan_maps(fd: c_int, mut visit: impl FnMut(MapEntry)) -> bool {
     let mut chunk = [0u8; 512];
     let mut line = [0u8; 256];
     let mut line_len = 0usize;
     let mut overflow = false;
+    let mut saw_bytes = false;
 
     loop {
         // SAFETY: `fd` is open and `chunk` is valid writable stack storage.
@@ -209,7 +229,7 @@ fn scan_maps(fd: c_int, mut visit: impl FnMut(MapEntry)) {
             if errno() == libc::EINTR {
                 continue;
             }
-            return;
+            return saw_bytes;
         }
         if n == 0 {
             if line_len > 0
@@ -218,8 +238,9 @@ fn scan_maps(fd: c_int, mut visit: impl FnMut(MapEntry)) {
             {
                 visit(entry);
             }
-            return;
+            return saw_bytes;
         }
+        saw_bytes = true;
         for &byte in &chunk[..n as usize] {
             if byte == b'\n' {
                 if !overflow && let Some(entry) = parse_file_mapping(&line[..line_len]) {

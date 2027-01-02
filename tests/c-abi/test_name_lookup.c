@@ -39,6 +39,8 @@
  * 8. A local function is named from the XZ-compressed ELF file in .gnu_debugdata (GDB Manual
  *    §18.4, MiniDebugInfo), also on the alternate stack of item 7. An exported one keeps
  *    its .dynsym name.
+ * 9. On Linux, local name and filename lookups still succeed in a surviving thread after the
+ *    thread-group leader exits via pthread_exit(3) (`proc-thread-self-fallback`).
  *
  * Usage: test-name-lookup <path of a shared object built with -DRU_LONGPATH_PROBE_LIB>
  *                         <path of a stripped copy with a .gnu_debuglink>
@@ -81,6 +83,12 @@ void *ru_longpath_local_addr(void) {
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <fcntl.h>
+#include <pthread.h>
+#include <sys/wait.h>
+#include <time.h>
+#endif
 
 #include "asan.h"
 #include "vdso.h"
@@ -834,6 +842,120 @@ static void test_minidebuginfo(const char *so_path) {
     CHECK(dlclose(handle) == 0);
 }
 
+#if defined(__linux__) && !defined(RU_TEST_MEMCHECK)
+/* ---- 9. Local lookups after thread-group leader exits ----
+   Skipped under Memcheck: when a pthread_create worker outlives the initial
+   thread and terminates the child process, glibc's live allocate_dtv
+   interior pointer is reported as possibly lost by --leak-check=full. */
+
+struct leader_sync {
+    int ready_fd;
+    unw_word_t dso_ip;
+};
+
+__attribute__((noinline, used))
+void leader_worker_frame(unw_word_t dso_ip) {
+    /* Wait until /proc/self/maps is empty, confirming the leader mm is gone. */
+    struct timespec delay = {.tv_sec = 0, .tv_nsec = 1000000};
+    int emptied = 0;
+    for (int attempt = 0; attempt < 2000; ++attempt) {
+        int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            emptied = 1;
+            break;
+        }
+        char buf[64];
+        ssize_t n = read(fd, buf, sizeof(buf));
+        close(fd);
+        if (n == 0) {
+            emptied = 1;
+            break;
+        }
+        nanosleep(&delay, NULL);
+    }
+    if (!emptied)
+        _exit(10);
+
+    unw_context_t uc;
+    unw_cursor_t c;
+    if (unw_getcontext(&uc) != 0 || unw_init_local(&c, &uc) != 0)
+        _exit(11);
+    char name[128], path[PATH_MAX];
+    unw_word_t off = 0;
+    int saw_worker = 0;
+    for (int i = 0; i < 8; ++i) {
+        if (unw_get_proc_name(&c, name, sizeof(name), &off) == 0 &&
+            strcmp(name, "leader_worker_frame") == 0) {
+            if (unw_get_elf_filename(&c, path, sizeof(path), &off) != 0)
+                _exit(12);
+            saw_worker = 1;
+            break;
+        }
+        if (unw_step(&c) <= 0)
+            break;
+    }
+    if (!saw_worker)
+        _exit(13);
+
+    if (unw_get_proc_name_by_ip(unw_local_addr_space, (uintptr_t)leader_worker_frame + 1,
+                                name, sizeof(name), &off, NULL) != 0 ||
+        strcmp(name, "leader_worker_frame") != 0)
+        _exit(14);
+    if (unw_get_proc_name_by_ip(unw_local_addr_space, dso_ip, name, sizeof(name), &off, NULL) != 0 ||
+        strcmp(name, "ru_longpath_probe") != 0)
+        _exit(15);
+    const uintptr_t vdso = vdso_base();
+    if (vdso) {
+        if (unw_get_elf_filename_by_ip(unw_local_addr_space, vdso, path, sizeof(path),
+                                       &off, NULL) != 0 ||
+            strcmp(path, "[vdso]") != 0)
+            _exit(16);
+    }
+    _exit(0);
+}
+
+static struct leader_sync g_leader_sync;
+
+static void *leader_worker_main(void *arg) {
+    struct leader_sync *sync = arg;
+    unw_word_t dso_ip = sync->dso_ip;
+    int ready_fd = sync->ready_fd;
+    char byte = 1;
+    if (write(ready_fd, &byte, 1) != 1)
+        _exit(9);
+    leader_worker_frame(dso_ip);
+    _exit(17);
+}
+
+static void test_leader_exited(const char *so_path) {
+    void *handle = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
+    CHECK(handle != NULL);
+    unw_word_t dso_ip = (uintptr_t)dlsym(handle, "ru_longpath_probe");
+    CHECK(dso_ip != 0);
+    int ready[2];
+    CHECK(pipe(ready) == 0);
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        close(ready[0]);
+        g_leader_sync.ready_fd = ready[1];
+        g_leader_sync.dso_ip = dso_ip;
+        pthread_t thread;
+        if (pthread_create(&thread, NULL, leader_worker_main, &g_leader_sync) != 0)
+            _exit(8);
+        pthread_exit(NULL);
+    }
+    close(ready[1]);
+    char byte = 0;
+    CHECK(read(ready[0], &byte, 1) == 1);
+    close(ready[0]);
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(dlclose(handle) == 0);
+}
+#endif
+
 int main(int argc, char **argv) {
     if (argc != 8) {
         fprintf(stderr, "usage: %s <long-path shared object> <stripped copy> <lld-linked copy> <newline path> <GNU sectionless> <SysV sectionless> <MiniDebugInfo copy>\n",
@@ -851,6 +973,11 @@ int main(int argc, char **argv) {
     test_lld_image(argv[6], 1);
     test_ambiguous_path(argv[4]);
     test_minidebuginfo(argv[7]);
+#if defined(__linux__) && !defined(RU_TEST_MEMCHECK)
+    test_leader_exited(argv[1]);
+#elif defined(__linux__)
+    puts("SKIP: leader-exit lookup skipped under Memcheck");
+#endif
 #ifdef RU_TEST_MEMCHECK
     /* Valgrind can omit the vDSO from the guest auxiliary vector. */
     if (!vdso_base()) {

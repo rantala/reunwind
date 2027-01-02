@@ -82,7 +82,7 @@ for api in local generic; do
         libs=(-lunwind-x86_64 -lunwind)
     fi
     run_fixture "test-dyn-cache-$api" test_dyn_cache -pthread "${libs[@]}"
-    run_fixture "test-name-lookup-$api" test_name_lookup "${libs[@]}" -ldl
+    run_fixture "test-name-lookup-$api" test_name_lookup "${libs[@]}" -ldl -pthread
 done
 for arch in "${remote[@]}"; do
     run_fixture "test-$arch-remote" "test_${arch}_remote" -O2 "-lunwind-$arch"

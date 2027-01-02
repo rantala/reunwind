@@ -71,23 +71,22 @@ fn open_retry_eintr(path: &CStr, flags: libc::c_int) -> libc::c_int {
     }
 }
 
-pub(super) fn query_mapping_id(
-    pid: i32,
+// DEVIATION(proc-thread-self-fallback, unw_get_proc_name man page): Fall back to
+// /proc/thread-self/{maps,exe,root} for local lookups after the thread-group leader exits.
+const THREAD_SELF_MAPS: &CStr = c"/proc/thread-self/maps";
+const THREAD_SELF_EXE: &CStr = c"/proc/thread-self/exe";
+const THREAD_SELF_ROOT: &CStr = c"/proc/thread-self/root";
+
+fn query_mapping_at(
+    pathname: &CStr,
     ip: u64,
     path: &mut [u8],
     id: &mut [u8],
-) -> Option<(MapMatch, usize)> {
-    let has_build_id = !id.is_empty();
-    if !has_build_id && PROCMAP_QUERY_UNSUPPORTED.load(Ordering::Relaxed) {
-        return None;
-    }
-    let _errno = crate::errno::ErrnoGuard::save();
-    let mut proc_path = [0; 40];
-    let pathname = format_proc_maps_path(pid, &mut proc_path)?;
-    let build_id_size = u32::try_from(id.len()).ok()?;
+) -> Result<(MapMatch, usize), (bool, libc::c_int)> {
+    let build_id_size = u32::try_from(id.len()).map_err(|_| (true, libc::EINVAL))?;
     let fd = open_retry_eintr(pathname, libc::O_RDONLY | libc::O_CLOEXEC);
     if fd < 0 {
-        return None;
+        return Err((true, crate::errno::errno()));
     }
     let cap = path.len().min(PATH_MAX);
     let mut query = ProcmapQuery {
@@ -119,28 +118,28 @@ pub(super) fn query_mapping_id(
             break rc;
         }
     };
-    let err = if rc != 0 { crate::errno::errno() } else { 0 };
+    let err = if rc == 0 { 0 } else { crate::errno::errno() };
     // SAFETY: fd was opened above and is no longer in use.
     unsafe { sys::close(fd) };
     if rc != 0 {
-        if should_cache_procmap_unsupported(err, has_build_id) {
+        if should_cache_procmap_unsupported(err, !id.is_empty()) {
             PROCMAP_QUERY_UNSUPPORTED.store(true, Ordering::Relaxed);
         }
-        return None;
+        return Err((false, err));
     }
     if PROCMAP_QUERY_UNSUPPORTED.load(Ordering::Relaxed) {
         PROCMAP_QUERY_UNSUPPORTED.store(false, Ordering::Relaxed);
     }
     if !(query.start..query.end).contains(&ip) {
-        return None;
+        return Err((false, libc::ENOENT));
     }
     // Linux UAPI PROCMAP_QUERY returns a complete NUL-terminated name or
     // ENAMETOOLONG. On error callers retry through the streaming maps reader.
     let path_len = query.name_size.saturating_sub(1) as usize;
     if cap > 0 {
-        *path.get_mut(path_len)? = 0;
+        *path.get_mut(path_len).ok_or((false, libc::EINVAL))? = 0;
     }
-    Some((
+    Ok((
         MapMatch {
             file: MapFileId {
                 major: query.major.into(),
@@ -156,6 +155,30 @@ pub(super) fn query_mapping_id(
         },
         query.build_id_size as usize,
     ))
+}
+
+pub(super) fn query_mapping_id(
+    pid: i32,
+    ip: u64,
+    path: &mut [u8],
+    id: &mut [u8],
+) -> Option<(MapMatch, usize)> {
+    let has_build_id = !id.is_empty();
+    if !has_build_id && PROCMAP_QUERY_UNSUPPORTED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let _errno = crate::errno::ErrnoGuard::save();
+    let mut proc_path = [0; 40];
+    let pathname = format_proc_maps_path(pid, &mut proc_path)?;
+    match query_mapping_at(pathname, ip, path, id) {
+        Ok(found) => Some(found),
+        // Linux fs/proc/task_mmu.c (do_procmap_query): ESRCH means the
+        // target leader's mm is gone; ENOENT means the address is unmapped.
+        Err((open_failed, err)) if pid < 0 && (open_failed || err == libc::ESRCH) => {
+            query_mapping_at(THREAD_SELF_MAPS, ip, path, id).ok()
+        }
+        Err(_) => None,
+    }
 }
 
 /// Resolve the current VMA on every lookup, including after exec or remapping.
@@ -257,6 +280,7 @@ fn open_candidates(
         }
         format_proc_path(pid, b"/exe", &mut buf)?;
         if let Some(file) = Fd::open(CStr::from_bytes_until_nul(&buf).ok()?)
+            .or_else(|| (pid < 0).then(|| Fd::open(THREAD_SELF_EXE)).flatten())
             .and_then(|fd| matching_file(fd, m.file))
         {
             return Some(file);
@@ -394,12 +418,25 @@ pub fn proc_root_dir(pid: i32, buf: &mut [u8; PROC_ROOT_MAX]) -> Option<usize> {
     let len = format_proc_path(pid, b"/root", buf)?;
     let path = CStr::from_bytes_until_nul(buf).ok()?;
     let fd = sys::open(path, libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC);
-    if fd < 0 {
-        return None;
+    if fd >= 0 {
+        // SAFETY: Closing the descriptor opened above.
+        unsafe { sys::close(fd) };
+        return Some(len);
     }
-    // SAFETY: Closing the descriptor opened above.
-    unsafe { sys::close(fd) };
-    Some(len)
+    if pid < 0 {
+        let bytes = THREAD_SELF_ROOT.to_bytes_with_nul();
+        buf.get_mut(..bytes.len())?.copy_from_slice(bytes);
+        let fd = sys::open(
+            THREAD_SELF_ROOT,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        );
+        if fd >= 0 {
+            // SAFETY: Closing the descriptor opened above.
+            unsafe { sys::close(fd) };
+            return Some(bytes.len() - 1);
+        }
+    }
+    None
 }
 
 /// Upper bound on the fields that precede the pathname of a `/proc/<pid>/maps` line,
@@ -691,32 +728,32 @@ pub(super) fn find_header(
 fn scan_mapping_with(
     scanner: &mut MapsScanner<'_>,
     mut read_chunk: impl FnMut(&mut [u8]) -> Result<usize, libc::c_int>,
-) -> Option<MapMatch> {
+) -> (Option<MapMatch>, bool) {
     let mut chunk = [0u8; MAPS_READ_CHUNK];
+    let mut saw_bytes = false;
     loop {
         let n = match read_chunk(&mut chunk) {
-            Ok(0) => return scanner.finish(),
-            Ok(n) => n,
+            Ok(0) => return (scanner.finish(), saw_bytes),
+            Ok(n) => {
+                saw_bytes = true;
+                n
+            }
             Err(libc::EINTR) => continue,
-            Err(_) => return None,
+            Err(_) => return (None, saw_bytes),
         };
         if let Some(found) = scanner.feed(&chunk[..n.min(chunk.len())]) {
-            return Some(found);
+            return (Some(found), true);
         }
     }
 }
 
-fn scan_mapping(pid: i32, scanner: &mut MapsScanner<'_>) -> Option<MapMatch> {
-    let _errno = crate::errno::ErrnoGuard::save();
-    let mut proc_path = [0u8; 40];
-    let proc_cstr = format_proc_maps_path(pid, &mut proc_path)?;
-
-    let fd = open_retry_eintr(proc_cstr, libc::O_RDONLY | libc::O_CLOEXEC);
+fn scan_mapping_path(path: &CStr, scanner: &mut MapsScanner<'_>) -> (Option<MapMatch>, bool) {
+    let fd = open_retry_eintr(path, libc::O_RDONLY | libc::O_CLOEXEC);
     if fd < 0 {
-        return None;
+        return (None, false);
     }
 
-    let found = scan_mapping_with(scanner, |chunk| {
+    let result = scan_mapping_with(scanner, |chunk| {
         // SAFETY: `fd` is open and `chunk` is valid writable stack storage.
         let n = unsafe { sys::read(fd, chunk.as_mut_ptr().cast::<c_void>(), chunk.len()) };
         usize::try_from(n).map_err(|_| crate::errno::errno())
@@ -724,7 +761,19 @@ fn scan_mapping(pid: i32, scanner: &mut MapsScanner<'_>) -> Option<MapMatch> {
 
     // SAFETY: Closing valid `fd`.
     unsafe { sys::close(fd) };
-    found
+    result
+}
+
+fn scan_mapping(pid: i32, scanner: &mut MapsScanner<'_>) -> Option<MapMatch> {
+    let _errno = crate::errno::ErrnoGuard::save();
+    let mut proc_path = [0u8; 40];
+    let proc_cstr = format_proc_maps_path(pid, &mut proc_path)?;
+
+    let (found, saw_bytes) = scan_mapping_path(proc_cstr, scanner);
+    if found.is_some() || pid >= 0 || saw_bytes {
+        return found;
+    }
+    scan_mapping_path(THREAD_SELF_MAPS, scanner).0
 }
 
 #[cfg(test)]
@@ -765,7 +814,7 @@ mod tests {
         let mut out = [MaybeUninit::uninit(); 64];
         let mut scanner = MapsScanner::new(0x0041_0000, &mut out);
         let mut step = 0usize;
-        let matched = scan_mapping_with(&mut scanner, |buf| {
+        let (matched, saw_bytes) = scan_mapping_with(&mut scanner, |buf| {
             step += 1;
             match step {
                 1 | 3 => Err(libc::EINTR),
@@ -781,14 +830,61 @@ mod tests {
                 }
                 _ => Ok(0),
             }
-        })
-        .expect("EINTR must be retried");
+        });
+        let matched = matched.expect("EINTR must be retried");
+        assert!(saw_bytes);
         assert_eq!(matched.segbase, 0x0040_0000);
         assert_eq!(matched.path_len, b"/usr/bin/dbus-daemon".len());
 
         // A non-EINTR error still stops the scan cleanly.
         let mut scanner = MapsScanner::new(0x0041_0000, &mut out);
-        assert!(scan_mapping_with(&mut scanner, |_| Err(libc::EIO)).is_none());
+        assert_eq!(
+            scan_mapping_with(&mut scanner, |_| Err(libc::EIO)),
+            (None, false)
+        );
+
+        // An empty /proc/self/maps leaves the scanner reusable for /proc/thread-self/maps.
+        let mut scanner = MapsScanner::new(0x0041_0000, &mut out);
+        assert_eq!(scan_mapping_with(&mut scanner, |_| Ok(0)), (None, false));
+        let (retry, retry_saw) = scan_mapping_with(&mut scanner, {
+            let mut done = false;
+            move |buf| {
+                if done {
+                    return Ok(0);
+                }
+                done = true;
+                buf[..MAPS_TEXT.len()].copy_from_slice(MAPS_TEXT);
+                Ok(MAPS_TEXT.len())
+            }
+        });
+        assert!(retry_saw);
+        assert_eq!(retry.unwrap().segbase, 0x0040_0000);
+        #[cfg(target_pointer_width = "64")]
+        {
+            let maps = b"1000-2000 r--p 0 08:02 91 /real\n2000-3000 r-xp 1000 08:02 91 /real\n";
+            let code = MapsScanner::new(0x2123, &mut []).feed(maps).unwrap();
+            let mut header_seen = false;
+            let mut visit = |start, _| {
+                header_seen = start == 0x1000;
+                header_seen
+            };
+            let mut scanner = MapsScanner::new(0x2123, &mut []);
+            scanner.header = Some(HeaderSearch::new(code, &mut visit));
+            assert_eq!(scan_mapping_with(&mut scanner, |_| Ok(0)), (None, false));
+            let (retry, retry_saw) = scan_mapping_with(&mut scanner, {
+                let mut done = false;
+                move |buf| {
+                    if done {
+                        return Ok(0);
+                    }
+                    done = true;
+                    buf[..maps.len()].copy_from_slice(maps);
+                    Ok(maps.len())
+                }
+            });
+            assert!(retry_saw && header_seen);
+            assert_eq!(retry, Some(code));
+        }
 
         // Failed scan_mapping must preserve the thread's errno.
         let sentinel = libc::EXDEV;

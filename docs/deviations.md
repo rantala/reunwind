@@ -1128,6 +1128,14 @@ Identify local PLT entries by their section, including the `.iplt` section in wh
 
 Code: `crates/reunwind-elf/src/lib.rs`
 
+## `proc-thread-self-fallback` (unw_get_proc_name man page)
+
+Fall back to /proc/thread-self/{maps,exe,root} for local lookups when /proc/self/maps is empty or /proc/self/{exe,root} cannot be opened after the thread-group leader exits via pthread_exit(3). libunwind reads only /proc/self/maps and fails local symbol and filename lookups in surviving threads with -UNW_ENOINFO.
+
+**Why:** libunwind's Linux map scanner ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) formats only /proc/self/maps for local lookups, which resolves to the zombie leader's torn-down mm.
+
+Code: `crates/reunwind-os/src/foreign_dso.rs`, `crates/reunwind-os/src/maps/procfs.rs`
+
 ## `eh-frame-hdr-version-fallback` (LSB 5.0 §10.6.2)
 
 Fall back to scanning the mapped `.eh_frame` section when the loaded header's version is not 1. Pinned libunwind rejects such a header outright.

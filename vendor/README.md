@@ -98,8 +98,8 @@ RISC-V Unprivileged ISA section numbers in the code refer to edition
 20260120. The pinned development tree reorganizes the chapters. Under
 `riscv-isa-manual/src/unpriv/`, see `intro.adoc` for instruction length,
 `rv32.adoc` and `rv64.adoc` for base instructions, `zca.adoc`, `zcb.adoc`
-and `zcd.adoc` for compressed instructions, and `vector-common.adoc` for vector
-registers and `vlenb`.
+and `zcd.adoc` for compressed instructions, `vector-common.adoc` for vector
+registers and `vlenb`, and `cfi.adoc` for `Zicfiss` and the `ssp` CSR.
 The instruction listings cited as chapter 36 are in `rv-32-64g.adoc`.
 
 ### Specification texts

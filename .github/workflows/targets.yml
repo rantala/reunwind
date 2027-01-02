@@ -51,7 +51,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: aarch64, packages: g++-aarch64-linux-gnu, targets: aarch64-unknown-linux-gnu aarch64-unknown-linux-musl }
+          - { arch: aarch64, packages: g++-aarch64-linux-gnu lld, targets: aarch64-unknown-linux-gnu aarch64-unknown-linux-musl }
           - { arch: arm, packages: g++-arm-linux-gnueabihf clang lld, targets: armv7-unknown-linux-gnueabihf armv7-unknown-linux-musleabihf }
           - { arch: loongarch64, packages: g++-14-loongarch64-linux-gnu, targets: loongarch64-unknown-linux-gnu }
           - { arch: riscv, packages: g++-riscv64-linux-gnu, targets: riscv64gc-unknown-linux-gnu riscv64gc-unknown-linux-musl }
@@ -85,7 +85,7 @@ jobs:
         include:
           - arch: aarch64
             guest: aarch64
-            packages: qemu-system-arm g++-aarch64-linux-gnu
+            packages: qemu-system-arm g++-aarch64-linux-gnu lld
             targets: aarch64-unknown-linux-gnu
           - arch: arm
             guest: aarch64
@@ -93,7 +93,7 @@ jobs:
             targets: armv7-unknown-linux-gnueabihf
           - arch: aarch64
             guest: aarch64-64k
-            packages: qemu-system-arm g++-aarch64-linux-gnu
+            packages: qemu-system-arm g++-aarch64-linux-gnu lld
             targets: aarch64-unknown-linux-gnu
           - { arch: arm, guest: arm, packages: qemu-system-arm g++-arm-linux-gnueabihf, targets: armv7-unknown-linux-gnueabihf }
           - { arch: riscv, guest: riscv64, packages: qemu-system-misc g++-riscv64-linux-gnu, targets: riscv64gc-unknown-linux-gnu }

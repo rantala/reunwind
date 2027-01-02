@@ -81,7 +81,7 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           sudo apt-get update
-          sudo apt-get install -y abigail-tools gdb meson ninja-build qemu-user ripgrep
+          sudo apt-get install -y abigail-tools gdb lld meson ninja-build qemu-user ripgrep
           for tool in abidw abidiff gcc gdb go nm objcopy qemu-aarch64 readelf rg; do command -v "$tool"; done
       - name: Show the CPU and kernel
         run: |

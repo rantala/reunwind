@@ -173,6 +173,15 @@ With `aarch64-linux-gnu-gcc` and `qemu-aarch64`, `verify-aarch64.sh`
 checks the AArch64 GNU/Linux headers and runs the Rust frame-stepping tests
 under QEMU, including native local stepping from a captured context.
 
+Install LLD for `verify-aarch64-native.sh`. The script gives GCC a private
+linker search directory so the Ubuntu 24.04 cross compiler can use
+`ld.lld` without a system-wide `aarch64-linux-gnu-ld.lld` symlink.
+
+GNU ld 2.46 omits the `.eh_frame_hdr` search table when it encounters
+`DW_CFA_AARCH64_set_ra_state`. The native and GCC container suites link
+the PAC fixture with LLD and check for the table before walking the frames.
+A separate fixture exercises the fallback without a header.
+
 On an AArch64 host, both scripts run the programs directly and default to
 `AARCH64_CC=gcc`, `AARCH64_OBJCOPY=objcopy` and `AARCH64_SYSROOT=/`. Set
 `AARCH64_QEMU` there to run them under QEMU or in a

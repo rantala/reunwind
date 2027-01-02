@@ -280,11 +280,17 @@ else
     gcc -std=gnu11 -O2 -Wall -Wextra -Werror -I"$STAGE/include" tests/c-abi/test_aarch64_remote.c \
         -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind-aarch64 -o "$tmp/a64-remote"
     "$tmp/a64-remote"
+    # GNU ld 2.46 drops the index on DW_CFA_AARCH64_set_ra_state.
+    if ! command -v ld.lld >/dev/null; then
+        apt-get update -qq
+        apt-get install -y --no-install-recommends lld
+    fi
     for name in metadata fpreg signal_fpreg local_only tables plt pac backtrace; do
         # Compare backtrace and unw_backtrace in the library, bypassing their
         # distinct PLT entries in a non-PIE executable.
         flags=()
         if [[ $name == backtrace ]]; then flags=(-fPIE -pie); fi
+        if [[ $name == pac ]]; then flags=(-fuse-ld=lld); fi
         gcc -std=gnu11 -O2 "${flags[@]}" -Wall -Wextra -Werror -fno-optimize-sibling-calls \
             -fasynchronous-unwind-tables -pthread -DUNW_LOCAL_ONLY= -I"$STAGE/include" \
             "tests/c-abi/test_aarch64_$name.c" -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" \

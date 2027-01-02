@@ -259,9 +259,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: aarch64, guest: aarch64-max, runner: ubuntu-26.04, packages: 'qemu-system-arm g++-aarch64-linux-gnu', targets: aarch64-unknown-linux-gnu }
+          - { arch: aarch64, guest: aarch64-max, runner: ubuntu-26.04, packages: 'qemu-system-arm g++-aarch64-linux-gnu lld', targets: aarch64-unknown-linux-gnu }
           - { arch: loongarch64, guest: loongarch64, runner: ubuntu-26.04, packages: 'qemu-system-misc qemu-efi-loongarch64 g++-loongarch64-linux-gnu', targets: loongarch64-unknown-linux-gnu }
-          - { arch: aarch64, guest: aarch64-64k, runner: ubuntu-24.04, packages: 'qemu-system-arm g++-aarch64-linux-gnu', targets: aarch64-unknown-linux-gnu }
+          - { arch: aarch64, guest: aarch64-64k, runner: ubuntu-24.04, packages: 'qemu-system-arm g++-aarch64-linux-gnu lld', targets: aarch64-unknown-linux-gnu }
           - { arch: arm, guest: arm, runner: ubuntu-24.04, packages: 'qemu-system-arm g++-arm-linux-gnueabihf', targets: armv7-unknown-linux-gnueabihf }
           - { arch: riscv, guest: riscv64, runner: ubuntu-24.04, packages: 'qemu-system-misc g++-riscv64-linux-gnu', targets: riscv64gc-unknown-linux-gnu }
           - { arch: s390x, guest: s390x, runner: ubuntu-24.04, packages: 'qemu-system-s390x g++-s390x-linux-gnu', targets: s390x-unknown-linux-gnu }

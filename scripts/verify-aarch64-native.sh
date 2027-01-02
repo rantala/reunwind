@@ -110,6 +110,19 @@ run_fixture() {
         if [[ ! -f "$ref/libunwind-aarch64.so.11" ]]; then ref=""; fi
     fi
     if [[ "$name" == phdr ]]; then extra=(-ldl); fi
+    # GNU ld 2.46 drops the index on DW_CFA_AARCH64_set_ra_state.
+    if [[ "$name" == pac ]]; then
+        # Ubuntu 24.04's cross GCC 13 only searches PATH for the target-prefixed
+        # linker. Give it a private prefix containing the unprefixed ld.lld.
+        local lld
+        lld=$(command -v ld.lld) || {
+            echo "ERROR: Install LLD for the AArch64 PAC fixture" >&2
+            exit 1
+        }
+        mkdir -p "$stage/link-bin"
+        ln -sfn "$lld" "$stage/link-bin/ld.lld"
+        extra=(-B"$stage/link-bin/" -fuse-ld=lld -ldl)
+    fi
     if [[ "$name" == no_frame_header ]]; then
         source=tests/c-abi/test_no_frame_header.c
         extra=(-Wl,--no-eh-frame-hdr)

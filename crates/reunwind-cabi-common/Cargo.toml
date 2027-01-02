@@ -22,5 +22,12 @@ reunwind-os.workspace = true
 [target.'cfg(unwind_step_trace)'.dependencies]
 libc.workspace = true
 
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "cabi_common"
+harness = false
+
 [lints]
 workspace = true

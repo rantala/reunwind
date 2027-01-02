@@ -20,5 +20,12 @@ reunwind-os.workspace = true
 [target.'cfg(target_os = "freebsd")'.dependencies]
 libc.workspace = true
 
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "x86_64"
+harness = false
+
 [lints]
 workspace = true

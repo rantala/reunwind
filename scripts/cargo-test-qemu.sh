@@ -28,8 +28,20 @@ case "$target" in
         ;;
 esac
 
+clang_bin="${CLANG:-clang}"
 var="$(printf '%s' "$target" | tr 'a-z-' 'A-Z_')"
-export "CARGO_TARGET_${var}_LINKER=${CLANG:-clang}"
+cc_var="$(printf '%s' "$target" | tr '-' '_')"
+res_inc="$("$clang_bin" -print-resource-dir)/include"
+export "CARGO_TARGET_${var}_LINKER=$clang_bin"
+# Cargo builds dev-dependencies even for --lib --tests, and criterion pulls alloca's C build
+# script, so point cc-rs at clang's builtin headers without needing a target sysroot.
+export "CC_${cc_var}=$clang_bin"
+export "CFLAGS_${cc_var}=--target=$clang_target -ffreestanding -nostdinc -isystem $res_inc"
+if command -v llvm-ar >/dev/null 2>&1; then
+    export "AR_${cc_var}=llvm-ar"
+elif command -v ar >/dev/null 2>&1; then
+    export "AR_${cc_var}=ar"
+fi
 link_flags="-Ctarget-feature=+crt-static -Clink-self-contained=yes \
 -Clink-arg=--target=$clang_target -Clink-arg=-fuse-ld=lld -Clink-arg=-Wno-unused-command-line-argument"
 export "CARGO_TARGET_${var}_RUSTFLAGS=$link_flags"

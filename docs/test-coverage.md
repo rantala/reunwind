@@ -54,8 +54,9 @@ rewritten jump.
 
 The [C fixtures](test-fixtures.md) separately check the caller's registers,
 signal state, continued stepping through DWARF, accessor stops and retries.
-The remote fixture stops each read of the first rewritten entry and its
-resolver. The query returns zero, while a step reports `-UNW_ESTOPUNWIND`.
+The remote fixture stops each read at the indirect jump and at the first
+rewritten entry, including reads of its resolver. The query returns zero
+without another read, while a step reports `-UNW_ESTOPUNWIND`.
 Both operations can retry on the same cursor. Every resolver instruction
 and an unconfirmed jump must leave the frame-pointer walk intact.
 

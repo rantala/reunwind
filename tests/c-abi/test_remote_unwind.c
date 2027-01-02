@@ -67,7 +67,8 @@
  *      classification is compared with stepping, and repeated pops report the final RBX
  *      save (`x86-64-last-pop`). A signal interrupting a mold stub returns through the PLT
  *      to the caller's CFI. PLT0 and unconfirmed jumps leave the frame-pointer walk
- *      intact. A stopped query at the first rewritten entry returns zero and can retry.
+ *      intact. Stopped queries at the first rewritten entry and the indirect jump
+ *      return zero and can retry without losing the frame.
  *  15. FP register requests are rejected before either accessor is invoked.
  *  16. Rejected and repeated IP writes to the live RIP register and a stack return word,
  *      checking both the cursor and the backing storage after each attempt, including the
@@ -2173,7 +2174,9 @@ static void check_stops(struct remote_ctx *ctx, unw_word_t caller) {
 }
 
 /* Unlike unw_step, unw_is_plt_entry returns zero on an accessor stop.
-   The first rewritten entry requires reading both halves of PLT0. */
+   The first rewritten entry needs both halves of PLT0. The indirect JMP
+   at +6 also starts like a lazy stub, so a stopped probe must not retry
+   the same read as part of a different pattern. */
 static void check_plt_query_stops(struct remote_ctx *ctx, unw_word_t caller) {
     unw_cursor_t start;
     assert(unw_init_remote(&start, g_as, ctx) == 0);
@@ -2186,6 +2189,7 @@ static void check_plt_query_stops(struct remote_ctx *ctx, unw_word_t caller) {
         ctx->calls = 0;
         ctx->stop_call = stop;
         assert(unw_is_plt_entry(&cursor) == 0);
+        assert(ctx->calls == stop);
         ctx->stop_call = 0;
         check_same_frame(&cursor, &start);
         assert(unw_is_plt_entry(&cursor) == 1);
@@ -2239,6 +2243,7 @@ static void test_fallback_stops(void) {
     check_plt_query_stops(&first, caller);
     FALLBACK_CTX(indirect, mold_plt.indirect + 6);
     check_stops(&indirect, caller);
+    check_plt_query_stops(&indirect, caller);
     FALLBACK_CTX(rewritten, mold_plt.rewritten);
     check_stops(&rewritten, caller);
     FALLBACK_CTX(vsyscall, 0xffffffffff600400ULL);

@@ -42,11 +42,12 @@ damaged record prevents recovery, a verified match remains usable and a
 miss still allows the PLT and frame-pointer fallbacks. An explicit stop
 or a failure reading the primary candidate still propagates.
 
-Without CFI, a step at either instruction of a mold x86-64 PLT entry
+Without CFI, a step at either instruction of a mold x86-64 `.plt` entry
 can recover the return address from the top of the stack. For a direct
 jump rewritten by glibc, the decoder also checks the preceding slot or
 the resolver header. An isolated padded jump is insufficient. The
-resolver itself changes the stack and is outside this fallback.
+resolver itself changes the stack and is outside this fallback. The
+separate `.plt.got` stubs also fall outside this decoder.
 
 For a remote address space, supply `UnwAccessors` callbacks for target
 memory, registers, and metadata. Keep their context and the address space

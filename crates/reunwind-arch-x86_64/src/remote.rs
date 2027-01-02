@@ -64,6 +64,9 @@ impl fallback::CodeMemory for AccessorMemory {
 /// an explicit stop.
 impl fallback::CodeMemory for StopWatch<'_> {
     fn byte(&self, addr: u64) -> Option<u8> {
+        // A second candidate (e.g. mold after a lazy PLT probe) must not
+        // call the accessor again after it requested a stop.
+        self.result().ok()?;
         self.read_u8(addr).ok()
     }
 }
@@ -887,7 +890,7 @@ pub unsafe fn is_plt_entry(cursor: *mut UnwCursor) -> c_int {
         // SAFETY: The initialized cursor retains its live accessor argument.
         return match unsafe { AccessorMemory::from_addr_space(c.as_ptr, c.as_arg) } {
             // DEVIATION(x86-64-mold-plt, AMD64 psABI §5.2): Include mold stubs.
-            Ok(mem) => c_int::from(fallback::is_plt_entry(&mem, c.ip)),
+            Ok(mem) => c_int::from(fallback::is_plt_entry(&StopWatch::new(&mem), c.ip)),
             Err(_) => 0,
         };
     }

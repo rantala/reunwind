@@ -137,7 +137,7 @@ const ADDIS: u32 = 0x3c4c;
 const LIS: u32 = 0x3c40;
 const ADDI: u32 = 0x3842;
 
-fn toc_setup(first: u32, second: u32) -> bool {
+pub(super) fn toc_setup(first: u32, second: u32) -> bool {
     matches!(first >> 16, ADDIS | LIS) && second >> 16 == ADDI
 }
 
@@ -168,7 +168,7 @@ fn global_entry(current: &Current<'_>, insn: u32) -> Result<bool, UnwindError> {
 
 impl Cursor {
     /// Recover a caller without CFI. Recognize an interrupted register
-    /// helper or ELFv2 global entry before using the back chain.
+    /// helper, ELFv2 global entry or linkage stub before using the back chain.
     pub fn step_without_info(
         &mut self,
         memory: &dyn MemoryAccess,
@@ -196,6 +196,19 @@ impl Cursor {
                 if let Some(tail) = remaining(memory, self.pc, insn, code, last)? {
                     return self.step_helper(tail, memory, registers);
                 }
+            }
+            // Check linkage before the global entry fallback. A bctrl
+            // with a matching TOC restore also tells us where to find r2.
+            match current.linkage_return() {
+                Ok(Some((lr, toc))) => {
+                    FrameSource::LinkRegister.note();
+                    let sp = current.read_dwarf_reg(SP)?;
+                    let mut next = self.locations;
+                    next[2] = toc;
+                    return self.advance_without_info(next, lr, sp);
+                }
+                Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+                _ => {}
             }
             // DEVIATION(ppc64-global-entry, SysV PowerPC64 ELFv2 §2.3.2.1): Use
             // the live LR and unchanged SP during TOC setup before the local entry.

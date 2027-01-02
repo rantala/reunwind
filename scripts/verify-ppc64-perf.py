@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 # Copyright (c) 2027 Tommi Rantala <tt.rantala@gmail.com>
 
-"""Replay synthetic PPC64 samples from the pinned assembly workloads with host perf."""
+"""Replay synthetic PPC64 samples with host perf."""
 
 import argparse
 import os
@@ -60,6 +60,33 @@ def samples(binary, triple):
         yield symbols[restore] + offset, lr, loop_pc if offset else 0, 0, slots, [restore, *outer]
 
 
+def linkage_samples(binary, triple, base):
+    # ELFv1 §3.5.11 and ELFv2 §2.3.6. Locate the linker-generated stub
+    # and its real bl call site instead of assuming fixed text addresses.
+    disasm = subprocess.check_output(
+        [f"{triple}-objdump", "-d", "--no-show-raw-insn", binary], text=True)
+    instructions = [line.split() for line in disasm.splitlines()]
+    for fields in instructions:
+        if len(fields) == 4 and fields[1] == "bl" and fields[3].endswith(".plt_call.lib_inner>"):
+            lr = base + int(fields[0].rstrip(":"), 16) + 4
+            entry = base + int(fields[2], 16)
+            stub = fields[3][1:-1]
+            break
+    else:
+        raise SystemExit("missing lib_outer call to the lib_inner linkage stub")
+
+    # Sample through the final branch, excluding alignment padding.
+    # The stub has no frame. A zero saved LR terminates lib_outer.
+    pc = entry
+    for fields in instructions:
+        if len(fields) >= 2 and fields[0] == f"{pc - base:x}:":
+            yield pc, lr, 0, 0, {}, [stub, "lib_outer"]
+            if fields[1] in ("bctr", "b"):
+                return
+            pc += 4
+    raise SystemExit(f"missing final branch in {stub}")
+
+
 def recording(arch, binary, base, ip, lr, r0, r12, slots):
     order = ">" if arch == "ppc64" else "<"
 
@@ -87,6 +114,10 @@ def recording(arch, binary, base, ip, lr, r0, r12, slots):
     ids = pack(order + "II", 123, 123)
     data = record(3, ids + b"edge\0")  # PERF_RECORD_COMM
     data += record(1, ids + words(base, 65536, 0) + bytes(binary) + b"\0")  # MMAP
+    # Linux PERF_RECORD_MMAP. The stack mapping extends below r1, but
+    # PERF_SAMPLE_STACK_USER does not. Perf distinguishes a missing
+    # word in a known mapping from an address with no mapping at all.
+    data += record(1, ids + words(SP - 65536, 131072, 0) + b"[stack]\0")
     # PERF_SAMPLE_REGS_ABI_64 precedes the five registers.
     sample = words(ip) + ids + words(10**9, 1, 0, 2, r0, SP, r12, ip, lr, len(stack))
     data += record(9, sample + stack + words(len(stack)))
@@ -131,12 +162,26 @@ def main():
     with TemporaryDirectory() as tmp:
         data = Path(tmp) / "perf.data"
         base = 0x10000000
-        for name in ("edge", "savegpr"):
+        workloads = ["edge", "savegpr", "libwork.so"]
+        if args.arch == "ppc64le":
+            workloads.append("libwork-now.so")
+        for name in workloads:
             binary = Path(tmp) / name
-            subprocess.run([f"{triple}-gcc", "-mabi=elfv2", "-nostdlib", "-static",
-                            f"-Wl,--eh-frame-hdr,-Ttext-segment={base:#x}",
-                            "-o", binary, progs / f"src/ppc64le/{name}.S"], check=True)
-            for ip, lr, r0, r12, slots, expected in samples(binary, triple):
+            if name.endswith(".so"):
+                # With immediate binding and RELRO, GNU ld can place .plt
+                # below .got and needs addis to reach the slot from r2.
+                binding = "now" if name == "libwork-now.so" else "lazy"
+                subprocess.run([f"{triple}-gcc", "-shared", "-fPIC", "-O2",
+                                "-fasynchronous-unwind-tables",
+                                f"-Wl,--eh-frame-hdr,-z,relro,-z,{binding}",
+                                "-o", binary, progs / "src/c/libwork.c"], check=True)
+                cases = linkage_samples(binary, triple, base)
+            else:
+                subprocess.run([f"{triple}-gcc", "-mabi=elfv2", "-nostdlib", "-static",
+                                f"-Wl,--eh-frame-hdr,-Ttext-segment={base:#x}",
+                                "-o", binary, progs / f"src/ppc64le/{name}.S"], check=True)
+                cases = samples(binary, triple)
+            for ip, lr, r0, r12, slots, expected in cases:
                 data.write_bytes(recording(args.arch, binary, base, ip, lr, r0, r12, slots))
                 output = subprocess.check_output(
                     [args.perf.resolve(), "script", "--unwind-style=libunwind", "-i", data,

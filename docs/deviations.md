@@ -456,6 +456,14 @@ Leave the cursor intact when reading a saved LR fails, so a retry uses the same 
 
 Code: `crates/reunwind-arch-ppc64/src/lib.rs`
 
+## `ppc64-linkage` (SysV PowerPC64 ELFv1 §3.5.11)
+
+Verify the call and stub without reading an earlier function. At the first std the caller's TOC is still in r2, in either ABI.
+
+**Why:** libunwind ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) can skip a caller if preceding code is unavailable, or read the TOC slot before it is written.
+
+Code: `crates/reunwind-arch-ppc64/src/linkage.rs`
+
 ## `ppc64-sigtramp` (DWARF 5 §6.4.4)
 
 Recover the interrupted context at each instruction of the Linux trampoline, including bctrl.

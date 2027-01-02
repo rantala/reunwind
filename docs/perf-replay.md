@@ -361,6 +361,20 @@ When CFI is absent, the backend recognizes the standard GPR, FPR and
 vector save and restore helpers in either byte order. The [pinned comparison](deviations.md#ppc64-gpr-helpers-sysv-powerpc64-elfv2-2331)
 checks the callers lost by following the back chain inside these helpers.
 
+The script also builds the pinned `src/c/libwork.c` as a shared library and
+samples each instruction of the linker-generated `lib_inner` PLT stub.
+On PPC64LE it tests both lazy and immediate binding with RELRO. When
+GNU ld places the slot beyond the reach of a single load, the stub
+uses `addis` and `ld` to load the function address in two instructions.
+The [linkage check](deviations.md#ppc64-linkage-sysv-powerpc64-elfv1-3511)
+requires the call target and matching TOC restore at the return address.
+It recovers `lib_outer` with the live LR and unchanged stack pointer.
+At an indirect call it checks CTR against the sampled entry, allowing
+one unconditional tail branch such as `frame_dummy → register_tm_clones`.
+When r12 and CTR agree on an ELFv2 global entry, it can also follow
+that branch after TOC setup or recognize the early return test in
+`__do_global_dtors_aux` before the stack changes.
+
 Include `libunwind-ppc64.h` directly for a foreign target. The staging
 script adapts the pinned header's target guard and hides native context
 capture on x86-64. Pass host-order integers through the memory accessor.
@@ -381,7 +395,12 @@ Linux signal frames. A sample can land on the vDSO's call to the handler
 or on any of the three return instructions. The
 [signal step](deviations.md#ppc64-sigtramp-dwarf-5-644) reads the saved
 context directly and accounts for the stack adjustment after the handler.
-Native unwinding, companion libraries and vector saves remain open.
+Native unwinding, companion libraries and vector saves remain open. The PLT
+check covers GNU ld stubs that save r2 and branch through r12 and CTR.
+The separate `unw_is_plt_entry` query recognizes all four instructions
+of the short little-endian ELFv2 stub without requiring a sampled LR.
+As in libunwind, the query returns zero for the longer `addis` form and
+on big-endian targets even where a step through the stub succeeds.
 
 ## s390x
 

@@ -5,10 +5,10 @@
    live, r0 and spilled LR reads after stepping or applying a saved row,
    LR and r31 save locations (`ppc64-save-loc`),
    a back chain, stopped reads, malformed
-   frames, ELFv2 global entries, GPR, FPR
+   frames, ELFv2 global entries, PLT queries and indirect calls, GPR, FPR
    and vector save and restore helpers and Linux signal recovery at each
    trampoline instruction with and without bctrl (`ppc64-sigtramp`).
-   Check `ppc64-step-retry`, `ppc64-gpr-helpers`, `ppc64-global-entry`,
+   Check `ppc64-step-retry`, `ppc64-gpr-helpers`, `ppc64-global-entry`, `ppc64-linkage`,
    `remote-dyn-cursor-proc-info`, `remote-resume-errors`, `misaligned-ip`
    and the remote resume callback at a zero IP.
    --pinned runs the common native cases under QEMU. */
@@ -46,7 +46,7 @@ extern int UNW_OBJ(get_func_addr)(unw_addr_space_t, unw_word_t, unw_word_t *, vo
 #define GP (SP + 128 + 232)
 
 struct sample {
-    int big, old_kernel, r12_error;
+    int big, old_kernel, r12_error, preceding_return;
     unsigned char eh[64];
     unw_word_t regs[UNW_REG_IP + 1], stop, chain, last;
     const uint32_t *insns;
@@ -77,6 +77,9 @@ static int mem(unw_addr_space_t as, unw_word_t addr, unw_word_t *v, int write, v
         uint64_t first = s->insns[index];
         uint64_t second = index + 1 < s->count ? s->insns[index + 1] : 0;
         *v = s->big ? (first << 32) | second : first | (second << 32);
+    } else if (addr == HELPER - 8 && s->preceding_return) {
+        /* Power ISA Book I, blr ending the function before the linkage stub. */
+        *v = s->big ? 0x4e800020 : UINT64_C(0x4e80002000000000);
     } else if (addr == TABLE) {
         /* LSB Core §10.6.2: datarel/sdata4 (PC, FDE) relative to EH. */
         *v = s->big ? UINT64_C(0xffffd00000000014) : UINT64_C(0x00000014ffffd000);
@@ -108,6 +111,8 @@ static int mem(unw_addr_space_t as, unw_word_t addr, unw_word_t *v, int write, v
         *v = s->chain;
     else if (addr == SP + 16)
         *v = CODE + 40;
+    else if (addr == SP + (s->big ? 40 : 24))
+        *v = 0x2222;
     else if (addr == SP - 8)
         *v = 0x5555;
     else if (addr == SP + 56)
@@ -390,6 +395,188 @@ static void helpers(unw_addr_space_t as, struct sample *s, int pinned)
     s->count = 0;
 }
 
+/* PowerPC64 ELFv1 §§3.5.11, 5.2.4 and OpenPOWER ELFv2 §2.3.6.
+   Power ISA Book I: bl to a linkage stub, ld to restore the TOC. GNU
+   ld emits std, ld, mtctr and bctr for ELFv2. Its ELFv1 stub also
+   loads the callee TOC and can branch to the lazy binding code. */
+static void linkage(unw_addr_space_t as, struct sample *s, int pinned)
+{
+    uint32_t v1[] = {
+        0xf8410028, 0xe9828130, 0x7d8903a6, 0xe8428138,
+        0x28220000, 0x4ce20420, 0x4800020c, 0,
+        0x4bffffe1, 0xe8410028,
+    };
+    uint32_t v2[] = {
+        0xf8410018, 0xe9828110, 0x7d8903a6, 0x4e800420,
+        0, 0, 0, 0, 0x4bffffe1, 0xe8410018,
+    };
+    unw_cursor_t c;
+    unw_word_t lr = HELPER + 36;
+    /* The pinned PLT query recognizes the four-instruction ELFv2
+       sequence on little-endian targets, without a call site or LR. */
+    s->regs[UNW_PPC64_LR] = 0;
+    s->insns = v2;
+    s->count = 6;
+    for (size_t i = 0; i <= 4; i++) {
+        s->regs[UNW_REG_IP] = HELPER + i * 4;
+        assert(unw_init_remote(&c, as, s) == 0);
+        assert(unw_is_plt_entry(&c) == (!s->big && i < 4));
+    }
+    s->regs[UNW_REG_IP] = HELPER;
+    s->count = 3;
+    assert(unw_init_remote(&c, as, s) == 0);
+    assert(unw_is_plt_entry(&c) == 0);
+
+    s->regs[UNW_PPC64_LR] = lr;
+    s->preceding_return = 1;
+    s->count = sizeof(v1) / sizeof(*v1);
+    uint32_t *code = s->big ? v1 : v2;
+    s->insns = code;
+    for (size_t i = 0; i < (s->big ? 7u : 4u); i++) {
+        s->regs[UNW_REG_IP] = HELPER + i * 4;
+        /* At entry std has not yet written the TOC save slot. */
+        s->regs[UNW_PPC64_R2] = i == 0 ? 0x1111 : 0x2222;
+        assert(unw_init_remote(&c, as, s) == 0);
+        assert(unw_is_plt_entry(&c) == !s->big);
+        assert(unw_step(&c) == 1);
+        assert(get(&c, UNW_REG_IP) == lr && get(&c, UNW_REG_SP) == SP);
+        assert(get(&c, UNW_PPC64_R2) == (pinned || i ? 0x2222 : 0x1111));
+        if (!pinned)
+            assert(unw_step(&c) == 1 && get(&c, UNW_REG_IP) == CALLER);
+    }
+    if (s->big) {
+        /* ppc64-linkage: a preceding function is not part of the stub. */
+        s->preceding_return = 0;
+        s->regs[UNW_REG_IP] = HELPER;
+        assert(unw_init_remote(&c, as, s) == 0);
+        assert(unw_step(&c) == 1 && get(&c, UNW_REG_IP) == (pinned ? CALLER : lr));
+        s->preceding_return = 1;
+    }
+    if (!pinned) {
+        s->regs[UNW_REG_IP] = HELPER;
+        assert(unw_init_remote(&c, as, s) == 0);
+        s->stop = HELPER + 8;
+        assert(unw_step(&c) == -UNW_ESTOPUNWIND);
+        assert(get(&c, UNW_REG_IP) == HELPER && get(&c, UNW_REG_SP) == SP);
+        s->stop = 0;
+        assert(unw_step(&c) == 1 && get(&c, UNW_REG_IP) == lr);
+        /* Wrong mtctr, non-link branch, or mismatched TOC slot. */
+        const size_t corrupt[] = {2, 8, 9};
+        for (size_t i = 0; i < sizeof(corrupt) / sizeof(*corrupt); i++) {
+            code[corrupt[i]] ^= 1;
+            assert(unw_init_remote(&c, as, s) == 0);
+            assert(unw_is_plt_entry(&c) == (!s->big && corrupt[i] != 2));
+            assert(unw_step(&c) == 1 && get(&c, UNW_REG_IP) == CALLER);
+            code[corrupt[i]] ^= 1;
+        }
+        s->count = 3;
+        assert(unw_init_remote(&c, as, s) == 0);
+        assert(unw_step(&c) == 1 && get(&c, UNW_REG_IP) == CALLER);
+    }
+    if (!s->big) {
+        /* ELFv2 §2.3.6, Power ISA Book I. For a distant slot GNU ld
+           uses addis r12,r2,ha; ld r12,lo(r12) before mtctr and bctr.
+           libunwind steps this form but its PLT query returns zero. */
+        uint32_t far_stub[] = {
+            0xf8410018, 0x3d82ffff, 0xe98c7fc8, 0x7d8903a6, 0x4e800420,
+            0, 0, 0, 0x4bffffe1, 0xe8410018,
+        };
+        s->insns = far_stub;
+        s->count = sizeof(far_stub) / sizeof(*far_stub);
+        for (size_t i = 0; i < 5; i++) {
+            s->regs[UNW_REG_IP] = HELPER + 4 * i;
+            s->regs[UNW_PPC64_R2] = i == 0 ? 0x1111 : 0x2222;
+            assert(unw_init_remote(&c, as, s) == 0);
+            assert(unw_is_plt_entry(&c) == 0);
+            assert(unw_step(&c) == 1 && get(&c, UNW_REG_IP) == lr);
+            assert(get(&c, UNW_REG_SP) == SP);
+            assert(get(&c, UNW_PPC64_R2) == (pinned || i ? 0x2222 : 0x1111));
+        }
+        if (!pinned) {
+            /* ppc64-linkage: exclude padding, mismatched base registers,
+               invalid DS-form loads, and incomplete branch sequences. */
+            s->regs[UNW_REG_IP] = HELPER + 20;
+            assert(unw_init_remote(&c, as, s) == 0);
+            assert(unw_step(&c) == 1 && get(&c, UNW_REG_IP) == CALLER);
+            s->regs[UNW_REG_IP] = HELPER;
+            const struct { size_t index; uint32_t mask; } corrupt[] = {
+                {0, 1}, {1, 1u << 16}, {2, 1u << 16}, {2, 1}, {3, 1}, {4, 1},
+            };
+            for (size_t i = 0; i < sizeof(corrupt) / sizeof(*corrupt); i++) {
+                far_stub[corrupt[i].index] ^= corrupt[i].mask;
+                assert(unw_init_remote(&c, as, s) == 0);
+                assert(unw_step(&c) == 1 && get(&c, UNW_REG_IP) == CALLER);
+                far_stub[corrupt[i].index] ^= corrupt[i].mask;
+            }
+            s->stop = HELPER + 16;
+            assert(unw_init_remote(&c, as, s) == 0);
+            assert(unw_step(&c) == -UNW_ESTOPUNWIND);
+            s->stop = 0;
+            assert(unw_step(&c) == 1 && get(&c, UNW_REG_IP) == lr);
+        }
+        s->insns = code;
+    }
+    /* Power ISA Book I: bctrl via a one-instruction tail branch, as
+       in the C runtime's frame_dummy entry to register_tm_clones. */
+    code[0] = 0x60000000; /* nop */
+    code[4] = 0x4bfffff0; /* b -16 */
+    code[8] = 0x4e800421; /* bctrl */
+    s->count = sizeof(v1) / sizeof(*v1);
+    s->regs[UNW_PPC64_CTR] = HELPER + 16;
+    s->regs[UNW_PPC64_R2] = 0x3333;
+    s->regs[UNW_REG_IP] = HELPER;
+    assert(unw_init_remote(&c, as, s) == 0);
+    assert(unw_is_plt_entry(&c) == 0);
+    assert(unw_step(&c) == 1 && get(&c, UNW_REG_IP) == lr && get(&c, UNW_REG_SP) == SP);
+    assert(get(&c, UNW_PPC64_R2) == 0x2222);
+    if (!pinned) {
+        /* Once past the target, CTR alone no longer proves SP is intact. */
+        s->regs[UNW_REG_IP] += 4;
+        assert(unw_init_remote(&c, as, s) == 0);
+        assert(unw_step(&c) == 1 && get(&c, UNW_REG_IP) == CALLER);
+    }
+    if (!s->big) {
+        /* ELFv2 §2.3.2.1 and Power ISA Book I. An indirect destructor
+           sets up its TOC, tests a byte and may return before its frame:
+           addis, addi, nop, lbz r9,disp(r2), cmpwi r9,0, bnelr, mflr,
+           std r0,16(r1). The caller uses bctrl and restores r2. */
+        uint32_t entry[] = {
+            0x3c4c0002, 0x38426810, 0x60000000, 0x89228130,
+            0x2c090000, 0x4c820020, 0x7c0802a6, 0xf8010010,
+            0x4e800421, 0xe8410018,
+        };
+        s->insns = entry;
+        s->count = sizeof(entry) / sizeof(*entry);
+        s->regs[UNW_PPC64_R12] = s->regs[UNW_PPC64_CTR] = HELPER;
+        for (size_t i = 0; i < 8; i++) {
+            s->regs[UNW_REG_IP] = HELPER + 4 * i;
+            assert(unw_init_remote(&c, as, s) == 0);
+            assert(unw_step(&c) == 1 && get(&c, UNW_REG_IP) == lr);
+            assert(get(&c, UNW_REG_SP) == SP && get(&c, UNW_PPC64_R2) == 0x2222);
+        }
+        if (!pinned) {
+            s->stop = HELPER + 16;
+            assert(unw_init_remote(&c, as, s) == 0);
+            assert(unw_step(&c) == -UNW_ESTOPUNWIND);
+            s->stop = 0;
+            assert(unw_step(&c) == 1 && get(&c, UNW_REG_IP) == lr);
+            s->regs[UNW_PPC64_R12] = HELPER + 4;
+            assert(unw_init_remote(&c, as, s) == 0);
+            assert(unw_step(&c) == 1 && get(&c, UNW_REG_IP) == CALLER);
+            s->regs[UNW_PPC64_R12] = HELPER;
+            entry[2] = 0xf821ffe1; /* stdu r1,-32(r1) changes SP. */
+            assert(unw_init_remote(&c, as, s) == 0);
+            assert(unw_step(&c) == 1 && get(&c, UNW_REG_IP) == CALLER);
+        }
+        entry[2] = 0x48000014; /* frame_dummy: b +20 after the TOC setup. */
+        assert(unw_init_remote(&c, as, s) == 0);
+        assert(unw_step(&c) == 1 && get(&c, UNW_REG_IP) == lr);
+        assert(get(&c, UNW_REG_SP) == SP && get(&c, UNW_PPC64_R2) == 0x2222);
+    }
+    s->insns = NULL;
+    s->count = 0;
+}
+
 /* Linux sigtramp64.S: bctrl; addi r1,r1,128; li r0,172; sc.
    Only the handler's return address is a positive signal query. */
 static void signal_walk(unw_addr_space_t as, struct sample *s, int pinned)
@@ -542,6 +729,7 @@ static void check(int order, int pinned)
     }
     global_entry(as, &s, pinned);
     helpers(as, &s, pinned);
+    linkage(as, &s, pinned);
     unw_destroy_addr_space(as);
 }
 

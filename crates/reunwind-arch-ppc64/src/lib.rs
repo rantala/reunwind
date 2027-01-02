@@ -5,6 +5,7 @@
 #![doc = include_str!("../README.md")]
 
 mod helpers;
+mod linkage;
 mod linux;
 
 use reunwind_core::{FrameSource, MemoryAccess, UnwindError};

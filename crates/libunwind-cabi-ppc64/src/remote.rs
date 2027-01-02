@@ -435,9 +435,10 @@ pub unsafe fn is_signal_frame(cursor: *mut UnwCursor) -> c_int {
 /// # Safety
 /// `cursor` must point to initialized `unw_cursor_t` storage owned exclusively by the caller for the call. All remaining pointers must satisfy the corresponding `libunwind` man-page contract for this entry point.
 pub unsafe fn is_plt_entry(cursor: *mut UnwCursor) -> c_int {
-    // This remote backend does not decode PLT instructions.
     // SAFETY: The C caller supplies exclusive access to its cursor.
-    unsafe { RemoteCursor::from_raw(cursor) }.map_or_else(UnwindError::to_c_return, |_| 0)
+    unsafe { RemoteCursor::from_raw(cursor) }
+        .and_then(|c| Ok(c.frame.is_plt_entry(&c.target.memory()?)))
+        .map_or_else(UnwindError::to_c_return, c_int::from)
 }
 
 /// # Safety

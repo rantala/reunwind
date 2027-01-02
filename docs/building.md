@@ -640,7 +640,8 @@ Weekly scheduled runs are staggered across Saturday through Monday:
     unlocked `cargo update` check, and a watched-crate version table
   - `elf-unwind-audit` on `ubuntu:devel`, `fedora:rawhide`, and `alpine:edge`
     (x86-64), `ubuntu:devel` (AArch64), and `gcc:latest` (`amd64`, `arm64`,
-    `arm/v7`, and `s390x`)
+    `arm/v7`, and `s390x`). Each scan prints its summary in the log and
+    the GitHub job summary.
   - GCC 16 header and C ABI fixture checks inside `gcc:latest` via
     [verify-gcc-container.sh](../scripts/verify-gcc-container.sh) on x86-64
     and AArch64

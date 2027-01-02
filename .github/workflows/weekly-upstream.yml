@@ -502,7 +502,7 @@ jobs:
               printf '### elf-unwind-audit: `%s`\n\n```text\n' '${{ matrix.name }}'
               cat "$RUNNER_TEMP/audit/summary.txt"
               printf '```\n\n'
-          } >>"$GITHUB_STEP_SUMMARY"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
           docker image rm -f "${{ matrix.image }}" >/dev/null 2>&1 || true
 
   gcc-latest-cabi:

@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Copyright (c) 2027 Tommi Rantala <tt.rantala@gmail.com>
+
+# Every byte, including trailing whitespace and line endings, is input.
+corpus/** binary

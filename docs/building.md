@@ -47,6 +47,18 @@ Setting `REF_PTRACE_LIBDIR` also runs the x86-64 generic library against
 libunwind's local library to check JIT list traversal and rejection of
 a foreign address space at cursor initialization.
 
+The [odd process states fixture](../tests/c-abi/test_odd_states.c) probes
+`process_vm_readv` before exhausting file descriptors. If the host denies
+the probe, that case prints `SKIP`. The two seccomp cases run independently
+and report skips if the host prevents installing the filter or using a
+required pipe. Once setup succeeds, a failed walk with a working memory
+probe or a child killed by a signal fails the test.
+
+The damaged image and core fixtures require walks to end before 64 steps.
+Changing the outer frame's RIP rule from `DW_CFA_undefined` to
+`DW_CFA_same_value` is the one exception. These walks must keep the same
+IP and advance SP by eight bytes on every step through the outer frame.
+
 With Meson and Ninja installed, [diff-test.sh](../scripts/diff-test.sh)
 builds the pinned reference out of tree with debug-frame support. Set
 `REF_LIBUNWIND_SO` to use an existing reference shared object. Without
@@ -112,7 +124,7 @@ coverage from the Rust tests and the [external C fixtures](test-fixtures.md).
 
 ### Format and lint shell scripts and workflows
 
-Format shell scripts with [shfmt](https://github.com/mvdan/sh) (four-space
+Format shell scripts with [shfmt](https://github.com/mvdan/sh) 3.15.0 (four-space
 indentation, indented `case` patterns) and run ShellCheck and actionlint before
 pushing, matching CI:
 
@@ -120,7 +132,7 @@ pushing, matching CI:
 shfmt -i 4 -ci -w scripts/*.sh
 shfmt -i 4 -ci -d scripts/*.sh
 shellcheck --severity=error scripts/*.sh
-actionlint
+SHELLCHECK_OPTS=--severity=warning actionlint
 ```
 
 Avoid naming shell helper functions after system tools (such as `cc`); when
@@ -243,8 +255,19 @@ files. Keep useful seeds under version control so the next run replays them.
 Add a focused regression test when a failure reveals a specific boundary case.
 
 The [fuzz targets](../fuzz/README.md#running) exercise the LEB128, encoded
-pointer, frame, CFI, expression and ELF parsers. Seed cases include GCC
-RISC-V, LLD, OCaml 5 and libgcrypt producer bugs. Use nightly Rust and
+pointer, frame, CFI, expression, ELF, mapping and MiniDebugInfo parsers and
+the steppers of each architecture. Seed cases include GCC RISC-V, LLD, OCaml 5
+and libgcrypt producer bugs and several hundred malformed inputs. CI compares
+the corpus with a fresh generation to catch extra, missing and changed seeds,
+then tests each outcome on stable Rust. Run both checks from the repository
+root with Python 3 (including `lzma`), `diff` and Cargo.
+
+```sh
+python3 fuzz/gen_seeds.py --check
+(cd fuzz && cargo test --locked)
+```
+
+To fuzz, use nightly Rust and
 cargo-fuzz. Copy the seeds to a temporary directory before the run so
 libFuzzer leaves the tracked corpus unchanged. With a warm Cargo cache
 you can also set `CARGO_NET_OFFLINE=true`.
@@ -504,7 +527,7 @@ The [extended checks](../.github/workflows/checks.yml) run
 
 - the full C ABI verifier with release libraries, with GNU ld and on Ubuntu 26.04
 - `verify-memory.sh` with ASan and with Memcheck
-- the `.eh_frame_hdr` seed lookups, then every fuzz target for one minute
+- the outcome of every fuzz seed, then every fuzz target for one minute
   and for 25 minutes in the weekly run, sharded across two jobs
 - the property tests with a million cases
 - strace and perf built against the libraries, the two

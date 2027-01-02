@@ -13,6 +13,10 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -I"$stage/include" tests/c-abi/coredump_re
     -L"$stage/lib" -Wl,-rpath-link,"$stage/lib" -lunwind-coredump -lunwind-x86_64 -lunwind \
     -o "$stage/bin/coredump-records"
 LD_LIBRARY_PATH="$stage/lib" "$stage/bin/coredump-records"
+cc -std=c11 -O2 -Wall -Wextra -Werror -I"$stage/include" tests/c-abi/coredump_damaged.c \
+    -L"$stage/lib" -Wl,-rpath-link,"$stage/lib" -lunwind-coredump -lunwind-x86_64 -lunwind \
+    -o "$stage/bin/coredump-damaged"
+TMPDIR="$out" LD_LIBRARY_PATH="$stage/lib" "$stage/bin/coredump-damaged"
 cc -std=c11 -O1 -g -Wall -Wextra -Werror -fno-optimize-sibling-calls -pthread \
     tests/c-abi/coredump_frames.c -o "$out/frames"
 cc -std=c11 -O2 -Wall -Wextra -Werror -I"$stage/include" tests/c-abi/test_coredump.c \

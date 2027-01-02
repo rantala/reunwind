@@ -197,4 +197,103 @@ mod tests {
             assert_eq!(exercise(&seed, |_, _, _| {}), Ok(BASE + fde));
         }
     }
+
+    #[test]
+    fn cie_entries_point_to_the_first_record() {
+        // LSB Core 5.0 section 10.6.2: pcrel header pointer, datarel table.
+        let seed = include_bytes!("../corpus/eh_frame_hdr/header-entry-names-the-cie");
+        let word = |at| u32::from_le_bytes(seed[at..at + 4].try_into().unwrap());
+        let cie = 4 + word(4);
+        assert_eq!(cie, 12 + 8 * word(8));
+        assert_eq!(word(cie as usize + 4), 0);
+        assert_eq!(word(8), 3);
+        for i in 0..3 {
+            assert_eq!(word(16 + i * 8), cie);
+        }
+    }
+
+    type Lookups = [Result<u64, UnwindError>; 4];
+
+    /// Look up four addresses in the table alone, then with the records to
+    /// scan. A result is the start of the FDE.
+    fn lookups(data: &[u8]) -> Result<[Lookups; 2], UnwindError> {
+        let end = BASE + data.len() as u64;
+        let bases = PointerBases::new_64(Some(BASE));
+        let parse = |order| {
+            let mem = SliceMemory::with_byte_order(BASE, data, order);
+            Ok((mem, parse_eh_frame_hdr(&mem, BASE, end, &bases)?))
+        };
+        // Only the right byte order puts the records inside the seed.
+        let (mem, header) = match parse(ByteOrder::Big)? {
+            big if (BASE..end).contains(&big.1.eh_frame_ptr) => big,
+            _ => parse(ByteOrder::Little)?,
+        };
+        Ok([None, Some((BASE, end))].map(|scan| {
+            [0x1000, 0x1040, 0x1090, 0x1110]
+                .map(|ip| Ok(header.find_fde(&mem, scan, &bases, ip)?.start_ip))
+        }))
+    }
+
+    #[test]
+    fn header_seeds_have_their_outcomes() {
+        use UnwindError::*;
+        // The FDEs start at 0x1000, 0x1040 and 0x1080, and end at 0x1100.
+        let found = [Ok(0x1000), Ok(0x1040), Ok(0x1080), Err(NoInfo)];
+        // A miss reports the damage in the table when there was any.
+        let scanned = [Ok(0x1000), Ok(0x1040), Ok(0x1080), Err(BadFrame)];
+        let nested = [Ok(0x1000), Ok(0x1040), Ok(0x1000), Ok(0x1000)];
+        let expected = [
+            ("empty", Err(BadVersion)),
+            ("header-displaced-keys", Ok([found, found])),
+            ("header-entry-names-the-cie", Ok([[Err(NoInfo); 4], found])),
+            (
+                "header-entry-names-the-header",
+                Ok([[Err(BadFrame); 4], scanned]),
+            ),
+            (
+                "header-entry-unmapped",
+                Ok([[found[0], Err(Invalid), found[2], found[3]], found]),
+            ),
+            (
+                "header-entry-wraps",
+                Ok([[found[0], found[1], Err(Invalid), Err(Invalid)], scanned]),
+            ),
+            (
+                "header-equal-keys",
+                Ok([[found[0], found[1], Err(NoInfo), Err(NoInfo)], found]),
+            ),
+            ("header-long-count", Ok([[Err(BadFrame); 4], nested])),
+            (
+                "header-nested",
+                Ok([[nested[0], nested[1], Err(NoInfo), Err(NoInfo)], nested]),
+            ),
+            (
+                "header-nested-be",
+                Ok([[nested[0], nested[1], Err(NoInfo), Err(NoInfo)], nested]),
+            ),
+            ("header-sdata8-table", Ok([found, found])),
+            (
+                "header-short-count",
+                Ok([
+                    [Ok(0x1000), Ok(0x1000), Ok(0x1000), Err(NoInfo)],
+                    [Ok(0x1000); 4],
+                ]),
+            ),
+            ("header-udata8-count", Ok([found, found])),
+            ("header-uleb-count", Ok([found, found])),
+            ("header-unsorted", Ok([found, found])),
+            ("header-version-2", Err(BadVersion)),
+            ("header-without-table", Ok([[Err(NoInfo); 4], found])),
+            ("header-zero-count", Ok([[Err(NoInfo); 4], found])),
+            // Raw tables, which have no header.
+            ("sdata4-3-entries", Err(BadVersion)),
+            ("sdata4-3-entries-be", Err(BadVersion)),
+            (
+                "sdata8-2-entries",
+                Ok([[Err(NoInfo); 4], [Err(BadFrame); 4]]),
+            ),
+            ("truncated-entry", Err(BadVersion)),
+        ];
+        reunwind_fuzz::check_seeds("eh_frame_hdr", &expected, lookups);
+    }
 }

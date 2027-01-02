@@ -165,10 +165,12 @@ jobs:
           echo "$CARGO_FUZZ_SHA256  $archive" | sha256sum -c
           tar -xzf "$archive" -C "$HOME/.cargo/bin" cargo-fuzz
           rm -f "$archive"
-      - name: Check the frame header seeds
+      - name: Check the outcome of every seed
         if: matrix.part == 1
         working-directory: fuzz
-        run: cargo test --locked --bin eh_frame_hdr
+        run: |
+          python3 gen_seeds.py --check
+          cargo test --locked
       - name: Build the fuzz targets
         working-directory: fuzz
         run: cargo fuzz build --target x86_64-unknown-linux-gnu
@@ -180,17 +182,21 @@ jobs:
           cache="$RUNNER_TEMP/fuzz-cache"
           zip="$RUNNER_TEMP/fuzz-corpus.zip"
           rm -rf "$cache" "$zip"
-          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=fuzz-corpus-part-$PART&per_page=100" \
-              --jq '[.artifacts[] | select(.expired == false and .workflow_run.head_branch == "master" and .workflow_run.repository_id != null and .workflow_run.head_repository_id == .workflow_run.repository_id)][0].id // ""')
-          if [[ -n $id ]]; then
-              echo "Restoring fuzz-corpus-part-$PART artifact $id"
-              gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" >"$zip"
-              mkdir -p "$cache"
-              python3 -m zipfile -e "$zip" "$cache"
-              rm -f "$zip"
-          else
-              echo "No previous master fuzz-corpus-part-$PART artifact found; starting from tracked seeds."
-          fi
+          # A new target moves the ones after it to the other part, so look in both.
+          # The artifact of this part is last and wins for a target that is in both.
+          for part in $((3 - PART)) "$PART"; do
+              id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=fuzz-corpus-part-$part&per_page=100" \
+                  --jq '[.artifacts[] | select(.expired == false and .workflow_run.head_branch == "master" and .workflow_run.repository_id != null and .workflow_run.head_repository_id == .workflow_run.repository_id)][0].id // ""')
+              if [[ -n $id ]]; then
+                  echo "Restoring fuzz-corpus-part-$part artifact $id"
+                  gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" >"$zip"
+                  mkdir -p "$cache"
+                  python3 -m zipfile -e "$zip" "$cache"
+                  rm -f "$zip"
+              else
+                  echo "No previous master fuzz-corpus-part-$part artifact found; starting from tracked seeds."
+              fi
+          done
       - name: Fuzz every target from its seeds
         working-directory: fuzz
         run: |

@@ -72,6 +72,7 @@ run_fixture() {
 
 run_fixture test-remote-unwind test_remote_unwind -rdynamic -pthread \
     vendor/libunwind/tests/x64-test-dwarf-expressions.S -lunwind-x86_64 -ldl
+run_fixture test-damaged-image test_damaged_image -lunwind-x86_64
 run_fixture test-phase3-apis test_phase3_apis -DUNW_LOCAL_ONLY -lunwind -ldl -pthread
 run_fixture test-local test_layout_and_symbols -DUNW_LOCAL_ONLY -lunwind
 for api in local generic; do

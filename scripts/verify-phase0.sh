@@ -134,6 +134,15 @@ cc -std=c11 -Wall -Wextra -Werror -fno-optimize-sibling-calls -rdynamic -pthread
     -o "$STAGE/bin/test-remote-unwind"
 LD_LIBRARY_PATH="$STAGE/lib" "$STAGE/bin/test-remote-unwind"
 
+cc -std=c11 -O2 -Wall -Wextra -Werror -I"$STAGE/include" tests/c-abi/test_damaged_image.c \
+    -L"$STAGE/lib" -Wl,-rpath-link,"$STAGE/lib" -lunwind-x86_64 \
+    -o "$STAGE/bin/test-damaged-image"
+LD_LIBRARY_PATH="$STAGE/lib" "$STAGE/bin/test-damaged-image"
+
+cc -std=c11 -O2 -Wall -Wextra -Werror -I"$STAGE/include" tests/c-abi/test_odd_states.c \
+    -L"$STAGE/lib" -lunwind -o "$STAGE/bin/test-odd-states"
+LD_LIBRARY_PATH="$STAGE/lib" "$STAGE/bin/test-odd-states"
+
 if [[ $PROFILE != release ]]; then
     echo "==> Debug-only cursor overlap misuse check"
     cc -std=c11 -O0 -g -Wall -Wextra -Werror -fno-optimize-sibling-calls \

@@ -702,7 +702,7 @@ jobs:
           for rel in 26.04 devel; do
               out="$RUNNER_TEMP/matrix/$rel"
               mkdir -p "$out"
-              if ! EVENT=cpu-clock:u LIBDW=0 JOBS=4 OUT="$out" PERF="$perf" \
+              if ! EVENT=cpu-clock:u ROUNDS=5 LIBDW=0 KEEP=1 JOBS=4 OUT="$out" PERF="$perf" \
                   REF_LIB="$PWD/target/ci-reference/src" RUST_LIB="$STAGE/lib" \
                   PROGRAMS="$curated" ./scripts/perf-ubuntu-matrix.sh "$rel"; then
                   failed=1
@@ -714,12 +714,13 @@ jobs:
                       printf '```\n\n'
                   } >>"$GITHUB_STEP_SUMMARY"
               fi
-              if ! python3 - "$out" "$rel" <<'PY'
+              if ! python3 - "$out" "$rel" "$curated" <<'PY'
           import os
           import re
           import sys
 
-          out, rel = sys.argv[1:]
+          out, rel, curated = sys.argv[1:]
+          expected = {entry.replace(":", ".") for entry in curated.split()}
           raw_path = os.path.join(out, "summary.raw")
           programs_path = os.path.join(out, rel, "programs.txt")
           cmp_dir = os.path.join(out, rel, "cmp")
@@ -731,11 +732,16 @@ jobs:
           if not rows:
               sys.exit(f"ERROR: {rel} produced no summary.raw rows")
 
+          frame = re.compile(r"^\t[ \t]*[0-9a-fA-F]+[ \t]+(\S+)", re.M)
           for row in rows:
               if len(row) != 10:
                   errors.append(f"malformed summary.raw row: {' '.join(row)}")
                   continue
-              r_rel, prog, _pset, n, differ, srec, sref, srust, nforeign, foreign = row
+              r_rel, prog, _pset, n, _differ, srec, sref, srust, nforeign, foreign = row
+              if r_rel != rel or prog not in expected:
+                  errors.append(f"{r_rel}/{prog}: unexpected or duplicate result")
+                  continue
+              expected.remove(prog)
               rust_txt = os.path.join(cmp_dir, f"{prog}.rust.txt")
               if int(n) <= 0:
                   errors.append(f"{r_rel}/{prog}: zero samples ({n})")
@@ -746,11 +752,27 @@ jobs:
               if nforeign != "0":
                   errors.append(f"{r_rel}/{prog}: foreign DSO(s): {foreign}")
               if sref != "0":
-                  print(f"NOTE: {r_rel}/{prog}: reference libunwind exited {sref}; reunwind exited {srust}")
-                  if not os.path.isfile(rust_txt) or os.path.getsize(rust_txt) == 0:
-                      errors.append(f"{r_rel}/{prog}: missing or empty reunwind report {rust_txt}")
-              elif int(differ) == int(n) and os.path.isfile(rust_txt) and os.path.getsize(rust_txt) == 0:
-                  errors.append(f"{r_rel}/{prog}: empty reunwind report {rust_txt}")
+                  print(f"::warning::{r_rel}/{prog}: reference libunwind exited {sref}")
+                  stderr = os.path.join(cmp_dir, f"{prog}.ref.err")
+                  if os.path.isfile(stderr):
+                      with open(stderr, errors="replace") as f:
+                          print(f"Reference stderr: {f.read(1000)}")
+              # A TID and timestamp remain even when perf discards every frame.
+              if not os.path.isfile(rust_txt):
+                  errors.append(f"{r_rel}/{prog}: missing reunwind report")
+                  continue
+              with open(rust_txt, errors="replace") as f:
+                  samples = f.read().split("\n\n")
+              chains = [frame.findall(sample) for sample in samples]
+              if not any(chains):
+                  errors.append(f"{r_rel}/{prog}: no reunwind frames")
+              elif prog in ("go", "c-gcc-O2-debugframe-gz", "c-gcc-O2-debugframe-zstd"):
+                  leaf = "main.spin" if prog == "go" else "spin"
+                  if not any(len(c) > 1 and c[0].split("+")[0] == leaf for c in chains):
+                      errors.append(f"{r_rel}/{prog}: no caller of {leaf} recovered from .debug_frame")
+
+          if expected:
+              errors.append(f"{rel}: missing results for {sorted(expected)}")
 
           if not os.path.isfile(programs_path):
               errors.append(f"{rel}: missing {programs_path}")
@@ -833,6 +855,18 @@ jobs:
               docker image rm -f "ru-perf-matrix:$rel" "ubuntu:$rel" >/dev/null 2>&1 || true
           done
           exit "$failed"
+      - name: Keep comparison reports and stderr on success
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: perf-matrix-curated-reports
+          path: |
+            ${{ runner.temp }}/matrix/*/summary.*
+            ${{ runner.temp }}/matrix/*/*/cmp/
+            ${{ runner.temp }}/matrix/*/*/programs.txt
+            ${{ runner.temp }}/matrix/*/*/toolchain.txt
+            ${{ runner.temp }}/matrix/*/*/data/*.err
+          retention-days: 14
+          if-no-files-found: error
       - name: Upload matrix artifacts on failure
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

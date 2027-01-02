@@ -490,7 +490,12 @@ rel, prog, pset, cmp, root, srec = sys.argv[1:]
 
 def samples(name):
     with open(os.path.join(cmp, f"{prog}.{name}.txt"), errors="replace") as f:
-        return [s for s in f.read().split("\n\n") if s.strip()]
+        report = f.read()
+    # perf still prints TIDs and timestamps when every callchain was
+    # discarded. Keep the capture if neither library produced a frame.
+    if not re.search(r"^\t[ \t]*[0-9a-fA-F]+[ \t]+\S+", report, re.M):
+        return []
+    return [s for s in report.split("\n\n") if s.strip()]
 
 ref, rust = samples("ref"), samples("rust")
 n = max(len(ref), len(rust))
@@ -502,7 +507,7 @@ for name in ("ref", "rust"):
 # Every C/C++ runtime library that a sample reaches must come from the release.
 runtime = re.compile(r"/(ld-[^/]*\.so[^/]*|lib(c|m|dl|pthread|rt|stdc\+\+|gcc_s)[-.][^/]*)$")
 foreign = set()
-for chain in ref:
+for chain in ref + rust:
     for line in chain.splitlines()[1:]:
         m = re.search(r"\(([^()]+)\)\s*$", line)
         if m and runtime.search(m.group(1)) and not m.group(1).startswith(root + "/"):
@@ -745,6 +750,7 @@ def parse_chain(path, prog):
     re_lm_lu = re.compile(r"^  libunwind: (.+)$")
     re_lm_miss = re.compile(r"^  libunwind: missing (\d+ sample\(s\))$")
     re_sc_lu = re.compile(rf"^{esc}(?: (\S+))? libunwind: (.+)$")
+    re_sc_dw = re.compile(rf"^{esc}(?: (\S+))? libdw: (\d+)/(\d+) chains matched$")
     re_sc_miss = re.compile(r"^  missing (\d+ sample\(s\)) from libunwind output$")
     re_sip = re.compile(rf"^{esc} sample IPs: (.+)$")
     re_prog_msg = re.compile(rf"^{esc}: (.+)$")
@@ -786,6 +792,11 @@ def parse_chain(path, prog):
                 issues.append(rest)
             else:
                 entries.append((leaf, rest.replace(" chains matched", "")))
+        elif m := re_sc_dw.match(line):
+            leaf, matched, total = m.groups()
+            if matched != total or total == "0":
+                label = f"libdw [{leaf}]" if leaf else "libdw"
+                issues.append(f"{label} matched {matched}/{total} chains")
         elif m := re_sc_miss.match(line):
             if entries:
                 leaf, text = entries[-1]

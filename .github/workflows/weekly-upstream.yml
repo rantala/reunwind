@@ -66,10 +66,14 @@ jobs:
               printf '### Linux HEAD perf (x86-64)\n\n'
               printf -- '- Commit: `%s`\n' "$(git -C linux rev-parse HEAD)"
               printf -- '- Describe: `%s`\n\n' "$(git -C linux describe --tags --always)"
-          } >>"$GITHUB_STEP_SUMMARY"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
           mkdir -p perf
+          # As in checks.yml, GCC 15 can reject the upstream pointer
+          # conversion when system libunwind headers enable the probe.
           make -s -C linux/tools/perf O="$PWD/perf" -j"$(nproc)" LIBUNWIND=1 LIBUNWIND_DIR="$STAGE" \
-              NO_LIBBPF=1 BUILD_BPF_SKEL=0 NO_LIBPYTHON=1 NO_LIBPERL=1 NO_JEVENTS=1 WERROR=0
+              EXTRA_CFLAGS=-Wno-error=int-conversion \
+              NO_LIBBPF=1 BUILD_BPF_SKEL=0 NO_LIBPYTHON=1 NO_LIBPERL=1 NO_JEVENTS=1 \
+              NO_JVMTI=1 NO_RUST=1 WERROR=0
           LD_LIBRARY_PATH="$STAGE/lib" ldd perf/perf | grep -F "$STAGE/lib/libunwind-x86_64.so.11" >/dev/null
       - name: Run perf DWARF, FP, and stack checks
         run: |
@@ -124,13 +128,14 @@ jobs:
               printf '### Linux HEAD perf (AArch64)\n\n'
               printf -- '- Commit: `%s`\n' "$(git -C linux rev-parse HEAD)"
               printf -- '- Describe: `%s`\n\n' "$(git -C linux describe --tags --always)"
-          } >>"$GITHUB_STEP_SUMMARY"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
           mkdir -p perf
           # perf probes AARCH64 but guards cursor creation and stepping with
           # ARM64. Use the same .eh_frame backend as cross-arch replay.
           make -s -C linux/tools/perf O="$PWD/perf" -j"$(nproc)" LIBUNWIND=1 LIBUNWIND_DIR="$STAGE" \
               EXTRA_CFLAGS='-DHAVE_LIBUNWIND_ARM64_SUPPORT -DNO_LIBUNWIND_DEBUG_FRAME_ARM64' \
-              NO_LIBBPF=1 BUILD_BPF_SKEL=0 NO_LIBPYTHON=1 NO_LIBPERL=1 NO_JEVENTS=1 WERROR=0
+              NO_LIBBPF=1 BUILD_BPF_SKEL=0 NO_LIBPYTHON=1 NO_LIBPERL=1 NO_JEVENTS=1 \
+              NO_JVMTI=1 NO_RUST=1 WERROR=0
           LD_LIBRARY_PATH="$STAGE/lib" ldd perf/perf | grep -F "$STAGE/lib/libunwind-aarch64.so.11" >/dev/null
       - name: Test native DWARF unwinding and record cross-arch workload
         run: |
@@ -237,11 +242,13 @@ jobs:
           git -C linux sparse-checkout set tools scripts include/uapi include/linux arch lib kernel/bpf
           git -C linux fetch -q --depth 1 --filter=blob:none https://github.com/torvalds/linux.git master
           git -C linux checkout -q FETCH_HEAD
+          git -C linux rev-parse HEAD
           mkdir -p perf
           make -s -C linux/tools/perf O="$PWD/perf" -j"$(nproc)" LIBUNWIND=1 \
               LIBUNWIND_DIR="$GITHUB_WORKSPACE/target/aarch64-remote-stage" \
-              EXTRA_CFLAGS='-DHAVE_LIBUNWIND_ARM64_SUPPORT -DNO_LIBUNWIND_DEBUG_FRAME_ARM64' \
-              NO_LIBBPF=1 BUILD_BPF_SKEL=0 NO_LIBPYTHON=1 NO_LIBPERL=1 NO_JEVENTS=1 WERROR=0
+              EXTRA_CFLAGS='-DHAVE_LIBUNWIND_ARM64_SUPPORT -DNO_LIBUNWIND_DEBUG_FRAME_ARM64 -Wno-error=int-conversion' \
+              NO_LIBBPF=1 BUILD_BPF_SKEL=0 NO_LIBPYTHON=1 NO_LIBPERL=1 NO_JEVENTS=1 \
+              NO_JVMTI=1 NO_RUST=1 WERROR=0
       - name: Compare cross-arch replay against pinned libunwind
         run: |
           ./scripts/diff-remote-perf.sh aarch64 \

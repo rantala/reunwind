@@ -299,4 +299,42 @@ for library in unwind unwind-aarch64; do
         run_vg "$REF_AARCH64_NATIVE_LIBDIR" "$fixture"
     fi
 done
+# Verify unwinding through SVE signal frames when the compiler and CPU support SVE.
+sve_probe() {
+    "$cc" -march=armv8-a+sve -x c -c - -o /dev/null <<'EOF' 2>/dev/null
+#if !defined(__ARM_FEATURE_SVE) || !defined(__ARM_FEATURE_SVE_VECTOR_OPERATORS)
+#error missing SVE vector operators
+#endif
+#include <arm_sve.h>
+int x;
+EOF
+}
+if sve_probe; then
+    for test in Garm64-test-sve-signal Larm64-test-sve-signal; do
+        libs=(-lunwind)
+        if [[ $test == G* ]]; then libs=(-lunwind-aarch64 -lunwind); fi
+        fixture="$stage/bin/upstream-$test"
+        # Match upstream meson.build (-fno-inline -march=armv8-a+sve); omit
+        # configure.ac's UNW_EXTRA_SVE_FLAGS (-fno-stack-clash-protection
+        # -fno-ipa-sra), since -fno-stack-clash-protection breaks GCC -O0 CFI.
+        "$cc" -std=gnu11 -O0 -g -fno-inline -march=armv8-a+sve -D_GNU_SOURCE \
+            -I"$stage/include" -I"$upstream/include" -I"$upstream/tests" \
+            "$upstream/tests/$test.c" -L"$stage/lib" -Wl,-rpath-link,"$stage/lib" \
+            "${libs[@]}" -o "$fixture"
+        run_vg "$stage/lib" "$fixture"
+        if [[ ${#runner[@]} -eq 0 ]]; then
+            run_cpu max "$fixture"
+        fi
+        if [[ -n "${REF_AARCH64_NATIVE_LIBDIR:-}" ]]; then
+            if [[ $test == L* || -f "$REF_AARCH64_NATIVE_LIBDIR/libunwind-aarch64.so.11" ]]; then
+                run_vg "$REF_AARCH64_NATIVE_LIBDIR" "$fixture"
+                if [[ ${#runner[@]} -eq 0 ]]; then
+                    run_cpu max "$fixture" "$REF_AARCH64_NATIVE_LIBDIR"
+                fi
+            fi
+        fi
+    done
+else
+    echo "SKIP: Garm64/Larm64-test-sve-signal (compiler lacks SVE vector operators)"
+fi
 printf 'Native AArch64 fixtures passed %s. Library staged in %s\n' "$how" "$stage"

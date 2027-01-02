@@ -52,11 +52,11 @@ mkdir -p "$STAGE/lib/pkgconfig" "$STAGE/include" "$STAGE/bin"
 
 "$ROOT/scripts/stage-headers.sh" "$STAGE/include"
 diff -ru --exclude=.reunwind-headers "$ROOT/crates/libunwind-cabi/include" "$STAGE/include"
-# Upstream tests include "compiler.h" besides the public headers; expose only that file
-# rather than upstream's private include directory.
+# Upstream tests include "compiler.h" and "unw_test.h" besides the public headers;
+# expose only those files rather than upstream's private include directory.
 UPSTREAM_TEST_INCLUDE="$STAGE/upstream-test-include"
 mkdir -p "$UPSTREAM_TEST_INCLUDE"
-cp "$UPSTREAM/include/compiler.h" "$UPSTREAM_TEST_INCLUDE/"
+cp "$UPSTREAM/include/compiler.h" "$UPSTREAM_TESTS/unw_test.h" "$UPSTREAM_TEST_INCLUDE/"
 sed -e "s|@PREFIX@|$STAGE|g" "$ROOT/pkgconfig/libunwind.pc.in" >"$STAGE/lib/pkgconfig/libunwind.pc"
 sed -e "s|@PREFIX@|$STAGE|g" -e "s|@ARCH@|x86_64|g" \
     "$ROOT/pkgconfig/libunwind-generic.pc.in" >"$STAGE/lib/pkgconfig/libunwind-generic.pc"
@@ -914,6 +914,98 @@ cc -std=c11 -D_GNU_SOURCE -DUNW_LOCAL_ONLY -I"$STAGE/include" -I"$UPSTREAM_TEST_
     -o "$STAGE/bin/upstream-Ltest-init-local-signal"
 "$STAGE/bin/upstream-Ltest-init-local-signal"
 echo "PASS: upstream Ltest-init-local-signal"
+
+cc -std=c11 -g -D_GNU_SOURCE -fno-optimize-sibling-calls \
+    -I"$STAGE/include" -I"$UPSTREAM_TEST_INCLUDE" \
+    "$UPSTREAM_TESTS/Gtest-concurrent.c" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind-x86_64 -lunwind -pthread \
+    -o "$STAGE/bin/upstream-Gtest-concurrent"
+timeout 120 "$STAGE/bin/upstream-Gtest-concurrent"
+echo "PASS: upstream Gtest-concurrent"
+
+cc -std=c11 -g -D_GNU_SOURCE -fno-optimize-sibling-calls \
+    -I"$STAGE/include" -I"$UPSTREAM_TEST_INCLUDE" \
+    "$UPSTREAM_TESTS/Ltest-concurrent.c" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind -pthread \
+    -o "$STAGE/bin/upstream-Ltest-concurrent"
+timeout 120 "$STAGE/bin/upstream-Ltest-concurrent"
+echo "PASS: upstream Ltest-concurrent"
+
+cc -std=c11 -g -D_GNU_SOURCE -fno-optimize-sibling-calls \
+    -I"$STAGE/include" -I"$UPSTREAM_TEST_INCLUDE" \
+    "$UPSTREAM_TESTS/Lrs-race.c" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind -pthread \
+    -o "$STAGE/bin/upstream-Lrs-race"
+timeout 120 "$STAGE/bin/upstream-Lrs-race"
+echo "PASS: upstream Lrs-race"
+
+cc -std=c11 -g -D_GNU_SOURCE -fno-optimize-sibling-calls \
+    -I"$STAGE/include" -I"$UPSTREAM_TEST_INCLUDE" \
+    "$UPSTREAM_TESTS/test-async-sig.c" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind -pthread \
+    -o "$STAGE/bin/upstream-test-async-sig"
+timeout 60 "$STAGE/bin/upstream-test-async-sig"
+echo "PASS: upstream test-async-sig"
+
+cc -std=gnu11 -g -D_GNU_SOURCE -fno-optimize-sibling-calls \
+    -I"$STAGE/include" -I"$UPSTREAM_TEST_INCLUDE" \
+    "$UPSTREAM_TESTS/x64-unwind-badjmp-signal-frame.c" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind \
+    -o "$STAGE/bin/upstream-x64-unwind-badjmp-signal-frame"
+"$STAGE/bin/upstream-x64-unwind-badjmp-signal-frame"
+echo "PASS: upstream x64-unwind-badjmp-signal-frame"
+
+cc -std=gnu11 -g -D_GNU_SOURCE -fno-optimize-sibling-calls \
+    -I"$STAGE/include" -I"$UPSTREAM_TEST_INCLUDE" \
+    "$UPSTREAM_TESTS/Gtest-get_proc_name.c" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind-x86_64 -lunwind \
+    -o "$STAGE/bin/upstream-Gtest-get_proc_name"
+"$STAGE/bin/upstream-Gtest-get_proc_name"
+echo "PASS: upstream Gtest-get_proc_name"
+
+cc -std=c11 -g -D_GNU_SOURCE -fno-optimize-sibling-calls \
+    -I"$STAGE/include" -I"$UPSTREAM_TEST_INCLUDE" \
+    "$UPSTREAM_TESTS/Gtest-sig-context.c" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind-x86_64 -lunwind \
+    -o "$STAGE/bin/upstream-Gtest-sig-context"
+"$STAGE/bin/upstream-Gtest-sig-context"
+echo "PASS: upstream Gtest-sig-context"
+
+cc -std=c11 -g -D_GNU_SOURCE -fno-optimize-sibling-calls \
+    -I"$STAGE/include" -I"$UPSTREAM_TEST_INCLUDE" \
+    "$UPSTREAM_TESTS/Ltest-sig-context.c" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind \
+    -o "$STAGE/bin/upstream-Ltest-sig-context"
+"$STAGE/bin/upstream-Ltest-sig-context"
+echo "PASS: upstream Ltest-sig-context"
+
+cc -std=c11 -g -D_GNU_SOURCE -fno-optimize-sibling-calls \
+    -I"$STAGE/include" -I"$UPSTREAM_TEST_INCLUDE" \
+    "$UPSTREAM_TESTS/Ltest-varargs.c" \
+    -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind \
+    -o "$STAGE/bin/upstream-Ltest-varargs"
+"$STAGE/bin/upstream-Ltest-varargs"
+echo "PASS: upstream Ltest-varargs"
+
+cc -std=c11 -fno-optimize-sibling-calls -I"$STAGE/include" -I"$UPSTREAM_TEST_INCLUDE" \
+    "$UPSTREAM_TESTS/test-static-link-loc.c" \
+    "$UPSTREAM_TESTS/test-static-link-gen.c" \
+    "$STAGE/lib/libunwind-x86_64.a" "$STAGE/lib/libunwind.a" \
+    -ldl -pthread -o "$STAGE/bin/upstream-test-static-link"
+"$STAGE/bin/upstream-test-static-link"
+echo "PASS: upstream test-static-link (co-linked libunwind-x86_64.a + libunwind.a)"
+
+if cc -static -x c - -ldl -pthread -o /dev/null <<<"int main(void) { return 0; }" 2>/dev/null; then
+    cc -std=c11 -static -fno-optimize-sibling-calls -I"$STAGE/include" -I"$UPSTREAM_TEST_INCLUDE" \
+        "$UPSTREAM_TESTS/test-static-link-loc.c" \
+        "$UPSTREAM_TESTS/test-static-link-gen.c" \
+        "$STAGE/lib/libunwind-x86_64.a" "$STAGE/lib/libunwind.a" \
+        -ldl -pthread -o "$STAGE/bin/upstream-test-static-link-full"
+    "$STAGE/bin/upstream-test-static-link-full"
+    echo "PASS: upstream test-static-link (-static)"
+else
+    echo "SKIP: upstream test-static-link (-static libc unavailable)"
+fi
 
 if command -v abidw >/dev/null 2>&1; then
     echo "==> 7. Generate libabigail ABI XML descriptors & check upstream ELF symbol baselines"

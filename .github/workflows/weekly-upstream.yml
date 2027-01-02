@@ -660,16 +660,38 @@ jobs:
           ninja -C target/ci-reference src/libunwind.so.11.0.0 src/libunwind-x86_64.so.11.0.0
           ./scripts/verify-phase0.sh --smoke
           echo "STAGE=$PWD/target/abi-smoke" >>"$GITHUB_ENV"
-      - name: Build Linux HEAD perf
+      - name: Build perf with x86-64 debug frame support
         working-directory: ${{ runner.temp }}
         run: |
           git init -q linux
           git -C linux sparse-checkout set tools scripts include/uapi include/linux arch lib kernel/bpf
           git -C linux fetch -q --depth 1 --filter=blob:none https://github.com/torvalds/linux.git master
           git -C linux checkout -q FETCH_HEAD
+          git -C linux rev-parse HEAD
+          # Linux 88b4275ff542 loses the local .debug_frame table format.
+          # Limit the workaround to this disposable matrix checkout and the
+          # known adapter. The other jobs exercise unmodified Linux HEAD.
+          util=linux/tools/perf/util
+          adapter="$util/libunwind-arch/libunwind-x86_64.c"
+          if [[ $(git hash-object "$adapter") == b13e9b1cc7a3ae45502f33a3a6531d91f25bc95b ]]; then
+              echo 'Applying the x86-64 perf .debug_frame workaround for the curated matrix'
+              sed -i '/^struct libarch_unwind__dyn_info {$/a\\tint format;' "$util/libunwind-arch/libunwind-arch.h"
+              sed -i -e '0,/= UNW_INFO_FORMAT_REMOTE_TABLE,/s//= _di->format ?: UNW_INFO_FORMAT_REMOTE_TABLE,/' \
+                     -e '/int ret = dwarf_find_debug_frame(/a\\t_di->format = di.format;' \
+                     -e 's/= di.u.ti.table_data;/= (uintptr_t)di.u.ti.table_data;/' "$adapter"
+              # GCC PIE workloads have a nonzero file offset at the executable map.
+              sed -i -e 's/u64 base = start;/u64 base = start - map__pgoff(map);/' \
+                     -e '/if (libunwind_arch__dwarf_find_debug_frame(/,/map__end(map)))/s/map__end(map)))/map__end(map)) > 0)/' \
+                     "$util/unwind-libunwind.c"
+              git -C linux diff
+          fi
+          # The per-arch debug-frame probe otherwise uses system headers.
           mkdir -p perf
           make -s -C linux/tools/perf O="$PWD/perf" -j"$(nproc)" LIBUNWIND=1 LIBUNWIND_DIR="$STAGE" \
-              NO_LIBBPF=1 BUILD_BPF_SKEL=0 NO_LIBPYTHON=1 NO_LIBPERL=1 NO_JEVENTS=1 WERROR=0
+              FEATURE_CHECK_CFLAGS-libunwind-debug-frame-x86_64="-I$STAGE/include" \
+              FEATURE_CHECK_LDFLAGS-libunwind-debug-frame-x86_64="-L$STAGE/lib -Wl,-rpath-link,$STAGE/lib -lunwind" \
+              NO_LIBBPF=1 BUILD_BPF_SKEL=0 NO_LIBPYTHON=1 NO_LIBPERL=1 NO_JEVENTS=1 \
+              NO_JVMTI=1 NO_RUST=1 WERROR=0
           rm -rf linux
       - name: Run curated matrix for 26.04 and devel
         run: |

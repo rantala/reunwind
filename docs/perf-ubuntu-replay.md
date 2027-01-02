@@ -98,6 +98,18 @@ Use a perf binary linked against `libunwind.so.11` and
 checks that the loader resolves both libraries to the files in `REF_LIB`
 and `RUST_LIB` respectively. The two directories must supply distinct files.
 
+### Weekly comparisons
+
+Linux commit `88b4275ff542` introduced an x86-64 perf adapter that loses
+the local table format on the way from `dwarf_find_debug_frame` to
+`dwarf_search_unwind_table`. If the build probe misses the staged headers,
+perf can also pass a failed lookup's empty IP range to libunwind. The
+curated job points the probe at the staged library and corrects the known
+adapter in its disposable Linux checkout. It checks for a positive lookup,
+preserves the table format and accounts for the executable mapping's file
+offset in the GCC PIE workloads. Both libraries use that same perf binary.
+The separate Linux HEAD jobs build unmodified sources.
+
 ### Stack dump controls
 
 `cfi-edge:stack_dump` uses `STACK` (65,528 bytes by default) and must

@@ -648,8 +648,8 @@ Weekly scheduled runs are staggered across Saturday through Monday:
   - latest `strace` `master`, latest upstream Go, and `verify-musl-shared.sh`
     under `alpine:edge`. The job checks both ptrace ABIs with `abidw` and
     compares the Alpine walk with a pinned libunwind built on Alpine.
-  - a curated `perf-ubuntu-matrix.sh` run on `26.04` and `devel` with
-    `EVENT=cpu-clock:u`
+  - the [curated perf matrix](perf-ubuntu-replay.md#weekly-comparisons)
+    on `26.04` and `devel` with `EVENT=cpu-clock:u`
   - deterministic x86-64 telemetry via
     [collect-ci-telemetry.sh](../scripts/collect-ci-telemetry.sh)
     (signal-stack bytes on `1.88.0`, `stable`, and `beta`, release binary

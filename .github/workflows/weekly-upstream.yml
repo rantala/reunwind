@@ -381,6 +381,8 @@ jobs:
               CARGO_TARGET_DIR="$RUNNER_TEMP/nightly-target" ./scripts/verify-phase0.sh --smoke
       - name: Lint FreeBSD Tier-3 targets on nightly
         run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
           FREEBSD_TARGET=riscv64gc-unknown-freebsd ./scripts/check-freebsd.sh
           FREEBSD_TARGET=armv7-unknown-freebsd ./scripts/check-freebsd.sh
 

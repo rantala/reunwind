@@ -67,6 +67,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Lint the portable packages for FreeBSD
         run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
           rustup target add x86_64-unknown-freebsd aarch64-unknown-freebsd
           ./scripts/check-freebsd.sh
           FREEBSD_TARGET=aarch64-unknown-freebsd ./scripts/check-freebsd.sh

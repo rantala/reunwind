@@ -217,10 +217,14 @@ out on FreeBSD when panics abort, and a walk from `unw_backtrace` then stops
 in its first frame.
 
 [check-freebsd.sh](../scripts/check-freebsd.sh) lints the packages that
-build for FreeBSD. It needs only the Rust target, because Clippy does not
-link. Set `FREEBSD_TARGET` to check another target than amd64.
+build for FreeBSD. Cross-checks use Clang and LLD to compile C dependencies
+and build the link interfaces for the selected ABI without a FreeBSD sysroot.
+Set `FREEBSD_TARGET` to override the amd64 default. To supply a cross
+compiler, set the target-specific C compiler variable, for example
+`CC_armv7_unknown_freebsd`. The lint job runs no FreeBSD executables.
 
 ```sh
+sudo apt-get install clang lld  # Debian and Ubuntu cross builds
 rustup target add x86_64-unknown-freebsd aarch64-unknown-freebsd
 ./scripts/check-freebsd.sh
 FREEBSD_TARGET=aarch64-unknown-freebsd ./scripts/check-freebsd.sh

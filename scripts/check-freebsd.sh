@@ -1,11 +1,20 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT OR Apache-2.0
 # Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
-# Lint the packages that build for FreeBSD. Nothing is linked or run.
+# Lint the packages that build for FreeBSD. No FreeBSD executables are run.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 target=${FREEBSD_TARGET:-x86_64-unknown-freebsd}
+# cc-rs builds C dependencies even during Clippy. Use the target ABI for
+# these and the link-interface stubs. Freestanding headers need no sysroot.
+cc_var=CC_${target//-/_}
+if [[ $target != "$(rustc -vV | sed -n 's/^host: //p')" && -z ${!cc_var:-} ]]; then
+    clang_target=${target/riscv64gc/riscv64}
+    if [[ $target == armv7-* ]]; then clang_target+=-gnueabihf; fi
+    compiler="clang --target=$clang_target -ffreestanding -fuse-ld=lld"
+    export "$cc_var=${TARGET_CC:-${CC:-$compiler}}"
+fi
 cargo=(cargo)
 clippy=(clippy)
 lints=(-D warnings)

@@ -428,7 +428,7 @@ jobs:
           import tomllib
           import urllib.request
 
-          watched = ["libc", "miniz_oxide", "proptest", "ruzstd", "xz4rust", "zstd-zero"]
+          watched = ["criterion", "libc", "miniz_oxide", "proptest", "ruzstd", "xz4rust", "zstd-zero"]
           with open("Cargo.lock", "rb") as f:
               lock = tomllib.load(f)
           locked = {}

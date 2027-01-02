@@ -347,7 +347,7 @@ registers with a number are unaffected. A register that CFI says was moved into
 one of them (`DW_CFA_register`) is unavailable in the caller.
 
 Code: [`apply_registers`](../crates/reunwind-dwarf/src/frame.rs),
-[`step_extended`](../crates/reunwind-arch-x86_64/src/remote.rs)
+[`compute_extended`](../crates/reunwind-arch-x86_64/src/remote.rs)
 
 ## s390x walks end at a frame without unwind information
 
@@ -441,10 +441,11 @@ Code: [`MappedElf::map_file`](../crates/reunwind-os/src/maps.rs)
 
 ## Custom locks are not reset across `fork()`
 
-`DYN_INFO_LOCK`, `RsCacheShard`, and `ActiveForwards` do not register
-`pthread_atfork` handlers. Under POSIX.1-2017 `fork(2)`, a child forked from a
-multithreaded process may only call async-signal-safe functions before `exec`,
-and all unwind read paths (`dyn_try_read`, `RsCacheShard::try_lock`,
+`DYN_INFO_LOCK`, `RsCacheShard`, `FastTraceCache`, and `ActiveForwards` do not
+register `pthread_atfork` handlers. Under POSIX.1-2017 `fork(2)`, a child forked
+from a multithreaded process may only call async-signal-safe functions before
+`exec`, and all unwind read paths (`dyn_try_read`, `RsCacheShard::try_lock`,
+`FastTraceCache::get`/`insert` nonblocking seqlock slots,
 `ActiveForwards::enter`) are nonblocking and never wait on these locks.
 `_U_dyn_register` and `_U_dyn_cancel` are not async-signal-safe. Registering
 `pthread_atfork` would match neither libunwind nor `libc`-free initialization
@@ -453,6 +454,7 @@ linkage and DSO unloading.
 
 Code: [`DYN_INFO_LOCK`](../crates/reunwind-cabi-common/src/registry.rs),
 [`RsCacheShard`](../crates/reunwind-cabi-common/src/cache.rs),
+[`FastTraceCache`](../crates/reunwind-cabi-common/src/cache.rs),
 [`ActiveForwards`](../crates/reunwind-cabi-common/src/addr_space.rs)
 
 ## Decompressed `.debug_frame` sections are retained for process lifetime
@@ -466,3 +468,19 @@ Negative-cache entries for damaged inputs are capped by `MAX_NEGATIVE_ENTRIES`
 so arbitrary corrupt inputs cannot grow the list without bound.
 
 Code: [`HEAD`](../crates/reunwind-cabi-common/src/decoded.rs)
+
+## Negative caches for `OPENAT2_REGULAR` and `PROCMAP_QUERY` are probe-gated
+
+Process-wide negative caching of optional Linux syscalls must not let a
+per-thread seccomp filter disable working lookups on unrestricted threads:
+
+- `OPENAT2_REGULAR_UNSUPPORTED` is set only after `openat2` returns `EINVAL`
+  and a retry without `OPENAT2_REGULAR` proves `SYS_openat2` reached the
+  kernel (either succeeding or returning an error other than `ENOSYS`,
+  `EINVAL`, or `EPERM`).
+- `PROCMAP_QUERY_UNSUPPORTED` records only `ENOTTY` (never `ENOSYS`), skips
+  only non-build-ID lookups (so `deleted_image` always attempts the ioctl),
+  and is cleared if a later `PROCMAP_QUERY` succeeds.
+
+Code: [`Fd::regular`](../crates/reunwind-os/src/maps/open/linux.rs),
+[`query_mapping_id`](../crates/reunwind-os/src/maps/procfs.rs)

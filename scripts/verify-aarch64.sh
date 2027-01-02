@@ -52,4 +52,5 @@ echo "==> Compile upstream AArch64 tests against the public headers"
 
 echo "==> AArch64 musl frame stepping $how"
 CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER:-$cc}" \
+    CC_aarch64_unknown_linux_musl="${CC_aarch64_unknown_linux_musl:-$cc}" \
     cargo test --target aarch64-unknown-linux-musl -p reunwind-arch-aarch64

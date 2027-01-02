@@ -693,10 +693,12 @@ mod tests {
 
     #[test]
     fn typed_cursor_copy_keeps_independent_pc() {
+        static CACHE: reunwind_cabi_common::cache::RsCache =
+            reunwind_cabi_common::cache::RsCache::new();
         static SPACE: LocalSpace<CURSOR_WORDS, UnwFpreg> = {
             let mut acc = UnwAccessors::empty();
             acc.access_reg = Some(read_reg);
-            LocalSpace::new(acc)
+            LocalSpace::new(acc, &CACHE)
         };
         let mut cursor = UnwCursor::default();
         // SAFETY: Both cursors use a static address space with no user data.
@@ -773,12 +775,14 @@ mod tests {
 
     #[test]
     fn callbacks_may_reenter_cursor_without_aliasing() {
+        static CACHE: reunwind_cabi_common::cache::RsCache =
+            reunwind_cabi_common::cache::RsCache::new();
         static SPACE: LocalSpace<CURSOR_WORDS, UnwFpreg> = {
             let mut acc = UnwAccessors::empty();
             acc.access_reg = Some(rw_reg);
             acc.get_proc_name = Some(reentrant_name);
             acc.resume = Some(reentrant_resume);
-            LocalSpace::new(acc)
+            LocalSpace::new(acc, &CACHE)
         };
         let mut cursor = UnwCursor::default();
         let cursor_ptr = &raw mut cursor;

@@ -787,6 +787,29 @@ static void test_ambiguous_path(const char *so_path) {
     CHECK(memmem(ei.image, ei.size, "ru_longpath_probe", sizeof("ru_longpath_probe")) != NULL);
     CHECK(memmem(ei.image, ei.size, "ru_impostor_probe", sizeof("ru_impostor_probe")) == NULL);
     CHECK(munmap(ei.image, ei.size) == 0);
+
+    /* Path-only _Ux86_64_get_elf_image and unw_get_elf_filename_by_ip must preserve
+       the exact same unprefixed spelling and truncation boundaries (including PROCMAP_QUERY). */
+    char plain[PATH_MAX + 32];
+    char exact_buf[PATH_MAX + 32];
+    CHECK(unw_get_elf_filename_by_ip(unw_local_addr_space, ip, plain, sizeof(plain), &off, NULL)
+          == 0);
+#ifdef __FreeBSD__
+    CHECK(strstr(plain, "/libru-\n.so") != NULL);
+#else
+    CHECK(strstr(plain, "/libru-\\012.so") != NULL);
+#endif
+    size_t exact = strlen(plain);
+    CHECK(_Ux86_64_get_elf_image(unw_local_addr_space, NULL, getpid(), ip, NULL, NULL,
+                                 exact_buf, exact, NULL) == -UNW_ENOMEM);
+    CHECK(_Ux86_64_get_elf_image(unw_local_addr_space, NULL, getpid(), ip, NULL, NULL,
+                                 exact_buf, exact + 1, NULL) == 0);
+    CHECK(strcmp(exact_buf, plain) == 0);
+    CHECK(unw_get_elf_filename_by_ip(unw_local_addr_space, ip, exact_buf, exact, &off, NULL)
+          == -UNW_ENOMEM);
+    CHECK(unw_get_elf_filename_by_ip(unw_local_addr_space, ip, exact_buf, exact + 1, &off, NULL)
+          == 0);
+    CHECK(strcmp(exact_buf, plain) == 0);
     CHECK(dlclose(handle) == 0);
 }
 

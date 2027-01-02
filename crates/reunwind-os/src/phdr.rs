@@ -3,10 +3,10 @@
 
 //! Program header lookup for the object that contains an address.
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod dl_find_object;
 #[cfg(target_pointer_width = "64")]
 pub(crate) mod live;
-#[cfg(target_arch = "x86_64")]
-mod x86_64;
 
 use core::ffi::{c_int, c_void};
 
@@ -270,7 +270,7 @@ pub struct EhFrameHdrMatch {
 struct LocalHdrMem {
     start: u64,
     end: u64,
-    inner: crate::mem_validate::LocalMemory,
+    inner: crate::mem_validate::BufferedLocalMemory,
 }
 
 impl LocalHdrMem {
@@ -278,7 +278,7 @@ impl LocalHdrMem {
         Some(Self {
             start,
             end: start.checked_add(memsz)?,
-            inner: crate::mem_validate::LocalMemory,
+            inner: crate::mem_validate::BufferedLocalMemory::new(),
         })
     }
 
@@ -370,6 +370,16 @@ pub type RawIteratePhdrFunc = unsafe extern "C" fn(
     data: *mut c_void,
 ) -> c_int;
 
+/// Locate the `PT_GNU_EH_FRAME` segment covering `ip` without taking the loader lock or
+/// opening the backing file on disk.
+#[cfg(target_pointer_width = "64")]
+pub(crate) fn live_eh_frame_segment(ip: u64) -> Option<ObjectSegment> {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    return dl_find_object::find_segment(ip);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    return live::find(ip);
+}
+
 /// Locate the `.eh_frame_hdr` binary search table covering `ip` in the current process,
 /// optionally using a caller-supplied `dl_iterate_phdr` hook (`unw_set_iterate_phdr_function`).
 /// [`find_eh_frame_hdr_for_ip`] needs no hook.
@@ -388,10 +398,7 @@ pub unsafe fn find_eh_frame_hdr_for_ip_with(
     // signal handler must be able to unwind meanwhile.
     #[cfg(target_pointer_width = "64")]
     if custom_iter.is_none() {
-        #[cfg(target_arch = "x86_64")]
-        return x86_64::find(ip);
-        #[cfg(not(target_arch = "x86_64"))]
-        return parse_eh_frame_segment(live::find(ip)?);
+        return parse_eh_frame_segment(live_eh_frame_segment(ip)?);
     }
     // SAFETY: Forwards the caller's iterator.
     unsafe { search_segment(ip, PT_GNU_EH_FRAME, custom_iter, parse_eh_frame_segment) }

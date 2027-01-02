@@ -17,5 +17,12 @@ reunwind-dwarf.workspace = true
 reunwind-elf.workspace = true
 xz4rust.workspace = true
 
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "os"
+harness = false
+
 [lints]
 workspace = true

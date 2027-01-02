@@ -254,10 +254,12 @@ macro_rules! native_generic_space {
                 ..UnwAccessors::empty()
             };
 
+            static LOCAL_RS_CACHE: $crate::cache::RsCache = $crate::cache::RsCache::new();
+
             #[cfg(target_arch = "arm")]
-            pub(super) static LOCAL: LocalSpace = LocalSpace::new_arm(ACCESSORS, $( &$method )?);
+            pub(super) static LOCAL: LocalSpace = LocalSpace::new_arm(ACCESSORS, &LOCAL_RS_CACHE, $( &$method )?);
             #[cfg(not(target_arch = "arm"))]
-            pub(super) static LOCAL: LocalSpace = LocalSpace::new(ACCESSORS);
+            pub(super) static LOCAL: LocalSpace = LocalSpace::new(ACCESSORS, &LOCAL_RS_CACHE);
 
             // A data relocation makes the handle available even in executable preinit.
             #[unsafe(export_name = concat!("_U", $namespace, "_local_addr_space"))]
@@ -276,7 +278,7 @@ macro_rules! native_generic_space {
             /// implementation's private layout. In a mixed install the base
             /// can be a foreign libunwind, whose entry points must only ever
             /// receive spaces it created, never one of this library's.
-            fn base_is_own_space() -> bool {
+            pub(crate) fn base_is_own_space() -> bool {
                 // SAFETY: The base handle is a live local address space.
                 unsafe { UnwAddrSpace::is_own(base_local_space().cast()) }
             }
@@ -442,8 +444,12 @@ macro_rules! native_generic {
                 // SAFETY: The base implementation validates the original flags.
                 let rc = unsafe { base_init_local2(cursor, context, flags) };
                 // SAFETY: On success the base initializer wrote the complete cursor. Tag
-                // this implementation's native layout, leaving other opaque layouts alone.
-                if rc == 0 && unsafe { cursor.cast::<u64>().read() } == LOCAL_CURSOR_MAGIC {
+                // this implementation's native layout only when the base shares our
+                // address-space layout, leaving other opaque layouts alone.
+                if rc == 0
+                    && unsafe { cursor.cast::<u64>().read() } == LOCAL_CURSOR_MAGIC
+                    && space::base_is_own_space()
+                {
                     // SAFETY: The caller owns the initialized storage until this call returns.
                     unsafe {
                         cursor.cast::<CursorHeader>().write(CursorHeader {

@@ -11,7 +11,7 @@ pub use reunwind_os::local_dwarf::{
 };
 use reunwind_os::mem_validate;
 
-use crate::{Cursor, NUM_REGS, PC, PSTATE, SP, VG, fp_index};
+use crate::{Cursor, FP, LR, NUM_REGS, PC, PSTATE, RA_SIGN_STATE, SP, VG, fp_index};
 
 mod fallback;
 use crate::context::{
@@ -416,6 +416,15 @@ impl LocalCursor {
             }
             return self.step_without_cfi();
         }
+        let lookup_ip = self.metadata_lookup_ip();
+        self.step_frame_after_cache(lookup_ip, lookup)
+    }
+
+    fn step_frame_after_cache(
+        &mut self,
+        lookup_ip: u64,
+        lookup: impl FnOnce(u64) -> Result<CfiRegState, UnwindError>,
+    ) -> Result<bool, UnwindError> {
         if self.cursor.signal_trampoline(&LocalMemory, true)? {
             let frame = self.cursor.sp;
             let ucontext = frame
@@ -431,7 +440,7 @@ impl LocalCursor {
         }
         // unw_init_local(3), DWARF 5 §6.4.4. The captured LR is still
         // available for a leaf even when the lookup uses the call site.
-        match lookup(self.metadata_lookup_ip()) {
+        match lookup(lookup_ip) {
             Ok(row) => self.apply_dwarf_row(&row),
             Err(UnwindError::NoInfo) => self.step_without_cfi(),
             Err(error) => Err(error),
@@ -440,13 +449,26 @@ impl LocalCursor {
 
     /// Apply a saved DWARF row with the same register and PAC rules as an ordinary step.
     pub fn apply_dwarf_row(&mut self, row: &CfiRegState) -> Result<bool, UnwindError> {
-        self.apply_dwarf_row_with_expr(row, &LocalMemory)
+        let window = core::cell::Cell::new(mem_validate::PageReadWindow::<256>::new());
+        let mem = WindowMemory(&window);
+        self.apply_dwarf_row_inner(row, &mem, &mem)
     }
 
     pub fn apply_dwarf_row_with_expr(
         &mut self,
         row: &CfiRegState,
         expr_memory: &dyn reunwind_core::MemoryAccess,
+    ) -> Result<bool, UnwindError> {
+        let window = core::cell::Cell::new(mem_validate::PageReadWindow::<256>::new());
+        let mem = WindowMemory(&window);
+        self.apply_dwarf_row_inner(row, expr_memory, &mem)
+    }
+
+    fn apply_dwarf_row_inner(
+        &mut self,
+        row: &CfiRegState,
+        expr_memory: &dyn reunwind_core::MemoryAccess,
+        stack_memory: &dyn reunwind_core::MemoryAccess,
     ) -> Result<bool, UnwindError> {
         let signal = if row.is_signal_frame
             && self
@@ -464,7 +486,7 @@ impl LocalCursor {
         };
         let stepped =
             self.cursor
-                .step_dwarf_with(row, expr_memory, &LocalMemory, &self.registers, |pc| {
+                .step_dwarf_with(row, expr_memory, stack_memory, &self.registers, |pc| {
                     Ok(strip_pac(pc))
                 })?;
         if stepped && let Some((frame, base)) = signal {
@@ -474,6 +496,253 @@ impl LocalCursor {
         self.stepped = true;
         Ok(stepped)
     }
+}
+
+struct WindowMemory<'a>(&'a core::cell::Cell<mem_validate::PageReadWindow<256>>);
+
+impl MemoryAccess for WindowMemory<'_> {
+    fn byte_order(&self) -> reunwind_core::ByteOrder {
+        reunwind_core::ByteOrder::NATIVE
+    }
+
+    fn read_u8(&self, addr: u64) -> Result<u8, UnwindError> {
+        let mut buf = [0u8; 1];
+        self.read_bytes(addr, &mut buf)?;
+        Ok(buf[0])
+    }
+
+    fn read_u16(&self, addr: u64) -> Result<u16, UnwindError> {
+        let mut buf = [0u8; 2];
+        self.read_bytes(addr, &mut buf)?;
+        Ok(u16::from_ne_bytes(buf))
+    }
+
+    fn read_u32(&self, addr: u64) -> Result<u32, UnwindError> {
+        let mut buf = [0u8; 4];
+        self.read_bytes(addr, &mut buf)?;
+        Ok(u32::from_ne_bytes(buf))
+    }
+
+    fn read_u64(&self, addr: u64) -> Result<u64, UnwindError> {
+        let mut buf = [0u8; 8];
+        self.read_bytes(addr, &mut buf)?;
+        Ok(u64::from_ne_bytes(buf))
+    }
+
+    fn read_bytes(&self, addr: u64, out: &mut [u8]) -> Result<(), UnwindError> {
+        let mut w = self.0.get();
+        let ok = w.read_bytes(addr, out);
+        self.0.set(w);
+        ok.then_some(()).ok_or(UnwindError::Invalid)
+    }
+}
+
+/// Compact AArch64 CFI summary extracted under the shard lock for the fast `unw_backtrace` path.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct FastFrame {
+    cfa_is_fp: bool,
+    cfa_off: i64,
+    lr_rule: FastLr,
+    fp_rule: FastFp,
+    ra_signed: bool,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum FastLr {
+    End,
+    SameValue,
+    Offset(i64),
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum FastFp {
+    Keep,
+    Undefined,
+    Offset(i64),
+}
+
+impl FastFrame {
+    // 64-bit layout:
+    //   bit  0     : cfa_is_fp (0 = SP, 1 = FP)
+    //   bit  1     : ra_signed
+    //   bits 2..4  : lr_kind   (0 = End, 1 = SameValue, 2 = Offset)
+    //   bits 4..6  : fp_kind   (0 = Keep, 1 = Undefined, 2 = Offset)
+    //   bits 6..30 : cfa_off   (24-bit signed, ±8 MiB)
+    //   bits 30..47: lr_off    (17-bit signed, ±64 KiB)
+    //   bits 47..64: fp_off    (17-bit signed, ±64 KiB)
+    const CFA_MIN: i64 = -(1 << 23);
+    const CFA_MAX: i64 = (1 << 23) - 1;
+    const OFF17_MIN: i64 = -(1 << 16);
+    const OFF17_MAX: i64 = (1 << 16) - 1;
+
+    /// Pack this compact rule into a `u64` for lock-free caching, or return `None` if an offset
+    /// exceeds the bit-field bounds.
+    pub fn pack(self) -> Option<u64> {
+        if !(Self::CFA_MIN..=Self::CFA_MAX).contains(&self.cfa_off) {
+            return None;
+        }
+        let (lr_kind, lr_off) = match self.lr_rule {
+            FastLr::End => (0u64, 0i64),
+            FastLr::SameValue => (1, 0),
+            FastLr::Offset(off) if (Self::OFF17_MIN..=Self::OFF17_MAX).contains(&off) => (2, off),
+            FastLr::Offset(_) => return None,
+        };
+        let (fp_kind, fp_off) = match self.fp_rule {
+            FastFp::Keep => (0u64, 0i64),
+            FastFp::Undefined => (1, 0),
+            FastFp::Offset(off) if (Self::OFF17_MIN..=Self::OFF17_MAX).contains(&off) => (2, off),
+            FastFp::Offset(_) => return None,
+        };
+        Some(
+            u64::from(self.cfa_is_fp)
+                | (u64::from(self.ra_signed) << 1)
+                | (lr_kind << 2)
+                | (fp_kind << 4)
+                | (((self.cfa_off as u64) & 0xff_ffff) << 6)
+                | (((lr_off as u64) & 0x1_ffff) << 30)
+                | (((fp_off as u64) & 0x1_ffff) << 47),
+        )
+    }
+
+    /// Unpack a rule previously produced by [`Self::pack`].
+    #[inline(always)]
+    pub fn unpack(packed: u64) -> Self {
+        let cfa_is_fp = (packed & 1) != 0;
+        let ra_signed = (packed & 2) != 0;
+        let lr_kind = (packed >> 2) & 3;
+        let fp_kind = (packed >> 4) & 3;
+        let cfa_off = ((packed << 34) as i64) >> 40;
+        let lr_off = ((packed << 17) as i64) >> 47;
+        let fp_off = (packed as i64) >> 47;
+        let lr_rule = match lr_kind {
+            0 => FastLr::End,
+            1 => FastLr::SameValue,
+            _ => FastLr::Offset(lr_off),
+        };
+        let fp_rule = match fp_kind {
+            0 => FastFp::Keep,
+            1 => FastFp::Undefined,
+            _ => FastFp::Offset(fp_off),
+        };
+        Self {
+            cfa_is_fp,
+            cfa_off,
+            lr_rule,
+            fp_rule,
+            ra_signed,
+        }
+    }
+    /// Extract a compact rule when `row` describes an ordinary frame whose CFA is `SP + off` or
+    /// `FP + off` with simple `LR`, `FP`, and default `RA_SIGN_STATE` rules.
+    pub fn from_row(row: &CfiRegState) -> Option<Self> {
+        use reunwind_dwarf::{CfaRule, RegRule};
+        if row.is_signal_frame
+            || row.addr_size != 8
+            || row.return_addr_reg != LR
+            || row.reg_rule(SP) != RegRule::Default
+            || row.reg_rule(RA_SIGN_STATE) != RegRule::Default
+        {
+            return None;
+        }
+        // Reject any rule on another column that evaluates an expression or
+        // reads ELR_mode, since full `step_dwarf_with` fails on those errors.
+        for (_reg, rule) in row.reg_rules() {
+            if matches!(
+                rule,
+                RegRule::Expression { .. } | RegRule::ValExpression { .. }
+            ) || matches!(rule, RegRule::Register(src) if src == crate::ELR_MODE)
+            {
+                return None;
+            }
+        }
+        let (cfa_is_fp, cfa_off) = match row.cfa {
+            CfaRule::RegisterOffset { reg: SP, offset } => (false, offset),
+            CfaRule::RegisterOffset { reg: FP, offset } => (true, offset),
+            _ => return None,
+        };
+        let lr_rule = match row.reg_rule(LR) {
+            RegRule::Undefined => FastLr::End,
+            RegRule::Default | RegRule::SameValue => FastLr::SameValue,
+            RegRule::Offset(off) => FastLr::Offset(off),
+            _ => return None,
+        };
+        let fp_rule = match row.reg_rule(FP) {
+            RegRule::Default | RegRule::SameValue => FastFp::Keep,
+            RegRule::Undefined => FastFp::Undefined,
+            RegRule::Offset(off) => FastFp::Offset(off),
+            _ => return None,
+        };
+        Some(Self {
+            cfa_is_fp,
+            cfa_off,
+            lr_rule,
+            fp_rule,
+            ra_signed: row.ra_sign_state.is_signed(),
+        })
+    }
+
+    /// Advance `(pc, sp, fp, lr)` using `window`, returning `Some(false)` at normal end-of-stack,
+    /// `Some(true)` on advance, or `None` to fall back to the full cursor walk.
+    pub fn step<const N: usize>(
+        self,
+        pc: &mut u64,
+        sp: &mut u64,
+        fp: &mut Option<FastLoc>,
+        lr: &mut Option<FastLoc>,
+        window: &mut mem_validate::PageReadWindow<N>,
+    ) -> Option<bool> {
+        let base = if self.cfa_is_fp {
+            match (*fp)? {
+                FastLoc::Val(v) => v,
+                FastLoc::Mem(addr) => window.read_u64(addr)?,
+            }
+        } else {
+            *sp
+        };
+        let new_sp = base.checked_add_signed(self.cfa_off)?;
+        let mut new_pc = match self.lr_rule {
+            FastLr::End => return Some(false),
+            FastLr::Offset(off) => {
+                let addr = new_sp.checked_add_signed(off)?;
+                window.read_u64(addr)?
+            }
+            FastLr::SameValue => match (*lr)? {
+                FastLoc::Val(v) => v,
+                FastLoc::Mem(addr) => window.read_u64(addr)?,
+            },
+        };
+        if new_pc != 0 && self.ra_signed {
+            new_pc = strip_pac(new_pc);
+        }
+        if new_pc == 0 {
+            return Some(false);
+        }
+        if !new_pc.is_multiple_of(4) || (new_pc == *pc && new_sp == *sp) {
+            return None;
+        }
+        *fp = match self.fp_rule {
+            FastFp::Keep => *fp,
+            FastFp::Undefined => None,
+            FastFp::Offset(off) => {
+                let addr = new_sp.checked_add_signed(off)?;
+                Some(match window.read_cached_u64(addr) {
+                    Some(val) => FastLoc::Val(val),
+                    None => FastLoc::Mem(addr),
+                })
+            }
+        };
+        *lr = None;
+        *pc = new_pc;
+        *sp = new_sp;
+        Some(true)
+    }
+}
+
+/// Register location tracked by [`FastFrame::step`].
+#[derive(Copy, Clone, Debug)]
+pub enum FastLoc {
+    Val(u64),
+    Mem(u64),
 }
 
 impl RegisterReader for LocalCursor {
@@ -546,4 +815,202 @@ fn find_symbol_range(ip: u64) -> Option<core::ops::Range<u64>> {
     })
     .ok()
     .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reunwind_dwarf::{CfaRule, RegRule};
+
+    fn simple_row(addr_size: u8, sig: bool) -> CfiRegState {
+        let mut row = CfiRegState::new(LR, addr_size, sig);
+        row.cfa = CfaRule::RegisterOffset {
+            reg: SP,
+            offset: 16,
+        };
+        row.set_reg_rule(LR, RegRule::Offset(-8)).unwrap();
+        row.set_reg_rule(FP, RegRule::Offset(-16)).unwrap();
+        row
+    }
+
+    #[test]
+    fn fast_frame_from_row_validates_addr_size_and_unrelated_rules() {
+        assert!(FastFrame::from_row(&simple_row(8, false)).is_some());
+        assert!(FastFrame::from_row(&simple_row(4, false)).is_none());
+        assert!(FastFrame::from_row(&simple_row(8, true)).is_none());
+
+        let mut ra_sign = simple_row(8, false);
+        ra_sign
+            .set_reg_rule(RA_SIGN_STATE, RegRule::ValOffset(1))
+            .unwrap();
+        assert!(FastFrame::from_row(&ra_sign).is_none());
+
+        let mut bad_reg = simple_row(8, false);
+        bad_reg
+            .set_reg_rule(19, RegRule::Register(crate::ELR_MODE))
+            .unwrap();
+        assert!(FastFrame::from_row(&bad_reg).is_none());
+
+        let mut expr = simple_row(8, false);
+        expr.set_reg_rule(
+            19,
+            RegRule::Expression {
+                addr: 0x100,
+                len: 1,
+            },
+        )
+        .unwrap();
+        assert!(FastFrame::from_row(&expr).is_none());
+
+        let mut val_expr = simple_row(8, false);
+        val_expr
+            .set_reg_rule(
+                19,
+                RegRule::ValExpression {
+                    addr: 0x100,
+                    len: 1,
+                },
+            )
+            .unwrap();
+        assert!(FastFrame::from_row(&val_expr).is_none());
+    }
+
+    #[test]
+    fn fast_frame_step_advances_and_terminates_cleanly() {
+        let frame = FastFrame::from_row(&simple_row(8, false)).unwrap();
+        let mut stack = [0x1111u64, 0x2220u64];
+        let sp_init = stack.as_mut_ptr() as u64;
+        let mut pc = 0x5000u64;
+        let mut sp = sp_init;
+        let mut fp = Some(FastLoc::Val(0x9000));
+        let mut lr = Some(FastLoc::Val(0x6000));
+        let mut window = mem_validate::PageReadWindow::<1024>::new();
+        assert_eq!(
+            frame.step(&mut pc, &mut sp, &mut fp, &mut lr, &mut window),
+            Some(true)
+        );
+        assert_eq!(pc, 0x2220);
+        assert_eq!(sp, sp_init + 16);
+
+        let mut unaligned_stack = [0x1111u64, 0x2222u64];
+        let mut unaligned_pc = 0x5000u64;
+        let mut unaligned_sp = unaligned_stack.as_mut_ptr() as u64;
+        let mut unaligned_fp = Some(FastLoc::Val(0x9000));
+        let mut unaligned_lr = Some(FastLoc::Val(0x6000));
+        window.invalidate();
+        assert_eq!(
+            frame.step(
+                &mut unaligned_pc,
+                &mut unaligned_sp,
+                &mut unaligned_fp,
+                &mut unaligned_lr,
+                &mut window,
+            ),
+            None
+        );
+        assert_eq!(unaligned_pc, 0x5000);
+        assert_eq!(unaligned_sp, unaligned_stack.as_mut_ptr() as u64);
+
+        let mut end_row = simple_row(8, false);
+        end_row.set_reg_rule(LR, RegRule::Undefined).unwrap();
+        let end_frame = FastFrame::from_row(&end_row).unwrap();
+        assert_eq!(
+            end_frame.step(&mut pc, &mut sp, &mut fp, &mut lr, &mut window),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn fast_frame_pack_unpack_round_trip_and_bounds() {
+        let cases = [
+            FastFrame {
+                cfa_is_fp: false,
+                cfa_off: FastFrame::CFA_MIN,
+                lr_rule: FastLr::End,
+                fp_rule: FastFp::Keep,
+                ra_signed: false,
+            },
+            FastFrame {
+                cfa_is_fp: true,
+                cfa_off: FastFrame::CFA_MAX,
+                lr_rule: FastLr::SameValue,
+                fp_rule: FastFp::Undefined,
+                ra_signed: true,
+            },
+            FastFrame {
+                cfa_is_fp: false,
+                cfa_off: 16,
+                lr_rule: FastLr::Offset(FastFrame::OFF17_MIN),
+                fp_rule: FastFp::Offset(FastFrame::OFF17_MAX),
+                ra_signed: true,
+            },
+            FastFrame {
+                cfa_is_fp: true,
+                cfa_off: -32,
+                lr_rule: FastLr::Offset(FastFrame::OFF17_MAX),
+                fp_rule: FastFp::Offset(FastFrame::OFF17_MIN),
+                ra_signed: false,
+            },
+        ];
+        for frame in cases {
+            let packed = frame.pack().expect("in-bounds frame must pack");
+            assert_eq!(FastFrame::unpack(packed), frame);
+        }
+
+        let base = FastFrame {
+            cfa_is_fp: false,
+            cfa_off: 16,
+            lr_rule: FastLr::Offset(-8),
+            fp_rule: FastFp::Offset(-16),
+            ra_signed: false,
+        };
+        assert!(
+            FastFrame {
+                cfa_off: FastFrame::CFA_MIN - 1,
+                ..base
+            }
+            .pack()
+            .is_none()
+        );
+        assert!(
+            FastFrame {
+                cfa_off: FastFrame::CFA_MAX + 1,
+                ..base
+            }
+            .pack()
+            .is_none()
+        );
+        assert!(
+            FastFrame {
+                lr_rule: FastLr::Offset(FastFrame::OFF17_MIN - 1),
+                ..base
+            }
+            .pack()
+            .is_none()
+        );
+        assert!(
+            FastFrame {
+                lr_rule: FastLr::Offset(FastFrame::OFF17_MAX + 1),
+                ..base
+            }
+            .pack()
+            .is_none()
+        );
+        assert!(
+            FastFrame {
+                fp_rule: FastFp::Offset(FastFrame::OFF17_MIN - 1),
+                ..base
+            }
+            .pack()
+            .is_none()
+        );
+        assert!(
+            FastFrame {
+                fp_rule: FastFp::Offset(FastFrame::OFF17_MAX + 1),
+                ..base
+            }
+            .pack()
+            .is_none()
+        );
+    }
 }

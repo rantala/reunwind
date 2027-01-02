@@ -14,7 +14,12 @@ rust-version.workspace = true
 reunwind-core.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 proptest.workspace = true
+
+[[bench]]
+name = "elf"
+harness = false
 
 [lints]
 workspace = true

@@ -112,7 +112,7 @@ struct Handle<'a> {
     threads: Threads<'a>,
     files: List<target::Mappings<'a>, 32>,
     // The lower bound excludes any higher-priority interval preceding the lookup.
-    last_files: [Cell<Option<(u64, FileMapping<'a>)>>; 4],
+    last_files: [Cell<Option<(u64, FileMapping<'a>)>>; 32],
     next_file: Cell<usize>,
     // Native Linux cores normally keep process and thread records in one PT_NOTE.
     thread_area: Option<NoteAreas>,
@@ -184,7 +184,10 @@ impl<'a> Handle<'a> {
     }
 
     fn mapping(&self, ip: u64) -> Option<FileMapping<'_>> {
-        for (lower, m) in self.last_files.iter().filter_map(Cell::get) {
+        for slot in &self.last_files {
+            let Some((lower, m)) = slot.get() else {
+                break;
+            };
             if (lower..m.end).contains(&ip) {
                 return Some(m);
             }
@@ -450,7 +453,7 @@ pub unsafe extern "C" fn _UCD_create(filename: *const c_char) -> *mut c_void {
             core,
             threads,
             files,
-            last_files: Default::default(),
+            last_files: [const { Cell::new(None) }; 32],
             next_file: Cell::new(0),
             thread_area: None,
             file_area: None,
@@ -892,7 +895,8 @@ unsafe fn reload(arg: *mut c_void, headers: *const CorePhdr, count: u32, threads
         }
         h.files = list;
         h.file_area = Some(selection);
-        h.last_files = Default::default();
+        h.last_files = [const { Cell::new(None) }; 32];
+        h.next_file.set(0);
     }
     0
 }
@@ -953,6 +957,47 @@ pub unsafe extern "C" fn _UCD_find_proc_info(
     let Some(module) = h.module(u64::from(ip)) else {
         return NO_INFO;
     };
+    // Skip `.debug_frame` section-header scans and decompression when `.eh_frame_hdr` covers `ip`.
+    #[cfg(target_pointer_width = "64")]
+    let mut tried_eh_hdr = false;
+    #[cfg(target_pointer_width = "64")]
+    if let Some(load_off) = module.elf.load_offset(module.start, module.offset, ip) {
+        let (start_ip, end_ip) = module
+            .elf
+            .runtime_load_bounds(load_off)
+            .unwrap_or((module.start, module.start));
+        let data_base = reunwind_cabi_common::dwarf::elf_data_base(&module.elf, load_off);
+        if let Some(mut di_cache) = reunwind_cabi_common::dwarf::eh_frame_hdr_table(
+            &module.elf,
+            load_off,
+            start_ip,
+            end_ip,
+            data_base.or_else(|| module.elf.pltgot()).unwrap_or(0),
+        ) && di_cache.start_ip < di_cache.end_ip
+        {
+            tried_eh_hdr = true;
+            // SAFETY: `di_cache` was populated from the live mapped ELF and `pi` is writable.
+            let rc = unsafe {
+                dwarf_search_unwind_table(space.cast(), ip, &mut di_cache, pi, need, arg)
+            };
+            let rc = if rc == INVALID
+                && let Some(text) =
+                    reunwind_os::local_dwarf::elf_pointer_bases(&module.elf, load_off).text_base
+            {
+                // SAFETY: Same live handle, target table and writable output as above.
+                unsafe {
+                    h.target
+                        .text_frames
+                        .retry(space, ip, &di_cache, pi, need, arg, text)
+                }
+            } else {
+                rc
+            };
+            if rc != NO_INFO {
+                return rc;
+            }
+        }
+    }
     // SAFETY: the descriptor holds only C integers, pointers and a C union.
     let mut edi: UnwElfDynInfo = unsafe { core::mem::zeroed() };
     edi.ei = ElfImage {
@@ -980,13 +1025,21 @@ pub unsafe extern "C" fn _UCD_find_proc_info(
     {
         return NO_INFO;
     }
+    #[cfg(target_pointer_width = "64")]
+    if tried_eh_hdr {
+        edi.di_cache.format = -1;
+    }
     // The exported ELF64 descriptor retains the link-time DT_PLTGOT.
     // Supply the relocated GOT for the companion's private lookup.
     #[cfg(target_pointer_width = "64")]
-    let bases = module
-        .elf
-        .load_offset(module.start, module.offset, ip)
-        .map(|bias| reunwind_os::local_dwarf::elf_pointer_bases(&module.elf, bias));
+    let bases = if edi.di_cache.format >= 0 {
+        module
+            .elf
+            .load_offset(module.start, module.offset, ip)
+            .map(|bias| reunwind_os::local_dwarf::elf_pointer_bases(&module.elf, bias))
+    } else {
+        None
+    };
     #[cfg(target_pointer_width = "64")]
     if let Some(got) = bases.and_then(|b| b.data_base) {
         edi.di_cache.gp = got;

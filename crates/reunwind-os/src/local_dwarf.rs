@@ -14,7 +14,7 @@ use reunwind_dwarf::{
 pub use reunwind_elf::SymbolMatch;
 use reunwind_elf::{Elf64File, PT_GNU_EH_FRAME, PT_LOAD, dynamic_pltgot};
 
-pub use crate::mem_validate::{LocalMemory, LocalSection};
+pub use crate::mem_validate::{BufferedLocalMemory, LocalMemory, LocalSection};
 
 struct ObjectFrameHeader {
     start: u64,
@@ -72,14 +72,14 @@ pub unsafe fn local_pointer_bases(
         return Ok(bases);
     }
     // SAFETY: The caller guarantees the iterator contract.
-    let header = unsafe { find_frame_header(ip, hook) }?;
+    let (header, from_live) = unsafe { find_frame_header(ip, hook) }?;
     if index.is_some_and(|addr| addr != header.start) {
         return Err(UnwindError::Invalid);
     }
     let mut bases = header.bases;
-    // PT_LOAD alone cannot identify .text. A forwarding hook may still
-    // have a matching file, but its dynamic segment takes precedence.
-    if hook.is_some()
+    // PT_LOAD alone cannot identify .text. A forwarding hook or live-header
+    // hit may still have a matching file, though the live dynamic segment takes precedence.
+    if (hook.is_some() || from_live)
         && let Ok(file) = mapped(Some(header.start))
     {
         bases.text_base = file.text_base;
@@ -181,17 +181,7 @@ fn procedure_gp(pltgot: u64, bias: u64, relocated: bool) -> Option<u64> {
     }
 }
 
-// SAFETY: A supplied iterator must honor dl_iterate_phdr(3)'s callback and lifetime contract.
-unsafe fn find_frame_header(
-    ip: u64,
-    hook: Option<RawIteratePhdrFunc>,
-) -> Result<ObjectFrameHeader, UnwindError> {
-    if hook.is_some() {
-        // SAFETY: Forwards the caller's iterator.
-        let segment = unsafe { find_segment_for_ip_with(ip, PT_GNU_EH_FRAME, hook) }
-            .ok_or(UnwindError::NoInfo)?;
-        return live_frame_header(segment);
-    }
+fn mapped_frame_header(ip: u64) -> Result<ObjectFrameHeader, UnwindError> {
     with_mapped_elf(ip, |_, elf, bias| {
         let (object_start, object_end) = elf.runtime_load_bounds(bias)?;
         let header = elf.eh_frame_hdr_range()?;
@@ -208,7 +198,30 @@ unsafe fn find_frame_header(
                 .unwrap_or(0),
         })
     })
-    .or_else(|_| live_frame_header(crate::phdr::live::find(ip).ok_or(UnwindError::NoInfo)?))
+}
+
+// SAFETY: A supplied iterator must honor dl_iterate_phdr(3)'s callback and lifetime contract.
+unsafe fn find_frame_header(
+    ip: u64,
+    hook: Option<RawIteratePhdrFunc>,
+) -> Result<(ObjectFrameHeader, bool), UnwindError> {
+    if hook.is_some() {
+        // SAFETY: Forwards the caller's iterator.
+        let segment = unsafe { find_segment_for_ip_with(ip, PT_GNU_EH_FRAME, hook) }
+            .ok_or(UnwindError::NoInfo)?;
+        return live_frame_header(segment).map(|h| (h, false));
+    }
+    let live_err = if let Some(segment) = crate::phdr::live_eh_frame_segment(ip) {
+        match live_frame_header(segment) {
+            Ok(header) => return Ok((header, true)),
+            Err(err) => Some(err),
+        }
+    } else {
+        None
+    };
+    mapped_frame_header(ip)
+        .map(|h| (h, false))
+        .map_err(|_| live_err.unwrap_or(UnwindError::NoInfo))
 }
 
 fn live_frame_header(
@@ -222,9 +235,8 @@ fn live_frame_header(
         return Err(UnwindError::BadFrame);
     }
     let got = segment.dynamic.and_then(|(start, size)| {
-        let ptr = dynamic_pltgot(size, |off| {
-            LocalMemory.read_u64(start.checked_add(off)?).ok()
-        })?;
+        let mem = BufferedLocalMemory::new();
+        let ptr = dynamic_pltgot(size, |off| mem.read_u64(start.checked_add(off)?).ok())?;
         Some((ptr, segment.pltgot_is_relocated(ptr)))
     });
     Ok(ObjectFrameHeader {
@@ -254,7 +266,8 @@ pub unsafe fn dwarf_row(
 ) -> Result<(FdeInfo, u64, CfiRegState), UnwindError> {
     // SAFETY: Forward the iterator contract.
     let (fde, gp, bases) = unsafe { find_proc_fde_with_bases(ip, hook) }?;
-    let row = evaluate_cfi(&LocalMemory, &fde, ip, &bases)?;
+    let mem = BufferedLocalMemory::new();
+    let row = evaluate_cfi(&mem, &fde, ip, &bases)?;
     Ok((fde, gp, row))
 }
 
@@ -269,7 +282,8 @@ pub unsafe fn visit_dwarf_rows(
 ) -> Result<i32, UnwindError> {
     // SAFETY: Forward the iterator contract.
     let (fde, _, bases) = unsafe { find_proc_fde_with_bases(ip, hook) }?;
-    evaluate_cfi_ranges(&LocalMemory, &fde, &bases, visit)
+    let mem = BufferedLocalMemory::new();
+    evaluate_cfi_ranges(&mem, &fde, &bases, visit)
 }
 
 /// Find the loaded FDE and the image's GOT address for local procedure metadata.
@@ -300,9 +314,21 @@ pub unsafe fn find_proc_fde_with_bases(
 ) -> Result<(FdeInfo, u64, PointerBases), UnwindError> {
     // SAFETY: Forward the iterator contract.
     match unsafe { find_frame_header(ip, hook) } {
-        Ok(header) => {
+        Ok((header, from_live)) => {
             let bases = header.bases;
-            Ok((find_local_fde(ip, &header, &bases)?, header.gp, bases))
+            match find_local_fde(ip, &header, &bases) {
+                Ok((fde, effective_bases)) => Ok((fde, header.gp, effective_bases)),
+                // Exotic encodings such as DW_EH_PE_textrel need `.text` from file section headers.
+                Err(err @ (UnwindError::Invalid | UnwindError::BadVersion)) if from_live => {
+                    let Ok(mapped) = mapped_frame_header(ip) else {
+                        return Err(err);
+                    };
+                    let mapped_bases = mapped.bases;
+                    let (fde, effective_bases) = find_local_fde(ip, &mapped, &mapped_bases)?;
+                    Ok((fde, mapped.gp, effective_bases))
+                }
+                Err(err) => Err(err),
+            }
         }
         Err(UnwindError::NoInfo) => {
             // SAFETY: Forward the iterator contract.
@@ -327,15 +353,19 @@ fn find_local_fde(
     ip: u64,
     header: &ObjectFrameHeader,
     bases: &PointerBases,
-) -> Result<FdeInfo, UnwindError> {
+) -> Result<(FdeInfo, PointerBases), UnwindError> {
     // LSB Core 5.0 §10.6.2. Only the header and its pairs use this origin.
     let header_bases = PointerBases {
         data_base: Some(header.start),
         ..*bases
     };
-    match parse_eh_frame_hdr_if_supported(&LocalMemory, header.start, header.end, &header_bases)? {
-        Some(parsed) => parsed.find_fde(&LocalMemory, Some(header.object), bases, ip),
-        None => scan_mapped_eh_frame(ip, header.start, None),
+    let mem = BufferedLocalMemory::new();
+    match parse_eh_frame_hdr_if_supported(&mem, header.start, header.end, &header_bases)? {
+        Some(parsed) => Ok((
+            parsed.find_fde(&mem, Some(header.object), bases, ip)?,
+            *bases,
+        )),
+        None => scan_mapped_eh_frame_with_bases(ip, header.start, None),
     }
 }
 
@@ -392,6 +422,15 @@ pub fn scan_mapped_eh_frame(
     hdr_addr: u64,
     enclosing: Option<&FdeInfo>,
 ) -> Result<FdeInfo, UnwindError> {
+    scan_mapped_eh_frame_with_bases(ip, hdr_addr, enclosing).map(|(fde, _)| fde)
+}
+
+#[inline(never)]
+fn scan_mapped_eh_frame_with_bases(
+    ip: u64,
+    hdr_addr: u64,
+    enclosing: Option<&FdeInfo>,
+) -> Result<(FdeInfo, PointerBases), UnwindError> {
     with_mapped_elf(ip, |_, elf, bias| {
         if enclosing.is_some() {
             let header = elf.eh_frame_hdr_range()?;
@@ -400,7 +439,7 @@ pub fn scan_mapped_eh_frame(
             }
         }
         let bases = elf_pointer_bases(&elf, bias);
-        scan_eh_frame(&elf, bias, ip, &bases, enclosing)
+        Some((scan_eh_frame(&elf, bias, ip, &bases, enclosing)?, bases))
     })
 }
 
@@ -1028,5 +1067,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sym.name, b"sep_cover");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "reads /proc/self/maps and probes memory")]
+    fn find_proc_fde_for_unmapped_ip_returns_no_info() {
+        assert_eq!(find_proc_fde(1), Err(UnwindError::NoInfo));
+        assert_eq!(find_proc_fde(0x100), Err(UnwindError::NoInfo));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "reads /proc/self/maps and probes memory")]
+    fn local_pointer_bases_and_mapped_scan_include_text_base() {
+        let ip = local_pointer_bases_and_mapped_scan_include_text_base as *const () as usize as u64;
+        // SAFETY: No custom iterator is supplied.
+        let bases = unsafe { local_pointer_bases(ip, None, None) }.expect("pointer bases");
+        assert!(bases.text_base.is_some());
+        let (fde, scan_bases) =
+            scan_mapped_eh_frame_with_bases(ip, 0, None).expect("mapped eh_frame scan");
+        assert!(fde.start_ip <= ip && ip < fde.end_ip);
+        assert_eq!(scan_bases.text_base, bases.text_base);
     }
 }

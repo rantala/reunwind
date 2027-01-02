@@ -49,7 +49,9 @@ jobs:
           rustup toolchain install stable --profile minimal --component clippy
           rustup target add aarch64-unknown-linux-musl
       - name: Build with Rust 1.88.0
-        run: cargo +1.88.0 build $WORKSPACE --locked --target-dir target/msrv
+        run: |
+          cargo +1.88.0 build $WORKSPACE --locked --target-dir target/msrv
+          cargo +1.88.0 check $WORKSPACE --benches --locked --target-dir target/msrv
       - name: Lint all targets
         run: cargo clippy $WORKSPACE --all-targets --locked -- -D warnings
       - name: Run workspace tests and doctests

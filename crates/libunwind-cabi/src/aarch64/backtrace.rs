@@ -148,12 +148,190 @@ unsafe extern "C" fn walk_caller(
         return count as isize;
     }
 
+    #[cfg(not(unwind_step_trace))]
+    // SAFETY: `buffer` holds `size` writable slots, `count < size`, and `context` is live.
+    if let Some(done) = unsafe { fast_walk_caller(buffer, size, count, context) } {
+        return done;
+    }
+
     let Ok(mut cursor) = LocalCursor::from_backtrace_capture(context as usize as u64) else {
         return count as isize;
     };
     cursor.set_return_address_lookup();
     // SAFETY: Count is below size, and the caller provides size writable slots.
     unsafe { collect(buffer, size, count, &mut cursor) }
+}
+
+#[cfg(not(unwind_step_trace))]
+static LOCAL_FAST_TRACE: reunwind_cabi_common::cache::FastTraceCache =
+    reunwind_cabi_common::cache::FastTraceCache::new();
+
+#[cfg(not(unwind_step_trace))]
+struct CodeWindowMemory {
+    slots: [core::cell::Cell<reunwind_os::mem_validate::PageReadWindow<1024>>; 2],
+    next: core::cell::Cell<u8>,
+}
+
+#[cfg(not(unwind_step_trace))]
+impl CodeWindowMemory {
+    const fn with_pid(pid: i32) -> Self {
+        Self {
+            slots: [
+                core::cell::Cell::new(reunwind_os::mem_validate::PageReadWindow::with_pid(pid)),
+                core::cell::Cell::new(reunwind_os::mem_validate::PageReadWindow::with_pid(pid)),
+            ],
+            next: core::cell::Cell::new(0),
+        }
+    }
+}
+
+#[cfg(not(unwind_step_trace))]
+impl reunwind_core::MemoryAccess for CodeWindowMemory {
+    fn byte_order(&self) -> reunwind_core::ByteOrder {
+        reunwind_core::ByteOrder::NATIVE
+    }
+
+    fn read_u8(&self, addr: u64) -> Result<u8, reunwind_core::UnwindError> {
+        let mut buf = [0u8; 1];
+        self.read_bytes(addr, &mut buf)?;
+        Ok(buf[0])
+    }
+
+    fn read_u16(&self, addr: u64) -> Result<u16, reunwind_core::UnwindError> {
+        let mut buf = [0u8; 2];
+        self.read_bytes(addr, &mut buf)?;
+        Ok(u16::from_ne_bytes(buf))
+    }
+
+    fn read_u32(&self, addr: u64) -> Result<u32, reunwind_core::UnwindError> {
+        let mut buf = [0u8; 4];
+        self.read_bytes(addr, &mut buf)?;
+        Ok(u32::from_ne_bytes(buf))
+    }
+
+    fn read_u64(&self, addr: u64) -> Result<u64, reunwind_core::UnwindError> {
+        let mut buf = [0u8; 8];
+        self.read_bytes(addr, &mut buf)?;
+        Ok(u64::from_ne_bytes(buf))
+    }
+
+    fn read_bytes(&self, addr: u64, out: &mut [u8]) -> Result<(), reunwind_core::UnwindError> {
+        if out.is_empty() {
+            return Ok(());
+        }
+        for slot in &self.slots {
+            if slot.get().read_cached(addr, out) {
+                return Ok(());
+            }
+        }
+        let idx = usize::from(self.next.get()) & 1;
+        let mut w = self.slots[idx].get();
+        let ok = w.read_bytes(addr, out);
+        self.slots[idx].set(w);
+        if ok {
+            self.next.set((idx ^ 1) as u8);
+            Ok(())
+        } else {
+            Err(reunwind_core::UnwindError::Invalid)
+        }
+    }
+}
+
+/// Fault-free cached fast path for AArch64 `unw_backtrace`: reads the compact live context
+/// directly from `capture_and_walk`'s stack frame, checks packed rules in the lock-free
+/// [`LOCAL_FAST_TRACE`] cache, and reads stack/code pages through hoisted-PID
+/// `PageReadWindow` buffers. Returns `None` on any miss or edge case so the caller falls back
+/// to the full cursor walk.
+#[cfg(not(unwind_step_trace))]
+#[inline(never)]
+// SAFETY: `buffer` has `size` writable slots, `count < size`, and `context` points to
+// `capture_and_walk`'s initialized compact stack context.
+unsafe fn fast_walk_caller(
+    buffer: *mut *mut c_void,
+    size: c_int,
+    mut count: c_int,
+    context: *const c_void,
+) -> Option<isize> {
+    use reunwind_arch_aarch64::local::{FastFrame, FastLoc};
+    use reunwind_cabi_common::abi::{CacheTarget, UnwAddrSpace};
+    use reunwind_cabi_common::cache::FastTraceCache;
+    use reunwind_cabi_common::registry::DynListState;
+    use reunwind_os::mem_validate;
+
+    let space = super::address_space::LOCAL.as_ptr();
+    // SAFETY: `LOCAL` lives for the entire process lifetime and exposes synchronized cache fields.
+    let (cache, policy, seen) = unsafe {
+        (
+            UnwAddrSpace::cache(space),
+            &(*space).caching_policy,
+            &(*space).dyn_list_key,
+        )
+    };
+    cache.sync_dyn_list(seen, DynListState::own());
+    let (_, thread_tag) = cache.lookup_context(policy, CacheTarget::UNKEYED)?;
+    let (set_mask, ways) = FastTraceCache::geometry(cache.active_slots_raw());
+
+    // Read contiguous x29 (FP), x30 (LR), sp (31), pc (32) = 32 bytes directly from
+    // `capture_and_walk`'s live stack frame (no syscall needed for our own frame).
+    // SAFETY: `capture_and_walk` initialized `CAPTURE_BYTES` at `context` covering
+    // `CONTEXT_GPRS + 29 * 8 .. CONTEXT_GPRS + 33 * 8`.
+    let regs_ptr = unsafe {
+        context
+            .cast::<u8>()
+            .add(CONTEXT_GPRS + 29 * 8)
+            .cast::<u64>()
+    };
+    // SAFETY: The four consecutive 64-bit register slots are initialized and live.
+    let (fp_val, lr_val, mut sp, mut pc) = unsafe {
+        (
+            regs_ptr.read_unaligned(),
+            regs_ptr.add(1).read_unaligned(),
+            regs_ptr.add(2).read_unaligned(),
+            regs_ptr.add(3).read_unaligned(),
+        )
+    };
+    let mut fp = Some(FastLoc::Val(fp_val));
+    let mut lr = Some(FastLoc::Val(lr_val));
+
+    let pid = mem_validate::current_pid();
+    let mut window = mem_validate::PageReadWindow::<4096>::with_pid(pid);
+    let code_mem = CodeWindowMemory::with_pid(pid);
+    loop {
+        // SAFETY: `count < size` and caller guarantees `size` writable slots.
+        unsafe {
+            buffer.add(count as usize).write(pc as usize as *mut c_void);
+        }
+        count += 1;
+        if count == size || pc == 0 {
+            return Some(count as isize);
+        }
+        // A cached ordinary row does not rule out a signal trampoline at `pc`
+        // (lookup_ip can be `pc - 1`, and an inconclusive probe still caches CFI).
+        if !reunwind_arch_aarch64::definitely_not_signal_trampoline(pc, &code_mem) {
+            return None;
+        }
+        let lookup_ip = pc.saturating_sub(1);
+        let cur_epoch = cache.epoch_value();
+        let frame = if let Some(packed) =
+            LOCAL_FAST_TRACE.get(cur_epoch, thread_tag, lookup_ip, set_mask, ways)
+        {
+            FastFrame::unpack(packed)
+        } else {
+            let (row_epoch, frame) =
+                cache.read_fast_with_epoch(lookup_ip, thread_tag, |_pi, cfi| {
+                    FastFrame::from_row(cfi)
+                })?;
+            let frame = frame?;
+            if let Some(packed) = frame.pack() {
+                LOCAL_FAST_TRACE.insert(row_epoch, thread_tag, lookup_ip, set_mask, ways, packed);
+            }
+            frame
+        };
+        match frame.step(&mut pc, &mut sp, &mut fp, &mut lr, &mut window)? {
+            true => {}
+            false => return Some(count as isize),
+        }
+    }
 }
 
 // SAFETY: The context and buffer meet the requirements of unw_backtrace2.

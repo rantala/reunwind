@@ -309,6 +309,28 @@ pub unsafe extern "C" fn get_proc_info(cursor: *mut UnwCursor, pi: *mut UnwProcI
     let pc = cursor.frame.pc();
     let ip = cursor.frame.metadata_lookup_ip();
     let space = cursor.header.space;
+    // SAFETY: `is_own` validates nullability, `ADDR_SPACE_MAGIC`, and the live
+    // `rs_cache` layout before `UnwAddrSpace::cache(space)` dereferences it.
+    if unsafe { super::abi::UnwAddrSpace::is_own(space) } {
+        // SAFETY: `is_own(space)` succeeded above, so `space` is a live native
+        // local address space with this library's layout and `rs_cache` pointer.
+        let (cache, policy, seen) = unsafe {
+            (
+                super::abi::UnwAddrSpace::cache(space),
+                &(*space).caching_policy,
+                &(*space).dyn_list_key,
+            )
+        };
+        cache.sync_dyn_list(seen, reunwind_cabi_common::registry::DynListState::own());
+        if let Some((_, tag)) =
+            cache.lookup_context(policy, reunwind_cabi_common::abi::CacheTarget::UNKEYED)
+            && let Some(cached) = cache.read_proc_info(ip, tag)
+        {
+            // SAFETY: `pi` is validated non-null above and writable per contract.
+            unsafe { pi.write(cached) };
+            return 0;
+        }
+    }
     // SAFETY: The local accessor only uses the live space, IP and writable output.
     let rc = unsafe { local_find_proc_info(space, ip, pi, 0, ptr::null_mut()) };
     #[cfg(any(target_arch = "loongarch64", target_arch = "riscv64"))]

@@ -179,6 +179,19 @@ impl<'a> FrameRules<'a> {
         self.apply_rule(reg, self.row.reg_rule(reg), default, previous, location)
     }
 
+    /// Apply a pre-fetched rule for a register whose location may require
+    /// architecture-specific composition.
+    pub fn apply_rule_with<T>(
+        &self,
+        reg: u64,
+        rule: RegRule,
+        default: T,
+        previous: impl FnOnce(u64) -> T,
+        location: impl FnOnce(RegisterLocation) -> T,
+    ) -> Result<T, UnwindError> {
+        self.apply_rule(reg, rule, default, previous, location)
+    }
+
     fn apply_rule<T>(
         &self,
         reg: u64,

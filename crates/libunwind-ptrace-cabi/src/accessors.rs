@@ -470,9 +470,50 @@ unsafe fn find_in_image(
     let Some((base, offset)) = mapping_words(m) else {
         return (NO_INFO, None);
     };
+    let file = &module.file;
+    // Skip `.debug_frame` section-header scans and decompression when `.eh_frame_hdr` covers `ip`.
+    #[cfg(target_pointer_width = "64")]
+    let mut tried_eh_hdr = false;
+    #[cfg(target_pointer_width = "64")]
+    if let Some(elf) = file.elf()
+        && let Some(load_off) = elf.load_offset(base, offset, ip)
+    {
+        let (start_ip, end_ip) = elf.runtime_load_bounds(load_off).unwrap_or((base, base));
+        let data_base = reunwind_cabi_common::dwarf::elf_data_base(&elf, load_off);
+        if let Some(mut di_cache) = reunwind_cabi_common::dwarf::eh_frame_hdr_table(
+            &elf,
+            load_off,
+            start_ip,
+            end_ip,
+            data_base.or_else(|| elf.pltgot()).unwrap_or(0),
+        ) && di_cache.start_ip < di_cache.end_ip
+        {
+            tried_eh_hdr = true;
+            // SAFETY: `di_cache` was populated from the live mapped ELF and `pi` is writable.
+            let rc = unsafe {
+                dwarf_search_unwind_table(space.cast(), ip, &mut di_cache, pi, need, arg)
+            };
+            let rc = if rc == INVALID
+                && let Some(text) =
+                    reunwind_os::local_dwarf::elf_pointer_bases(&elf, load_off).text_base
+            {
+                // SAFETY: Same live handle, target table and writable output as above.
+                unsafe {
+                    (*arg.cast::<Handle>())
+                        .target
+                        .text_frames
+                        .retry(space, ip, &di_cache, pi, need, arg, text)
+                }
+            } else {
+                rc
+            };
+            if rc != NO_INFO {
+                return (rc, None);
+            }
+        }
+    }
     // SAFETY: elf_dyn_info contains only integers, raw pointers and a C union.
     let mut edi: UnwElfDynInfo = unsafe { core::mem::zeroed() };
-    let file = &module.file;
     edi.ei = ElfImage {
         image: file.as_slice().as_ptr().cast_mut().cast(),
         size: file.as_slice().len(),
@@ -490,13 +531,21 @@ unsafe fn find_in_image(
     if unsafe { dwarf_find_unwind_table(&mut edi, space.cast(), name, base, offset, ip) } < 0 {
         return (NO_INFO, None);
     }
+    #[cfg(target_pointer_width = "64")]
+    if tried_eh_hdr {
+        edi.di_cache.format = -1;
+    }
     // The exported ELF64 descriptor retains the link-time DT_PLTGOT.
     // Supply the relocated GOT for the companion's private lookup.
     #[cfg(target_pointer_width = "64")]
-    let bases = file.elf().and_then(|elf| {
-        let bias = elf.load_offset(base, offset, ip)?;
-        Some(reunwind_os::local_dwarf::elf_pointer_bases(&elf, bias))
-    });
+    let bases = if edi.di_cache.format >= 0 {
+        file.elf().and_then(|elf| {
+            let bias = elf.load_offset(base, offset, ip)?;
+            Some(reunwind_os::local_dwarf::elf_pointer_bases(&elf, bias))
+        })
+    } else {
+        None
+    };
     #[cfg(target_pointer_width = "64")]
     if let Some(got) = bases.and_then(|b| b.data_base) {
         edi.di_cache.gp = got;

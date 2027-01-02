@@ -78,9 +78,9 @@ impl CAbiWord for u64 {
 
 /// Ownership tag stored in every address space this implementation creates,
 /// after the public accessor table and any padding that aligns a `u64` (four
-/// bytes on Arm, none elsewhere). `"RUASPC02"` in ASCII. The companion
+/// bytes on Arm, none elsewhere). `"RUASPC03"` in ASCII. The companion
 /// libraries use the private fields too, so change the tag with the layout.
-pub const ADDR_SPACE_MAGIC: u64 = u64::from_le_bytes(*b"RUASPC02");
+pub const ADDR_SPACE_MAGIC: u64 = u64::from_le_bytes(*b"RUASPC03");
 
 /// Bytes after the accessor table and the tag of an address space that this
 /// library leaves to a foreign `unw_flush_cache(3)`.
@@ -146,8 +146,10 @@ pub struct UnwAddrSpace<const N: usize, W: CAbiWord = UnwWord, F: Copy = UnwFpre
     #[cfg(target_arch = "arm")]
     pub arm_unwind_method: Option<&'static AtomicI32>,
     pub(crate) iterate_phdr_func: AtomicPtr<()>,
-    /// Use [`Self::cache`] to reach the cache of a live space.
-    pub(crate) rs_cache: RsCache,
+    /// Use [`Self::cache`] to reach the cache of a live space. Points at a separate `.bss`
+    /// static for local spaces (keeping the 170+ KiB cache out of `.data`) or at the trailing
+    /// cache field of a mapped remote allocation.
+    rs_cache: *const RsCache,
     /// Key of the process's dynamic unwind info list ([`crate::registry::DynListState`]) when
     /// `rs_cache` was last known to match it. Local address spaces flush their cache when the
     /// key changes, since `_U_dyn_register(3)` and `_U_dyn_cancel(3)` change which unwind info
@@ -159,10 +161,8 @@ pub struct UnwAddrSpace<const N: usize, W: CAbiWord = UnwWord, F: Copy = UnwFpre
 }
 
 impl<const N: usize, W: CAbiWord, F: Copy> UnwAddrSpace<N, W, F> {
-    /// Construct a static local address space instance with default Linux local accessors.
-    // The libraries evaluate this at compile time. Only tests build the cache on the stack.
-    #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
-    pub const fn new_local(accessors: UnwAccessors<N, W, F>) -> Self {
+    /// Construct a static local address space paired with its separate `.bss` cache.
+    pub const fn new_local(accessors: UnwAccessors<N, W, F>, cache: &'static RsCache) -> Self {
         Self {
             accessors,
             owner_magic: ADDR_SPACE_MAGIC,
@@ -177,39 +177,37 @@ impl<const N: usize, W: CAbiWord, F: Copy> UnwAddrSpace<N, W, F> {
             #[cfg(target_arch = "arm")]
             arm_unwind_method: None,
             iterate_phdr_func: AtomicPtr::new(core::ptr::null_mut()),
-            rs_cache: RsCache::new(),
+            rs_cache: cache,
             dyn_list_key: AtomicU64::new(0),
             keyed_by_arg: AtomicBool::new(false),
         }
     }
 
-    /// Construct a remote address space by value for crate-internal static
-    /// initialization and tests. Runtime creation uses
-    /// [`crate::addr_space::create_addr_space_ordered`], which initializes
-    /// the embedded cache in place and never puts it on the caller's stack.
+    /// Construct a remote address space in unit tests backed by a caller-supplied cache.
     #[cfg(test)]
-    #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
     pub(crate) const fn new_remote(
         accessors: UnwAccessors<N, W, F>,
         byte_order: ByteOrder,
+        cache: &'static RsCache,
     ) -> Self {
         let mut space = core::mem::MaybeUninit::zeroed();
-        // SAFETY: The slot is exclusive and zeroed. init_remote_at initializes the rest.
+        // SAFETY: The slot is exclusive and zeroed. `init_remote_at` initializes the remaining fields.
         unsafe {
-            Self::init_remote_at(space.as_mut_ptr(), accessors, byte_order);
+            Self::init_remote_at(space.as_mut_ptr(), accessors, byte_order, cache);
             space.assume_init()
         }
     }
 
-    // SAFETY: dst must be exclusive, aligned and zeroed storage for one address space.
+    // SAFETY: `dst` must be exclusive, aligned and zeroed storage for one address space, and
+    // `cache` must outlive it.
     pub(crate) const unsafe fn init_remote_at(
         dst: *mut Self,
         accessors: UnwAccessors<N, W, F>,
         byte_order: ByteOrder,
+        cache: *const RsCache,
     ) {
         // SAFETY: Initialize the fields of the unpublished address space through raw
-        // pointers. The cache gets its own disjoint, correctly aligned storage. The
-        // foreign flush fields stay zeroed, which leaves their pages unused.
+        // pointers. The foreign flush fields stay zeroed, which leaves their pages unused.
         unsafe {
             (&raw mut (*dst).accessors).write(accessors);
             (&raw mut (*dst).owner_magic).write(ADDR_SPACE_MAGIC);
@@ -219,7 +217,7 @@ impl<const N: usize, W: CAbiWord, F: Copy> UnwAddrSpace<N, W, F> {
             #[cfg(target_arch = "arm")]
             (&raw mut (*dst).arm_unwind_method).write(None);
             (&raw mut (*dst).iterate_phdr_func).write(AtomicPtr::new(core::ptr::null_mut()));
-            RsCache::init_at(&raw mut (*dst).rs_cache);
+            (&raw mut (*dst).rs_cache).write(cache);
             (&raw mut (*dst).dyn_list_key).write(AtomicU64::new(0));
             (&raw mut (*dst).keyed_by_arg).write(AtomicBool::new(false));
         }
@@ -241,13 +239,13 @@ impl<const N: usize, W: CAbiWord, F: Copy> UnwAddrSpace<N, W, F> {
         // Why: Both the local and the generic library export the function, so
         // link order can hand libunwind a space that this library created.
         //
-        // SAFETY: The caller guarantees a live space of this layout. Borrow only
-        // synchronized fields.
+        // SAFETY: The caller guarantees a live space of this layout whose `rs_cache`
+        // points to a live `RsCache` with the same lifetime.
         let (foreign, seen, cache) = unsafe {
             (
                 &(*as_ptr).foreign_flush,
                 &(*as_ptr).foreign_flush_seen,
-                &(*as_ptr).rs_cache,
+                &*(*as_ptr).rs_cache,
             )
         };
         cache.sync_foreign_flush(seen, foreign.count());
@@ -343,7 +341,7 @@ impl TargetHandle {
             (
                 (*as_ptr).is_local,
                 &(*as_ptr).keyed_by_arg,
-                &(*as_ptr).rs_cache,
+                &*(*as_ptr).rs_cache,
             )
         };
         if is_local {
@@ -422,18 +420,22 @@ pub struct LocalSpace<const N: usize, F: Copy, W: CAbiWord = UnwWord>(
 unsafe impl<const N: usize, F: Copy, W: CAbiWord> Sync for LocalSpace<N, F, W> {}
 
 impl<const N: usize, F: Copy, W: CAbiWord> LocalSpace<N, F, W> {
-    // Like new_local, this wraps the embedded cache in a static initializer.
+    /// Pair a static local address space with its own all-zero `.bss` cache.
     #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
-    pub const fn new(accessors: UnwAccessors<N, W, F>) -> Self {
+    pub const fn new(accessors: UnwAccessors<N, W, F>, cache: &'static RsCache) -> Self {
         Self(core::cell::UnsafeCell::new(UnwAddrSpace::new_local(
-            accessors,
+            accessors, cache,
         )))
     }
 
     #[cfg(target_arch = "arm")]
     #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
-    pub const fn new_arm(accessors: UnwAccessors<N, W, F>, method: &'static AtomicI32) -> Self {
-        let mut local = Self::new(accessors);
+    pub const fn new_arm(
+        accessors: UnwAccessors<N, W, F>,
+        cache: &'static RsCache,
+        method: &'static AtomicI32,
+    ) -> Self {
+        let mut local = Self::new(accessors, cache);
         local.0.get_mut().arm_unwind_method = Some(method);
         local
     }

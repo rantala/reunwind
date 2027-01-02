@@ -19,7 +19,10 @@ pub struct CoreFile<'a> {
     bytes: &'a [u8],
     headers: Headers<'a>,
     count: usize,
+    load_start: usize,
+    load_end: usize,
     ordered_loads: bool,
+    contiguous_ordered_loads: bool,
     pub machine: u16,
     pub order: ByteOrder,
     pub word_size: usize,
@@ -118,6 +121,9 @@ impl<'a> CoreFile<'a> {
         }
         let mut core = Self {
             ordered_loads: true,
+            contiguous_ordered_loads: false,
+            load_start: 0,
+            load_end: 0,
             bytes,
             headers,
             count,
@@ -127,14 +133,38 @@ impl<'a> CoreFile<'a> {
         };
         core.segment(count - 1)?;
         let mut previous_end = 0;
-        for seg in core.raw_segments().filter(|s| s.kind == PT_LOAD) {
-            core.ordered_loads &= seg.address >= previous_end;
-            // Keep the fast path only for disjoint, representable ranges.
-            let Some(end) = seg.address.checked_add(seg.mem_size) else {
-                core.ordered_loads = false;
-                break;
+        let mut first_load = None;
+        let mut last_load = 0;
+        let mut saw_non_load_after_load = false;
+        let mut contiguous = true;
+        for idx in 0..core.count {
+            let Some(seg) = core.segment(idx) else {
+                continue;
             };
-            previous_end = end;
+            if seg.kind == PT_LOAD {
+                if first_load.is_none() {
+                    first_load = Some(idx);
+                } else if saw_non_load_after_load {
+                    contiguous = false;
+                }
+                last_load = idx + 1;
+                if core.ordered_loads {
+                    core.ordered_loads &= seg.address >= previous_end;
+                    // Keep the fast path only for disjoint, representable ranges.
+                    if let Some(end) = seg.address.checked_add(seg.mem_size) {
+                        previous_end = end;
+                    } else {
+                        core.ordered_loads = false;
+                    }
+                }
+            } else if first_load.is_some() {
+                saw_non_load_after_load = true;
+            }
+        }
+        if let Some(start) = first_load {
+            core.load_start = start;
+            core.load_end = last_load;
+            core.contiguous_ordered_loads = contiguous && core.ordered_loads && start < last_load;
         }
         Some(core)
     }
@@ -189,12 +219,40 @@ impl<'a> CoreFile<'a> {
             .filter(move |s| s.kind != PT_LOAD || self.valid_load(*s))
     }
 
+    /// Only valid when `self.contiguous_ordered_loads` is true. Returns the first `PT_LOAD`
+    /// index whose exclusive end exceeds `address`, or `self.load_end`.
+    fn find_first_load_ending_after(self, address: u64) -> usize {
+        let (mut lo, mut hi) = (self.load_start, self.load_end);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let Some(seg) = self.segment(mid) else {
+                return self.load_end;
+            };
+            if seg.address + seg.mem_size <= address {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
     /// Return the dumped portion of the load segment containing an address.
     /// Embedded images such as the Linux vDSO borrow these bytes from the core.
     pub fn dumped_segment(self, address: u64) -> Option<(Segment, &'a [u8])> {
-        let seg = self.segments().find(|s| {
-            s.kind == PT_LOAD && s.contains(address) && address - s.address < s.file_size
-        })?;
+        let seg = if self.contiguous_ordered_loads {
+            let idx = self.find_first_load_ending_after(address);
+            if idx >= self.load_end {
+                return None;
+            }
+            let seg = self.segment(idx)?;
+            (self.valid_load(seg) && seg.contains(address) && address - seg.address < seg.file_size)
+                .then_some(seg)?
+        } else {
+            self.segments().find(|s| {
+                s.kind == PT_LOAD && s.contains(address) && address - s.address < s.file_size
+            })?
+        };
         Some((seg, seg.bytes(self.bytes)?))
     }
 
@@ -322,23 +380,44 @@ impl CoreFile<'_> {
             let mut len = out.len();
             let mut dumped = None;
             let mut invalid_dump = false;
-            // Core producers can describe overlapping loads. Use the first
-            // dumped copy in header order and consult the backing file only
-            // where no load supplies bytes. Split at starts even on overlap.
-            for seg in self.raw_segments().filter(|s| s.kind == PT_LOAD) {
-                if address < seg.address {
-                    len = len.min(usize::try_from(seg.address - address).unwrap_or(usize::MAX));
-                } else if dumped.is_none() && seg.contains(address) {
-                    let off = address - seg.address;
-                    len = len.min(usize::try_from(seg.mem_size - off).unwrap_or(usize::MAX));
-                    if !self.valid_load(seg) {
-                        invalid_dump = true;
-                    } else if off < seg.file_size {
-                        dumped = Some(seg.bytes(self.bytes)?.get(usize::try_from(off).ok()?..)?);
+            if self.contiguous_ordered_loads {
+                let idx = self.find_first_load_ending_after(address);
+                if idx < self.load_end
+                    && let Some(seg) = self.segment(idx)
+                {
+                    if address < seg.address {
+                        len = len.min(usize::try_from(seg.address - address).unwrap_or(usize::MAX));
+                    } else {
+                        let off = address - seg.address;
+                        len = len.min(usize::try_from(seg.mem_size - off).unwrap_or(usize::MAX));
+                        if !self.valid_load(seg) {
+                            invalid_dump = true;
+                        } else if off < seg.file_size {
+                            dumped =
+                                Some(seg.bytes(self.bytes)?.get(usize::try_from(off).ok()?..)?);
+                        }
                     }
                 }
-                if self.ordered_loads && address < seg.address + seg.mem_size {
-                    break;
+            } else {
+                // Core producers can describe overlapping loads. Use the first
+                // dumped copy in header order and consult the backing file only
+                // where no load supplies bytes. Split at starts even on overlap.
+                for seg in self.raw_segments().filter(|s| s.kind == PT_LOAD) {
+                    if address < seg.address {
+                        len = len.min(usize::try_from(seg.address - address).unwrap_or(usize::MAX));
+                    } else if dumped.is_none() && seg.contains(address) {
+                        let off = address - seg.address;
+                        len = len.min(usize::try_from(seg.mem_size - off).unwrap_or(usize::MAX));
+                        if !self.valid_load(seg) {
+                            invalid_dump = true;
+                        } else if off < seg.file_size {
+                            dumped =
+                                Some(seg.bytes(self.bytes)?.get(usize::try_from(off).ok()?..)?);
+                        }
+                    }
+                    if self.ordered_loads && address < seg.address + seg.mem_size {
+                        break;
+                    }
                 }
             }
             let n = if let Some(bytes) = dumped {
@@ -622,6 +701,84 @@ mod tests {
         let mut out = [0u8; 8];
         core.read_memory(0x4000, &mut out, |_, _| None).unwrap();
         assert_eq!(&out, b"pnxnum64");
+    }
+
+    fn build_elf64_core(phdrs: &[(u32, u64, u64, u64, u64)], payload: &[u8]) -> std::vec::Vec<u8> {
+        let mut out = std::vec![0u8; 64 + phdrs.len() * 56];
+        out[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        out[16..18].copy_from_slice(&4u16.to_le_bytes());
+        out[18..20].copy_from_slice(&62u16.to_le_bytes());
+        out[32..40].copy_from_slice(&64u64.to_le_bytes());
+        out[54..56].copy_from_slice(&56u16.to_le_bytes());
+        out[56..58].copy_from_slice(&(phdrs.len() as u16).to_le_bytes());
+        for (i, &(kind, off, addr, filesz, memsz)) in phdrs.iter().enumerate() {
+            let ph = &mut out[64 + i * 56..64 + (i + 1) * 56];
+            ph[0..4].copy_from_slice(&kind.to_le_bytes());
+            ph[8..16].copy_from_slice(&off.to_le_bytes());
+            ph[16..24].copy_from_slice(&addr.to_le_bytes());
+            ph[32..40].copy_from_slice(&filesz.to_le_bytes());
+            ph[40..48].copy_from_slice(&memsz.to_le_bytes());
+        }
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn binary_search_handles_ordered_contiguous_loads_and_fallbacks() {
+        let data_off = (64 + 6 * 56) as u64;
+        let payload = b"AAAABBBBCCCC";
+        // PT_NOTE before and after contiguous ordered PT_LOADs, plus zero-size, gap, and invalid.
+        let bytes = build_elf64_core(
+            &[
+                (PT_NOTE, 0, 0, 0, 0),
+                (PT_LOAD, data_off, 0x1000, 0, 0),
+                (PT_LOAD, data_off, 0x2000, 4, 8),
+                (PT_LOAD, data_off + 4, 0x3000, 4, 4),
+                // Invalid: file_size > mem_size
+                (PT_LOAD, data_off + 8, 0x4000, 8, 4),
+                (PT_NOTE, 0, 0, 0, 0),
+            ],
+            payload,
+        );
+        let core = CoreFile::parse(&bytes).unwrap();
+        assert!(core.contiguous_ordered_loads);
+        assert_eq!(core.load_start, 1);
+        assert_eq!(core.load_end, 5);
+        assert!(core.dumped_segment(0x1000).is_none());
+        assert_eq!(core.dumped_segment(0x2000).unwrap().1, b"AAAA");
+        assert!(core.dumped_segment(0x2004).is_none());
+        assert_eq!(core.dumped_segment(0x3000).unwrap().1, b"BBBB");
+        assert!(core.dumped_segment(0x4000).is_none());
+
+        // Cross dumped prefix [0x2000, 0x2004) into undumped backing [0x2004, 0x2008).
+        let mut out = [0u8; 8];
+        core.read_memory(0x2000, &mut out, |addr, dst| {
+            assert_eq!(addr, 0x2004);
+            dst.copy_from_slice(b"ZZZZ");
+            Some(4)
+        })
+        .unwrap();
+        assert_eq!(&out, b"AAAAZZZZ");
+        // Invalid load returns None instead of consulting backing.
+        let mut small = [0u8; 2];
+        assert!(
+            core.read_memory(0x4000, &mut small, |_, _| Some(2))
+                .is_none()
+        );
+
+        // Interleaved PT_NOTE disables contiguous_ordered_loads and falls back to linear scan.
+        let off2 = (64 + 3 * 56) as u64;
+        let interleaved = build_elf64_core(
+            &[
+                (PT_LOAD, off2, 0x1000, 4, 4),
+                (PT_NOTE, 0, 0, 0, 0),
+                (PT_LOAD, off2 + 4, 0x2000, 4, 4),
+            ],
+            b"XXXXYYYY",
+        );
+        let core2 = CoreFile::parse(&interleaved).unwrap();
+        assert!(!core2.contiguous_ordered_loads);
+        assert_eq!(core2.dumped_segment(0x2000).unwrap().1, b"YYYY");
     }
 }
 

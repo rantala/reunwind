@@ -3,19 +3,19 @@
 
 //! Local lookup without the loader lock or a pathname to the original file.
 
-use super::{EhFrameHdrMatch, live, parse_eh_frame_segment};
+use super::{ObjectSegment, live};
 
-pub(super) fn find(ip: u64) -> Option<EhFrameHdrMatch> {
+pub(super) fn find_segment(ip: u64) -> Option<ObjectSegment> {
     #[cfg(target_env = "gnu")]
     if let Some(found) = glibc_lookup(ip) {
         return Some(found);
     }
-    parse_eh_frame_segment(live::find(ip)?)
+    live::find(ip)
 }
 
 #[cfg(target_env = "gnu")]
-fn glibc_lookup(ip: u64) -> Option<EhFrameHdrMatch> {
-    // glibc <dlfcn.h>, struct dl_find_object and x86-64 <bits/dl_find_object.h>.
+fn glibc_lookup(ip: u64) -> Option<ObjectSegment> {
+    // glibc <dlfcn.h>, struct dl_find_object and x86-64/aarch64 <bits/dl_find_object.h>.
     // Neither EH_DBASE nor EH_COUNT is present. Newer glibc uses one reserved
     // slot for SFrame. Only read the fields documented for DWARF.
     #[repr(C)]
@@ -30,6 +30,7 @@ fn glibc_lookup(ip: u64) -> Option<EhFrameHdrMatch> {
     }
     type Lookup = unsafe extern "C" fn(*const core::ffi::c_void, *mut Object) -> core::ffi::c_int;
     let addr: usize;
+    #[cfg(target_arch = "x86_64")]
     // SAFETY: Load the GOT slot without dlsym or lazy binding (AMD64 psABI
     // §3.5.2). An unresolved STB_WEAK reference is zero (gABI Ch. 4).
     // `@GOTPCREL` emits `R_X86_64_GLOB_DAT`, which is resolved eagerly in shared
@@ -41,6 +42,22 @@ fn glibc_lookup(ip: u64) -> Option<EhFrameHdrMatch> {
             ".weak _dl_find_object",
             ".type _dl_find_object, @function",
             "mov {addr}, qword ptr [rip + _dl_find_object@GOTPCREL]",
+            addr = out(reg) addr,
+            options(nostack, preserves_flags, pure, readonly),
+        );
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: Load the GOT slot without dlsym or lazy binding (AAELF64 §4.6.6).
+    // An unresolved STB_WEAK reference is zero (System V gABI Ch. 4).
+    // `:got:`/`:got_lo12:` emits `R_AARCH64_GLOB_DAT`, resolved eagerly in
+    // shared objects and PIEs (avoiding lazy PLT stubs for static non-PIE
+    // consumers linking `libunwind.a` without `-z now`).
+    unsafe {
+        core::arch::asm!(
+            ".weak _dl_find_object",
+            ".type _dl_find_object, @function",
+            "adrp {addr}, :got:_dl_find_object",
+            "ldr {addr}, [{addr}, :got_lo12:_dl_find_object]",
             addr = out(reg) addr,
             options(nostack, preserves_flags, pure, readonly),
         );
@@ -67,7 +84,7 @@ fn glibc_lookup(ip: u64) -> Option<EhFrameHdrMatch> {
     if segment.vaddr != object.eh_frame || segment.end_ip > object.end {
         return None;
     }
-    parse_eh_frame_segment(segment)
+    Some(segment)
 }
 
 #[cfg(all(test, target_env = "gnu"))]
@@ -172,12 +189,15 @@ mod tests {
         let expected = unsafe { find_eh_frame_hdr_for_ip_with(ip, Some(custom)) }.unwrap();
         assert_eq!(expected.fde_count, u64::from(count));
         assert_eq!(
-            live::find(ip).and_then(parse_eh_frame_segment),
+            live::find(ip).and_then(crate::phdr::parse_eh_frame_segment),
             Some(expected)
         );
         // SAFETY: Probe the optional glibc symbol with a static C string.
         if !unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"_dl_find_object".as_ptr()) }.is_null() {
-            assert_eq!(glibc_lookup(ip), Some(expected));
+            assert_eq!(
+                glibc_lookup(ip).and_then(crate::phdr::parse_eh_frame_segment),
+                Some(expected)
+            );
         }
         // SAFETY: No remaining lookup uses the fixture.
         unsafe { libc::dlclose(handle) };

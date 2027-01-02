@@ -609,6 +609,214 @@ static void test_local_access_reg_errors(void) {
     assert(acc->access_reg(unw_local_addr_space, UNW_REG_IP, &val, 0, NULL) == -UNW_EINVAL);
 }
 
+static int (*saved_local_access_mem)(
+    unw_addr_space_t, unw_word_t, unw_word_t *, int, void *);
+static int (*saved_local_access_reg)(
+    unw_addr_space_t, unw_regnum_t, unw_word_t *, int, void *);
+static size_t replaced_mem_calls;
+static size_t replaced_reg_calls;
+
+static int counting_local_access_mem(
+    unw_addr_space_t as, unw_word_t addr, unw_word_t *valp, int write, void *arg) {
+    replaced_mem_calls++;
+    return saved_local_access_mem(as, addr, valp, write, arg);
+}
+
+static int stop_local_access_mem(
+    unw_addr_space_t as, unw_word_t addr, unw_word_t *valp, int write, void *arg) {
+    (void)as;
+    (void)addr;
+    (void)valp;
+    (void)write;
+    (void)arg;
+    return -UNW_ESTOPUNWIND;
+}
+
+static int counting_local_access_reg(
+    unw_addr_space_t as, unw_regnum_t reg, unw_word_t *valp, int write, void *arg) {
+    replaced_reg_calls++;
+    return saved_local_access_reg(as, reg, valp, write, arg);
+}
+
+__attribute__((noinline))
+static int step_local_twice(void) {
+    unw_context_t uc;
+    unw_cursor_t c;
+    assert(unw_getcontext(&uc) == 0);
+    assert(unw_init_local(&c, &uc) == 0);
+    int rc1 = unw_step(&c);
+    assert(rc1 > 0);
+    int rc2 = unw_step(&c);
+    assert(rc2 > 0);
+    return rc2;
+}
+
+__attribute__((noinline))
+static int step_local_once(void) {
+    unw_context_t uc;
+    unw_cursor_t c;
+    assert(unw_getcontext(&uc) == 0);
+    assert(unw_init_local(&c, &uc) == 0);
+    return unw_step(&c);
+}
+
+#ifdef UNW_LOCAL_ONLY
+static int capture_bt(void **frames, int max_frames);
+#endif
+
+__attribute__((noinline))
+static void test_local_replaced_accessors(void) {
+    unw_accessors_t *acc = unw_get_accessors(unw_local_addr_space);
+    assert(acc != NULL && acc->access_mem != NULL && acc->access_reg != NULL);
+    saved_local_access_mem = acc->access_mem;
+    saved_local_access_reg = acc->access_reg;
+
+    assert(unw_set_caching_policy(unw_local_addr_space, UNW_CACHE_GLOBAL) == 0);
+    unw_flush_cache(unw_local_addr_space, 0, 0);
+    /* Prime the cache with stock accessors, then confirm warm steps honor replacements. */
+    assert(step_local_twice() > 0);
+
+    acc->access_mem = counting_local_access_mem;
+    replaced_mem_calls = 0;
+    assert(step_local_twice() > 0);
+    assert(replaced_mem_calls > 0);
+
+#ifdef UNW_LOCAL_ONLY
+    void *frames[16];
+    replaced_mem_calls = 0;
+    int n = capture_bt(frames, 16);
+    assert(n >= 2 && replaced_mem_calls > 0);
+#endif
+
+    acc->access_mem = stop_local_access_mem;
+    assert(step_local_once() == -UNW_ESTOPUNWIND);
+    acc->access_mem = saved_local_access_mem;
+
+    acc->access_reg = counting_local_access_reg;
+    replaced_reg_calls = 0;
+    assert(step_local_once() > 0);
+    assert(replaced_reg_calls > 0);
+    acc->access_reg = saved_local_access_reg;
+}
+
+__attribute__((noinline))
+static void check_copied_cursor_inner(void) {
+    unw_context_t uc;
+    unw_cursor_t c1, c2;
+    assert(unw_getcontext(&uc) == 0);
+    assert(unw_init_local(&c1, &uc) == 0);
+    assert(unw_step(&c1) > 0);
+    c2 = c1;
+    assert(unw_step(&c2) > 0);
+
+    unw_save_loc_t loc;
+    assert(unw_get_save_loc(&c2, UNW_REG_IP, &loc) == 0);
+    assert(loc.type == UNW_SLT_MEMORY);
+
+    unw_word_t orig = 0, got = 0;
+    assert(unw_get_reg(&c2, UNW_REG_IP, &orig) == 0);
+    assert(orig != 0);
+    unw_word_t updated = orig + 1;
+    assert(unw_set_reg(&c2, UNW_REG_IP, updated) == 0);
+
+    /* Stepping the original cursor after modifying the copy's saved return-address
+       slot must observe `updated`, never a stale prefetched word. */
+    assert(unw_step(&c1) > 0);
+    assert(unw_get_reg(&c1, UNW_REG_IP, &got) == 0);
+    assert(got == updated);
+
+    /* Restore the saved return address so our caller returns cleanly. */
+    assert(unw_set_reg(&c2, UNW_REG_IP, orig) == 0);
+}
+
+__attribute__((noinline))
+static void test_copied_cursor_stack_update(void) {
+    check_copied_cursor_inner();
+    /* Keep the call non-tail-called so this frame remains on the stack. */
+    __asm__ volatile("" : : : "memory");
+}
+
+__attribute__((noinline))
+static int capture_bt(void **frames, int max_frames) {
+    return unw_backtrace(frames, max_frames);
+}
+
+static volatile sig_atomic_t bt_sig_ok;
+static void *bt_sig_ref[16];
+static int bt_sig_ref_n;
+static int bt_sig_check_warm;
+
+static void bt_sig_handler(int sig, siginfo_t *info, void *raw_uc) {
+    (void)sig;
+    (void)info;
+    (void)raw_uc;
+    void *frames[16];
+    int n = capture_bt(frames, 16);
+    if (!bt_sig_check_warm) {
+        bt_sig_ref_n = n;
+        for (int i = 0; i < n; i++) {
+            bt_sig_ref[i] = frames[i];
+        }
+        bt_sig_ok = (n >= 2);
+    } else {
+        int ok = (n == bt_sig_ref_n);
+        for (int i = 0; ok && i < n; i++) {
+            ok = (frames[i] == bt_sig_ref[i]);
+        }
+        bt_sig_ok = ok;
+    }
+}
+
+__attribute__((noinline))
+static void test_backtrace_cache_parity(void) {
+    /* Capture from a single call site inside the loop so frames[0..] must be
+       identical across NONE, cold/warm GLOBAL, and cold/warm PER_THREAD. */
+    static const struct {
+        unw_caching_policy_t policy;
+        int flush;
+    } cases[] = {
+        {UNW_CACHE_NONE, 0},
+        {UNW_CACHE_GLOBAL, 1},
+        {UNW_CACHE_GLOBAL, 0},
+        {UNW_CACHE_PER_THREAD, 1},
+        {UNW_CACHE_PER_THREAD, 0},
+    };
+    void *ref[16], *got[16];
+    int ref_n = 0;
+    /* Prevent loop unrolling from splitting capture_bt into distinct return addresses. */
+    for (volatile size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        assert(unw_set_caching_policy(unw_local_addr_space, cases[i].policy) == 0);
+        if (cases[i].flush)
+            unw_flush_cache(unw_local_addr_space, 0, 0);
+        int n = capture_bt(got, 16);
+        assert(n >= 2);
+        if (i == 0) {
+            ref_n = n;
+            memcpy(ref, got, (size_t)n * sizeof(void *));
+        } else {
+            assert(n == ref_n);
+            assert(memcmp(got, ref, (size_t)ref_n * sizeof(void *)) == 0);
+        }
+    }
+
+    assert(unw_set_caching_policy(unw_local_addr_space, UNW_CACHE_GLOBAL) == 0);
+    unw_flush_cache(unw_local_addr_space, 0, 0);
+    struct sigaction prev, sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = bt_sig_handler;
+    sa.sa_flags = SA_SIGINFO;
+    assert(sigemptyset(&sa.sa_mask) == 0);
+    assert(sigaction(SIGUSR1, &sa, &prev) == 0);
+    /* Prevent loop unrolling from giving raise(SIGUSR1) distinct return addresses. */
+    for (volatile int w = 0; w < 2; w++) {
+        bt_sig_ok = 0;
+        bt_sig_check_warm = w;
+        assert(raise(SIGUSR1) == 0);
+        assert(bt_sig_ok);
+    }
+    assert(sigaction(SIGUSR1, &prev, NULL) == 0);
+}
+
 int main(void) {
     test_names_and_files();
     test_local_access_reg_errors();
@@ -618,8 +826,11 @@ int main(void) {
     test_reg_states_iterate_and_apply();
     test_setcontext_direct();
     test_unw_resume();
+    test_copied_cursor_stack_update();
+    test_backtrace_cache_parity();
     test_phdr_hook_cache_and_flags();
+    test_local_replaced_accessors();
     test_per_thread_cache();
-    printf("PASS: Phase 3 C ABI APIs (proc_name, elf_filename, get_elf_image, find_unwind_table, dyn, dyn_fp_fallback, reg_states, setcontext, resume, phdr_hook, cache_size, per_thread_cache)\n");
+    printf("PASS: Phase 3 C ABI APIs (proc_name, elf_filename, get_elf_image, find_unwind_table, dyn, dyn_fp_fallback, reg_states, setcontext, resume, copied_cursor, backtrace_parity, phdr_hook, cache_size, replaced_accessors, per_thread_cache)\n");
     return 0;
 }

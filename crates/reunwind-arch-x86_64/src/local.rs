@@ -907,6 +907,32 @@ pub const fn local_accessors() -> UnwAccessors {
     }
 }
 
+const STOCK_LOCAL_ACCESSORS: UnwAccessors = local_accessors();
+
+/// Return `true` when `acc` still points to this library's default `access_mem` and
+/// `access_reg` callbacks, so direct `PageReadWindow` reads cannot skip caller-replaced
+/// accessors on `unw_local_addr_space`.
+#[inline]
+pub(crate) fn uses_stock_local_mem_and_reg(acc: &UnwAccessors) -> bool {
+    matches!(
+        (acc.access_mem, STOCK_LOCAL_ACCESSORS.access_mem),
+        (Some(a), Some(b)) if core::ptr::fn_addr_eq(a, b)
+    ) && matches!(
+        (acc.access_reg, STOCK_LOCAL_ACCESSORS.access_reg),
+        (Some(a), Some(b)) if core::ptr::fn_addr_eq(a, b)
+    )
+}
+
+#[cfg(not(unwind_step_trace))]
+#[inline]
+fn uses_stock_local_backtrace_accessors(acc: &UnwAccessors) -> bool {
+    uses_stock_local_mem_and_reg(acc)
+        && matches!(
+            (acc.find_proc_info, STOCK_LOCAL_ACCESSORS.find_proc_info),
+            (Some(a), Some(b)) if core::ptr::fn_addr_eq(a, b)
+        )
+}
+
 /// Initialize a local unwind cursor from `uc` (`unw_init_local` / `unw_init_local2`).
 ///
 /// # Safety
@@ -941,24 +967,430 @@ pub unsafe fn init_local(
     unsafe { remote::init_cursor(cursor, local_as, uc, capture) }
 }
 
-/// Collect up to `size` return addresses starting from the caller of the context captured in `uc`
-/// (skipping frame 0 in `uc`, which is `unw_backtrace` itself).
+#[cfg(not(unwind_step_trace))]
+#[derive(Copy, Clone)]
+enum FastReg {
+    Val(u64),
+    Mem(u64),
+    Null,
+}
+
+#[cfg(not(unwind_step_trace))]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum FastRa {
+    End,
+    Offset(i64),
+}
+
+#[cfg(not(unwind_step_trace))]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum FastBp {
+    Keep,
+    Undefined,
+    Offset(i64),
+}
+
+#[cfg(not(unwind_step_trace))]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct FastFrame {
+    cfa_is_bp: bool,
+    cfa_off: i64,
+    ra: FastRa,
+    bp: FastBp,
+}
+
+#[cfg(not(unwind_step_trace))]
+impl FastFrame {
+    // 64-bit layout:
+    //   bit  0     : cfa_is_bp (0 = RSP, 1 = RBP)
+    //   bit  1     : ra_kind   (0 = End, 1 = Offset)
+    //   bits 2..4  : bp_kind   (0 = Keep, 1 = Undefined, 2 = Offset)
+    //   bits 4..28 : cfa_off   (24-bit signed, ±8 MiB)
+    //   bits 28..46: ra_off    (18-bit signed, ±128 KiB)
+    //   bits 46..64: bp_off    (18-bit signed, ±128 KiB)
+    const CFA_MIN: i64 = -(1 << 23);
+    const CFA_MAX: i64 = (1 << 23) - 1;
+    const OFF18_MIN: i64 = -(1 << 17);
+    const OFF18_MAX: i64 = (1 << 17) - 1;
+
+    fn pack(self) -> Option<u64> {
+        if !(Self::CFA_MIN..=Self::CFA_MAX).contains(&self.cfa_off) {
+            return None;
+        }
+        let (ra_kind, ra_off) = match self.ra {
+            FastRa::End => (0u64, 0i64),
+            FastRa::Offset(off) if (Self::OFF18_MIN..=Self::OFF18_MAX).contains(&off) => (1, off),
+            FastRa::Offset(_) => return None,
+        };
+        let (bp_kind, bp_off) = match self.bp {
+            FastBp::Keep => (0u64, 0i64),
+            FastBp::Undefined => (1, 0),
+            FastBp::Offset(off) if (Self::OFF18_MIN..=Self::OFF18_MAX).contains(&off) => (2, off),
+            FastBp::Offset(_) => return None,
+        };
+        Some(
+            u64::from(self.cfa_is_bp)
+                | (ra_kind << 1)
+                | (bp_kind << 2)
+                | (((self.cfa_off as u64) & 0xff_ffff) << 4)
+                | (((ra_off as u64) & 0x3_ffff) << 28)
+                | (((bp_off as u64) & 0x3_ffff) << 46),
+        )
+    }
+
+    #[inline(always)]
+    fn unpack(packed: u64) -> Self {
+        let cfa_is_bp = (packed & 1) != 0;
+        let ra_kind = (packed >> 1) & 1;
+        let bp_kind = (packed >> 2) & 3;
+        let cfa_off = ((packed << 36) as i64) >> 40;
+        let ra_off = ((packed << 18) as i64) >> 46;
+        let bp_off = (packed as i64) >> 46;
+        let ra = if ra_kind == 0 {
+            FastRa::End
+        } else {
+            FastRa::Offset(ra_off)
+        };
+        let bp = match bp_kind {
+            0 => FastBp::Keep,
+            1 => FastBp::Undefined,
+            _ => FastBp::Offset(bp_off),
+        };
+        Self {
+            cfa_is_bp,
+            cfa_off,
+            ra,
+            bp,
+        }
+    }
+}
+
+#[cfg(not(unwind_step_trace))]
+fn extract_fast_x86_64(cfi: &reunwind_dwarf::CfiRegState) -> Option<FastFrame> {
+    use reunwind_dwarf::{CfaRule, RegRule};
+    if cfi.is_signal_frame
+        || cfi.addr_size != 8
+        || cfi.return_addr_reg != X86_64Regnum::Rip as u64
+        || cfi.reg_rule(X86_64Regnum::Rsp as u64) != RegRule::Default
+    {
+        return None;
+    }
+    // Reject any rule that invokes DWARF expression evaluation on another column
+    // (dense or extended), since full `unw_step` may fail with `-UNW_ESTOPUNWIND`.
+    for (_reg, rule) in cfi.reg_rules() {
+        if matches!(
+            rule,
+            RegRule::Expression { .. } | RegRule::ValExpression { .. }
+        ) {
+            return None;
+        }
+    }
+    let (cfa_is_bp, cfa_off) = match cfi.cfa {
+        CfaRule::RegisterOffset { reg, offset } if reg == X86_64Regnum::Rsp as u64 => {
+            (false, offset)
+        }
+        CfaRule::RegisterOffset { reg, offset } if reg == X86_64Regnum::Rbp as u64 => {
+            (true, offset)
+        }
+        _ => return None,
+    };
+    let ra = match cfi.reg_rule(X86_64Regnum::Rip as u64) {
+        RegRule::Default | RegRule::Undefined => FastRa::End,
+        RegRule::Offset(off) => FastRa::Offset(off),
+        _ => return None,
+    };
+    let bp = match cfi.reg_rule(X86_64Regnum::Rbp as u64) {
+        RegRule::Default | RegRule::SameValue => FastBp::Keep,
+        RegRule::Undefined => FastBp::Undefined,
+        RegRule::Offset(off) => FastBp::Offset(off),
+        _ => return None,
+    };
+    Some(FastFrame {
+        cfa_is_bp,
+        cfa_off,
+        ra,
+        bp,
+    })
+}
+
+/// Fault-free cached fast path for `unw_backtrace`: reads `ucontext_t` and stack frames only via
+/// `PageReadWindow<1024>` (`process_vm_readv`) and extracts compact rules under the shard lock
+/// without copying full `CfiRegState` rows. Returns `None` on any miss or edge case so the caller
+/// falls back cleanly to the full cursor walk (which populates the cache and overwrites `buffer`).
+#[cfg(not(unwind_step_trace))]
+// SAFETY: `local_as` and `uc` must be valid, and `buffer` must hold `size` writable slots.
+unsafe fn fast_backtrace_skip_first(
+    local_as: UnwAddrSpacePtr,
+    buffer: *mut *mut c_void,
+    size: c_int,
+    uc: *mut c_void,
+) -> Option<c_int> {
+    use reunwind_cabi_common::abi::{CacheTarget, UnwAddrSpace};
+
+    // SAFETY: Caller guarantees live `local_as`.
+    if !unsafe {
+        UnwAddrSpace::is_own(local_as)
+            && (*local_as).is_local
+            && uses_stock_local_backtrace_accessors(&(*local_as).accessors)
+    } {
+        return None;
+    }
+    let state = dyn_list_state();
+    // SAFETY: `local_as` is our own live local space.
+    let (cache, policy, seen) = unsafe {
+        (
+            UnwAddrSpace::cache(local_as),
+            &(*local_as).caching_policy,
+            &(*local_as).dyn_list_key,
+        )
+    };
+    cache.sync_dyn_list(seen, state);
+    if state.cancels_silently() {
+        return None;
+    }
+    let (_, thread_tag) = cache.lookup_context(policy, CacheTarget::UNKEYED)?;
+
+    const RBP_OFF: u64 = REG_OFFSETS[X86_64Regnum::Rbp as usize];
+    const RSP_OFF: u64 = REG_OFFSETS[X86_64Regnum::Rsp as usize];
+    const RIP_OFF: u64 = REG_OFFSETS[X86_64Regnum::Rip as usize];
+    const MIN_OFF: u64 = {
+        let mut m = RBP_OFF;
+        if RSP_OFF < m {
+            m = RSP_OFF;
+        }
+        if RIP_OFF < m {
+            m = RIP_OFF;
+        }
+        m
+    };
+    const MAX_END: u64 = {
+        let mut m = RBP_OFF + 8;
+        if RSP_OFF + 8 > m {
+            m = RSP_OFF + 8;
+        }
+        if RIP_OFF + 8 > m {
+            m = RIP_OFF + 8;
+        }
+        m
+    };
+    let mut reg_buf = [0u8; (MAX_END - MIN_OFF) as usize];
+    let uc_base = (uc as usize as u64).checked_add(MIN_OFF)?;
+    if !mem_validate::read(uc_base, &mut reg_buf) {
+        return None;
+    }
+    let read_uc = |off: u64| {
+        let i = (off - MIN_OFF) as usize;
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&reg_buf[i..i + 8]);
+        u64::from_ne_bytes(b)
+    };
+
+    let mut window = mem_validate::PageReadWindow::<1024>::new();
+    let mut ip = read_uc(RIP_OFF);
+    let mut cfa = read_uc(RSP_OFF);
+    let mut rbp = FastReg::Val(read_uc(RBP_OFF));
+    let mut count: c_int = 0;
+
+    while count < size {
+        if ip == 0 {
+            return (count > 0).then_some(count);
+        }
+        let lookup_ip = ip.saturating_sub(1);
+        let frame =
+            cache.read_fast(lookup_ip, thread_tag, |_pi, cfi| extract_fast_x86_64(cfi))??;
+        let base = if frame.cfa_is_bp {
+            match rbp {
+                FastReg::Val(v) => v,
+                FastReg::Mem(addr) => window.read_u64(addr)?,
+                FastReg::Null => return None,
+            }
+        } else {
+            cfa
+        };
+        let new_cfa = base.checked_add_signed(frame.cfa_off)?;
+        let new_ip = match frame.ra {
+            FastRa::End => return Some(count),
+            FastRa::Offset(off) => {
+                let ra_addr = new_cfa.checked_add_signed(off)?;
+                if ra_addr == 0 {
+                    return Some(count);
+                }
+                let val = window.read_u64(ra_addr)?;
+                if val == 0 {
+                    return Some(count);
+                }
+                val
+            }
+        };
+        if new_ip == ip && new_cfa == cfa {
+            return None;
+        }
+        rbp = match frame.bp {
+            FastBp::Keep => rbp,
+            FastBp::Undefined => FastReg::Null,
+            FastBp::Offset(off) => match new_cfa.checked_add_signed(off) {
+                Some(addr) if addr != 0 => match window.read_cached_u64(addr) {
+                    Some(val) => FastReg::Val(val),
+                    None => FastReg::Mem(addr),
+                },
+                _ => FastReg::Null,
+            },
+        };
+        ip = new_ip;
+        cfa = new_cfa;
+        // SAFETY: `count < size` and caller guarantees `buffer` holds `size` writable slots.
+        unsafe {
+            *buffer.add(count as usize) = ip as usize as *mut c_void;
+        }
+        count += 1;
+    }
+    Some(count)
+}
+
+/// Fault-free cached fast path for `unw_backtrace` starting directly from the caller's entry
+/// registers captured by the naked entry stub (`RIP`, `RSP`, `RBP`), avoiding `memset(1024)`,
+/// full `getcontext_x86_64`, and validating the library's own stack `ucontext_t`.
 ///
-/// Capturing `uc` directly in `unw_backtrace` and calling this helper makes the frame count
-/// completely independent of debug vs. release tail-call optimization.
+/// Looks up packed rules in `fast_trace` (lock-free seqlock validated against `RsCache`'s epoch),
+/// falling back to `RsCache::read_fast_with_epoch` on L1 misses. Returns `None` on any cache miss
+/// or edge case so the caller falls back cleanly to [`backtrace_skip_first_slow`].
+///
+/// # Safety
+///
+/// `local_as` must be valid, and when `size > 0`, `buffer` must point to `size` writable slots.
+#[cfg(not(unwind_step_trace))]
+#[inline(never)]
+pub unsafe fn fast_backtrace_from_caller(
+    local_as: UnwAddrSpacePtr,
+    fast_trace: &reunwind_cabi_common::cache::FastTraceCache,
+    buffer: *mut *mut c_void,
+    size: c_int,
+    caller_rip: u64,
+    caller_rsp: u64,
+    caller_rbp: u64,
+) -> Option<c_int> {
+    use reunwind_cabi_common::abi::{CacheTarget, UnwAddrSpace};
+    use reunwind_cabi_common::cache::FastTraceCache;
+
+    if caller_rip == 0 {
+        return None;
+    }
+    // SAFETY: Caller guarantees live `local_as`.
+    if !unsafe {
+        UnwAddrSpace::is_own(local_as)
+            && (*local_as).is_local
+            && uses_stock_local_backtrace_accessors(&(*local_as).accessors)
+    } {
+        return None;
+    }
+    let state = dyn_list_state();
+    // SAFETY: `local_as` is our own live local space.
+    let (cache, policy, seen) = unsafe {
+        (
+            UnwAddrSpace::cache(local_as),
+            &(*local_as).caching_policy,
+            &(*local_as).dyn_list_key,
+        )
+    };
+    cache.sync_dyn_list(seen, state);
+    if state.cancels_silently() {
+        return None;
+    }
+    let (_, thread_tag) = cache.lookup_context(policy, CacheTarget::UNKEYED)?;
+    let (set_mask, ways) = FastTraceCache::geometry(cache.active_slots_raw());
+
+    // SAFETY: Caller guarantees `size > 0` and `buffer` holds `size` writable slots.
+    unsafe {
+        *buffer = caller_rip as usize as *mut c_void;
+    }
+    let mut count: c_int = 1;
+    if count == size {
+        return Some(count);
+    }
+
+    let mut window = mem_validate::PageReadWindow::<4096>::new();
+    let mut ip = caller_rip;
+    let mut cfa = caller_rsp;
+    let mut rbp = FastReg::Val(caller_rbp);
+
+    while count < size {
+        let lookup_ip = ip.saturating_sub(1);
+        let cur_epoch = cache.epoch_value();
+        let frame = if let Some(packed) =
+            fast_trace.get(cur_epoch, thread_tag, lookup_ip, set_mask, ways)
+        {
+            FastFrame::unpack(packed)
+        } else {
+            let (row_epoch, frame) =
+                cache.read_fast_with_epoch(lookup_ip, thread_tag, |_pi, cfi| {
+                    extract_fast_x86_64(cfi)
+                })?;
+            let frame = frame?;
+            if let Some(packed) = frame.pack() {
+                fast_trace.insert(row_epoch, thread_tag, lookup_ip, set_mask, ways, packed);
+            }
+            frame
+        };
+        let base = if frame.cfa_is_bp {
+            match rbp {
+                FastReg::Val(v) => v,
+                FastReg::Mem(addr) => window.read_u64(addr)?,
+                FastReg::Null => return None,
+            }
+        } else {
+            cfa
+        };
+        let new_cfa = base.checked_add_signed(frame.cfa_off)?;
+        let new_ip = match frame.ra {
+            FastRa::End => return Some(count),
+            FastRa::Offset(off) => {
+                let ra_addr = new_cfa.checked_add_signed(off)?;
+                if ra_addr == 0 {
+                    return Some(count);
+                }
+                let val = window.read_u64(ra_addr)?;
+                if val == 0 {
+                    return Some(count);
+                }
+                val
+            }
+        };
+        if new_ip == ip && new_cfa == cfa {
+            return None;
+        }
+        rbp = match frame.bp {
+            FastBp::Keep => rbp,
+            FastBp::Undefined => FastReg::Null,
+            FastBp::Offset(off) => match new_cfa.checked_add_signed(off) {
+                Some(addr) if addr != 0 => match window.read_cached_u64(addr) {
+                    Some(val) => FastReg::Val(val),
+                    None => FastReg::Mem(addr),
+                },
+                _ => FastReg::Null,
+            },
+        };
+        ip = new_ip;
+        cfa = new_cfa;
+        // SAFETY: `count < size` and caller guarantees `buffer` holds `size` writable slots.
+        unsafe {
+            *buffer.add(count as usize) = ip as usize as *mut c_void;
+        }
+        count += 1;
+    }
+    Some(count)
+}
+
+/// Full cursor fallback loop for `unw_backtrace`, skipping frame 0 in `uc`.
 ///
 /// # Safety
 ///
 /// `local_as` and `uc` must be valid, and when `size > 0`, `buffer` must point to `size` writable pointers.
-pub unsafe fn backtrace_skip_first(
+pub unsafe fn backtrace_skip_first_slow(
     local_as: UnwAddrSpacePtr,
     buffer: *mut *mut c_void,
     size: c_int,
     uc: *mut c_void,
 ) -> c_int {
-    if buffer.is_null() || size <= 0 || uc.is_null() {
-        return 0;
-    }
     let mut cursor = UnwCursor::default();
     // SAFETY: `cursor`, `local_as`, and `uc` are valid.
     if unsafe { init_local(&mut cursor, local_as, uc, 0) } < 0 {
@@ -983,6 +1415,33 @@ pub unsafe fn backtrace_skip_first(
         count += 1;
     }
     count
+}
+
+/// Collect up to `size` return addresses starting from the caller of the context captured in `uc`
+/// (skipping frame 0 in `uc`, which is `unw_backtrace` itself).
+///
+/// Capturing `uc` directly in `unw_backtrace` and calling this helper makes the frame count
+/// completely independent of debug vs. release tail-call optimization.
+///
+/// # Safety
+///
+/// `local_as` and `uc` must be valid, and when `size > 0`, `buffer` must point to `size` writable pointers.
+pub unsafe fn backtrace_skip_first(
+    local_as: UnwAddrSpacePtr,
+    buffer: *mut *mut c_void,
+    size: c_int,
+    uc: *mut c_void,
+) -> c_int {
+    if buffer.is_null() || size <= 0 || uc.is_null() {
+        return 0;
+    }
+    #[cfg(not(unwind_step_trace))]
+    // SAFETY: `local_as`, `buffer`, `size`, and `uc` satisfy the caller's contract.
+    if let Some(count) = unsafe { fast_backtrace_skip_first(local_as, buffer, size, uc) } {
+        return count;
+    }
+    // SAFETY: `local_as`, `buffer`, `size`, and `uc` satisfy the caller's contract.
+    unsafe { backtrace_skip_first_slow(local_as, buffer, size, uc) }
 }
 
 /// Collect up to `size` return addresses starting from the caller of `backtrace_local`.
@@ -1077,7 +1536,9 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "calls inline assembly getcontext")]
     fn local_resume_rejects_zero_rip_and_rsp_without_modifying_context() {
-        let mut space = UnwAddrSpace::new_local(local_accessors());
+        static CACHE: reunwind_cabi_common::cache::RsCache =
+            reunwind_cabi_common::cache::RsCache::new();
+        let mut space = UnwAddrSpace::new_local(local_accessors(), &CACHE);
         let rip_off = REG_OFFSETS[X86_64Regnum::Rip as usize] as usize;
         let rsp_off = REG_OFFSETS[X86_64Regnum::Rsp as usize] as usize;
         let rbx_off = REG_OFFSETS[X86_64Regnum::Rbx as usize] as usize;
@@ -1167,5 +1628,153 @@ mod tests {
                 UnwindError::Invalid.to_c_return()
             );
         }
+    }
+
+    #[cfg(not(unwind_step_trace))]
+    #[test]
+    fn extract_fast_x86_64_rejects_non_native_addr_size_and_expressions() {
+        use reunwind_dwarf::{CfaRule, CfiRegState, RegRule};
+
+        let base_row = |addr_size: u8, sig: bool| {
+            let mut row = CfiRegState::new(X86_64Regnum::Rip as u64, addr_size, sig);
+            row.cfa = CfaRule::RegisterOffset {
+                reg: X86_64Regnum::Rsp as u64,
+                offset: 8,
+            };
+            row.set_reg_rule(X86_64Regnum::Rip as u64, RegRule::Offset(-8))
+                .unwrap();
+            row
+        };
+
+        // Valid simple frame.
+        let good = base_row(8, false);
+        assert!(extract_fast_x86_64(&good).is_some());
+
+        // Reject 32-bit address size and signal frames.
+        assert!(extract_fast_x86_64(&base_row(4, false)).is_none());
+        assert!(extract_fast_x86_64(&base_row(8, true)).is_none());
+
+        // Reject non-default RSP rule.
+        let mut rsp_rule = base_row(8, false);
+        rsp_rule
+            .set_reg_rule(X86_64Regnum::Rsp as u64, RegRule::SameValue)
+            .unwrap();
+        assert!(extract_fast_x86_64(&rsp_rule).is_none());
+
+        // Reject Expression / ValExpression on unrelated dense or extended columns.
+        for col in [X86_64Regnum::Rbx as u64, 128] {
+            let mut expr = base_row(8, false);
+            expr.set_reg_rule(
+                col,
+                RegRule::Expression {
+                    addr: 0x100,
+                    len: 1,
+                },
+            )
+            .unwrap();
+            assert!(extract_fast_x86_64(&expr).is_none());
+
+            let mut val_expr = base_row(8, false);
+            val_expr
+                .set_reg_rule(
+                    col,
+                    RegRule::ValExpression {
+                        addr: 0x100,
+                        len: 1,
+                    },
+                )
+                .unwrap();
+            assert!(extract_fast_x86_64(&val_expr).is_none());
+        }
+    }
+
+    #[cfg(not(unwind_step_trace))]
+    #[test]
+    fn fast_frame_pack_unpack_round_trip_and_bounds() {
+        let cases = [
+            FastFrame {
+                cfa_is_bp: false,
+                cfa_off: FastFrame::CFA_MIN,
+                ra: FastRa::End,
+                bp: FastBp::Keep,
+            },
+            FastFrame {
+                cfa_is_bp: true,
+                cfa_off: FastFrame::CFA_MAX,
+                ra: FastRa::Offset(FastFrame::OFF18_MIN),
+                bp: FastBp::Undefined,
+            },
+            FastFrame {
+                cfa_is_bp: false,
+                cfa_off: 16,
+                ra: FastRa::Offset(-8),
+                bp: FastBp::Offset(FastFrame::OFF18_MAX),
+            },
+            FastFrame {
+                cfa_is_bp: true,
+                cfa_off: -16,
+                ra: FastRa::Offset(FastFrame::OFF18_MAX),
+                bp: FastBp::Offset(FastFrame::OFF18_MIN),
+            },
+        ];
+        for frame in cases {
+            let packed = frame.pack().expect("in-bounds frame must pack");
+            assert_eq!(FastFrame::unpack(packed), frame);
+        }
+
+        let base = FastFrame {
+            cfa_is_bp: false,
+            cfa_off: 8,
+            ra: FastRa::Offset(-8),
+            bp: FastBp::Offset(-16),
+        };
+        assert!(
+            FastFrame {
+                cfa_off: FastFrame::CFA_MIN - 1,
+                ..base
+            }
+            .pack()
+            .is_none()
+        );
+        assert!(
+            FastFrame {
+                cfa_off: FastFrame::CFA_MAX + 1,
+                ..base
+            }
+            .pack()
+            .is_none()
+        );
+        assert!(
+            FastFrame {
+                ra: FastRa::Offset(FastFrame::OFF18_MIN - 1),
+                ..base
+            }
+            .pack()
+            .is_none()
+        );
+        assert!(
+            FastFrame {
+                ra: FastRa::Offset(FastFrame::OFF18_MAX + 1),
+                ..base
+            }
+            .pack()
+            .is_none()
+        );
+        assert!(
+            FastFrame {
+                bp: FastBp::Offset(FastFrame::OFF18_MIN - 1),
+                ..base
+            }
+            .pack()
+            .is_none()
+        );
+        assert!(
+            FastFrame {
+                bp: FastBp::Offset(FastFrame::OFF18_MAX + 1),
+                ..base
+            }
+            .pack()
+            .is_none()
+        );
     }
 }

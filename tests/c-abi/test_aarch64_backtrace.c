@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define UNW_LOCAL_ONLY
 #include <libunwind.h>
 
 #include "aarch64_context.h"
@@ -166,6 +167,15 @@ static void check_explicit_context(void)
 
 static volatile sig_atomic_t signal_ok;
 static void **signal_frames;
+static void *signal_bt_ref[16];
+static int signal_bt_ref_n;
+static int signal_bt_warm;
+
+__attribute__((noinline))
+static int capture_bt(void **frames, int max_frames)
+{
+    return unw_backtrace(frames, max_frames);
+}
 
 static void check_signal_context(int signal, siginfo_t *info, void *raw_context)
 {
@@ -175,6 +185,50 @@ static void check_signal_context(int signal, siginfo_t *info, void *raw_context)
     signal_ok = unw_backtrace2(signal_frames, 2, raw_context, UNW_INIT_SIGNAL_FRAME) == 2 &&
                 signal_frames[0] == (void *)(uintptr_t)CONTEXT_PC(context) &&
                 signal_frames[1] != NULL;
+    void *frames[16];
+    int n = capture_bt(frames, 16);
+    if (!signal_bt_warm) {
+        signal_bt_ref_n = n;
+        if (n >= 2)
+            memcpy(signal_bt_ref, frames, (size_t)n * sizeof(void *));
+        signal_ok = signal_ok && n >= 2;
+    } else {
+        signal_ok = signal_ok && n == signal_bt_ref_n &&
+                    memcmp(frames, signal_bt_ref, (size_t)n * sizeof(void *)) == 0;
+    }
+}
+
+__attribute__((noinline))
+static void check_cache_parity(void)
+{
+    static const struct {
+        unw_caching_policy_t policy;
+        int flush;
+    } cases[] = {
+        {UNW_CACHE_NONE, 0},
+        {UNW_CACHE_GLOBAL, 1},
+        {UNW_CACHE_GLOBAL, 0},
+        {UNW_CACHE_PER_THREAD, 1},
+        {UNW_CACHE_PER_THREAD, 0},
+    };
+    void *ref[16], *got[16];
+    int ref_n = 0;
+    /* Prevent loop unrolling from splitting capture_bt into distinct return addresses. */
+    for (volatile size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        assert(unw_set_caching_policy(unw_local_addr_space, cases[i].policy) == 0);
+        if (cases[i].flush)
+            unw_flush_cache(unw_local_addr_space, 0, 0);
+        int n = capture_bt(got, 16);
+        assert(n >= 2);
+        if (i == 0) {
+            ref_n = n;
+            memcpy(ref, got, (size_t)n * sizeof(void *));
+        } else {
+            assert(n == ref_n);
+            assert(memcmp(got, ref, (size_t)ref_n * sizeof(void *)) == 0);
+        }
+    }
+    assert(unw_set_caching_policy(unw_local_addr_space, UNW_CACHE_GLOBAL) == 0);
 }
 
 int main(int argc, char **argv)
@@ -182,6 +236,7 @@ int main(int argc, char **argv)
     dump_trace = argc == 2 && strcmp(argv[1], "--dump") == 0;
     check_implicit_context();
     check_explicit_context();
+    check_cache_parity();
 
     signal_frames = calloc(3, sizeof(*signal_frames));
     assert(signal_frames);
@@ -189,11 +244,17 @@ int main(int argc, char **argv)
     struct sigaction action = {.sa_sigaction = check_signal_context, .sa_flags = SA_SIGINFO};
     assert(sigemptyset(&action.sa_mask) == 0);
     assert(sigaction(SIGUSR1, &action, &previous) == 0);
-    poison_region(signal_frames + 2, sizeof(*signal_frames));
-    assert(raise(SIGUSR1) == 0);
+    unw_flush_cache(unw_local_addr_space, 0, 0);
+    /* Prevent loop unrolling from giving raise(SIGUSR1) distinct return addresses. */
+    for (volatile int w = 0; w < 2; w++) {
+        signal_bt_warm = w;
+        signal_ok = 0;
+        poison_region(signal_frames + 2, sizeof(*signal_frames));
+        assert(raise(SIGUSR1) == 0);
+        unpoison_region(signal_frames + 2, sizeof(*signal_frames));
+        assert(signal_ok && signal_frames[2] == NULL);
+    }
     assert(sigaction(SIGUSR1, &previous, NULL) == 0);
-    unpoison_region(signal_frames + 2, sizeof(*signal_frames));
-    assert(signal_ok && signal_frames[2] == NULL);
     print_frames("unw_backtrace2(signal)", signal_frames, 2, NULL);
     free(signal_frames);
     return 0;

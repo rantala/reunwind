@@ -84,11 +84,16 @@ unsafe extern "C" fn local_name(
     unsafe { local::local_get_proc_name(space, ip, buf, len, offp, arg) }
 }
 
+static LOCAL_RS_CACHE: reunwind_arch_x86_64::RsCache = reunwind_arch_x86_64::RsCache::new();
+
 static LOCAL_ADDR_SPACE_STORAGE: SyncAddrSpace =
-    SyncAddrSpace(UnsafeCell::new(UnwAddrSpace::new_local(UnwAccessors {
-        get_proc_name: Some(local_name),
-        ..local::local_accessors()
-    })));
+    SyncAddrSpace(UnsafeCell::new(UnwAddrSpace::new_local(
+        UnwAccessors {
+            get_proc_name: Some(local_name),
+            ..local::local_accessors()
+        },
+        &LOCAL_RS_CACHE,
+    )));
 
 /// Public pointer to the local address space (`unw_local_addr_space` in generic builds).
 #[unsafe(no_mangle)]

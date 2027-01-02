@@ -547,7 +547,8 @@ pub fn with_local_image<R>(
     let _errno = crate::errno::ErrnoGuard::save();
     // The maps reader avoids taking the dynamic loader's lock from a signal handler.
     let mut buffer = [0; PATH_MAX];
-    let mapping = find_mapping_for_ip(-1, ip, &mut buffer).ok_or(UnwindError::Unspecified)?;
+    let mapping =
+        system::local_mapping_with_path(ip, &mut buffer).ok_or(UnwindError::Unspecified)?;
     if mapping.path_truncated {
         return Err(UnwindError::NoMem);
     }

@@ -395,7 +395,9 @@ mod tests {
     use crate::{UnwAccessors, native::LocalSpace};
     use core::ptr;
 
-    static TEST_LOCAL_SPACE: LocalSpace = LocalSpace::new(UnwAccessors::empty());
+    static TEST_LOCAL_CACHE: reunwind_cabi_common::cache::RsCache =
+        reunwind_cabi_common::cache::RsCache::new();
+    static TEST_LOCAL_SPACE: LocalSpace = LocalSpace::new(UnwAccessors::empty(), &TEST_LOCAL_CACHE);
 
     unsafe extern "C" fn stub_remote_reg(
         _: UnwAddrSpacePtr,
@@ -411,10 +413,15 @@ mod tests {
         0
     }
 
-    static TEST_REMOTE_SPACE: LocalSpace = LocalSpace::new(UnwAccessors {
-        access_reg: Some(stub_remote_reg),
-        ..UnwAccessors::empty()
-    });
+    static TEST_REMOTE_CACHE: reunwind_cabi_common::cache::RsCache =
+        reunwind_cabi_common::cache::RsCache::new();
+    static TEST_REMOTE_SPACE: LocalSpace = LocalSpace::new(
+        UnwAccessors {
+            access_reg: Some(stub_remote_reg),
+            ..UnwAccessors::empty()
+        },
+        &TEST_REMOTE_CACHE,
+    );
 
     fn make_local_cursor(uc: &mut [u32; 25]) -> UnwCursor {
         let mut cursor = UnwCursor::default();

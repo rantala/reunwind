@@ -1,0 +1,103 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Copyright (c) 2027 Tommi Rantala <tt.rantala@gmail.com>
+
+name: Benchmarks
+
+# Weekly Criterion snapshots on x86-64 and AArch64, plus optional manual
+# same-runner A/B comparisons via workflow_dispatch.
+on:
+  schedule:
+    - cron: '37 5 * * 1'
+  workflow_dispatch:
+    inputs:
+      baseline_rev:
+        description: Optional Git revision for same-runner A/B comparison
+        required: false
+        default: ''
+        type: string
+      quick:
+        description: Forward --quick to Criterion
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  bench:
+    name: Crate benchmarks (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86-64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Speed up scratch I/O
+        run: ./scripts/ci-fast-io.sh target
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Run Criterion crate benchmarks
+        env:
+          RUSTUP_TOOLCHAIN: stable
+          ARCH_NAME: ${{ matrix.arch }}
+          BASELINE_REV: ${{ inputs.baseline_rev }}
+          QUICK_MODE: ${{ inputs.quick }}
+        run: |
+          out="$RUNNER_TEMP/bench-${ARCH_NAME}.json"
+          summary="$RUNNER_TEMP/bench-${ARCH_NAME}.md"
+          args=(--cpu 0 --markdown --save "$out")
+          if [[ $QUICK_MODE == true ]]; then
+              args+=(--quick)
+          fi
+          if [[ -n $BASELINE_REV ]]; then
+              resolved_rev=$(git rev-parse --verify --quiet --end-of-options "${BASELINE_REV}^{commit}" || true)
+              if [[ -z $resolved_rev ]]; then
+                  fetch_ref=${BASELINE_REV#origin/}
+                  if git fetch --depth=1 origin -- "$fetch_ref"; then
+                      resolved_rev=$(git rev-parse --verify --quiet 'FETCH_HEAD^{commit}' || true)
+                  fi
+              fi
+              if [[ -z $resolved_rev ]]; then
+                  git fetch --unshallow origin || true
+                  resolved_rev=$(git rev-parse --verify --end-of-options "${BASELINE_REV}^{commit}")
+              fi
+              args+=(--baseline-rev "$resolved_rev" --threshold 25 --min-delta-ns 2.0)
+              status=0
+              python3 scripts/bench-crates.py "${args[@]}" >"$summary" || status=$?
+              if [[ -s $summary ]]; then
+                  cat "$summary"
+                  cat "$summary" >>"$GITHUB_STEP_SUMMARY"
+              fi
+              if ((status != 0)); then
+                  if grep -q '^| Benchmark |' "$summary"; then
+                      echo "::warning::One or more benchmarks exceeded the 25% threshold against ${BASELINE_REV}."
+                  else
+                      exit "$status"
+                  fi
+              fi
+          else
+              python3 scripts/bench-crates.py "${args[@]}" >"$summary"
+              cat "$summary"
+              cat "$summary" >>"$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload benchmark snapshot
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: crate-benchmarks-${{ matrix.arch }}
+          path: ${{ runner.temp }}/bench-${{ matrix.arch }}.json
+          retention-days: 90

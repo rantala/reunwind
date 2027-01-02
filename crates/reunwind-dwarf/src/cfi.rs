@@ -191,20 +191,13 @@ impl RuleEntry {
             },
         }
     }
-
-    fn key(&self) -> u64 {
-        if self.kind == RuleKind::Vacant {
-            u64::MAX
-        } else {
-            u64::from(self.column)
-        }
-    }
 }
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 struct RegisterRules {
     entries: [RuleEntry; MAX_CFI_RULES],
+    len: u8,
 }
 
 impl RegisterRules {
@@ -212,13 +205,31 @@ impl RegisterRules {
     // initial row lives in constant storage even on the minimum toolchain.
     const EMPTY: Self = Self {
         entries: [RuleEntry::EMPTY; MAX_CFI_RULES],
+        len: 0,
     };
 
+    #[inline]
     fn find(&self, column: u64) -> Result<usize, usize> {
-        // Vacant entries sort after every DWARF column that fits in RuleEntry.
-        self.entries.binary_search_by_key(&column, RuleEntry::key)
+        let Ok(key) = u32::try_from(column) else {
+            return Err(usize::from(self.len));
+        };
+        let active = &self.entries[..usize::from(self.len)];
+        if active.len() <= 12 {
+            for (index, entry) in active.iter().enumerate() {
+                if entry.column >= key {
+                    return if entry.column == key {
+                        Ok(index)
+                    } else {
+                        Err(index)
+                    };
+                }
+            }
+            return Err(active.len());
+        }
+        active.binary_search_by_key(&key, |entry| entry.column)
     }
 
+    #[inline]
     fn get(&self, column: u64) -> RegRule {
         self.find(column)
             .map_or(RegRule::Default, |index| self.entries[index].rule())
@@ -226,24 +237,21 @@ impl RegisterRules {
 
     fn set(&mut self, column: u64, rule: RegRule) -> Result<(), UnwindError> {
         let key = u32::try_from(column).map_err(|_| UnwindError::BadFrame)?;
+        let len = usize::from(self.len);
         match (self.find(column), RuleEntry::new(key, rule)?) {
             (Ok(index), Some(entry)) => self.entries[index] = entry,
             (Ok(index), None) => {
-                let len = self
-                    .entries
-                    .partition_point(|entry| entry.kind != RuleKind::Vacant);
                 self.entries.copy_within(index + 1..len, index);
                 self.entries[len - 1] = RuleEntry::EMPTY;
+                self.len = (len - 1) as u8;
             }
             (Err(index), Some(entry)) => {
-                let len = self
-                    .entries
-                    .partition_point(|entry| entry.kind != RuleKind::Vacant);
                 if len == self.entries.len() {
                     return Err(UnwindError::BadFrame);
                 }
                 self.entries.copy_within(index..len, index + 1);
                 self.entries[index] = entry;
+                self.len = (len + 1) as u8;
             }
             (Err(_), None) => {}
         }
@@ -353,17 +361,18 @@ impl CfiRegState {
                 dst[payload + 8..payload + 16].copy_from_slice(&len.to_ne_bytes());
             }
         }
-        let regs_off = offset_of!(Self, regs);
-        // SAFETY: `RuleEntry` is `#[repr(C)]` without padding (`8 + 4 + 3 + 1 == 16`) and
-        // `RegisterRules` is `#[repr(C)]` holding `[RuleEntry; MAX_CFI_RULES]`, so every byte of
-        // `self.regs` is initialized. `dst` covers `size_of::<Self>()` writable bytes.
+        let entries_off = offset_of!(Self, regs) + offset_of!(RegisterRules, entries);
+        // SAFETY: `RuleEntry` is `#[repr(C)]` without padding (`8 + 4 + 3 + 1 == 16`), so every
+        // byte of `self.regs.entries` is initialized. Copying `entries` and writing `len`
+        // separately leaves `RegisterRules`'s trailing padding zeroed from `dst.fill(0)`.
         unsafe {
             core::ptr::copy_nonoverlapping(
-                (&raw const self.regs).cast::<u8>(),
-                dst.as_mut_ptr().add(regs_off),
-                size_of::<RegisterRules>(),
+                (&raw const self.regs.entries).cast::<u8>(),
+                dst.as_mut_ptr().add(entries_off),
+                size_of::<[RuleEntry; MAX_CFI_RULES]>(),
             );
         }
+        dst[offset_of!(Self, regs) + offset_of!(RegisterRules, len)] = self.regs.len;
         let ra_off = offset_of!(Self, return_addr_reg);
         dst[ra_off..ra_off + 8].copy_from_slice(&self.return_addr_reg.to_ne_bytes());
         dst[offset_of!(Self, addr_size)] = self.addr_size;
@@ -402,6 +411,7 @@ impl CfiRegState {
             let col_off = offset_of!(RuleEntry, column);
             let stride = size_of::<RuleEntry>();
             let mut seen_vacant = false;
+            let mut active_count = 0usize;
             let mut prev_col: Option<u32> = None;
             for i in 0..MAX_CFI_RULES {
                 let entry = base.add(entries_base + i * stride);
@@ -420,9 +430,13 @@ impl CfiRegState {
                         return false;
                     }
                     prev_col = Some(col);
+                    active_count += 1;
                 }
             }
-            true
+            let len = base
+                .add(offset_of!(Self, regs) + offset_of!(RegisterRules, len))
+                .read();
+            usize::from(len) == active_count
         }
     }
 
@@ -433,11 +447,10 @@ impl CfiRegState {
     }
 
     /// Iterate over explicitly specified rules in DWARF column order.
+    #[inline]
     pub fn reg_rules(&self) -> impl Iterator<Item = (u64, RegRule)> + '_ {
-        self.regs
-            .entries
+        self.regs.entries[..usize::from(self.regs.len)]
             .iter()
-            .take_while(|entry| entry.kind != RuleKind::Vacant)
             .map(|entry| (u64::from(entry.column), entry.rule()))
     }
 
@@ -2117,5 +2130,69 @@ mod tests {
         duplicate[entry1.start + col_off..entry1.start + col_off + 4]
             .copy_from_slice(&col0.to_ne_bytes());
         assert!(!check_unaligned(&duplicate));
+
+        // Invalid: `len` disagrees with the active prefix count.
+        let mut bad_len = [0u8; size_of::<CfiRegState>()];
+        sorted.write_raw_initialized(&mut bad_len);
+        let len_off = offset_of!(CfiRegState, regs) + offset_of!(RegisterRules, len);
+        bad_len[len_off] = 1;
+        assert!(!check_unaligned(&bad_len));
+        bad_len[len_off] = (MAX_CFI_RULES + 1) as u8;
+        assert!(!check_unaligned(&bad_len));
+    }
+
+    #[test]
+    fn register_rules_linear_and_binary_search_boundaries() {
+        let mut rules = RegisterRules::EMPTY;
+        // Insert out-of-order up to 12 (linear scan), then cross to 13 (binary search).
+        let cols_12 = [20u64, 4, 15, 0, 12, 8, 22, 2, 18, 6, 10, 14];
+        for (idx, &col) in cols_12.iter().enumerate() {
+            rules
+                .set(col, RegRule::Offset(-(idx as i64 * 8)))
+                .expect("within capacity");
+        }
+        assert_eq!(rules.len, 12);
+        assert_eq!(rules.get(0), RegRule::Offset(-24));
+        assert_eq!(rules.get(22), RegRule::Offset(-48));
+        assert_eq!(rules.get(1), RegRule::Default);
+
+        // Update existing entry below the threshold.
+        rules.set(10, RegRule::SameValue).unwrap();
+        assert_eq!(rules.len, 12);
+        assert_eq!(rules.get(10), RegRule::SameValue);
+
+        // Cross from 12 to 13 (binary search path).
+        rules.set(1, RegRule::Undefined).unwrap();
+        assert_eq!(rules.len, 13);
+        assert_eq!(rules.get(1), RegRule::Undefined);
+        assert_eq!(rules.get(0), RegRule::Offset(-24));
+        assert_eq!(rules.get(22), RegRule::Offset(-48));
+        assert_eq!(rules.get(13), RegRule::Default);
+
+        // Update existing entry above the threshold.
+        rules.set(18, RegRule::Register(3)).unwrap();
+        assert_eq!(rules.len, 13);
+        assert_eq!(rules.get(18), RegRule::Register(3));
+
+        // Remove an entry crossing back from 13 to 12.
+        rules.set(1, RegRule::Default).unwrap();
+        assert_eq!(rules.len, 12);
+        assert_eq!(rules.get(1), RegRule::Default);
+        assert_eq!(rules.get(18), RegRule::Register(3));
+
+        // Fill to MAX_CFI_RULES and verify the next distinct column fails.
+        let mut next = 100u64;
+        while usize::from(rules.len) < MAX_CFI_RULES {
+            rules.set(next, RegRule::Offset(-8)).unwrap();
+            next += 1;
+        }
+        assert_eq!(
+            rules.set(999, RegRule::Undefined),
+            Err(UnwindError::BadFrame)
+        );
+        assert_eq!(rules.get(999), RegRule::Default);
+        // Updating an existing entry still succeeds when full.
+        rules.set(100, RegRule::SameValue).unwrap();
+        assert_eq!(rules.get(100), RegRule::SameValue);
     }
 }

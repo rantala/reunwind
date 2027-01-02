@@ -33,7 +33,9 @@ jobs:
       - name: Install Rust 1.88.0
         run: rustup toolchain install 1.88.0 --profile minimal
       - name: Build the locked workspace
-        run: cargo +1.88.0 build --workspace --locked
+        run: |
+          cargo +1.88.0 build --workspace --locked
+          cargo +1.88.0 check --workspace --benches --locked
       - name: Check release unwinding and signal-stack use
         env:
           RUSTUP_TOOLCHAIN: 1.88.0
@@ -70,6 +72,12 @@ jobs:
           FREEBSD_TARGET=aarch64-unknown-freebsd ./scripts/check-freebsd.sh
       - name: Run workspace tests and doctests
         run: cargo test --workspace --locked
+      - name: Smoke-check the Criterion benchmark driver
+        run: |
+          python3 scripts/bench-crates.py \
+              -p reunwind-dwarf --filter decode_uleb_sleb --quick --markdown \
+              --save "$RUNNER_TEMP/bench-smoke.json"
+          test -s "$RUNNER_TEMP/bench-smoke.json"
       - name: Verify the Cargo archives
         run: ./scripts/verify-packages.sh
       - name: Build workspace documentation

@@ -36,8 +36,14 @@ pub struct SyncAddrSpacePtr(pub UnwAddrSpacePtr);
 // SAFETY: Points to static local address space storage for the lifetime of the library.
 unsafe impl Sync for SyncAddrSpacePtr {}
 
+static LOCAL_RS_CACHE: reunwind_arch_x86_64::RsCache = reunwind_arch_x86_64::RsCache::new();
+
+#[cfg(not(unwind_step_trace))]
+static LOCAL_FAST_TRACE: reunwind_arch_x86_64::FastTraceCache =
+    reunwind_arch_x86_64::FastTraceCache::new();
+
 static LOCAL_ADDR_SPACE_STORAGE: SyncAddrSpace = SyncAddrSpace(UnsafeCell::new(
-    UnwAddrSpace::new_local(local::local_accessors()),
+    UnwAddrSpace::new_local(local::local_accessors(), &LOCAL_RS_CACHE),
 ));
 
 /// Public pointer to the local address space (`unw_local_addr_space` under `UNW_LOCAL_ONLY`).
@@ -101,6 +107,11 @@ pub unsafe extern "C" fn unw_backtrace(_buffer: *mut *mut c_void, _size: c_int) 
     core::arch::naked_asm!(
         ".subsection 1",
         ".cfi_startproc",
+        // Capture caller RIP, RSP, and RBP (AMD64 psABI v1.0 §3.2.1, §3.2.3) so the fast path
+        // skips `memset(1024)` and `getcontext_x86_64` without leaving a frame behind.
+        "mov rdx, [rsp]",
+        "lea rcx, [rsp + 8]",
+        "mov r8, rbp",
         "jmp {walk}",
         ".cfi_endproc",
         ".subsection 2",
@@ -112,9 +123,32 @@ pub unsafe extern "C" fn unw_backtrace(_buffer: *mut *mut c_void, _size: c_int) 
 //
 // FreeBSD's <execinfo.h> declares backtrace(3) with a size_t result, so fill the whole return
 // register. Callers that expect an int read its low half (AMD64 psABI §3.2.3).
-unsafe extern "C" fn walk_backtrace(buffer: *mut *mut c_void, size: c_int) -> isize {
+#[cfg_attr(unwind_step_trace, allow(unused_variables))]
+unsafe extern "C" fn walk_backtrace(
+    buffer: *mut *mut c_void,
+    size: c_int,
+    caller_rip: u64,
+    caller_rsp: u64,
+    caller_rbp: u64,
+) -> isize {
     if buffer.is_null() || size <= 0 {
         return 0;
+    }
+    #[cfg(not(unwind_step_trace))]
+    // SAFETY: Caller provides `buffer` with `size` writable slots; `LOCAL_ADDR_SPACE_STORAGE`
+    // and `LOCAL_FAST_TRACE` are static.
+    if let Some(count) = unsafe {
+        local::fast_backtrace_from_caller(
+            LOCAL_ADDR_SPACE_STORAGE.0.get(),
+            &LOCAL_FAST_TRACE,
+            buffer,
+            size,
+            caller_rip,
+            caller_rsp,
+            caller_rbp,
+        )
+    } {
+        return count as isize;
     }
     let mut uc = local::LocalUcontextBuf::zeroed();
     // SAFETY: `uc` is 1024-byte aligned storage for `ucontext_t`; capturing
@@ -124,7 +158,7 @@ unsafe extern "C" fn walk_backtrace(buffer: *mut *mut c_void, size: c_int) -> is
     }
     // SAFETY: Caller provides `buffer` with `size` writable slots; `LOCAL_ADDR_SPACE_STORAGE` is static.
     let count = unsafe {
-        local::backtrace_skip_first(
+        local::backtrace_skip_first_slow(
             LOCAL_ADDR_SPACE_STORAGE.0.get(),
             buffer,
             size,

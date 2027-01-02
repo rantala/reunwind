@@ -5,6 +5,16 @@
 
 use core::ffi::{CStr, c_char, c_void};
 use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+/// Remember a kernel-wide `ENOTTY` for non-build-ID `PROCMAP_QUERY` (Linux < 6.11).
+/// Never cache `ENOSYS` (commonly returned by per-thread seccomp filters) or suppress
+/// build-ID queries required by `deleted_image`.
+static PROCMAP_QUERY_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+
+fn should_cache_procmap_unsupported(err: libc::c_int, has_build_id: bool) -> bool {
+    !has_build_id && err == libc::ENOTTY
+}
 
 pub(super) use super::deleted::resolve as deleted_image;
 use super::open::{Fd, TaskFiles};
@@ -67,6 +77,10 @@ pub(super) fn query_mapping_id(
     path: &mut [u8],
     id: &mut [u8],
 ) -> Option<(MapMatch, usize)> {
+    let has_build_id = !id.is_empty();
+    if !has_build_id && PROCMAP_QUERY_UNSUPPORTED.load(Ordering::Relaxed) {
+        return None;
+    }
     let _errno = crate::errno::ErrnoGuard::save();
     let mut proc_path = [0; 40];
     let pathname = format_proc_maps_path(pid, &mut proc_path)?;
@@ -75,13 +89,14 @@ pub(super) fn query_mapping_id(
     if fd < 0 {
         return None;
     }
+    let cap = path.len().min(PATH_MAX);
     let mut query = ProcmapQuery {
         size: size_of::<ProcmapQuery>() as u64,
         query_addr: ip,
-        name_size: path.len().min(PATH_MAX) as u32,
+        name_size: cap as u32,
         // Linux UAPI linux/fs.h, procmap_query: omit both fields for
         // identity-only queries. Even an empty slice has a non-null pointer.
-        name_addr: if path.is_empty() {
+        name_addr: if cap == 0 {
             0
         } else {
             path.as_mut_ptr() as usize as u64
@@ -104,15 +119,25 @@ pub(super) fn query_mapping_id(
             break rc;
         }
     };
+    let err = if rc != 0 { crate::errno::errno() } else { 0 };
     // SAFETY: fd was opened above and is no longer in use.
     unsafe { sys::close(fd) };
-    if rc != 0 || !(query.start..query.end).contains(&ip) {
+    if rc != 0 {
+        if should_cache_procmap_unsupported(err, has_build_id) {
+            PROCMAP_QUERY_UNSUPPORTED.store(true, Ordering::Relaxed);
+        }
+        return None;
+    }
+    if PROCMAP_QUERY_UNSUPPORTED.load(Ordering::Relaxed) {
+        PROCMAP_QUERY_UNSUPPORTED.store(false, Ordering::Relaxed);
+    }
+    if !(query.start..query.end).contains(&ip) {
         return None;
     }
     // Linux UAPI PROCMAP_QUERY returns a complete NUL-terminated name or
-    // ENAMETOOLONG. On error remote_mapping retries through the streaming maps reader.
+    // ENAMETOOLONG. On error callers retry through the streaming maps reader.
     let path_len = query.name_size.saturating_sub(1) as usize;
-    if !path.is_empty() {
+    if cap > 0 {
         *path.get_mut(path_len)? = 0;
     }
     Some((
@@ -613,6 +638,24 @@ pub unsafe fn find_mapping_for_ip_raw(
     if path.is_null() || len > isize::MAX as usize {
         return None;
     }
+    if len > 0 {
+        // Stage through a zeroed buffer so tools that do not model PROCMAP_QUERY
+        // (such as Valgrind 3.26.0) still see initialized bytes copied to `path`.
+        let mut tmp = [0u8; 512];
+        let cap = len.min(tmp.len());
+        if let Some(m) = query_mapping(pid, ip, &mut tmp[..cap])
+            && m.path_len < len
+            && !tmp[..m.path_len].contains(&b'\n')
+        {
+            // SAFETY: Caller guarantees `len` writable bytes at `path`, and `tmp` is a disjoint
+            // initialized stack buffer of `cap >= m.path_len + 1` bytes.
+            unsafe {
+                core::ptr::copy_nonoverlapping(tmp.as_ptr(), path.cast(), m.path_len);
+                path.add(m.path_len).write(0);
+            }
+            return Some(m);
+        }
+    }
     // SAFETY: The caller guarantees writable storage. MaybeUninit makes no
     // assumption about the old contents or the bytes after the terminator.
     let out = unsafe { core::slice::from_raw_parts_mut(path.cast::<MaybeUninit<u8>>(), len) };
@@ -621,6 +664,15 @@ pub unsafe fn find_mapping_for_ip_raw(
 
 pub(super) fn local_mapping(ip: u64) -> Option<MapMatch> {
     query_mapping(-1, ip, &mut []).or_else(|| find_mapping_for_ip(-1, ip, &mut []))
+}
+
+pub(super) fn local_mapping_with_path(ip: u64, path: &mut [u8]) -> Option<MapMatch> {
+    if !path.is_empty()
+        && let Some(m) = query_mapping(-1, ip, path)
+    {
+        return Some(m);
+    }
+    find_mapping_for_ip(-1, ip, path)
 }
 
 /// Pass the offset-zero mappings of the file of `code` to `inspect` until it accepts one.
@@ -915,5 +967,15 @@ mod tests {
             .lookup_symbol(addr, load_off)
             .expect("should resolve own test symbol");
         assert!(!sym.name.is_empty());
+    }
+
+    #[test]
+    fn procmap_negative_cache_only_caches_enotty_without_build_id() {
+        assert!(should_cache_procmap_unsupported(libc::ENOTTY, false));
+        assert!(!should_cache_procmap_unsupported(libc::ENOTTY, true));
+        assert!(!should_cache_procmap_unsupported(libc::ENOSYS, false));
+        assert!(!should_cache_procmap_unsupported(libc::ENOSYS, true));
+        assert!(!should_cache_procmap_unsupported(libc::EPERM, false));
+        assert!(!should_cache_procmap_unsupported(libc::EINVAL, false));
     }
 }

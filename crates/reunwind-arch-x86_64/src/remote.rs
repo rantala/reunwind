@@ -532,8 +532,8 @@ impl RemoteCursor {
 ///
 /// `cursor` must be a valid initialized cursor.
 pub unsafe fn resume(cursor: *mut UnwCursor) -> c_int {
-    // SAFETY: The caller keeps the initialized cursor readable for this borrow.
-    let c = match unsafe { RemoteCursor::from_raw(cursor) } {
+    // SAFETY: The caller grants exclusive access to the initialized cursor.
+    let c = match unsafe { RemoteCursor::from_raw_mut(cursor) } {
         Ok(c) => c,
         Err(e) => return e.to_c_return(),
     };
@@ -627,8 +627,8 @@ pub unsafe extern "C" fn set_fpreg_by_ptr(
     if valp.is_null() {
         return UnwindError::Invalid.to_c_return();
     }
-    // SAFETY: The caller keeps the initialized cursor readable for this borrow.
-    let c = match unsafe { RemoteCursor::from_raw(cursor) } {
+    // SAFETY: The caller grants exclusive access to the initialized cursor.
+    let c = match unsafe { RemoteCursor::from_raw_mut(cursor) } {
         Ok(c) => c,
         Err(e) => return e.to_c_return(),
     };
@@ -671,8 +671,8 @@ pub unsafe fn get_save_loc_for_namespace(
     if locp.is_null() {
         return UnwindError::Invalid.to_c_return();
     }
-    // SAFETY: The caller keeps the initialized cursor readable for this borrow.
-    let c = match unsafe { RemoteCursor::from_raw(cursor) } {
+    // SAFETY: The caller grants exclusive access to the initialized cursor.
+    let c = match unsafe { RemoteCursor::from_raw_mut(cursor) } {
         Ok(c) => c,
         Err(e) => return e.to_c_return(),
     };
@@ -1103,15 +1103,175 @@ fn with_frame_cfi<R>(
     }
 }
 
+struct LocalWindowMem<'a>(&'a core::cell::Cell<reunwind_os::mem_validate::PageReadWindow<128>>);
+
+impl MemoryAccess for LocalWindowMem<'_> {
+    fn byte_order(&self) -> reunwind_core::ByteOrder {
+        reunwind_core::ByteOrder::NATIVE
+    }
+
+    fn read_u8(&self, addr: u64) -> Result<u8, UnwindError> {
+        let mut buf = [0u8; 1];
+        self.read_bytes(addr, &mut buf)?;
+        Ok(buf[0])
+    }
+
+    fn read_u16(&self, addr: u64) -> Result<u16, UnwindError> {
+        let mut buf = [0u8; 2];
+        self.read_bytes(addr, &mut buf)?;
+        Ok(u16::from_ne_bytes(buf))
+    }
+
+    fn read_u32(&self, addr: u64) -> Result<u32, UnwindError> {
+        let mut buf = [0u8; 4];
+        self.read_bytes(addr, &mut buf)?;
+        Ok(u32::from_ne_bytes(buf))
+    }
+
+    fn read_u64(&self, addr: u64) -> Result<u64, UnwindError> {
+        let mut buf = [0u8; 8];
+        self.read_bytes(addr, &mut buf)?;
+        Ok(u64::from_ne_bytes(buf))
+    }
+
+    fn read_bytes(&self, addr: u64, out: &mut [u8]) -> Result<(), UnwindError> {
+        let mut w = self.0.get();
+        let ok = w.read_bytes(addr, out);
+        self.0.set(w);
+        ok.then_some(()).ok_or(UnwindError::Invalid)
+    }
+}
+
+struct LocalWindowRegs<'a> {
+    cursor: &'a RemoteCursor,
+    window: &'a core::cell::Cell<reunwind_os::mem_validate::PageReadWindow<128>>,
+}
+
+impl LocalWindowRegs<'_> {
+    fn read_loc(&self, loc: RegLoc) -> Result<u64, UnwindError> {
+        match loc {
+            RegLoc::Null => Err(UnwindError::BadReg),
+            RegLoc::Val(v) => Ok(v),
+            RegLoc::Mem(addr) => {
+                let mut w = self.window.get();
+                let val = w.read_u64(addr).ok_or(UnwindError::Invalid);
+                self.window.set(w);
+                val
+            }
+            RegLoc::Reg(regnum) => {
+                if let Some(&offset) = usize::try_from(regnum)
+                    .ok()
+                    .and_then(|i| REG_OFFSETS.get(i))
+                    && !self.cursor.as_arg.is_null()
+                {
+                    let addr = (self.cursor.as_arg as usize as u64).wrapping_add(offset);
+                    let mut w = self.window.get();
+                    let val = w.read_u64(addr).ok_or(UnwindError::Invalid);
+                    self.window.set(w);
+                    return val;
+                }
+                self.cursor.read_loc(loc)
+            }
+        }
+    }
+}
+
+impl RegisterReader for LocalWindowRegs<'_> {
+    fn read_dwarf_reg(&self, dwarf_reg: u64) -> Result<u64, UnwindError> {
+        self.read_loc(self.cursor.column_loc(dwarf_reg))
+    }
+}
+
 fn apply_cfi_step(
     c: &mut RemoteCursor,
     cfi: &CfiRegState,
     expressions: Option<&dyn MemoryAccess>,
 ) -> Result<bool, UnwindError> {
     // SAFETY: `c.as_ptr` is valid and non-null.
-    let target_mem = unsafe { AccessorMemory::from_addr_space(c.as_ptr, c.as_arg) }?;
-    let unwind_data = expressions.unwrap_or(&target_mem);
-    let rules = FrameRules::new(cfi, unwind_data, &target_mem, c, &c.locs)?
+    let use_local_window = unsafe {
+        (*c.as_ptr).is_local && crate::local::uses_stock_local_mem_and_reg(&(*c.as_ptr).accessors)
+    };
+    let (outcome, next_extended) = if use_local_window {
+        let window = core::cell::Cell::new(reunwind_os::mem_validate::PageReadWindow::<128>::new());
+        let mem = LocalWindowMem(&window);
+        let regs = LocalWindowRegs {
+            cursor: c,
+            window: &window,
+        };
+        let unwind_data = expressions.unwrap_or(&mem);
+        let outcome = compute_cfi_step(c, cfi, unwind_data, &mem, &regs, |loc| regs.read_loc(loc));
+        let next_extended = match &outcome {
+            Ok(Some(adv)) if adv.need_extended => {
+                Some(compute_extended(c, cfi, unwind_data, &mem)?)
+            }
+            _ => None,
+        };
+        (outcome, next_extended)
+    } else {
+        // SAFETY: `c.as_ptr` is valid and non-null.
+        let target_mem = unsafe { AccessorMemory::from_addr_space(c.as_ptr, c.as_arg) }?;
+        let unwind_data = expressions.unwrap_or(&target_mem);
+        let outcome = compute_cfi_step(c, cfi, unwind_data, &target_mem, c, |loc| c.read_loc(loc));
+        let next_extended = match &outcome {
+            Ok(Some(adv)) if adv.need_extended => {
+                Some(compute_extended(c, cfi, unwind_data, &target_mem)?)
+            }
+            _ => None,
+        };
+        (outcome, next_extended)
+    };
+    match outcome? {
+        None => {
+            c.ip = 0;
+            Ok(false)
+        }
+        Some(adv) => {
+            if let Some(ext) = next_extended {
+                c.extended = ext;
+            }
+            if cfi.is_signal_frame {
+                c.sigcontext_addr = adv.sigcontext_addr;
+                c.saved_regs = u32::MAX;
+            } else if c.saved_regs != u32::MAX {
+                // Unspecified columns retain their incoming locations. Record
+                // explicit saves, including same_value, only on successful steps.
+                // A subsequent undefined rule leaves a Null location. Rules are
+                // sorted and R11 is the last scratch GPR (AMD64 psABI §3.6.2).
+                for (reg, _) in cfi.reg_rules() {
+                    if reg > X86_64Regnum::R11 as u64 {
+                        break;
+                    }
+                    c.saved_regs |= 1 << reg;
+                }
+            }
+            c.locs = adv.locs;
+            c.cfa = adv.cfa;
+            c.ip = adv.ip;
+            c.use_prev_instr = u8::from(!cfi.is_signal_frame);
+            c.after_sigframe = u8::from(cfi.is_signal_frame);
+            c.null_call = adv.ip == 0;
+            Ok(true)
+        }
+    }
+}
+
+struct CfiStepAdvance {
+    locs: [RegLoc; NUM_REGS],
+    cfa: u64,
+    ip: u64,
+    need_extended: bool,
+    sigcontext_addr: u64,
+}
+
+fn compute_cfi_step(
+    c: &RemoteCursor,
+    cfi: &CfiRegState,
+    unwind_data: &dyn MemoryAccess,
+    target_mem: &dyn MemoryAccess,
+    registers: &dyn RegisterReader,
+    read_loc: impl Fn(RegLoc) -> Result<u64, UnwindError>,
+) -> Result<Option<CfiStepAdvance>, UnwindError> {
+    let rules = FrameRules::new(cfi, unwind_data, target_mem, registers, &c.locs)?
         .with_extra_columns(&c.extended, extended_index);
     let new_cfa = rules.cfa();
 
@@ -1139,16 +1299,13 @@ fn apply_cfi_step(
     let ra_loc = return_column.map_or(RegLoc::Null, |r| new_locs[r]);
 
     let new_ip = match ra_loc {
-        RegLoc::Null => {
-            c.ip = 0;
-            return Ok(false);
-        }
-        loc => c.read_loc(loc)?,
+        RegLoc::Null => return Ok(None),
+        loc => read_loc(loc)?,
     };
 
     // The frame-pointer heuristics take the CFA of an interrupted frame for its stack pointer.
     let new_cfa = if cfi.is_signal_frame && !context::SIGNAL_CFA_IS_SP {
-        c.read_loc(new_locs[X86_64Regnum::Rsp as usize])?
+        read_loc(new_locs[X86_64Regnum::Rsp as usize])?
     } else {
         new_cfa
     };
@@ -1160,8 +1317,7 @@ fn apply_cfi_step(
     // (commit 80cf9885) steps from a cursor that starts at a zero RIP, but ends a walk that
     // reaches it through the signal trampoline, so a crash handler sees no callers.
     if new_ip == 0 && !cfi.is_signal_frame {
-        c.ip = 0;
-        return Ok(false);
+        return Ok(None);
     }
 
     // A row that leaves both the IP and the CFA unchanged would make the caller loop on the
@@ -1175,9 +1331,8 @@ fn apply_cfi_step(
         new_locs[X86_64Regnum::Rip as usize] = ra_loc;
     }
 
-    if cfi.is_signal_frame || cfi.reg_rules().any(|(r, _)| extended_index(r).is_some()) {
-        step_extended(c, cfi, unwind_data, &target_mem)?;
-    }
+    let need_extended =
+        cfi.is_signal_frame || cfi.reg_rules().any(|(r, _)| extended_index(r).is_some());
 
     // If stepping through a signal trampoline (`'S'` augmentation), record the
     // `ucontext_t` address so `unw_resume` can restore the pre-signal mask.
@@ -1186,35 +1341,24 @@ fn apply_cfi_step(
     // ordinary frames leave the address untouched: resuming into a caller of the
     // interrupted frame still returns through that frame's `sigreturn`, which restores
     // the pre-signal mask together with the target frame's registers.
-    if cfi.is_signal_frame {
+    let sigcontext_addr = if cfi.is_signal_frame {
         let rip_slot = match new_locs[X86_64Regnum::Rip as usize] {
             RegLoc::Mem(addr) => Some(addr),
             _ => None,
         };
-        let rsp = c.read_loc(c.locs[X86_64Regnum::Rsp as usize]).ok();
-        c.sigcontext_addr = context::unwound_context(rsp, rip_slot);
-        c.saved_regs = u32::MAX;
-    } else if c.saved_regs != u32::MAX {
-        // Unspecified columns retain their incoming locations. Record
-        // explicit saves, including same_value, only on successful steps.
-        // A subsequent undefined rule leaves a Null location. Rules are
-        // sorted and R11 is the last scratch GPR (AMD64 psABI §3.6.2).
-        for (reg, _) in cfi.reg_rules() {
-            if reg > X86_64Regnum::R11 as u64 {
-                break;
-            }
-            c.saved_regs |= 1 << reg;
-        }
-    }
+        let rsp = read_loc(c.locs[X86_64Regnum::Rsp as usize]).ok();
+        context::unwound_context(rsp, rip_slot)
+    } else {
+        0
+    };
 
-    c.locs = new_locs;
-    c.cfa = new_cfa;
-    c.ip = new_ip;
-    c.use_prev_instr = u8::from(!cfi.is_signal_frame);
-    c.after_sigframe = u8::from(cfi.is_signal_frame);
-    c.null_call = new_ip == 0;
-
-    Ok(true)
+    Ok(Some(CfiStepAdvance {
+        locs: new_locs,
+        cfa: new_cfa,
+        ip: new_ip,
+        need_extended,
+        sigcontext_addr,
+    }))
 }
 
 fn extended_index(column: u64) -> Option<usize> {
@@ -1227,12 +1371,12 @@ fn extended_index(column: u64) -> Option<usize> {
 ///
 /// `#[inline(never)]` keeps the copy off the stack of the steps that do not need it.
 #[inline(never)]
-fn step_extended(
-    c: &mut RemoteCursor,
+fn compute_extended(
+    c: &RemoteCursor,
     cfi: &CfiRegState,
     unwind_data: &dyn MemoryAccess,
     target_mem: &dyn MemoryAccess,
-) -> Result<(), UnwindError> {
+) -> Result<ExtendedLocs, UnwindError> {
     let mut next = if cfi.is_signal_frame {
         // The handler may have changed them, and CFI for the trampoline does not describe the
         // XSAVE image in the signal frame.
@@ -1248,8 +1392,7 @@ fn step_extended(
             *slot = RegLoc::Null;
         }
     }
-    c.extended = next;
-    Ok(())
+    Ok(next)
 }
 
 /// Unwind through a signal frame (`ucontext_t` at `rsp + offset`) when `.eh_frame` lacks CFI.
@@ -1613,7 +1756,9 @@ mod tests {
 
     fn search_debug_frame(section: &mut [u64; 6], ip: u64) -> (c_int, UnwProcInfo) {
         // Model a remote provider that owns its host slice through lookup.
-        let mut space = crate::abi::UnwAddrSpace::new_local(UnwAccessors::empty());
+        static CACHE: reunwind_cabi_common::cache::RsCache =
+            reunwind_cabi_common::cache::RsCache::new();
+        let mut space = crate::abi::UnwAddrSpace::new_local(UnwAccessors::empty(), &CACHE);
         space.is_local = false;
         let mut di = UnwDynInfo {
             next: core::ptr::null_mut(),
@@ -1763,7 +1908,9 @@ mod tests {
 
     #[test]
     fn resume_installs_registers_after_frame_pointer_step() {
-        let mut space = crate::abi::UnwAddrSpace::new_local(resume_accessors());
+        static CACHE: reunwind_cabi_common::cache::RsCache =
+            reunwind_cabi_common::cache::RsCache::new();
+        let mut space = crate::abi::UnwAddrSpace::new_local(resume_accessors(), &CACHE);
         space.is_local = false;
         let caller_rbp = RESUME_STACK_BASE + 0x180;
         let return_ip = 0x401234;
@@ -1859,7 +2006,9 @@ mod tests {
                 Ok(u64::MAX)
             }
         }
-        let mut space = crate::abi::UnwAddrSpace::new_local(resume_accessors());
+        static CACHE: reunwind_cabi_common::cache::RsCache =
+            reunwind_cabi_common::cache::RsCache::new();
+        let mut space = crate::abi::UnwAddrSpace::new_local(resume_accessors(), &CACHE);
         space.is_local = false;
         let mut bank = ResumeBank {
             regs: [0; NUM_REGS],
@@ -1950,7 +2099,9 @@ mod tests {
         let mut acc = UnwAccessors::empty();
         acc.access_mem = Some(access_mem);
         acc.access_reg = Some(access_reg);
-        let mut space = crate::abi::UnwAddrSpace::new_local(acc);
+        static CACHE: reunwind_cabi_common::cache::RsCache =
+            reunwind_cabi_common::cache::RsCache::new();
+        let mut space = crate::abi::UnwAddrSpace::new_local(acc, &CACHE);
         space.is_local = false;
         let mem = core::cell::UnsafeCell::new(AlignedMem {
             bytes: core::array::from_fn(|i| 0xa0 + i as u8),
@@ -2029,7 +2180,9 @@ mod tests {
             UnwindError::NoInfo.to_c_return()
         }
         acc.find_proc_info = Some(no_info);
-        let mut space = crate::abi::UnwAddrSpace::new_local(acc);
+        static CACHE: reunwind_cabi_common::cache::RsCache =
+            reunwind_cabi_common::cache::RsCache::new();
+        let mut space = crate::abi::UnwAddrSpace::new_local(acc, &CACHE);
         space.is_local = false;
 
         // Case 1: signal-interrupted null call advances to caller and clears after_sigframe.

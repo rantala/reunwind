@@ -515,3 +515,54 @@ fn build_id_accepts_small_segment_and_section_alignments() {
     put_u32(&mut bytes, metadata_shdr(NOTE) + 32, 6);
     assert_eq!(Elf32File::parse(&bytes).unwrap().gnu_build_id(), None);
 }
+
+#[test]
+fn section_lookup_rejects_wrapping_offsets_and_invalid_shstrndx() {
+    let base = metadata_fixture();
+    let elf = Elf32File::parse(&base).unwrap();
+    let debuglink = elf.shdr(DEBUGLINK).unwrap();
+    assert_eq!(
+        elf.section_name(&debuglink),
+        Some(b".gnu_debuglink".as_slice())
+    );
+    assert!(elf.gnu_debuglink().is_some());
+
+    // Wrapping sh_offset + sh_size on .gnu_debuglink must yield no bytes.
+    let mut wrap_section = base;
+    put_u32(
+        &mut wrap_section,
+        metadata_shdr(DEBUGLINK) + 16,
+        u32::MAX - 15,
+    );
+    put_u32(&mut wrap_section, metadata_shdr(DEBUGLINK) + 20, 16);
+    let elf = Elf32File::parse(&wrap_section).unwrap();
+    assert!(elf.gnu_debuglink().is_none());
+
+    // Wrapping sh_offset + sh_size on .shstrtab must hide section names.
+    let mut wrap_strtab = base;
+    put_u32(&mut wrap_strtab, metadata_shdr(1) + 16, u32::MAX - 15);
+    put_u32(&mut wrap_strtab, metadata_shdr(1) + 20, 16);
+    let elf = Elf32File::parse(&wrap_strtab).unwrap();
+    assert_eq!(elf.section_name(&elf.shdr(DEBUGLINK).unwrap()), None);
+    assert!(elf.gnu_debuglink().is_none());
+
+    // Out-of-range e_shstrndx (== e_shnum) must hide section names.
+    let mut bad_shstrndx = base;
+    put_u16(&mut bad_shstrndx, 50, 10);
+    let elf = Elf32File::parse(&bad_shstrndx).unwrap();
+    assert_eq!(elf.section_name(&elf.shdr(DEBUGLINK).unwrap()), None);
+    assert!(elf.gnu_debuglink().is_none());
+
+    // Non-SHT_STRTAB .shstrtab must also hide section names.
+    let mut wrong_strtab_kind = base;
+    put_u32(&mut wrong_strtab_kind, metadata_shdr(1) + 4, SHT_PROGBITS);
+    let elf = Elf32File::parse(&wrong_strtab_kind).unwrap();
+    assert_eq!(elf.section_name(&elf.shdr(DEBUGLINK).unwrap()), None);
+    assert!(elf.gnu_debuglink().is_none());
+
+    // Zero-sized .debug_frame yields no range even when its file offset is in bounds.
+    let mut zero_debug_frame = elf_fixture();
+    put_u32(&mut zero_debug_frame, 0xc0 + 2 * 40 + 20, 0);
+    let elf = Elf32File::parse(&zero_debug_frame).unwrap();
+    assert_eq!(elf.debug_frame_range(), None);
+}

@@ -105,9 +105,11 @@ fn sysv_count(order: ByteOrder, bytes: &[u8], wide: bool) -> Option<usize> {
     usize::try_from(count).ok()
 }
 
-// GNU_HASH section format (above). Symbols in a bucket are consecutive.
-// Walk only the last nonempty bucket, so malformed bucket arrays cannot
-// cause repeated walks of the same chain. Only the bloom words are XLEN.
+// GNU_HASH section format (above). Hashed symbols in `.dynsym[symndx..]` are
+// sorted by bucket index, so non-empty buckets are strictly increasing and
+// symbols in each bucket are consecutive. Walk only the last nonempty bucket,
+// so malformed bucket arrays cannot cause repeated walks of the same chain.
+// Only the bloom words are XLEN.
 fn gnu_count(order: ByteOrder, bytes: &[u8], word: usize) -> Option<usize> {
     let buckets = usize::try_from(order.u32(bytes, 0)?).ok()?;
     let first = usize::try_from(order.u32(bytes, 4)?).ok()?;
@@ -120,10 +122,12 @@ fn gnu_count(order: ByteOrder, bytes: &[u8], word: usize) -> Option<usize> {
     let mut last = 0;
     for bucket in bytes.get(start..end)?.as_chunks::<4>().0 {
         let index = usize::try_from(order.u32(bucket, 0)?).ok()?;
-        if index != 0 && index < first {
-            return None;
+        if index != 0 {
+            if index < first || index <= last {
+                return None;
+            }
+            last = index;
         }
-        last = last.max(index);
     }
     if last == 0 {
         return Some(first);
@@ -272,5 +276,117 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn gnu_hash_validates_bucket_order_and_symndx_bound() {
+        // GNU_HASH format: nbuckets=2, symndx=5, maskwords=1, shift2=6, one bloom word.
+        let mut bytes = [0u8; 48];
+        let set32 = |data: &mut [u8], off: usize, val: u32| put(data, off, 4, val.into());
+        set32(&mut bytes, 0, 2);
+        set32(&mut bytes, 4, 5);
+        set32(&mut bytes, 8, 1);
+        set32(&mut bytes, 12, 6);
+        // Terminate every chain slot so bucket-order rejections cannot pass via
+        // an unterminated chain walk.
+        for off in [32, 36, 40, 44] {
+            set32(&mut bytes, off, 1);
+        }
+        // All-empty buckets (0, 0) yield symndx directly without walking chains.
+        assert_eq!(gnu_count(ByteOrder::Little, &bytes[..32], 8), Some(5));
+
+        // Valid sparse/increasing buckets (0, 5) and (5, 7).
+        set32(&mut bytes, 24, 0);
+        set32(&mut bytes, 28, 5);
+        assert_eq!(gnu_count(ByteOrder::Little, &bytes[..36], 8), Some(6));
+        set32(&mut bytes, 24, 5);
+        set32(&mut bytes, 28, 7);
+        assert_eq!(gnu_count(ByteOrder::Little, &bytes, 8), Some(8));
+
+        // Descending non-empty buckets (8, 5) must be rejected (without the
+        // order check, bucket 8 would resolve via chain slot 44 to Some(9)).
+        set32(&mut bytes, 24, 8);
+        set32(&mut bytes, 28, 5);
+        assert_eq!(gnu_count(ByteOrder::Little, &bytes, 8), None);
+
+        // Duplicate non-empty buckets (5, 5) must also be rejected.
+        set32(&mut bytes, 24, 5);
+        set32(&mut bytes, 28, 5);
+        assert_eq!(gnu_count(ByteOrder::Little, &bytes, 8), None);
+
+        // Non-empty bucket before symndx must be rejected even when a later
+        // bucket is >= symndx ((4, 5) would yield Some(6) without `index < first`).
+        set32(&mut bytes, 24, 0);
+        set32(&mut bytes, 28, 4);
+        assert_eq!(gnu_count(ByteOrder::Little, &bytes, 8), None);
+        set32(&mut bytes, 24, 4);
+        set32(&mut bytes, 28, 5);
+        assert_eq!(gnu_count(ByteOrder::Little, &bytes, 8), None);
+
+        // Zero buckets or non-power-of-two bloom word counts must be rejected.
+        // Place valid buckets and a terminated chain at the bloom=3 offset (40)
+        // so only `!bloom.is_power_of_two()` rejects it.
+        set32(&mut bytes, 24, 0);
+        set32(&mut bytes, 28, 5);
+        let mut bad_header = bytes;
+        set32(&mut bad_header, 0, 0);
+        assert_eq!(gnu_count(ByteOrder::Little, &bad_header, 8), None);
+        let mut zero_bloom = bytes;
+        set32(&mut zero_bloom, 8, 0);
+        assert_eq!(gnu_count(ByteOrder::Little, &zero_bloom, 8), None);
+        let mut bloom3 = [0u8; 56];
+        set32(&mut bloom3, 0, 2);
+        set32(&mut bloom3, 4, 5);
+        set32(&mut bloom3, 8, 3);
+        set32(&mut bloom3, 12, 6);
+        set32(&mut bloom3, 40, 0);
+        set32(&mut bloom3, 44, 5);
+        set32(&mut bloom3, 48, 1);
+        assert_eq!(gnu_count(ByteOrder::Little, &bloom3, 8), None);
+
+        // Unterminated chain must be rejected.
+        set32(&mut bytes, 32, 0);
+        assert_eq!(gnu_count(ByteOrder::Little, &bytes[..36], 8), None);
+
+        // 32-bit bloom words (word = 4) and big-endian tables follow the same rules.
+        let mut be32 = [0u8; 36];
+        for (off, val) in [
+            (0, 2u32),
+            (4, 5),
+            (8, 1),
+            (12, 6),
+            (20, 5),
+            (24, 6),
+            (28, 1),
+            (32, 1),
+        ] {
+            be32[off..off + 4].copy_from_slice(&val.to_be_bytes());
+        }
+        assert_eq!(gnu_count(ByteOrder::Big, &be32, 4), Some(7));
+        be32[20..24].copy_from_slice(&6u32.to_be_bytes());
+        be32[24..28].copy_from_slice(&5u32.to_be_bytes());
+        assert_eq!(gnu_count(ByteOrder::Big, &be32, 4), None);
+
+        // suffix() returns the file-backed tail and rejects the zero-filled
+        // .bss tail, addresses past mem_size, and file bytes beyond mem_size.
+        let image = [0xaa; 0x200];
+        let seg = LoadSegment {
+            vaddr: 0x1000,
+            mem_size: 0x200,
+            file_offset: 0,
+            file_size: 0x100,
+            flags: 4,
+        };
+        assert_eq!(suffix(&image, seg, 0x1000).map(<[u8]>::len), Some(0x100));
+        assert_eq!(suffix(&image, seg, 0x10ff).map(<[u8]>::len), Some(1));
+        assert_eq!(suffix(&image, seg, 0x1100), None);
+        assert_eq!(suffix(&image, seg, 0x1200), None);
+        let capped = LoadSegment {
+            mem_size: 0x80,
+            file_size: 0x100,
+            ..seg
+        };
+        assert_eq!(suffix(&image, capped, 0x107f).map(<[u8]>::len), Some(1));
+        assert_eq!(suffix(&image, capped, 0x1080), None);
     }
 }

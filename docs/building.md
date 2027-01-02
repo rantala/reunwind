@@ -54,6 +54,28 @@ those tools or an explicit reference, the script falls back to an
 installed library in legacy mode. See [documented deviations](deviations.md)
 for intentional differences.
 
+To check real x86-64 mold PLT entries, set `REUNWIND_MOLD` to the absolute
+path of mold 3.2 or newer. The live checks require `-z mark-plt` and a
+loader that rewrites marked entries. To repeat just the differential
+checks after staging the libraries, run
+
+```sh
+REUNWIND_MOLD=/path/to/mold ./scripts/diff-test.sh
+```
+
+The Ubuntu 26.04 CI job runs this check with mold 3.2.0 and glibc 2.43.
+The fixture samples every `.plt` entry after the resolver in two non-PIE
+executables. It checks each instruction in both ordinary entries and the
+canonical entry for `getpid`, whose address the fixture takes. In the
+executable linked with `-z mark-plt` it checks the direct jumps that
+glibc writes and any `ENDBR64` it preserves for indirect branch tracking.
+Both binaries also test the `.plt.got` jump for `puts` and the two
+instructions of a local IFUNC stub, with no frame pointer.
+The verifier requests low mappings so the targets fit relative jumps.
+If the loader leaves a marked entry indirect, the test fails. When
+`REUNWIND_MOLD` is unset, the verifier reports a skip for the live test
+and still runs the synthetic local and remote checks.
+
 Run all three configurations for the full ABI matrix. Separate target
 directories keep the release and GNU ld.bfd builds independent.
 

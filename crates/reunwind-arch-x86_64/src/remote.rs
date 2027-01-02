@@ -64,6 +64,9 @@ impl fallback::CodeMemory for AccessorMemory {
 /// an explicit stop.
 impl fallback::CodeMemory for StopWatch<'_> {
     fn byte(&self, addr: u64) -> Option<u8> {
+        // A second candidate (e.g. mold after a lazy PLT probe) must not
+        // call the accessor again after it requested a stop.
+        self.result().ok()?;
         self.read_u8(addr).ok()
     }
 }
@@ -870,8 +873,8 @@ pub unsafe fn get_elf_filename(
     rc
 }
 
-/// Return `1` for a local ELF PLT section or a recognized remote lazy
-/// binding stub, and `0` otherwise (`unw_is_plt_entry`).
+/// Return `1` for a local ELF PLT section or a recognized remote PLT
+/// stub, and `0` otherwise (`unw_is_plt_entry`).
 ///
 /// # Safety
 ///
@@ -886,7 +889,8 @@ pub unsafe fn is_plt_entry(cursor: *mut UnwCursor) -> c_int {
     if unsafe { !(*c.as_ptr).is_local } {
         // SAFETY: The initialized cursor retains its live accessor argument.
         return match unsafe { AccessorMemory::from_addr_space(c.as_ptr, c.as_arg) } {
-            Ok(mem) => c_int::from(fallback::is_lazy_plt_entry(&mem, c.ip)),
+            // DEVIATION(x86-64-mold-plt, AMD64 psABI §5.2): Include mold stubs.
+            Ok(mem) => c_int::from(fallback::is_plt_entry(&StopWatch::new(&mem), c.ip)),
             Err(_) => 0,
         };
     }
@@ -1315,7 +1319,7 @@ const DECODED_CALLEE_SAVED: [X86_64Regnum; 6] = [
 ///
 /// 0. the legacy vsyscall page ([`step_stack_return`]);
 /// 1. the system's signal trampoline, restored from its `ucontext_t`;
-/// 2. a lazy-binding PLT entry, whose return address is at the top of the stack;
+/// 2. a recognized PLT entry, whose return address is at the top of the stack;
 /// 3. for the first frame or one a signal interrupted, its epilogue or prologue
 ///    ([`step_decoded_frame`]);
 /// 4. an unreadable IP, reached by calling a bad pointer: the return address is at the top of
@@ -1340,7 +1344,8 @@ fn step_without_unwind_info(c: &mut RemoteCursor) -> Result<bool, UnwindError> {
     if let Some(offset) = trampoline {
         return step_signal_frame(c, offset);
     }
-    let plt = fallback::is_lazy_plt_entry(&mem, c.ip);
+    // DEVIATION(x86-64-mold-plt, AMD64 psABI §5.2): Step through mold stubs.
+    let plt = fallback::is_plt_entry(&mem, c.ip);
     mem.result()?;
     if plt {
         return step_stack_return(c, &mem);
@@ -1369,7 +1374,7 @@ fn step_without_unwind_info(c: &mut RemoteCursor) -> Result<bool, UnwindError> {
 /// (Linux `arch/x86/include/uapi/asm/vsyscall.h`, `Documentation/arch/x86/x86_64/mm.rst`).
 const VSYSCALL_PAGE: core::ops::Range<u64> = 0xffff_ffff_ff60_0000..0xffff_ffff_ff60_1000;
 
-/// Both a vsyscall leaf and a lazy PLT entry have the return address at the
+/// Both a vsyscall leaf and a recognized PLT entry have the return address at the
 /// incoming stack pointer (AMD64 psABI v1.0 §3.2.2 and §5.3.1).
 fn step_stack_return(c: &mut RemoteCursor, mem: &dyn MemoryAccess) -> Result<bool, UnwindError> {
     reunwind_core::FrameSource::StackTop.note();

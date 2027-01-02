@@ -20,6 +20,15 @@ process. For example, an i386 process recorded on x86-64 needs the
 For native x86-64 results see the [Ubuntu replay study](perf-ubuntu-replay.md).
 To measure CPU and memory use see [Benchmark perf replay](perf-benchmark.md).
 
+For x86-64 samples in a mold PLT entry, perf can read the original
+indirect jump from the executable even when glibc rewrote the live
+entry to a direct jump. Reunwind recognizes both forms, including
+canonical entries that begin with `ENDBR64`. It also recognizes mold's
+16-byte `.plt.got` stubs. A replay can therefore recover a caller that
+pinned libunwind misses
+([`x86-64-mold-plt`](deviations.md#x86-64-mold-plt-amd64-psabi-52)).
+To check the rewritten instruction itself, inspect the live process.
+
 ## Prepare the recording and reference
 
 1. On the recording system, collect user stacks with

@@ -174,9 +174,9 @@ a DSO with separate ELF header and code mappings. The verifier checks debug-fram
 the writable debug level, and the caller recovered after a registered DWARF
 table is replaced. Signal resume checks include inline and extended SVE
 records. Upstream fixtures exercise iterator reentry, failed lookups, signal
-frames, and LR fallback. The generic C fixtures unwind a remote stack through
-callbacks and compare local caller IPs and stack pointers with the local-only
-ABI.
+frames, SVE signal frames, and LR fallback. The generic C fixtures unwind a
+remote stack through callbacks and compare local caller IPs and stack pointers
+with the local-only ABI.
 
 With `abidw`, the verifier checks both SONAMEs and all defined exports
 against the pinned baselines (44 local and 38 generic). For static linkage, pass

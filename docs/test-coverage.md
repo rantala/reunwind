@@ -41,6 +41,27 @@ Across the whole production portion of each file, the tests hit
 1,076 of 1,148 and 513 of 569 lines respectively. These counts measure
 line coverage and exclude the test modules and C fixtures.
 
+## x86-64 PLT regression tests
+
+Run `cargo llvm-cov --locked -p reunwind-arch-x86_64 --lib --lcov -- plt`
+to measure the PLT decoder in [fallback.rs](../crates/reunwind-arch-x86_64/src/fallback.rs).
+On January 2, 2027, Rust 1.101.0 and cargo-llvm-cov 0.9.4 recorded hits on
+all 85 instrumented lines from `is_lazy_plt_entry` through `follows_plt_slot`.
+The tests change each byte of a mold entry and its resolver header in turn
+to distinguish fixed instructions and padding from variable operands.
+They also check truncation, canonical entries ending at a page boundary,
+rewritten jumps with and without `ENDBR64`, and every byte offset in
+ordinary, IFUNC and paired compact `.plt.got` blocks. A lone compact jump
+with zero fill needs a recognizable predecessor.
+
+The [C fixtures](test-fixtures.md) separately check the caller's registers,
+signal state, continued stepping through DWARF, accessor stops and retries.
+The remote fixture stops each read at every supported mold instruction,
+including reads of the resolver and adjacent entries. The query returns zero
+without another read, while a step reports `-UNW_ESTOPUNWIND`.
+Both operations can retry on the same cursor. Every resolver instruction
+and an unconfirmed jump must leave the frame-pointer walk intact.
+
 ## x86-64 with the C fixtures
 
 Run the combined check in Bash with `cargo-llvm-cov` and the matching

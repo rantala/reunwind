@@ -99,7 +99,8 @@ kernels and retain the existing paths where the interfaces are unavailable.
       table assigns no number to the shadow stack pointer, and
       upstream perf samples SSP without dumping the shadow stack;
       RISC-V Zicfiss has a register (`ssp`, CSR address 0x011 in
-      the RISC-V unprivileged ISA §34.2.2, hence DWARF column 4113
+      the RISC-V unprivileged ISA *Shadow Stack Pointer (`ssp`)* section,
+      `src/unpriv/cfi.adoc`, hence DWARF column 4113
       by the RISC-V psABI rule that a CSR's DWARF number is its CSR
       number plus 4096) but perf neither samples it nor dumps the
       shadow stack. In both cases (`shstk_ra` and `zicfiss` in

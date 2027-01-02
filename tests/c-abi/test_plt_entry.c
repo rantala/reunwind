@@ -4,7 +4,8 @@
 /* unw_is_plt_entry on an IFUNC stub that LLD places in .iplt
    (x86-64-plt-sections). Link with -fuse-ld=lld -no-pie, so that the
    address of an IFUNC is its stub in the executable. --pinned expects the
-   reference to recognize only a lazy binding stub. */
+   reference to recognize only a lazy binding stub. Also step from mold
+   .plt and .plt.got without CFI or a frame pointer (x86-64-mold-plt). */
 
 #define _GNU_SOURCE
 #include <assert.h>
@@ -12,6 +13,7 @@
 #include <string.h>
 
 #include "x86_64_context.h"
+#include "x86_64_mold_plt.h"
 
 static int implementation(void) { return 7; }
 __attribute__((used)) static int (*resolve(void))(void) { return implementation; }
@@ -27,6 +29,23 @@ static int is_plt(unw_word_t ip)
     return unw_is_plt_entry(&cursor);
 }
 
+static void check_step(unw_word_t ip, int pinned)
+{
+    unw_context_t context;
+    unw_cursor_t cursor;
+    unw_word_t slot = (unw_word_t)implementation, value;
+    assert(unw_getcontext(&context) == 0);
+    CONTEXT_REGS(&context)[REG_RIP] = ip;
+    CONTEXT_REGS(&context)[REG_RSP] = (unw_word_t)&slot;
+    CONTEXT_REGS(&context)[REG_RBP] = 0;
+    assert(unw_init_local2(&cursor, &context, UNW_INIT_SIGNAL_FRAME) == 0);
+    assert(unw_step(&cursor) == !pinned);
+    if (!pinned) {
+        assert(unw_get_reg(&cursor, UNW_REG_IP, &value) == 0 && value == slot);
+        assert(unw_get_reg(&cursor, UNW_REG_SP, &value) == 0 && value == (unw_word_t)(&slot + 1));
+    }
+}
+
 int main(int argc, char **argv)
 {
     int pinned = argc == 2 && !strcmp(argv[1], "--pinned");
@@ -34,5 +53,8 @@ int main(int argc, char **argv)
     assert(selected() == 7 && stub != body);
     assert(is_plt(stub) == !pinned);
     assert(is_plt(body) == 0);
+
+    for (size_t i = 0; i < MOLD_ENTRY_COUNT; ++i)
+        check_step((unw_word_t)mold_entries[i], pinned);
     return 0;
 }

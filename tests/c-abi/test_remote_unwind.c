@@ -60,12 +60,15 @@
  *  12. RBP frame-pointer fallback when no CFI is available.
  *  13. Zeroed ordinary return-address slot with CFI (mirroring x86-64 CET shstk_ra) stops
  *      cleanly without fabricating a caller from RBP.
- *  14. Vsyscall and lazy PLT entries: zero and unreadable return addresses, stack pointer
- *      overflow, and a return PC on a function boundary, where the next lookup uses the
- *      preceding byte while the cursor reports the actual return PC. A vsyscall frame steps
- *      to the return address at the top of the stack (`vsyscall-step-updates-ip`). Lazy PLT
+ *  14. Vsyscall, lazy PLT and mold PLT entries (x86-64-mold-plt): zero and unreadable
+ *      return addresses, stack pointer overflow and a return PC on a function boundary. Lookup
+ *      uses the preceding byte while the cursor reports the actual PC. A vsyscall frame steps
+ *      to the return address at the top of the stack (`vsyscall-step-updates-ip`). PLT
  *      classification is compared with stepping, and repeated pops report the final RBX
- *      save (`x86-64-last-pop`).
+ *      save (`x86-64-last-pop`). A signal interrupting a mold stub returns through the PLT
+ *      to the caller's CFI. PLT0 and unconfirmed jumps leave the frame-pointer walk
+ *      intact. Stopped queries at every supported mold .plt and .plt.got instruction
+ *      return zero and can retry without losing the frame.
  *  15. FP register requests are rejected before either accessor is invoked.
  *  16. Rejected and repeated IP writes to the live RIP register and a stack return word,
  *      checking both the cursor and the backing storage after each attempt, including the
@@ -103,6 +106,7 @@
 
 #include "asan.h"
 #include "x86_64_context.h"
+#include "x86_64_mold_plt.h"
 
 #ifdef __FreeBSD__
 /* getcontext(2) is a system call. Its context is inside libsys's stub, whose frame is gone
@@ -982,22 +986,33 @@ static void test_leaf_fallbacks(void) {
         0xff, 0x25, 0, 0, 0, 0, 0x68, 0, 0, 0, 0, 0xe9, 0, 0, 0, 0
     };
     /* Linux asm/vsyscall.h, VSYSCALL_ADDR. See vsyscall-step-updates-ip. */
-    const unw_word_t entries[] = {0xffffffffff600400ULL, (uintptr_t)plt};
-    for (size_t i = 0; i < sizeof(entries) / sizeof(entries[0]); ++i) {
+    const unw_word_t other[] = {0xffffffffff600400ULL, (uintptr_t)plt};
+    const size_t n_other = sizeof(other) / sizeof(other[0]);
+    for (size_t i = 0; i < n_other + MOLD_ENTRY_COUNT; ++i) {
+        const unw_word_t entry = i < n_other ? other[i] : (uintptr_t)mold_entries[i - n_other];
         unw_word_t slot = 0;
         struct remote_ctx ctx = {.force_no_cfi = true};
-        CONTEXT_REGS(&ctx.uc)[REG_RIP] = (greg_t)entries[i];
+        CONTEXT_REGS(&ctx.uc)[REG_RIP] = (greg_t)entry;
         CONTEXT_REGS(&ctx.uc)[REG_RSP] = (greg_t)(uintptr_t)&slot;
         unw_flush_cache(g_as, 0, 0);
         unw_cursor_t cursor;
         assert(unw_init_remote(&cursor, g_as, &ctx) == 0);
         assert(unw_step(&cursor) == 0);
 
-        if (entries[i] == (uintptr_t)plt) {
+        if (i != 0) {
             assert(unw_init_remote(&cursor, g_as, &ctx) == 0);
             assert(unw_is_plt_entry(&cursor) == 1);
         }
         slot = 0x3000;
+        if (i >= n_other) {
+            /* Deny the other word in the block. The IP itself must stay
+               readable or the bad-call-target fallback would apply. */
+            const unw_word_t block = entry & ~(unw_word_t)15;
+            ctx.unreadable_addr = entry < block + 8 ? block + 8 : block;
+            assert(unw_init_remote(&cursor, g_as, &ctx) == 0);
+            assert(unw_is_plt_entry(&cursor) == 0);
+            assert(unw_step(&cursor) == 0);
+        }
         ctx.unreadable_addr = (uintptr_t)&slot;
         assert(unw_init_remote(&cursor, g_as, &ctx) == 0);
         assert(unw_step(&cursor) == 0);
@@ -1007,6 +1022,11 @@ static void test_leaf_fallbacks(void) {
         assert(unw_step(&cursor) == 1);
         unw_word_t ip;
         assert(unw_get_reg(&cursor, UNW_REG_IP, &ip) == 0 && ip == 0x3000);
+        unw_word_t sp;
+        unw_save_loc_t ra;
+        assert(unw_get_reg(&cursor, UNW_REG_SP, &sp) == 0 && sp == (uintptr_t)(&slot + 1));
+        assert(unw_get_save_loc(&cursor, UNW_REG_IP, &ra) == 0);
+        assert(ra.type == UNW_SLT_MEMORY && ra.u.addr == (uintptr_t)&slot);
         /* Look up the call site even if the return PC starts another function. */
         ctx.stop_at_lookup = 0x2fff;
         assert(unw_step(&cursor) == -UNW_ESTOPUNWIND);
@@ -1017,6 +1037,90 @@ static void test_leaf_fallbacks(void) {
         assert(unw_init_remote(&cursor, g_as, &ctx) == 0);
         assert(unw_step(&cursor) == -UNW_EBADFRAME);
     }
+}
+
+/* x86-64-mold-plt: a signal interrupts a PLT call with RBP zero. The caller
+   has pushed RBX, so only its CFI can recover the next return address. */
+static void test_interrupted_plt(void) {
+    static const _Alignas(16) uint8_t trampoline[16] = {TRAMPOLINE};
+    unw_word_t stack[] = {
+        (uintptr_t)(shstk_ra_fixture_site + 1), 0x1234, (uintptr_t)(ordinary_row + 1), 0,
+    };
+    for (size_t i = 0; i < MOLD_ENTRY_COUNT; ++i) {
+        struct signal_frame saved = {0};
+        CONTEXT_REGS(&saved.uc)[REG_RIP] = (uintptr_t)mold_entries[i];
+        CONTEXT_REGS(&saved.uc)[REG_RSP] = (uintptr_t)stack;
+        CONTEXT_REGS(&saved.uc)[REG_RBX] = 0x5678;
+        struct remote_ctx ctx = {.force_no_cfi = true};
+        CONTEXT_REGS(&ctx.uc)[REG_RIP] = (uintptr_t)trampoline;
+        CONTEXT_REGS(&ctx.uc)[REG_RSP] = (uintptr_t)&saved;
+        unw_cursor_t c;
+        unw_word_t value;
+        unw_flush_cache(g_as, 0, 0);
+        assert(unw_init_remote(&c, g_as, &ctx) == 0);
+        assert(unw_step(&c) == 1 && unw_is_signal_frame(&c) > 0);
+        assert(unw_get_reg(&c, UNW_REG_IP, &value) == 0 && value == (uintptr_t)mold_entries[i]);
+        assert(unw_is_plt_entry(&c) == 1);
+        assert(unw_step(&c) == 1);
+        ctx.force_no_cfi = false;
+        assert(unw_is_signal_frame(&c) == 0);
+        assert(unw_get_reg(&c, UNW_REG_IP, &value) == 0 && value == stack[0]);
+        assert(unw_get_reg(&c, UNW_X86_64_RBX, &value) == 0 && value == 0x5678);
+        assert(unw_step(&c) == 1);
+        assert(unw_get_reg(&c, UNW_REG_IP, &value) == 0 && value == stack[2]);
+        assert(unw_get_reg(&c, UNW_REG_SP, &value) == 0 && value == (uintptr_t)&stack[3]);
+        assert(unw_get_reg(&c, UNW_X86_64_RBX, &value) == 0 && value == stack[1]);
+        assert(unw_step(&c) == 0);
+    }
+}
+
+/* A false PLT match would consume stack[0] instead of the frame-pointer record. */
+static void check_non_plt_frame(const uint8_t *ip, const uint8_t *unreadable) {
+    unw_word_t stack[6] = {0x1111, 0, (uintptr_t)&stack[4], 0x2222};
+    struct remote_ctx ctx = {
+        .force_no_cfi = true,
+        .short_read = unreadable != NULL,
+        .unreadable_addr = (uintptr_t)unreadable,
+    };
+    CONTEXT_REGS(&ctx.uc)[REG_RIP] = (uintptr_t)ip;
+    CONTEXT_REGS(&ctx.uc)[REG_RSP] = (uintptr_t)stack;
+    CONTEXT_REGS(&ctx.uc)[REG_RBP] = (uintptr_t)&stack[2];
+    unw_cursor_t c;
+    unw_word_t value;
+    assert(unw_init_remote(&c, g_as, &ctx) == 0);
+    assert(unw_is_plt_entry(&c) == 0);
+    assert(unw_step(&c) == 1);
+    assert(unw_get_reg(&c, UNW_REG_IP, &value) == 0 && value == stack[3]);
+    assert(unw_get_reg(&c, UNW_REG_SP, &value) == 0 && value == (uintptr_t)&stack[4]);
+}
+
+static void test_non_plt_frames(void) {
+    /* PLT0 changes the stack. Probe ENDBR64, both pushes and the final JMP. */
+    const unsigned offsets[] = {0, 4, 6, 12};
+    for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i)
+        check_non_plt_frame(mold_plt.resolver + offsets[i], NULL);
+
+    /* A padded JMP rel32 alone is ambiguous. Try a non-PLT predecessor and
+       a perf short read of either the preceding entry or the resolver. */
+    _Alignas(16) uint8_t code[2][16] = {0};
+    memcpy(code[1], mold_plt.rewritten, sizeof(code[1]));
+    check_non_plt_frame(code[1], NULL);
+    check_non_plt_frame(mold_plt.rewritten, mold_plt.indirect);
+    check_non_plt_frame(mold_plt.first, mold_plt.resolver);
+    check_non_plt_frame(mold_plt.canonical + 10, mold_plt.canonical);
+    check_non_plt_frame(mold_plt.ibt_direct + 4, mold_plt.canonical);
+
+    /* A damaged .plt.got stub, an isolated short jump and missing
+       evidence for either half of a compact pair must not pop the stack. */
+    memcpy(code[1], mold_got.ordinary, sizeof(code[1]));
+    code[1][15] = 0x90; /* Intel SDM Vol. 2: NOP instead of INT3 */
+    check_non_plt_frame(code[1], NULL);
+    memcpy(code[1], mold_got.last, sizeof(code[1]));
+    check_non_plt_frame(code[1], NULL);
+    check_non_plt_frame(mold_got.ifunc + 4, mold_got.ifunc + 8);
+    check_non_plt_frame(mold_got.pair, mold_got.pair + 8);
+    check_non_plt_frame(mold_got.pair + 8, mold_got.pair);
+    check_non_plt_frame(mold_got.last, mold_got.pair);
 }
 
 static void test_failed_cfi_step(void) {
@@ -2077,6 +2181,32 @@ static void check_stops(struct remote_ctx *ctx, unw_word_t caller) {
     }
 }
 
+/* Unlike unw_step, unw_is_plt_entry returns zero on an accessor stop.
+   The first rewritten entry needs both halves of PLT0. The indirect JMP
+   at +6 also starts like a lazy stub, so a stopped probe must not retry
+   the same read as part of a different pattern. */
+static void check_plt_query_stops(struct remote_ctx *ctx, unw_word_t caller) {
+    unw_cursor_t start;
+    assert(unw_init_remote(&start, g_as, ctx) == 0);
+    unw_cursor_t cursor = start;
+    ctx->calls = 0;
+    assert(unw_is_plt_entry(&cursor) == 1);
+    const unsigned calls = ctx->calls;
+    assert(calls > 0);
+    for (unsigned stop = 1; stop <= calls; ++stop) {
+        ctx->calls = 0;
+        ctx->stop_call = stop;
+        assert(unw_is_plt_entry(&cursor) == 0);
+        assert(ctx->calls == stop);
+        ctx->stop_call = 0;
+        check_same_frame(&cursor, &start);
+        assert(unw_is_plt_entry(&cursor) == 1);
+    }
+    unw_word_t ip;
+    assert(unw_step(&cursor) == 1);
+    assert(unw_get_reg(&cursor, UNW_REG_IP, &ip) == 0 && ip == caller);
+}
+
 static void test_fallback_stops(void) {
     /* Intel SDM Vol. 2: CALL rel32 ends at each return address. The odd
        addresses also check that instruction probes read aligned words. */
@@ -2116,6 +2246,11 @@ static void test_fallback_stops(void) {
     stack[0] = caller;
     FALLBACK_CTX(plt, text + 49);
     check_stops(&plt, caller);
+    for (size_t i = 0; i < MOLD_ENTRY_COUNT; ++i) {
+        FALLBACK_CTX(mold, mold_entries[i]);
+        check_stops(&mold, caller);
+        check_plt_query_stops(&mold, caller);
+    }
     FALLBACK_CTX(vsyscall, 0xffffffffff600400ULL);
     check_stops(&vsyscall, caller);
     FALLBACK_CTX(null_call, 0);
@@ -2252,6 +2387,8 @@ int main(void) {
     /* 4b. Step out of the legacy vsyscall page. */
     test_vsyscall_step();
     test_leaf_fallbacks();
+    test_interrupted_plt();
+    test_non_plt_frames();
     test_repeated_pop();
     test_page_edge_prologue();
     test_shstk_zeroed_return_slot();

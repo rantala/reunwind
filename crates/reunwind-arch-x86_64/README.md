@@ -42,6 +42,22 @@ damaged record prevents recovery, a verified match remains usable and a
 miss still allows the PLT and frame-pointer fallbacks. An explicit stop
 or a failure reading the primary candidate still propagates.
 
+Without CFI, a step at the `mov` or `jmp` of a mold x86-64 `.plt` entry
+can recover the return address from the top of the stack. Canonical
+entries for address-taken functions start with `ENDBR64`, which is also
+a valid sampling point. For a direct jump rewritten by glibc, with or
+without that prefix, the decoder checks the preceding slot or the
+resolver header. The resolver itself changes the stack and is outside
+this fallback.
+
+For mold 3.1 and 3.2 `.plt.got` entries, the decoder recognizes the
+indirect jump and, for IFUNCs, the preceding `ENDBR64`. It checks the
+whole aligned 16-byte block, including the trap padding. Older 8-byte
+entries need a matching pair in the block or, for a final entry with
+zero alignment fill, a preceding mold PLT entry or pair. An isolated
+short jump, for example in an older binary with one `.plt.got` entry
+and no `.plt`, is ambiguous and leaves the other fallbacks available.
+
 For a remote address space, supply `UnwAccessors` callbacks for target
 memory, registers, and metadata. Keep their context and the address space
 alive throughout the walk. Initialize an `UnwCursor` with

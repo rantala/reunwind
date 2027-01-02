@@ -1613,3 +1613,86 @@ fn lookup_and_section_scans_stay_linear_on_long_shared_string_tables() {
     assert_eq!(sym.offset, 0);
     assert_eq!(sym.name.len(), LONG_LEN);
 }
+
+#[test]
+fn section_lookup_rejects_wrapping_offsets_and_invalid_shstrndx() {
+    let shstrtab = b"\0.shstrtab\0.debug_frame\0";
+    let shnum = 3usize;
+    let shstr_off = ELF64_EHDR_SIZE as u64;
+    let frame_off = shstr_off + shstrtab.len() as u64;
+    let frame_len = 16u64;
+    let shoff = frame_off + frame_len;
+
+    let build = |debug_off: u64, debug_size: u64, str_off: u64, str_size: u64, shstrndx: u16| {
+        let mut img = vec![0u8; shoff as usize + shnum * ELF64_SHDR_SIZE];
+        img[0..4].copy_from_slice(&ELF_MAGIC);
+        img[4] = ELFCLASS64;
+        img[5] = ELFDATA2LSB;
+        img[6] = EV_CURRENT;
+        put_u16(&mut img, 16, ET_DYN);
+        put_u16(&mut img, 18, 62);
+        put_u32(&mut img, 20, 1);
+        put_u64(&mut img, 40, shoff);
+        put_u16(&mut img, 52, ELF64_EHDR_SIZE as u16);
+        put_u16(&mut img, 58, ELF64_SHDR_SIZE as u16);
+        put_u16(&mut img, 60, shnum as u16);
+        put_u16(&mut img, 62, shstrndx);
+
+        img[shstr_off as usize..frame_off as usize].copy_from_slice(shstrtab);
+
+        let write_shdr = |img: &mut [u8], idx: usize, name: u32, kind: u32, off: u64, size: u64| {
+            let base = shoff as usize + idx * ELF64_SHDR_SIZE;
+            put_u32(img, base, name);
+            put_u32(img, base + 4, kind);
+            put_u64(img, base + 24, off);
+            put_u64(img, base + 32, size);
+        };
+        write_shdr(&mut img, 1, 1, SHT_STRTAB, str_off, str_size);
+        write_shdr(&mut img, 2, 11, SHT_PROGBITS, debug_off, debug_size);
+        img
+    };
+
+    let valid = build(frame_off, frame_len, shstr_off, shstrtab.len() as u64, 1);
+    let elf = Elf64File::parse(&valid).unwrap();
+    let found = elf.find_section_by_name(b".debug_frame").unwrap();
+    assert_eq!(found.sh_offset, frame_off);
+    assert!(elf.section_bytes(&found).is_some());
+
+    // Wrapping sh_offset + sh_size on .debug_frame must yield no file bytes.
+    let wrap_frame = build(u64::MAX - 63, 64, shstr_off, shstrtab.len() as u64, 1);
+    let elf = Elf64File::parse(&wrap_frame).unwrap();
+    let found = elf.find_section_by_name(b".debug_frame").unwrap();
+    assert!(elf.section_bytes(&found).is_none());
+    assert!(elf.debug_frame_range().is_none());
+
+    // Wrapping sh_offset + sh_size on .shstrtab must hide section names.
+    let wrap_str = build(frame_off, frame_len, u64::MAX - 63, 64, 1);
+    let elf = Elf64File::parse(&wrap_str).unwrap();
+    assert!(elf.find_section_by_name(b".debug_frame").is_none());
+
+    // Out-of-range e_shstrndx (== e_shnum) must hide section names.
+    let bad_shstrndx = build(
+        frame_off,
+        frame_len,
+        shstr_off,
+        shstrtab.len() as u64,
+        shnum as u16,
+    );
+    let elf = Elf64File::parse(&bad_shstrndx).unwrap();
+    assert!(elf.find_section_by_name(b".debug_frame").is_none());
+
+    // Non-SHT_STRTAB .shstrtab must also hide section names.
+    let mut wrong_strtab_kind = valid.clone();
+    put_u32(
+        &mut wrong_strtab_kind,
+        shoff as usize + ELF64_SHDR_SIZE + 4,
+        SHT_PROGBITS,
+    );
+    let elf = Elf64File::parse(&wrong_strtab_kind).unwrap();
+    assert!(elf.find_section_by_name(b".debug_frame").is_none());
+
+    // Zero-sized .debug_frame yields no range even when its file offset is in bounds.
+    let empty_frame = build(frame_off, 0, shstr_off, shstrtab.len() as u64, 1);
+    let elf = Elf64File::parse(&empty_frame).unwrap();
+    assert!(elf.debug_frame_range().is_none());
+}

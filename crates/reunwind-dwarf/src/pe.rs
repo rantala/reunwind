@@ -331,6 +331,82 @@ mod tests {
     }
 
     #[test]
+    fn pcrel_sleb128_negative_and_positive() {
+        // 0x7f as uleb128 is 127; as sleb128 it is -1.
+        // 0x78 is -8; [0x80, 0x7f] is -128; 0x28 is +40; [0x80, 0x01] is +128.
+        let buf = [0x7f, 0x78, 0x80, 0x7f, 0x28, 0x80, 0x01];
+        let mem = SliceMemory::new(0x2000, &buf);
+        let bases = PointerBases::new_64(None);
+        let end = Some(0x2000 + buf.len() as u64);
+
+        let mut addr = 0x2000;
+        assert_eq!(
+            read_encoded_pointer(&mem, &mut addr, end, DW_EH_PE_ULEB128, &bases),
+            Ok(Some(0x7f))
+        );
+        assert_eq!(addr, 0x2001);
+
+        let mut addr = 0x2000;
+        assert_eq!(
+            read_encoded_pointer(&mem, &mut addr, end, DW_EH_PE_SLEB128, &bases),
+            Ok(Some(u64::MAX))
+        );
+        assert_eq!(addr, 0x2001);
+
+        let mut addr = 0x2001;
+        assert_eq!(
+            read_encoded_pointer(
+                &mem,
+                &mut addr,
+                end,
+                DW_EH_PE_PCREL | DW_EH_PE_SLEB128,
+                &bases
+            ),
+            Ok(Some(0x2001 - 8))
+        );
+        assert_eq!(addr, 0x2002);
+
+        let mut addr = 0x2002;
+        assert_eq!(
+            read_encoded_pointer(
+                &mem,
+                &mut addr,
+                end,
+                DW_EH_PE_PCREL | DW_EH_PE_SLEB128,
+                &bases
+            ),
+            Ok(Some(0x2002 - 128))
+        );
+        assert_eq!(addr, 0x2004);
+
+        let mut addr = 0x2004;
+        assert_eq!(
+            read_encoded_pointer(
+                &mem,
+                &mut addr,
+                end,
+                DW_EH_PE_PCREL | DW_EH_PE_SLEB128,
+                &bases
+            ),
+            Ok(Some(0x2004 + 40))
+        );
+        assert_eq!(addr, 0x2005);
+
+        let mut addr = 0x2005;
+        assert_eq!(
+            read_encoded_pointer(
+                &mem,
+                &mut addr,
+                end,
+                DW_EH_PE_PCREL | DW_EH_PE_SLEB128,
+                &bases
+            ),
+            Ok(Some(0x2005 + 128))
+        );
+        assert_eq!(addr, 0x2007);
+    }
+
+    #[test]
     fn datarel_and_indirect() {
         // At 0x5000: sdata4 = +0x10 relative to data_base 0x5000 -> points to 0x5010
         // At 0x5010: target pointer 0xdead_beef_cafe_babe
@@ -407,5 +483,130 @@ mod tests {
             Err(UnwindError::BadFrame)
         );
         assert_eq!(addr, 0x1001);
+    }
+
+    #[test]
+    fn scalar_and_pointer_edge_encodings_and_bases() {
+        let mut buf = [0u8; 32];
+        buf[0..2].copy_from_slice(&0x1234u16.to_le_bytes());
+        buf[2..4].copy_from_slice(&(-16i16).to_le_bytes());
+        buf[4] = 0x00; // zero sleb128 (null relative displacement)
+        buf[5] = 0x7f; // -1 sleb128
+        buf[8..12].copy_from_slice(&0x10u32.to_le_bytes());
+        buf[16..20].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+        // Non-zero high word ensures a 32-bit indirect read only consumes 4 bytes.
+        buf[20..24].copy_from_slice(&0xcafe_babeu32.to_le_bytes());
+        let mem = SliceMemory::new(0x3000, &buf);
+
+        // read_encoded_scalar: omit, invalid addr_size, udata2, negative signed rejection, unknown format.
+        let mut addr = 0x3000;
+        assert_eq!(
+            read_encoded_scalar(&mem, &mut addr, Some(0x3020), DW_EH_PE_OMIT, 8),
+            Ok(None)
+        );
+        assert_eq!(
+            read_encoded_scalar(&mem, &mut addr, Some(0x3020), DW_EH_PE_UDATA2, 2),
+            Err(UnwindError::Invalid)
+        );
+        assert_eq!(
+            read_encoded_scalar(&mem, &mut addr, Some(0x3020), DW_EH_PE_UDATA2, 8),
+            Ok(Some(0x1234))
+        );
+        assert_eq!(addr, 0x3002);
+        assert_eq!(
+            read_encoded_scalar(&mem, &mut addr, Some(0x3020), DW_EH_PE_SDATA2, 8),
+            Err(UnwindError::BadFrame)
+        );
+        let mut addr = 0x3005;
+        assert_eq!(
+            read_encoded_scalar(&mem, &mut addr, Some(0x3020), DW_EH_PE_SLEB128, 8),
+            Err(UnwindError::BadFrame)
+        );
+        let mut addr = 0x3000;
+        assert_eq!(
+            read_encoded_scalar(&mem, &mut addr, Some(0x3020), 0x07, 8),
+            Err(UnwindError::BadVersion)
+        );
+
+        // read_encoded_pointer: invalid addr_size, zero relative displacement, textrel/funcrel, 32-bit indirect.
+        let bad_bases = PointerBases {
+            addr_size: 2,
+            ..PointerBases::default()
+        };
+        let mut addr = 0x3000;
+        assert_eq!(
+            read_encoded_pointer(&mem, &mut addr, Some(0x3020), DW_EH_PE_UDATA4, &bad_bases),
+            Err(UnwindError::Invalid)
+        );
+
+        let bases = PointerBases {
+            addr_size: 8,
+            text_base: Some(0x4000),
+            data_base: None,
+            func_base: Some(0x5000),
+        };
+        let mut addr = 0x3000;
+        assert_eq!(
+            read_encoded_pointer(
+                &mem,
+                &mut addr,
+                Some(0x3020),
+                DW_EH_PE_TEXTREL | DW_EH_PE_UDATA2,
+                &bases
+            ),
+            Ok(Some(0x5234))
+        );
+        assert_eq!(
+            read_encoded_pointer(
+                &mem,
+                &mut addr,
+                Some(0x3020),
+                DW_EH_PE_FUNCREL | DW_EH_PE_SDATA2,
+                &bases
+            ),
+            Ok(Some(0x5000 - 16))
+        );
+        // Encoded zero displacement in a relative encoding represents a null pointer.
+        assert_eq!(
+            read_encoded_pointer(
+                &mem,
+                &mut addr,
+                Some(0x3020),
+                DW_EH_PE_PCREL | DW_EH_PE_SLEB128,
+                &bases
+            ),
+            Ok(Some(0))
+        );
+        // Missing base yields Invalid.
+        let no_bases = PointerBases::new_64(None);
+        for enc in [
+            DW_EH_PE_TEXTREL | DW_EH_PE_UDATA2,
+            DW_EH_PE_DATAREL | DW_EH_PE_UDATA2,
+            DW_EH_PE_FUNCREL | DW_EH_PE_UDATA2,
+        ] {
+            let mut addr = 0x3000;
+            assert_eq!(
+                read_encoded_pointer(&mem, &mut addr, Some(0x3020), enc, &no_bases),
+                Err(UnwindError::Invalid)
+            );
+        }
+
+        // 32-bit indirect dereference reads a 4-byte target pointer.
+        let bases32 = PointerBases {
+            addr_size: 4,
+            data_base: Some(0x3000),
+            ..PointerBases::default()
+        };
+        let mut addr = 0x3008;
+        assert_eq!(
+            read_encoded_pointer(
+                &mem,
+                &mut addr,
+                Some(0x3020),
+                DW_EH_PE_DATAREL | DW_EH_PE_UDATA4 | DW_EH_PE_INDIRECT,
+                &bases32
+            ),
+            Ok(Some(0xdead_beef))
+        );
     }
 }

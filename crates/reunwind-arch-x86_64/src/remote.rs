@@ -6,7 +6,7 @@
 use core::ffi::{c_char, c_int, c_void};
 use core::mem::{align_of, size_of};
 
-use reunwind_cabi_common::x86_64_extended::ExtendedRegister;
+use reunwind_cabi_common::x86_64_extended::{COMPANION_RFLAGS, ExtendedRegister, RFLAGS_COLUMN};
 use reunwind_core::{MemoryAccess, StopWatch, UnwRegnum, UnwSaveLocType, UnwindError};
 use reunwind_dwarf::{CfiRegState, FrameRules, RegisterLocation as RegLoc, RegisterReader};
 use reunwind_os::maps::with_local_image;
@@ -28,6 +28,8 @@ const NUM_REGS: usize = 17;
 
 /// Locations of the opmask and APX registers, which have no public number.
 type ExtendedLocs = [RegLoc; ExtendedRegister::COUNT];
+/// Slot index of DWARF column 49 (`%rflags`) in [`compute_extended`]'s scratch array.
+const RFLAGS_EXTRA_INDEX: usize = ExtendedRegister::COUNT;
 
 pub use reunwind_cabi_common::addr_space::{
     create_addr_space, destroy_addr_space, flush_cache, flush_cache_for_arch, get_accessors,
@@ -107,6 +109,9 @@ pub struct RemoteCursor {
     locs: [RegLoc; NUM_REGS],
     /// Kept apart, so that ordinary steps do not copy them.
     extended: ExtendedLocs,
+    /// Save location for `%rflags` (AMD64 psABI §3.6.2, DWARF column 49), recovered from a
+    /// signal frame or explicit CFI rule.
+    rflags: RegLoc,
     // libunwind-x86_64.h: RAX and RDX are the first two public numbers.
     // These arguments are for resume only. CFI still reads the original bank.
     exception_args: [Option<UnwWord>; crate::UNW_TDEP_NUM_EH_REGS as usize],
@@ -207,6 +212,19 @@ impl RemoteCursor {
     fn column_loc(&self, column: u64) -> RegLoc {
         if let Some(&loc) = usize::try_from(column).ok().and_then(|i| self.locs.get(i)) {
             loc
+        } else if column == RFLAGS_COLUMN {
+            if self.rflags != RegLoc::Null {
+                self.rflags
+            } else {
+                // SAFETY: An initialized cursor keeps its address space live.
+                let companion =
+                    unsafe { crate::companion::is_companion(&(*self.as_ptr).accessors) };
+                if companion {
+                    RegLoc::Reg(COMPANION_RFLAGS)
+                } else {
+                    RegLoc::Null
+                }
+            }
         } else {
             ExtendedRegister::from_column(column).map_or(RegLoc::Null, |r| self.extended[r.index()])
         }
@@ -371,6 +389,12 @@ pub(crate) unsafe fn init_cursor(
         },
         locs,
         extended,
+        rflags: match capture {
+            Capture::Signal { resume_context } if resume_context != 0 => resume_context
+                .checked_add(context::RFLAGS_OFFSET)
+                .map_or(RegLoc::Null, RegLoc::Mem),
+            _ => RegLoc::Null,
+        },
     };
 
     let ip = match rc.read_loc(RegLoc::Reg(X86_64Regnum::Rip as UnwRegnum)) {
@@ -558,12 +582,38 @@ pub unsafe fn resume(cursor: *mut UnwCursor) -> c_int {
             Ok(registers) => registers,
             Err(e) => return e.to_c_return(),
         };
+        // DEVIATION(x86-64-signal-rflags, unw_resume man page): Restore the interrupted
+        // RFLAGS through the ptrace companion when resuming remotely into a
+        // signal-interrupted frame or a frame with a DWARF column-49 save. libunwind
+        // leaves the signal handler's flags in place because libunwind-x86_64.h defines
+        // no public RFLAGS register.
+        // Why: libunwind's x86-64 register enum (commit 80cf9885) stops at RIP, so a
+        // resumed conditional branch in the interrupted frame can take the wrong path.
+        // Remote unw_resume does not modify the tracee's signal mask (unw_resume(3);
+        // see docs/intended-behaviour.md).
+        let saved_rflags = if c.rflags != RegLoc::Null && crate::companion::is_companion(&acc) {
+            match c.read_loc(RegLoc::Reg(COMPANION_RFLAGS)) {
+                Ok(_) => match c.read_loc(c.rflags) {
+                    Ok(flags) => Some(flags),
+                    Err(e) => return e.to_c_return(),
+                },
+                Err(UnwindError::BadReg) => None,
+                Err(e) => return e.to_c_return(),
+            }
+        } else {
+            None
+        };
         for (index, value) in registers.into_iter().enumerate() {
             if let Some(value) = value
                 && let Err(e) = c.write_loc(RegLoc::Reg(index as UnwRegnum), value)
             {
                 return e.to_c_return();
             }
+        }
+        if let Some(flags) = saved_rflags
+            && let Err(e) = c.write_loc(RegLoc::Reg(COMPANION_RFLAGS), flags)
+        {
+            return e.to_c_return();
         }
     }
 
@@ -1016,7 +1066,14 @@ pub unsafe fn is_signal_frame(cursor: *mut UnwCursor) -> c_int {
     }
     // SAFETY: The initialized cursor retains its live accessor argument.
     match unsafe { AccessorMemory::from_addr_space(c.as_ptr, c.as_arg) } {
-        Ok(mem) => c_int::from(context::trampoline_context(&mem, c.ip).is_some()),
+        Ok(mem) => c_int::from(
+            context::trampoline_context(&mem, c.ip, || {
+                c.read_loc(c.locs[X86_64Regnum::Rsp as usize])
+            })
+            .ok()
+            .flatten()
+            .is_some(),
+        ),
         Err(_) => 0,
     }
 }
@@ -1226,11 +1283,17 @@ fn apply_cfi_step(
             Ok(false)
         }
         Some(adv) => {
-            if let Some(ext) = next_extended {
+            if let Some((ext, rflags)) = next_extended {
                 c.extended = ext;
+                c.rflags = rflags;
+            } else {
+                c.rflags = RegLoc::Null;
             }
             if cfi.is_signal_frame {
                 c.sigcontext_addr = adv.sigcontext_addr;
+                if c.rflags == RegLoc::Null {
+                    c.rflags = adv.signal_rflags;
+                }
                 c.saved_regs = u32::MAX;
             } else if c.saved_regs != u32::MAX {
                 // Unspecified columns retain their incoming locations. Record
@@ -1261,6 +1324,7 @@ struct CfiStepAdvance {
     ip: u64,
     need_extended: bool,
     sigcontext_addr: u64,
+    signal_rflags: RegLoc,
 }
 
 fn compute_cfi_step(
@@ -1331,8 +1395,24 @@ fn compute_cfi_step(
         new_locs[X86_64Regnum::Rip as usize] = ra_loc;
     }
 
-    let need_extended =
-        cfi.is_signal_frame || cfi.reg_rules().any(|(r, _)| extended_index(r).is_some());
+    let has_rflags_rule = cfi.reg_rules().any(|(r, _)| r == RFLAGS_COLUMN);
+    let need_extended = cfi.is_signal_frame
+        || has_rflags_rule
+        || cfi.reg_rules().any(|(r, _)| extended_index(r).is_some());
+    let signal_rflags = if cfi.is_signal_frame && !has_rflags_rule {
+        match context::trampoline_context(target_mem, c.ip, || {
+            read_loc(c.locs[X86_64Regnum::Rsp as usize])
+        })? {
+            Some(offset) => read_loc(c.locs[X86_64Regnum::Rsp as usize])
+                .ok()
+                .and_then(|rsp| rsp.checked_add(offset))
+                .and_then(|uc| uc.checked_add(context::RFLAGS_OFFSET))
+                .map_or(RegLoc::Null, RegLoc::Mem),
+            None => RegLoc::Null,
+        }
+    } else {
+        RegLoc::Null
+    };
 
     // If stepping through a signal trampoline (`'S'` augmentation), record the
     // `ucontext_t` address so `unw_resume` can restore the pre-signal mask.
@@ -1358,6 +1438,7 @@ fn compute_cfi_step(
         ip: new_ip,
         need_extended,
         sigcontext_addr,
+        signal_rflags,
     }))
 }
 
@@ -1365,7 +1446,15 @@ fn extended_index(column: u64) -> Option<usize> {
     ExtendedRegister::from_column(column).map(ExtendedRegister::index)
 }
 
-/// Move the opmask and APX registers to the caller, before the other registers.
+fn extra_index(column: u64) -> Option<usize> {
+    if column == RFLAGS_COLUMN {
+        Some(RFLAGS_EXTRA_INDEX)
+    } else {
+        extended_index(column)
+    }
+}
+
+/// Move the opmask, APX, and `%rflags` registers to the caller, before the other registers.
 ///
 /// Registers without a rule keep their location, like the scratch registers of the public set.
 ///
@@ -1376,23 +1465,32 @@ fn compute_extended(
     cfi: &CfiRegState,
     unwind_data: &dyn MemoryAccess,
     target_mem: &dyn MemoryAccess,
-) -> Result<ExtendedLocs, UnwindError> {
+) -> Result<(ExtendedLocs, RegLoc), UnwindError> {
+    let mut prev = [RegLoc::Null; ExtendedRegister::COUNT + 1];
+    prev[..ExtendedRegister::COUNT].copy_from_slice(&c.extended);
+    prev[RFLAGS_EXTRA_INDEX] = c.rflags;
     let mut next = if cfi.is_signal_frame {
         // The handler may have changed them, and CFI for the trampoline does not describe the
         // XSAVE image in the signal frame.
-        [RegLoc::Null; ExtendedRegister::COUNT]
+        [RegLoc::Null; ExtendedRegister::COUNT + 1]
     } else {
-        c.extended
+        let mut kept = prev;
+        // AMD64 psABI §3.2.1: %rflags is not preserved across calls (and DF must be clear on
+        // return), so only an explicit column-49 rule carries it into an outer frame.
+        kept[RFLAGS_EXTRA_INDEX] = RegLoc::Null;
+        kept
     };
     FrameRules::new(cfi, unwind_data, target_mem, c, &c.locs)?
-        .with_extra_columns(&c.extended, extended_index)
+        .with_extra_columns(&prev, extra_index)
         .apply_extra_registers(&mut next)?;
     for slot in &mut next {
         if *slot == RegLoc::Mem(0) {
             *slot = RegLoc::Null;
         }
     }
-    Ok(next)
+    let mut ext = [RegLoc::Null; ExtendedRegister::COUNT];
+    ext.copy_from_slice(&next[..ExtendedRegister::COUNT]);
+    Ok((ext, next[RFLAGS_EXTRA_INDEX]))
 }
 
 /// Unwind through a signal frame (`ucontext_t` at `rsp + offset`) when `.eh_frame` lacks CFI.
@@ -1406,6 +1504,9 @@ fn step_signal_frame(c: &mut RemoteCursor, offset: u64) -> Result<bool, UnwindEr
         let addr = uc.checked_add(offset).ok_or(UnwindError::BadFrame)?;
         *slot = RegLoc::Mem(addr);
     }
+    let rflags_addr = uc
+        .checked_add(context::RFLAGS_OFFSET)
+        .ok_or(UnwindError::BadFrame)?;
 
     let new_ip = c.read_loc(new_locs[X86_64Regnum::Rip as usize])?;
     let new_rsp = c.read_loc(new_locs[X86_64Regnum::Rsp as usize])?;
@@ -1419,6 +1520,7 @@ fn step_signal_frame(c: &mut RemoteCursor, offset: u64) -> Result<bool, UnwindEr
 
     c.locs = new_locs;
     c.extended.fill(RegLoc::Null);
+    c.rflags = RegLoc::Mem(rflags_addr);
     c.cfa = new_rsp;
     c.ip = new_ip;
     c.sigcontext_addr = uc;
@@ -1482,9 +1584,9 @@ fn step_without_unwind_info(c: &mut RemoteCursor) -> Result<bool, UnwindError> {
     if VSYSCALL_PAGE.contains(&c.ip) {
         return step_stack_return(c, &mem);
     }
-    let trampoline = context::trampoline_context(&mem, c.ip);
-    mem.result()?;
-    if let Some(offset) = trampoline {
+    if let Some(offset) = context::trampoline_context(&mem, c.ip, || {
+        c.read_loc(c.locs[X86_64Regnum::Rsp as usize])
+    })? {
         return step_signal_frame(c, offset);
     }
     // DEVIATION(x86-64-mold-plt, AMD64 psABI §5.2): Step through mold stubs.
@@ -1545,6 +1647,7 @@ fn step_stack_return(c: &mut RemoteCursor, mem: &dyn MemoryAccess) -> Result<boo
     c.ip = ip;
     c.use_prev_instr = 1;
     c.after_sigframe = 0;
+    c.rflags = RegLoc::Null;
     Ok(true)
 }
 
@@ -1599,6 +1702,7 @@ fn step_decoded_frame(c: &mut RemoteCursor, mem: &StopWatch<'_>) -> Result<bool,
     c.ip = ra;
     c.use_prev_instr = 1;
     c.after_sigframe = 0;
+    c.rflags = RegLoc::Null;
     Ok(true)
 }
 
@@ -1666,6 +1770,7 @@ fn step_bad_call_target(c: &mut RemoteCursor, mem: &dyn MemoryAccess) -> Result<
     c.ip = ra;
     c.use_prev_instr = 1;
     c.after_sigframe = 0;
+    c.rflags = RegLoc::Null;
     Ok(())
 }
 
@@ -1706,6 +1811,7 @@ fn step_frame_pointer(c: &mut RemoteCursor, mem: &dyn MemoryAccess) -> Result<()
     c.use_prev_instr = 1;
     if ip != 0 {
         c.after_sigframe = 0;
+        c.rflags = RegLoc::Null;
     }
     Ok(())
 }
@@ -2246,5 +2352,143 @@ mod tests {
         // SAFETY: `cursor` is initialized.
         let sig = unsafe { is_signal_frame(&raw mut cursor) };
         assert_eq!(sig, 1);
+    }
+
+    #[test]
+    fn signal_rflags_tracked_for_s_augmentation_and_explicit_rule() {
+        use reunwind_dwarf::{CfaRule, RegRule};
+
+        static CACHE: reunwind_cabi_common::cache::RsCache =
+            reunwind_cabi_common::cache::RsCache::new();
+        let mut space = crate::abi::UnwAddrSpace::new_local(resume_accessors(), &CACHE);
+        space.is_local = false;
+        #[cfg(target_os = "freebsd")]
+        let (uc, tramp_bytes): (u64, &[u8]) = (
+            RESUME_STACK_BASE + 16,
+            &[
+                0x48, 0x8d, 0x7c, 0x24, 0x10, 0x6a, 0x00, 0x48, 0xc7, 0xc0, 0xa1, 0x01, 0x00, 0x00,
+                0x0f, 0x05,
+            ],
+        );
+        #[cfg(not(target_os = "freebsd"))]
+        let (uc, tramp_bytes): (u64, &[u8]) = (
+            RESUME_STACK_BASE,
+            &[0x48, 0xc7, 0xc0, 0x0f, 0x00, 0x00, 0x00, 0x0f, 0x05],
+        );
+        let tramp_addr = RESUME_STACK_BASE + 0x1c0;
+        let non_tramp_addr = RESUME_STACK_BASE + 0x1e0;
+        let mut bank = ResumeBank {
+            regs: [0; NUM_REGS],
+            stack: [0; 512],
+            seen_at_resume: [0; NUM_REGS],
+            resume_calls: 0,
+        };
+        bank.stack[0x1c0..0x1c0 + tramp_bytes.len()].copy_from_slice(tramp_bytes);
+        bank.stack[0x1e0..0x1e8].copy_from_slice(&[0x48, 0x83, 0xec, 0x18, 0x90, 0x90, 0x90, 0x90]);
+        bank.regs[X86_64Regnum::Rip as usize] = tramp_addr;
+        bank.regs[X86_64Regnum::Rsp as usize] = RESUME_STACK_BASE;
+        bank.put_stack(uc + REG_OFFSETS[X86_64Regnum::Rip as usize], 0x402000);
+        bank.put_stack(uc + REG_OFFSETS[X86_64Regnum::Rsp as usize], uc + 0x180);
+        bank.put_stack(uc + context::RFLAGS_OFFSET, 0x203);
+
+        // 1. No-CFI signal frame fallback records ucontext_t + RFLAGS_OFFSET.
+        let mut cursor = UnwCursor::default();
+        // SAFETY: `cursor`, `space`, and `bank` live through the test.
+        let rc = unsafe {
+            init_remote(
+                &raw mut cursor,
+                &raw mut space,
+                (&raw mut bank).cast::<c_void>(),
+            )
+        };
+        assert_eq!(rc, 0);
+        // SAFETY: `init_remote` wrote `RemoteCursor`.
+        let remote = unsafe { &mut *(&raw mut cursor).cast::<RemoteCursor>() };
+        assert!(step_signal_frame(remote, uc - RESUME_STACK_BASE).unwrap());
+        assert_eq!(remote.rflags, RegLoc::Mem(uc + context::RFLAGS_OFFSET));
+
+        // 2. S-augmented CFI omitting column 49 at the trampoline falls back to RFLAGS_OFFSET.
+        let mut cfi = CfiRegState::new(X86_64Regnum::Rip as u64, 8, true);
+        cfi.cfa = CfaRule::RegisterOffset {
+            reg: X86_64Regnum::Rsp as u64,
+            offset: 0x180,
+        };
+        let rip_offset = (uc - RESUME_STACK_BASE) as i64
+            + REG_OFFSETS[X86_64Regnum::Rip as usize] as i64
+            - 0x180;
+        cfi.set_reg_rule(X86_64Regnum::Rip as u64, RegRule::Offset(rip_offset))
+            .unwrap();
+        assert_eq!(
+            // SAFETY: `cursor`, `space`, and `bank` live through the test.
+            unsafe {
+                init_remote(
+                    &raw mut cursor,
+                    &raw mut space,
+                    (&raw mut bank).cast::<c_void>(),
+                )
+            },
+            0
+        );
+        // SAFETY: `init_remote` wrote `RemoteCursor`.
+        let remote = unsafe { &mut *(&raw mut cursor).cast::<RemoteCursor>() };
+        assert!(apply_cfi_step(remote, &cfi, None).unwrap());
+        assert_eq!(remote.rflags, RegLoc::Mem(uc + context::RFLAGS_OFFSET));
+
+        // 3. Stepping into an ordinary frame without column 49 drops saved RFLAGS,
+        // both when no extended rules are present and when another extended column is saved.
+        let caller_cfa = RESUME_STACK_BASE + 0x190;
+        bank.put_stack(caller_cfa - 8, 0x403000);
+        let mut ordinary = CfiRegState::new(X86_64Regnum::Rip as u64, 8, false);
+        ordinary.cfa = CfaRule::RegisterOffset {
+            reg: X86_64Regnum::Rsp as u64,
+            offset: 0x10,
+        };
+        ordinary
+            .set_reg_rule(X86_64Regnum::Rip as u64, RegRule::Offset(-8))
+            .unwrap();
+        let mut ordinary_copy = *remote;
+        assert!(apply_cfi_step(&mut ordinary_copy, &ordinary, None).unwrap());
+        assert_eq!(ordinary_copy.rflags, RegLoc::Null);
+        ordinary.set_reg_rule(118, RegRule::Offset(-16)).unwrap();
+        assert!(apply_cfi_step(remote, &ordinary, None).unwrap());
+        assert_eq!(remote.rflags, RegLoc::Null);
+
+        // 4. S-augmented CFI omitting column 49 on a non-trampoline frame leaves RFLAGS unset.
+        bank.regs[X86_64Regnum::Rip as usize] = non_tramp_addr;
+        assert_eq!(
+            // SAFETY: `cursor`, `space`, and `bank` live through the test.
+            unsafe {
+                init_remote(
+                    &raw mut cursor,
+                    &raw mut space,
+                    (&raw mut bank).cast::<c_void>(),
+                )
+            },
+            0
+        );
+        // SAFETY: `init_remote` wrote `RemoteCursor`.
+        let remote = unsafe { &mut *(&raw mut cursor).cast::<RemoteCursor>() };
+        assert!(apply_cfi_step(remote, &cfi, None).unwrap());
+        assert_eq!(remote.rflags, RegLoc::Null);
+
+        // 5. Explicit column-49 DW_CFA_offset rule overrides even on a non-trampoline frame.
+        let explicit_offset = (uc - RESUME_STACK_BASE) as i64 + 0x10 - 0x180;
+        cfi.set_reg_rule(RFLAGS_COLUMN, RegRule::Offset(explicit_offset))
+            .unwrap();
+        assert_eq!(
+            // SAFETY: `cursor`, `space`, and `bank` live through the test.
+            unsafe {
+                init_remote(
+                    &raw mut cursor,
+                    &raw mut space,
+                    (&raw mut bank).cast::<c_void>(),
+                )
+            },
+            0
+        );
+        // SAFETY: `init_remote` wrote `RemoteCursor`.
+        let remote = unsafe { &mut *(&raw mut cursor).cast::<RemoteCursor>() };
+        assert!(apply_cfi_step(remote, &cfi, None).unwrap());
+        assert_eq!(remote.rflags, RegLoc::Mem(uc + 0x10));
     }
 }

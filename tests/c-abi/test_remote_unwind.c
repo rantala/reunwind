@@ -660,7 +660,7 @@ struct signal_frame {
 #else
 /* rt_sigreturn(2): mov $15,%rax; syscall. */
 #define TRAMPOLINE 0x48, 0xc7, 0xc0, 15, 0, 0, 0, 0x0f, 5
-#define TRAMPOLINE_INSNS {0, 7}
+#define TRAMPOLINE_INSNS {0, 7, 9}
 #define TRAMPOLINE_PUSHED 16
 #endif
 
@@ -713,7 +713,8 @@ static void check_signal_progress(unw_word_t ip) {
 
 /* x86-64-restorer-syscall. */
 static void check_restorer_boundaries(void) {
-    _Alignas(unw_word_t) uint8_t code[24] = {TRAMPOLINE};
+    _Alignas(unw_word_t) uint8_t code_buf[32] = {[sizeof(unw_word_t)] = TRAMPOLINE};
+    uint8_t *code = code_buf + sizeof(unw_word_t);
     static const int insns[] = TRAMPOLINE_INSNS;
     const int count = sizeof(insns) / sizeof(*insns);
     struct remote_ctx ctx = {.force_no_cfi = true};
@@ -723,13 +724,16 @@ static void check_restorer_boundaries(void) {
     } stack = {0};
     CONTEXT_REGS(&stack.frame.uc)[REG_RIP] = 0x1234;
     CONTEXT_REGS(&stack.frame.uc)[REG_RSP] = 0x5678;
-    for (int i = 0, next = 0; i <= insns[count - 1]; ++i) {
+#ifndef __FreeBSD__
+    CONTEXT_REGS(&stack.frame.uc)[REG_CSGSFS] = 0x33;
+#endif
+    for (int i = 0, next = 0; i <= insns[count - 1] + 2; ++i) {
         unw_cursor_t c;
         CONTEXT_REGS(&ctx.uc)[REG_RIP] = (uintptr_t)&code[i];
         CONTEXT_REGS(&ctx.uc)[REG_RSP] =
             i < TRAMPOLINE_PUSHED ? (uintptr_t)&stack.frame : (uintptr_t)&stack.pushed[1];
         assert(unw_init_remote(&c, g_as, &ctx) == 0);
-        if (i != insns[next]) {
+        if (next >= count || i != insns[next]) {
             assert(unw_is_signal_frame(&c) == 0);
             continue;
         }
@@ -739,6 +743,76 @@ static void check_restorer_boundaries(void) {
         assert(unw_get_reg(&c, UNW_REG_IP, &word) == 0 && word == 0x1234);
         assert(unw_get_reg(&c, UNW_REG_SP, &word) == 0 && word == 0x5678);
     }
+#ifndef __FreeBSD__
+    /* Verify post-syscall IP still matches when followed by nopl (0x0f 0x1f)
+       or mov (0x48 0x89), and when placed right before an unmapped guard page. */
+    static const uint8_t tails[2][2] = {{0x0f, 0x1f}, {0x48, 0x89}};
+    for (int t = 0; t < 2; ++t) {
+        unw_cursor_t c;
+        code[9] = tails[t][0];
+        code[10] = tails[t][1];
+        CONTEXT_REGS(&ctx.uc)[REG_RIP] = (uintptr_t)&code[9];
+        CONTEXT_REGS(&ctx.uc)[REG_RSP] = (uintptr_t)&stack.frame;
+        assert(unw_init_remote(&c, g_as, &ctx) == 0);
+        assert(unw_is_signal_frame(&c) > 0 && unw_step(&c) == 1);
+        unw_word_t word;
+        assert(unw_get_reg(&c, UNW_REG_IP, &word) == 0 && word == 0x1234);
+        assert(unw_get_reg(&c, UNW_REG_SP, &word) == 0 && word == 0x5678);
+    }
+    const size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+    uint8_t *area = mmap(NULL, 2 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(area != MAP_FAILED);
+    assert(mprotect(area + pg, pg, PROT_NONE) == 0);
+    memcpy(area + pg - 9, code, 9);
+    {
+        unw_cursor_t c;
+        CONTEXT_REGS(&ctx.uc)[REG_RIP] = (uintptr_t)(area + pg);
+        CONTEXT_REGS(&ctx.uc)[REG_RSP] = (uintptr_t)&stack.frame;
+        assert(unw_init_remote(&c, g_as, &ctx) == 0);
+        assert(unw_is_signal_frame(&c) > 0 && unw_step(&c) == 1);
+        unw_word_t word;
+        assert(unw_get_reg(&c, UNW_REG_IP, &word) == 0 && word == 0x1234);
+        assert(unw_get_reg(&c, UNW_REG_SP, &word) == 0 && word == 0x5678);
+    }
+    assert(mprotect(area + pg, pg, PROT_READ | PROT_WRITE) == 0);
+    memcpy(area + pg, code, 9);
+    assert(mprotect(area, pg, PROT_NONE) == 0);
+    {
+        unw_cursor_t c;
+        ctx.unreadable_addr = (uintptr_t)(area + pg - sizeof(unw_word_t));
+        CONTEXT_REGS(&ctx.uc)[REG_RIP] = (uintptr_t)(area + pg);
+        CONTEXT_REGS(&ctx.uc)[REG_RSP] = (uintptr_t)&stack.frame;
+        assert(unw_init_remote(&c, g_as, &ctx) == 0);
+        assert(unw_is_signal_frame(&c) > 0 && unw_step(&c) == 1);
+        unw_word_t word;
+        assert(unw_get_reg(&c, UNW_REG_IP, &word) == 0 && word == 0x1234);
+        assert(unw_get_reg(&c, UNW_REG_SP, &word) == 0 && word == 0x5678);
+        ctx.unreadable_addr = 0;
+    }
+    assert(munmap(area, 2 * pg) == 0);
+    /* Without a valid saved user CS (and zero uc_link, gs, fs) at %rsp,
+       code placed immediately after rt_sigreturn without padding or CFI
+       (such as musl's sigsetjmp) must not be treated as a signal frame. */
+    {
+        static const _Alignas(unw_word_t) uint8_t adj_buf[48] = {
+            [sizeof(unw_word_t)] = TRAMPOLINE,
+            [sizeof(unw_word_t) + 9] = 0xc3,  /* ret */
+            [sizeof(unw_word_t) + 16] = 0xe8, /* call rel32; return at +21 */
+        };
+        const uint8_t *adj = adj_buf + sizeof(unw_word_t);
+        const unw_word_t caller_ra = (uintptr_t)(adj + 21);
+        unw_word_t plain_stack[32] = {caller_ra, 0};
+        unw_cursor_t c;
+        CONTEXT_REGS(&ctx.uc)[REG_RIP] = (uintptr_t)(adj + 9);
+        CONTEXT_REGS(&ctx.uc)[REG_RSP] = (uintptr_t)plain_stack;
+        assert(unw_init_remote(&c, g_as, &ctx) == 0);
+        assert(unw_is_signal_frame(&c) == 0);
+        assert(unw_step(&c) == 1);
+        unw_word_t word;
+        assert(unw_get_reg(&c, UNW_REG_IP, &word) == 0 && word == caller_ra);
+    }
+#endif
+    CONTEXT_REGS(&ctx.uc)[REG_RIP] = (uintptr_t)&code[insns[count - 1]];
     code[3] ^= 1;
     unw_cursor_t c;
     assert(unw_init_remote(&c, g_as, &ctx) == 0 && unw_is_signal_frame(&c) == 0);
@@ -937,7 +1011,10 @@ static void test_shstk_zeroed_return_slot(void) {
 
 /* x86-64-last-pop: Intel SDM Vol. 2 POP, RET, CALL. */
 static void test_repeated_pop(void) {
-    static const _Alignas(unw_word_t) uint8_t epilogue[8] = {0x5b, 0x5b, 0xc3};
+    static const _Alignas(unw_word_t) uint8_t epilogue_buf[16] = {
+        [sizeof(unw_word_t)] = 0x5b, 0x5b, 0xc3
+    };
+    const uint8_t *epilogue = epilogue_buf + sizeof(unw_word_t);
     static const _Alignas(unw_word_t) uint8_t caller[16] = {[3] = 0xe8};
     unw_word_t stack[] = {0x1111, 0x2222, (uintptr_t)&caller[8]};
     struct remote_ctx ctx = {.force_no_cfi = true};
@@ -982,9 +1059,10 @@ static void test_page_edge_prologue(void) {
 
 static void test_leaf_fallbacks(void) {
     /* AMD64 psABI §5.3.1, Figure 5.2. jmp *GOT(%rip), push index, jmp PLT0. */
-    static const _Alignas(unw_word_t) uint8_t plt[16] = {
-        0xff, 0x25, 0, 0, 0, 0, 0x68, 0, 0, 0, 0, 0xe9, 0, 0, 0, 0
+    static const _Alignas(unw_word_t) uint8_t plt_buf[24] = {
+        [sizeof(unw_word_t)] = 0xff, 0x25, 0, 0, 0, 0, 0x68, 0, 0, 0, 0, 0xe9, 0, 0, 0, 0
     };
+    const uint8_t *plt = plt_buf + sizeof(unw_word_t);
     /* Linux asm/vsyscall.h, VSYSCALL_ADDR. See vsyscall-step-updates-ip. */
     const unw_word_t other[] = {0xffffffffff600400ULL, (uintptr_t)plt};
     const size_t n_other = sizeof(other) / sizeof(other[0]);
@@ -1042,7 +1120,10 @@ static void test_leaf_fallbacks(void) {
 /* x86-64-mold-plt: a signal interrupts a PLT call with RBP zero. The caller
    has pushed RBX, so only its CFI can recover the next return address. */
 static void test_interrupted_plt(void) {
-    static const _Alignas(16) uint8_t trampoline[16] = {TRAMPOLINE};
+    static const _Alignas(16) uint8_t trampoline_buf[32] = {
+        [sizeof(unw_word_t)] = TRAMPOLINE
+    };
+    const uint8_t *trampoline = trampoline_buf + sizeof(unw_word_t);
     unw_word_t stack[] = {
         (uintptr_t)(shstk_ra_fixture_site + 1), 0x1234, (uintptr_t)(ordinary_row + 1), 0,
     };
@@ -2269,9 +2350,17 @@ static void test_fallback_stops(void) {
     struct signal_frame interrupted = {0};
     CONTEXT_REGS(&interrupted.uc)[REG_RIP] = (greg_t)caller;
     CONTEXT_REGS(&interrupted.uc)[REG_RSP] = (uintptr_t)stack;
+#ifndef __FreeBSD__
+    CONTEXT_REGS(&interrupted.uc)[REG_CSGSFS] = 0x33;
+#endif
     FALLBACK_CTX(sigreturn, text + 65);
     regs[REG_RSP] = (uintptr_t)&interrupted;
     check_stops(&sigreturn, caller);
+#ifndef __FreeBSD__
+    FALLBACK_CTX(sigreturn_after, text + 65 + 9);
+    regs[REG_RSP] = (uintptr_t)&interrupted;
+    check_stops(&sigreturn_after, caller);
+#endif
 #undef FALLBACK_CTX
 }
 

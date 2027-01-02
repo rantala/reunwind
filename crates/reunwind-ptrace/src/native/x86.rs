@@ -99,6 +99,11 @@ pub fn abridged_tag(tag: u16) -> u8 {
 /// Linux UAPI asm/elf.h, sizeof(elf_gregset_t) in NT_PRSTATUS.
 pub const GREG_SIZE: usize = 68;
 
+/// Accessor number of the PC (`UNW_X86_EIP`).
+pub const PC: i32 = 8;
+/// Writes to the PC since the tracee last resumed.
+pub type PcWrite = crate::PcWrite<u32>;
+
 /// Intel SDM Vol. 1 §§13.4–13.5. Both XSAVE formats start with
 /// a 512-byte legacy area and a 64-byte header containing XSTATE_BV.
 /// An omitted component is in architectural initial state, regardless

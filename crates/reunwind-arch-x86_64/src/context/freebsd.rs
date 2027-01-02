@@ -6,7 +6,7 @@
 #[cfg(target_arch = "x86_64")]
 use core::ffi::{c_int, c_void};
 
-use reunwind_core::MemoryAccess;
+use reunwind_core::{MemoryAccess, UnwindError};
 use reunwind_os::mem_validate;
 use reunwind_os::sigtramp::SignalTrampoline;
 
@@ -34,6 +34,9 @@ pub(crate) const REG_OFFSETS: [u64; 17] = [
     MCONTEXT + 120, // 15: R15
     MCONTEXT + 160, // 16: RIP
 ];
+
+/// Offset of `mc_rflags` inside `ucontext_t` (`mcontext_t` in `<x86/ucontext.h>`).
+pub(crate) const RFLAGS_OFFSET: u64 = MCONTEXT + 176;
 
 /// Offset of `mc_len`, which `setcontext(2)` and `sigreturn(2)` compare with the size of
 /// `mcontext_t`.
@@ -76,6 +79,7 @@ const _: () = {
         assert!(MCONTEXT + offsets[reg] as u64 == REG_OFFSETS[reg]);
         reg += 1;
     }
+    assert!(MCONTEXT + offset_of!(mcontext_t, mc_rflags) as u64 == RFLAGS_OFFSET);
     assert!(MCONTEXT + offset_of!(mcontext_t, mc_len) as u64 == LEN_OFFSET);
     assert!(MCONTEXT + offset_of!(mcontext_t, mc_ownedfp) as u64 == OWNEDFP_OFFSET);
     assert!(MCONTEXT + offset_of!(mcontext_t, mc_fpstate) as u64 == FPSTATE_OFFSET);
@@ -125,22 +129,46 @@ const SIGRETURN_BOUNDARIES: [(u64, u64); 4] = [(0, 0), (5, 0), (7, 8), (14, 8)];
 /// `ucontext_t` of its frame.
 ///
 /// The kernel's vDSO supplies CFI, so this is for address spaces that do not find it.
-pub(crate) fn trampoline_context(mem: &dyn MemoryAccess, ip: u64) -> Option<u64> {
+pub(crate) fn trampoline_context(
+    mem: &dyn MemoryAccess,
+    ip: u64,
+    _rsp: impl FnOnce() -> Result<u64, UnwindError>,
+) -> Result<Option<u64>, UnwindError> {
     if ip == 0 {
-        return None;
+        return Ok(None);
     }
-    let first = mem.read_u8(ip).ok()?;
-    let (_, pushed) = SIGRETURN_BOUNDARIES.into_iter().find(|&(at, _)| {
-        SIGRETURN_INSNS[at as usize] == first
-            && ip.checked_sub(at).is_some_and(|start| {
-                SIGRETURN_INSNS.iter().enumerate().all(|(off, &byte)| {
-                    start
-                        .checked_add(off as u64)
-                        .is_some_and(|addr| mem.read_u8(addr) == Ok(byte))
-                })
-            })
-    })?;
-    Some(pushed + SIGFRAME_UC)
+    let first = match mem.read_u8(ip) {
+        Ok(byte) => byte,
+        Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+        Err(_) => return Ok(None),
+    };
+    for (at, pushed) in SIGRETURN_BOUNDARIES {
+        if SIGRETURN_INSNS[at as usize] != first {
+            continue;
+        }
+        let Some(start) = ip.checked_sub(at) else {
+            continue;
+        };
+        let mut matched = true;
+        for (off, &byte) in SIGRETURN_INSNS.iter().enumerate() {
+            let Some(addr) = start.checked_add(off as u64) else {
+                matched = false;
+                break;
+            };
+            match mem.read_u8(addr) {
+                Ok(b) if b == byte => {}
+                Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+                Ok(_) | Err(_) => {
+                    matched = false;
+                    break;
+                }
+            }
+        }
+        if matched {
+            return Ok(Some(pushed + SIGFRAME_UC));
+        }
+    }
+    Ok(None)
 }
 
 /// Address of the `ucontext_t` of a signal frame that CFI has stepped through, or 0.

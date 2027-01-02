@@ -167,7 +167,15 @@ pub(crate) unsafe fn transfer(
         }
         return 0;
     }
-    let slot = match native::register(reg, fp) {
+    #[cfg(target_arch = "x86_64")]
+    let slot = if !fp && reg == reunwind_cabi_common::x86_64_extended::COMPANION_RFLAGS {
+        Some(Register::Slot(native::rflags()))
+    } else {
+        native::register(reg, fp)
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let slot = native::register(reg, fp);
+    let slot = match slot {
         Some(Register::Slot(slot)) => slot,
         #[cfg(target_arch = "riscv64")]
         Some(Register::Zero) => {
@@ -244,7 +252,7 @@ pub(crate) unsafe fn transfer(
 // reverse. FreeBSD's `set_regs` in sys/arm/arm/machdep_kdb.c takes only the condition flags of
 // the new CPSR.
 #[cfg(target_arch = "arm")]
-pub(crate) fn select_instruction_set(handle: &mut Handle) -> bool {
+pub(crate) fn prepare_resume(handle: &mut Handle) -> bool {
     let Some(write) = handle.pc_write else {
         return true;
     };

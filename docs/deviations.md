@@ -144,6 +144,14 @@ Read the .eh_frame section of an i386 file that has no .eh_frame_hdr. libunwind 
 
 Code: `crates/libunwind-cabi/src/native32/elf.rs`
 
+## `coredump-backing-build-id` (libunwind-coredump man page)
+
+Reject a core backing file when the core dumps the mapping's ELF header with a GNU build ID and the file on disk does not carry the same build ID. libunwind reads symbols, unwind tables and undumped bytes from any file at the path.
+
+**Why:** Like separate debuginfo before build-ID verification ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)), the pinned core reader opens NT_FILE and explicit backing paths without comparing their NT_GNU_BUILD_ID against the ELF header preserved in PT_LOAD.
+
+Code: `crates/libunwind-coredump-cabi/src/lib.rs`
+
 ## `coredump-incomplete-prstatus` (libunwind-coredump man page)
 
 Omit a thread whose native PRSTATUS record is incomplete. The pinned reader counts even an empty record. Later complete threads remain selectable.
@@ -231,6 +239,14 @@ Update the active SVE state too. There is none if the regset holds only the FPSI
 **Why:** `set_fpregs` in sys/arm64/arm64/exec_machdep.c changes only the FPSIMD copy, and the kernel restores a thread with SVE state from the other one.
 
 Code: `crates/libunwind-ptrace-cabi/src/freebsd.rs`, `crates/libunwind-ptrace-cabi/src/linux.rs`, `crates/reunwind-ptrace/src/native/aarch64.rs`, `crates/reunwind-ptrace/src/sve.rs`
+
+## `ptrace-syscall-restart` (unw_resume man page)
+
+Cancel pending Linux syscall restart on x86-64, i386, LoongArch64 and s390x when a register write changed the PC before _UPT_resume continues the tracee. libunwind leaves the kernel's restart state armed, so resuming out of an interrupted syscall rewinds the target PC by one syscall instruction and overwrites the return register. On s390x, clearing NT_S390_SYSTEM_CALL cancels restart at signal-delivery and PTRACE_ATTACH stops (after arch_do_signal_or_restart snapshots thread.system_call; PTRACE_SYSCALL exit stops precede that snapshot and expose no regset for PIF_SYSCALL).
+
+**Why:** Linux x86, LoongArch and s390 apply -ERESTART* adjustments after ptrace stop without comparing the resumed PC, and libunwind's _UPT_resume ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) issues PTRACE_CONT directly.
+
+Code: `crates/libunwind-ptrace-cabi/src/linux.rs`, `crates/reunwind-ptrace/src/lib.rs`
 
 ## `setjmp-extended-frame` (libunwind-setjmp man page)
 
@@ -594,9 +610,9 @@ Code: `crates/reunwind-arch-x86/src/linux.rs`
 
 ## `x86-64-restorer-syscall` (sigreturn man page)
 
-Recognize both instruction boundaries of the Linux rt_sigreturn sequence.
+Recognize both instruction boundaries of the Linux rt_sigreturn sequence and the saved IP immediately after syscall.
 
-**Why:** At 80cf9885, a sample at syscall loses the interrupted frame if the restorer has no CFI. Require the complete preceding MOV.
+**Why:** At [commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885), a stop or sample at or just after syscall loses the interrupted frame if the restorer has no CFI. Require the complete preceding sequence, and for the post-syscall IP require a saved user cs (with zero uc_link, gs and fs) in the ucontext_t at %rsp so an adjacent function without padding or CFI (such as musl's sigsetjmp) is not mistaken for rt_sigreturn.
 
 Code: `crates/reunwind-arch-x86_64/src/context/linux.rs`
 
@@ -671,6 +687,14 @@ Keep the cached IP and its backing location intact on a failed write.
 **Why:** The i386 port updates the cache first since [commit 9f32da41](https://github.com/libunwind/libunwind/commit/9f32da41). On both i386 and x86-64 at [commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885), unw_get_reg can report the requested IP after unw_set_reg returns an accessor error. Updating the cache only on success keeps it consistent with the target after either access_reg or access_mem rejects a write.
 
 Code: `crates/reunwind-arch-x86_64/src/remote.rs`, `crates/reunwind-common-x86/src/remote.rs`
+
+## `x86-64-signal-rflags` (unw_resume man page)
+
+Restore the interrupted RFLAGS through the ptrace companion when resuming remotely into a signal-interrupted frame or a frame with a DWARF column-49 save. libunwind leaves the signal handler's flags in place because libunwind-x86_64.h defines no public RFLAGS register.
+
+**Why:** libunwind's x86-64 register enum ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) stops at RIP, so a resumed conditional branch in the interrupted frame can take the wrong path. Remote unw_resume does not modify the tracee's signal mask (unw_resume(3); see docs/intended-behaviour.md).
+
+Code: `crates/reunwind-arch-x86_64/src/remote.rs`
 
 ## `x86-64-scratch-saves` (DWARF 5 §6.4.2.3)
 
@@ -1103,6 +1127,14 @@ Identify local PLT entries by their section, including the `.iplt` section in wh
 **Why:** libunwind matches the instruction bytes of one lazy binding stub ([commit 9fd5fe66](https://github.com/libunwind/libunwind/commit/9fd5fe66)).
 
 Code: `crates/reunwind-elf/src/lib.rs`
+
+## `proc-thread-self-fallback` (unw_get_proc_name man page)
+
+Fall back to /proc/thread-self/{maps,exe,root} for local lookups when /proc/self/maps is empty or /proc/self/{exe,root} cannot be opened after the thread-group leader exits via pthread_exit(3). libunwind reads only /proc/self/maps and fails local symbol and filename lookups in surviving threads with -UNW_ENOINFO.
+
+**Why:** libunwind's Linux map scanner ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) formats only /proc/self/maps for local lookups, which resolves to the zombie leader's torn-down mm.
+
+Code: `crates/reunwind-os/src/foreign_dso.rs`, `crates/reunwind-os/src/maps/procfs.rs`
 
 ## `eh-frame-hdr-version-fallback` (LSB 5.0 §10.6.2)
 

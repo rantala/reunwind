@@ -368,7 +368,7 @@ fi
 
 source "$ROOT/scripts/build-name-fixtures.sh"
 build_name_fixtures "$STAGE/bin" "$ROOT/tests/c-abi/test_name_lookup.c"
-NAME_LOOKUP_CFLAGS=(-std=c11 -g -Wall -Wextra -Werror -fno-optimize-sibling-calls -I"$STAGE/include")
+NAME_LOOKUP_CFLAGS=(-std=c11 -g -Wall -Wextra -Werror -fno-optimize-sibling-calls -pthread -I"$STAGE/include")
 cc "${NAME_LOOKUP_CFLAGS[@]}" -DUNW_LOCAL_ONLY "$ROOT/tests/c-abi/test_name_lookup.c" \
     -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind -ldl \
     -o "$STAGE/bin/test-name-lookup-local"

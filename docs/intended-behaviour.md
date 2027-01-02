@@ -484,3 +484,13 @@ per-thread seccomp filter disable working lookups on unrestricted threads:
 
 Code: [`Fd::regular`](../crates/reunwind-os/src/maps/open/linux.rs),
 [`query_mapping_id`](../crates/reunwind-os/src/maps/procfs.rs)
+
+## Remote `unw_resume` does not restore the signal mask
+
+`unw_resume(3)` promises signal-mask restoration only for local unwinding,
+where `sigreturn(2)` restores the saved registers and `uc_sigmask` atomically.
+For remote unwinding, it specifies installing registers through `access_reg`
+and `access_fpreg` and then invoking the `resume` callback, without altering
+the target's signal mask on any architecture. libunwind behaves the same way.
+
+Code: [x86-64 `resume`](../crates/reunwind-arch-x86_64/src/remote.rs)

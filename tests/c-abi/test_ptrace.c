@@ -39,6 +39,16 @@
      resume, verified at the next trap. Setting the interrupted carry flag
      leaves the handler's EFLAGS unchanged until resume
      (`x86-signal-eflags`).
+   - x86-64 and i386 on Linux: resuming past an interrupted blocking syscall
+     or rewriting the PC at a signal delivery stop cancels pending kernel
+     syscall restart so execution lands at the exact requested address and
+     keeps the restored accumulator register (`ptrace-syscall-restart`).
+   - x86-64: resuming past a signal handler restores the interrupted RFLAGS
+     through both CFI-described and fallback signal trampolines
+     (`x86-64-signal-rflags`).
+   - x86-64 on Linux: stopping inside a no-CFI rt_sigreturn restorer just after
+     syscall still recognizes the signal trampoline and recovers the
+     interrupted frame (`x86-64-restorer-syscall`).
    - x86-64 with COMPAT_EXEC: a handle opened before the child execs an
      i386 binary rejects every general register read and write, and each
      rejection preserves the entire NT_PRSTATUS bank. Skips without IA32.
@@ -510,6 +520,553 @@ static void check_resume_to_caller(unw_addr_space_t as, void *ui, pid_t child, c
 }
 #endif
 
+#if defined(PTRACE_NATIVE_COMPANION) && !defined(__FreeBSD__) && \
+    (defined(__x86_64__) || defined(__i386__))
+#include <elf.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <sys/user.h>
+#include <time.h>
+
+#ifdef __x86_64__
+#define ACCUM_REG UNW_X86_64_RAX
+#define ACCUM_FIELD(r) ((r).rax)
+#define ORIG_ACCUM_FIELD(r) ((r).orig_rax)
+#define IP_FIELD(r) ((r).rip)
+#else
+#define ACCUM_REG UNW_X86_EAX
+#define ACCUM_FIELD(r) ((r).eax)
+#define ORIG_ACCUM_FIELD(r) ((r).orig_eax)
+#define IP_FIELD(r) ((r).eip)
+#endif
+
+extern const char ptrace_restart_target[];
+__asm__(".pushsection .text, \"ax\", @progbits\n"
+        ".p2align 4\n"
+        "int3\n"
+        "int3\n"
+        "ptrace_restart_target:\n"
+        "int3\n"
+        "int3\n"
+        ".popsection\n");
+
+__attribute__((noinline, used))
+static long blocked_read(int fd)
+{
+    char b;
+    long r;
+#ifdef __x86_64__
+    __asm__ volatile ("syscall"
+                      : "=a"(r)
+                      : "0"(SYS_read), "D"((long)fd), "S"(&b), "d"(1L)
+                      : "rcx", "r11", "memory");
+#else
+    __asm__ volatile ("int $0x80"
+                      : "=a"(r)
+                      : "0"(SYS_read), "b"(fd), "c"(&b), "d"(1)
+                      : "memory");
+#endif
+    return r;
+}
+
+__attribute__((noinline))
+static void syscall_caller(int fd)
+{
+#ifdef __x86_64__
+    __asm__ volatile ("call *%1\n\t"
+                      "int3\n\t"
+                      "int3\n\t"
+                      :: "D"(fd), "r"(blocked_read)
+                      : "memory");
+#else
+    __asm__ volatile ("push %0\n\t"
+                      "call *%1\n\t"
+                      "int3\n\t"
+                      "int3\n\t"
+                      :: "a"(fd), "d"(blocked_read)
+                      : "memory");
+#endif
+    _exit(2);
+}
+
+static void noop_signal(int sig)
+{
+    (void)sig;
+}
+
+static void wait_until_sleeping(pid_t child)
+{
+    char path[64], buf[512];
+    snprintf(path, sizeof(path), "/proc/%ld/stat", (long)child);
+    struct timespec delay = {.tv_sec = 0, .tv_nsec = 1000000};
+    for (int attempt = 0; attempt < 2000; ++attempt) {
+        FILE *f = fopen(path, "r");
+        if (f) {
+            size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+            fclose(f);
+            buf[n] = '\0';
+            char *end = strrchr(buf, ')');
+            if (end && end[1] == ' ' && end[2] == 'S')
+                return;
+        }
+        nanosleep(&delay, NULL);
+    }
+    assert(0 && "child did not enter sleeping syscall state");
+}
+
+/* ptrace-syscall-restart: verify unw_resume cancels pending Linux syscall
+   restart both when stepping out of a blocked syscall and when rewriting
+   the PC at a signal delivery stop interrupting read(). */
+static void check_syscall_resume(unw_addr_space_t as)
+{
+    /* Case 1: attach to a child blocked in read(), step to caller, resume. */
+    int fds[2], ready[2];
+    assert(pipe(fds) == 0 && pipe(ready) == 0);
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        close(fds[1]);
+        close(ready[0]);
+        char byte = 1;
+        assert(write(ready[1], &byte, 1) == 1);
+        close(ready[1]);
+        syscall_caller(fds[0]);
+        _exit(3);
+    }
+    close(fds[0]);
+    close(ready[1]);
+    char byte = 0;
+    assert(read(ready[0], &byte, 1) == 1);
+    close(ready[0]);
+    wait_until_sleeping(child);
+    assert(ptrace(PTRACE_ATTACH, child, NULL, NULL) == 0);
+    int status = wait_for_child(child);
+    assert(WIFSTOPPED(status));
+    assert(ptrace(PTRACE_SETOPTIONS, child, NULL, (void *)(uintptr_t)PTRACE_O_EXITKILL) == 0);
+    struct user_regs_struct regs;
+    struct iovec io = {&regs, sizeof(regs)};
+    assert(ptrace(PTRACE_GETREGSET, child, (void *)NT_PRSTATUS, &io) == 0);
+    assert(io.iov_len == sizeof(regs));
+    assert((long)ORIG_ACCUM_FIELD(regs) == SYS_read &&
+           ((long)ACCUM_FIELD(regs) == -512 || (long)ACCUM_FIELD(regs) == -514));
+    void *ui = _UPT_create(child);
+    assert(ui);
+    unw_cursor_t c;
+    assert(unw_init_remote(&c, as, ui) == 0);
+    assert(unw_step(&c) == 1);
+    unw_word_t caller_ip = read_reg(&c, UNW_REG_IP);
+    const unw_word_t sentinel = 0x12345678UL;
+    assert(unw_set_reg(&c, ACCUM_REG, sentinel) == 0);
+    assert(unw_resume(&c) == 0);
+    wait_for_trap(child);
+    io.iov_len = sizeof(regs);
+    assert(ptrace(PTRACE_GETREGSET, child, (void *)NT_PRSTATUS, &io) == 0);
+    assert((unw_word_t)IP_FIELD(regs) == caller_ip + 1);
+    assert((unw_word_t)ACCUM_FIELD(regs) == sentinel);
+    _UPT_destroy(ui);
+    assert(kill(child, SIGKILL) == 0);
+    assert(WIFSIGNALED(wait_for_child(child)));
+    close(fds[1]);
+
+    /* Case 2: rewrite PC at a SIGUSR1 delivery stop interrupting read().
+       Loop past libc syscalls after raise(SIGSTOP) (musl unblocks signals
+       with rt_sigprocmask before returning to the caller). */
+    assert(pipe(fds) == 0);
+    child = fork();
+    assert(child >= 0);
+    if (!child) {
+        close(fds[1]);
+        struct sigaction action = {.sa_handler = noop_signal};
+        sigemptyset(&action.sa_mask);
+        assert(sigaction(SIGUSR1, &action, NULL) == 0);
+        assert(ptrace(PTRACE_TRACEME, 0, NULL, NULL) == 0);
+        raise(SIGSTOP);
+        blocked_read(fds[0]);
+        _exit(3);
+    }
+    close(fds[0]);
+    status = wait_for_child(child);
+    assert(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP);
+    assert(ptrace(PTRACE_SETOPTIONS, child, NULL, (void *)(uintptr_t)PTRACE_O_EXITKILL) == 0);
+    for (;;) {
+        assert(ptrace(PTRACE_SYSCALL, child, NULL, NULL) == 0);
+        status = wait_for_child(child);
+        assert(WIFSTOPPED(status) && WSTOPSIG(status) == SIGTRAP);
+        io.iov_len = sizeof(regs);
+        assert(ptrace(PTRACE_GETREGSET, child, (void *)NT_PRSTATUS, &io) == 0);
+        if ((long)ORIG_ACCUM_FIELD(regs) == SYS_read)
+            break;
+    }
+    assert(kill(child, SIGUSR1) == 0);
+    assert(ptrace(PTRACE_CONT, child, NULL, NULL) == 0);
+    status = wait_for_child(child);
+    assert(WIFSTOPPED(status) && WSTOPSIG(status) == SIGUSR1);
+    io.iov_len = sizeof(regs);
+    assert(ptrace(PTRACE_GETREGSET, child, (void *)NT_PRSTATUS, &io) == 0);
+    assert((long)ORIG_ACCUM_FIELD(regs) >= 0 &&
+           ((long)ACCUM_FIELD(regs) == -514 || (long)ACCUM_FIELD(regs) == -512));
+    ui = _UPT_create(child);
+    assert(ui);
+    assert(unw_init_remote(&c, as, ui) == 0);
+    assert(unw_set_reg(&c, UNW_REG_IP, (uintptr_t)ptrace_restart_target) == 0);
+    const unw_word_t sentinel2 = 0x2468ace0UL;
+    assert(unw_set_reg(&c, ACCUM_REG, sentinel2) == 0);
+    assert(unw_resume(&c) == 0);
+    wait_for_trap(child);
+    io.iov_len = sizeof(regs);
+    assert(ptrace(PTRACE_GETREGSET, child, (void *)NT_PRSTATUS, &io) == 0);
+    assert((unw_word_t)IP_FIELD(regs) == (uintptr_t)ptrace_restart_target + 1);
+    assert((unw_word_t)ACCUM_FIELD(regs) == sentinel2);
+    _UPT_destroy(ui);
+    assert(kill(child, SIGKILL) == 0);
+    assert(WIFSIGNALED(wait_for_child(child)));
+    close(fds[1]);
+    puts("PASS: cancelled pending Linux syscall restart on PC change");
+}
+#endif
+
+#if defined(PTRACE_NATIVE_COMPANION) && defined(__x86_64__)
+/* x86-64-signal-rflags: Intel SDM Vol. 1 §3.4.3, bit zero is CF. Stop inside
+   the signal handler with CF clear while the interrupted code had CF set. */
+static void stop_in_x64_handler(int sig)
+{
+    (void)sig;
+    __asm__ volatile ("clc; int3" ::: "cc");
+    _exit(1); /* Resume should skip the handler. */
+}
+
+#ifndef __FreeBSD__
+extern char x64_raw_restorer[];
+extern char x64_after_raw_restorer[];
+__asm__(".pushsection .text, \"ax\", @progbits\n"
+        ".p2align 4\n"
+        "x64_raw_restorer:\n"
+        "mov $15, %rax\n"
+        "syscall\n"
+        ".globl x64_after_raw_restorer\n"
+        ".type x64_after_raw_restorer, @function\n"
+        "x64_after_raw_restorer:\n"
+        "int3\n"
+        "ret\n"
+        ".size x64_after_raw_restorer, .-x64_after_raw_restorer\n"
+        ".popsection\n");
+
+struct x64_kernel_sigaction {
+    void (*handler)(int);
+    unsigned long flags;
+    void *restorer;
+    unsigned long mask;
+};
+#endif
+
+extern void x64_s_frame_trap(void);
+extern void x64_std_interrupted(void);
+__asm__(".pushsection .text, \"ax\", @progbits\n"
+        ".p2align 4\n"
+        ".globl x64_s_frame_trap\n"
+        ".type x64_s_frame_trap, @function\n"
+        "x64_s_frame_trap:\n"
+        ".cfi_startproc\n"
+        ".cfi_signal_frame\n"
+        "int3\n"
+        "ret\n"
+        ".cfi_endproc\n"
+        ".size x64_s_frame_trap, .-x64_s_frame_trap\n"
+        ".p2align 4\n"
+        ".globl x64_std_interrupted\n"
+        ".type x64_std_interrupted, @function\n"
+        "x64_std_interrupted:\n"
+        ".cfi_startproc\n"
+        "std\n"
+        "int3\n"
+        "cld\n"
+        "ret\n"
+        ".cfi_endproc\n"
+        ".size x64_std_interrupted, .-x64_std_interrupted\n"
+        ".popsection\n");
+
+static void check_interrupted_rflags_mode(unw_addr_space_t as, int raw_restorer)
+{
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        if (!raw_restorer) {
+            struct sigaction action = {.sa_handler = stop_in_x64_handler};
+            sigemptyset(&action.sa_mask);
+            assert(sigaction(SIGTRAP, &action, NULL) == 0);
+        } else {
+#ifndef __FreeBSD__
+            /* Linux SA_RESTORER = 0x04000000; no CFI on x64_raw_restorer. */
+            struct x64_kernel_sigaction ksa = {
+                .handler = stop_in_x64_handler,
+                .flags = 0x04000000UL,
+                .restorer = x64_raw_restorer,
+                .mask = 0,
+            };
+            assert(syscall(SYS_rt_sigaction, SIGTRAP, &ksa, NULL, 8) == 0);
+#else
+            _exit(0);
+#endif
+        }
+        assert(ptrace(PTRACE_TRACEME, 0, NULL, NULL) == 0);
+        unsigned char cf = 0;
+        __asm__ volatile ("stc; int3; setc %0; int3" : "=r"(cf) :: "cc");
+        _exit(cf == 1 ? 0 : 4);
+    }
+    wait_for_trap(child);
+    assert(ptrace(PTRACE_SETOPTIONS, child, NULL, (void *)(uintptr_t)PTRACE_O_EXITKILL) == 0);
+    assert(ptrace(PTRACE_CONT, child, NULL, (void *)(uintptr_t)SIGTRAP) == 0);
+    wait_for_trap(child);
+    void *ui = _UPT_create(child);
+    assert(ui);
+    unw_cursor_t c;
+    assert(unw_init_remote(&c, as, ui) == 0);
+    assert(unw_step(&c) == 1);
+#ifdef __FreeBSD__
+    /* With -pthread, up to two libthr frames call the signal handler. */
+    for (int i = 0; i < 2 && unw_is_signal_frame(&c) == 0; ++i)
+        assert(unw_step(&c) == 1);
+#endif
+    assert(unw_is_signal_frame(&c) > 0);
+    assert(unw_step(&c) == 1 && unw_is_signal_frame(&c) > 0);
+    assert(unw_resume(&c) == 0);
+    wait_for_trap(child);
+#ifndef __FreeBSD__
+    struct user_regs_struct regs;
+    struct iovec io = {&regs, sizeof(regs)};
+    assert(ptrace(PTRACE_GETREGSET, child, (void *)NT_PRSTATUS, &io) == 0);
+    assert(io.iov_len == sizeof(regs) && (regs.eflags & 1) == 1);
+#endif
+    assert(ptrace(PTRACE_DETACH, child, NULL, NULL) == 0);
+    int status = wait_for_child(child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    _UPT_destroy(ui);
+}
+
+__attribute__((noinline, used))
+static unsigned long call_std_interrupted(void)
+{
+    unsigned long flags = 0;
+    x64_std_interrupted();
+    __asm__ volatile ("pushfq; pop %0; cld; int3" : "=r"(flags) :: "cc");
+    return flags;
+}
+
+static void check_non_trampoline_s_frame_rflags(unw_addr_space_t as)
+{
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        assert(ptrace(PTRACE_TRACEME, 0, NULL, NULL) == 0);
+        unsigned long flags = 0;
+        unsigned long fill_count = 32;
+        void *fill_ptr;
+        __asm__ volatile ("sub $256, %%rsp\n"
+                          "mov %%rsp, %%rdi\n"
+                          "mov $-1, %%rax\n"
+                          "cld\n"
+                          "rep stosq\n"
+                          "call x64_s_frame_trap\n"
+                          "pushfq\n"
+                          "pop %0\n"
+                          "cld\n"
+                          "add $256, %%rsp\n"
+                          "int3\n"
+                          : "=r"(flags), "=D"(fill_ptr), "+c"(fill_count)
+                          :
+                          : "rax", "r11", "cc", "memory");
+        _exit((flags & 0x500) == 0 ? 0 : 5);
+    }
+    wait_for_trap(child);
+    assert(ptrace(PTRACE_SETOPTIONS, child, NULL, (void *)(uintptr_t)PTRACE_O_EXITKILL) == 0);
+    void *ui = _UPT_create(child);
+    assert(ui);
+    unw_cursor_t c;
+    assert(unw_init_remote(&c, as, ui) == 0);
+    assert(unw_step(&c) == 1);
+    assert(unw_resume(&c) == 0);
+    wait_for_trap(child);
+#ifndef __FreeBSD__
+    struct user_regs_struct regs;
+    struct iovec io = {&regs, sizeof(regs)};
+    assert(ptrace(PTRACE_GETREGSET, child, (void *)NT_PRSTATUS, &io) == 0);
+    assert(io.iov_len == sizeof(regs) && (regs.eflags & 0x500) == 0);
+#endif
+    assert(ptrace(PTRACE_DETACH, child, NULL, NULL) == 0);
+    int status = wait_for_child(child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    _UPT_destroy(ui);
+}
+
+static void check_caller_resume_clears_df(unw_addr_space_t as)
+{
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        struct sigaction action = {.sa_handler = stop_in_x64_handler};
+        sigemptyset(&action.sa_mask);
+        assert(sigaction(SIGTRAP, &action, NULL) == 0);
+        assert(ptrace(PTRACE_TRACEME, 0, NULL, NULL) == 0);
+        unsigned long flags = call_std_interrupted();
+        _exit((flags & 0x400) == 0 ? 0 : 6);
+    }
+    wait_for_trap(child);
+    assert(ptrace(PTRACE_SETOPTIONS, child, NULL, (void *)(uintptr_t)PTRACE_O_EXITKILL) == 0);
+    assert(ptrace(PTRACE_CONT, child, NULL, (void *)(uintptr_t)SIGTRAP) == 0);
+    wait_for_trap(child);
+    void *ui = _UPT_create(child);
+    assert(ui);
+    unw_cursor_t c;
+    assert(unw_init_remote(&c, as, ui) == 0);
+    assert(unw_step(&c) == 1);
+#ifdef __FreeBSD__
+    for (int i = 0; i < 2 && unw_is_signal_frame(&c) == 0; ++i)
+        assert(unw_step(&c) == 1);
+#endif
+    assert(unw_is_signal_frame(&c) > 0);
+    assert(unw_step(&c) == 1 && unw_is_signal_frame(&c) > 0);
+    assert(unw_step(&c) == 1 && unw_is_signal_frame(&c) == 0);
+    assert(unw_resume(&c) == 0);
+    wait_for_trap(child);
+#ifndef __FreeBSD__
+    struct user_regs_struct regs;
+    struct iovec io = {&regs, sizeof(regs)};
+    assert(ptrace(PTRACE_GETREGSET, child, (void *)NT_PRSTATUS, &io) == 0);
+    assert(io.iov_len == sizeof(regs) && (regs.eflags & 0x400) == 0);
+#endif
+    assert(ptrace(PTRACE_DETACH, child, NULL, NULL) == 0);
+    int status = wait_for_child(child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    _UPT_destroy(ui);
+}
+
+static void check_interrupted_rflags(unw_addr_space_t as)
+{
+    check_interrupted_rflags_mode(as, 0);
+#ifndef __FreeBSD__
+    check_interrupted_rflags_mode(as, 1);
+#endif
+    check_non_trampoline_s_frame_rflags(as);
+    check_caller_resume_clears_df(as);
+    puts("PASS: restored x86-64 RFLAGS on remote signal resume");
+}
+#endif
+
+#if defined(PTRACE_NATIVE_COMPANION) && defined(__x86_64__) && !defined(__FreeBSD__)
+/* x86-64-restorer-syscall: stop at rt_sigreturn syscall entry (saved RIP just
+   after syscall) inside a restorer with no CFI and verify the walk recovers
+   the interrupted frame. */
+__attribute__((noinline, used))
+static void ptrace_sigreturn_interrupted(void)
+{
+    long pid = getpid(), ret;
+    __asm__ volatile ("syscall"
+                      : "=a"(ret)
+                      : "0"(SYS_tgkill), "D"(pid), "S"(pid), "d"((long)SIGUSR1)
+                      : "rcx", "r11", "memory");
+    (void)ret;
+}
+
+__attribute__((noinline, used))
+static void ptrace_after_restorer_caller(void)
+{
+    ((void (*)(void))x64_after_raw_restorer)();
+    __asm__ volatile ("nop" ::: "memory");
+}
+
+static void check_rt_sigreturn_stop(unw_addr_space_t as)
+{
+    assert((uintptr_t)x64_after_raw_restorer == (uintptr_t)x64_raw_restorer + 9);
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        struct x64_kernel_sigaction ksa = {
+            .handler = noop_signal,
+            .flags = 0x04000000UL,
+            .restorer = x64_raw_restorer,
+            .mask = 0,
+        };
+        assert(syscall(SYS_rt_sigaction, SIGUSR1, &ksa, NULL, 8) == 0);
+        assert(ptrace(PTRACE_TRACEME, 0, NULL, NULL) == 0);
+        raise(SIGSTOP);
+        ptrace_sigreturn_interrupted();
+        _exit(0);
+    }
+    int status = wait_for_child(child);
+    assert(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP);
+    assert(ptrace(PTRACE_SETOPTIONS, child, NULL, (void *)(uintptr_t)PTRACE_O_EXITKILL) == 0);
+    int sig = 0;
+    struct user_regs_struct regs;
+    struct iovec io = {&regs, sizeof(regs)};
+    for (;;) {
+        assert(ptrace(PTRACE_SYSCALL, child, NULL, (void *)(uintptr_t)sig) == 0);
+        sig = 0;
+        status = wait_for_child(child);
+        assert(WIFSTOPPED(status));
+        if (WSTOPSIG(status) == SIGUSR1) {
+            sig = SIGUSR1;
+            continue;
+        }
+        io.iov_len = sizeof(regs);
+        assert(ptrace(PTRACE_GETREGSET, child, (void *)NT_PRSTATUS, &io) == 0);
+        if (regs.orig_rax == SYS_rt_sigreturn)
+            break;
+    }
+    assert(regs.rip == (uintptr_t)x64_raw_restorer + 9);
+    void *ui = _UPT_create(child);
+    assert(ui);
+    unw_cursor_t c;
+    assert(unw_init_remote(&c, as, ui) == 0);
+    assert(unw_is_signal_frame(&c) == 1);
+    assert(unw_step(&c) == 1);
+    assert(unw_is_signal_frame(&c) == 1);
+    char name[128] = {0};
+    unw_word_t off = 0;
+    assert(unw_get_proc_name(&c, name, sizeof(name), &off) == 0);
+    assert(strcmp(name, "ptrace_sigreturn_interrupted") == 0);
+    _UPT_destroy(ui);
+    assert(kill(child, SIGKILL) == 0);
+    assert(WIFSIGNALED(wait_for_child(child)));
+
+    /* Code placed immediately after rt_sigreturn without padding or CFI
+       (such as musl's sigsetjmp) must still unwind through its callers. */
+    child = fork();
+    assert(child >= 0);
+    if (!child) {
+        assert(ptrace(PTRACE_TRACEME, 0, NULL, NULL) == 0);
+        ptrace_after_restorer_caller();
+        _exit(0);
+    }
+    wait_for_trap(child);
+    assert(ptrace(PTRACE_SETOPTIONS, child, NULL, (void *)(uintptr_t)PTRACE_O_EXITKILL) == 0);
+    io.iov_len = sizeof(regs);
+    assert(ptrace(PTRACE_GETREGSET, child, (void *)NT_PRSTATUS, &io) == 0);
+    assert(regs.rip == (uintptr_t)x64_after_raw_restorer + 1);
+    unsigned long long saved_rip = regs.rip;
+    regs.rip = (uintptr_t)x64_after_raw_restorer;
+    io.iov_len = sizeof(regs);
+    assert(ptrace(PTRACE_SETREGSET, child, (void *)NT_PRSTATUS, &io) == 0);
+    ui = _UPT_create(child);
+    assert(ui);
+    assert(unw_init_remote(&c, as, ui) == 0);
+    assert(unw_is_signal_frame(&c) == 0);
+    assert(unw_step(&c) == 1);
+    memset(name, 0, sizeof(name));
+    off = 0;
+    assert(unw_get_proc_name(&c, name, sizeof(name), &off) == 0);
+    assert(strcmp(name, "ptrace_after_restorer_caller") == 0);
+    assert(unw_step(&c) == 1);
+    _UPT_destroy(ui);
+    regs.rip = saved_rip;
+    io.iov_len = sizeof(regs);
+    assert(ptrace(PTRACE_SETREGSET, child, (void *)NT_PRSTATUS, &io) == 0);
+    assert(ptrace(PTRACE_DETACH, child, NULL, NULL) == 0);
+    status = wait_for_child(child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    puts("PASS: recovered interrupted frame from rt_sigreturn syscall stop");
+}
+#endif
+
 #if defined(COMPAT_EXEC) && defined(PTRACE_NATIVE_COMPANION)
 #include <elf.h>
 #include <sys/uio.h>
@@ -691,6 +1248,16 @@ int main(void)
 #if defined(PTRACE_NATIVE_COMPANION) && defined(__i386__)
     if (__builtin_cpu_supports("sse2"))
         check_interrupted_xmm(as);
+#endif
+#if defined(PTRACE_NATIVE_COMPANION) && defined(__x86_64__)
+    check_interrupted_rflags(as);
+#ifndef __FreeBSD__
+    check_rt_sigreturn_stop(as);
+#endif
+#endif
+#if defined(PTRACE_NATIVE_COMPANION) && !defined(__FreeBSD__) && \
+    (defined(__x86_64__) || defined(__i386__))
+    check_syscall_resume(as);
 #endif
 #if defined(COMPAT_EXEC) && defined(PTRACE_NATIVE_COMPANION)
     check_compat_exec(as);

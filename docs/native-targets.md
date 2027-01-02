@@ -251,9 +251,12 @@ through a `DYNAMIC` registration.
 Both libraries unwind mixed Arm and Thumb frames through EHABI and DWARF.
 The C fixtures check saved integer and VFP registers, ELF32 procedure
 metadata, register-state iteration, cache invalidation, JIT registration,
-and ordinary and signal resume. Set `REF_ARM_NATIVE_LIBDIR` to the
-directory containing both pinned armhf shared libraries to compare walks
-and run the reference fixtures on the same binaries. On the tested QEMU
+and ordinary and signal resume. Ordinary resume returns both directly to the
+capture and through an Arm trampoline that branches to the restored LR.
+This checks independent PC and LR restoration for Arm and Thumb callers.
+Set `REF_ARM_NATIVE_LIBDIR` to the directory containing both pinned armhf
+shared libraries to compare walks and run the reference fixtures on the
+same binaries. On the tested QEMU
 setup, libunwind failed the dedicated resume fixture and upstream's
 `Ltest-sig-first-insn`. The verifier runs those cases against Rust. For
 `arm-resume-mask`, it adjusts only the expected mask in a staged copy of

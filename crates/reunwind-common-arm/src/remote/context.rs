@@ -180,19 +180,26 @@ pub unsafe extern "C" fn resume(
     if let Some(signal) = local.signal {
         return resume_signal(&state, signal, &regs);
     }
-    // SAFETY: All registers have been collected before abandoning the current stack.
-    unsafe { restore(&regs) }
+    // Arm ARM, LDM (A1) deprecates loading LR and PC together. Pass LR
+    // separately and pack PC immediately after SP in this private copy.
+    let lr = regs.core[LR as usize];
+    regs.core[LR as usize] = regs.core[PC as usize];
+    // SAFETY: All registers have been collected and packed for the transfer.
+    unsafe { restore(&regs, lr) }
 }
 
-// SAFETY: The caller supplies sixteen GPRs and sixteen D registers with a live continuation.
+// SAFETY: The caller supplies r0-r13 followed by the continuation PC in
+// core, all sixteen D registers, and the saved LR as the second argument.
 #[unsafe(naked)]
-unsafe extern "C" fn restore(_: *const Registers) -> ! {
-    // AAPCS32 §6.3 and Arm ARM, LDM (A1): loading PC interworks using address bit 0.
+unsafe extern "C" fn restore(_: *const Registers, _: u32) -> ! {
+    // AAPCS32 §§6.1, 6.3 and Arm ARM, LDM (A1): restore LR from r1
+    // before changing SP. Loading PC interworks using address bit 0.
     core::arch::naked_asm!(
         ".arm",
+        "mov lr, r1",
         "add r1, r0, #{doubles}",
         "vldmia r1, {{d0-d15}}",
-        "ldmia r0, {{r0-r15}}",
+        "ldmia r0, {{r0-r12, sp, pc}}",
         doubles = const core::mem::offset_of!(Registers, doubles),
     );
 }

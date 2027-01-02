@@ -432,6 +432,22 @@ Without CFI, scan up to 4 KiB of straight-line LA64 code from the procedure star
 
 Code: `crates/reunwind-arch-loongarch64/src/prologue.rs`
 
+## `ppc64-gpr-helpers` (SysV PowerPC64 ELFv2 §2.3.3.1)
+
+Keep r1 unchanged in the GPR, FPR and vector save and restore helpers. _restgpr0_N and _restfpr_N return to their caller's caller, even before mtlr installs the saved LR. The others return to the prologue or epilogue through the live LR, with r0 intact.
+
+**Why:** libunwind ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) follows the back chain on both byte orders and skips callers in samples inside the helpers.
+
+Code: `crates/reunwind-arch-ppc64/src/helpers.rs`
+
+## `ppc64-global-entry` (SysV PowerPC64 ELFv2 §2.3.2.1)
+
+Use the live LR and unchanged SP during TOC setup before the local entry.
+
+**Why:** When CFI starts at the local entry, libunwind ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) follows the back chain and skips the immediate caller.
+
+Code: `crates/reunwind-arch-ppc64/src/helpers.rs`
+
 ## `ppc64-step-retry` (unw_step man page)
 
 Leave the cursor intact when reading a saved LR fails, so a retry uses the same CFA.

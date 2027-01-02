@@ -326,7 +326,7 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           sudo apt-get update
-          sudo apt-get install -y bison flex libdw-dev libelf-dev libtraceevent-dev lld meson ninja-build pkg-config
+          sudo apt-get install -y bison flex gcc-powerpc64le-linux-gnu libdw-dev libelf-dev libtraceevent-dev lld meson ninja-build pkg-config
       - name: Build the pinned reference libraries for perf
         run: |
           meson setup target/ci-reference vendor/libunwind -Ddocumentation=disabled -Ddebug_frame=enabled
@@ -334,6 +334,7 @@ jobs:
       - name: Stage the libraries
         run: |
           ./scripts/verify-phase0.sh --smoke
+          ./scripts/verify-remote.sh ppc64
           cargo build --locked -p libunwind-ptrace-cabi
           stage="$PWD/target/abi-smoke"
           cp target/debug/libunwind_ptrace.so "$stage/lib/libunwind-ptrace.so.0"
@@ -361,12 +362,19 @@ jobs:
           git -C linux sparse-checkout set tools scripts include/uapi include/linux arch lib kernel/bpf
           git -C linux fetch -q --depth 1 --filter=blob:none https://github.com/torvalds/linux "$LINUX_COMMIT"
           git -C linux checkout -q FETCH_HEAD
-          mkdir perf
+          # Keep the x86-64 reference comparison free of foreign DT_NEEDED entries.
+          mkdir perf perf-ppc64
           # Linux v7.3 assigns the .debug_frame table pointer to uint64_t.
           # GCC 15 treats that conversion as an error even with WERROR=0.
-          make -s -C linux/tools/perf O="$PWD/perf" -j"$(nproc)" LIBUNWIND=1 LIBUNWIND_DIR="$STAGE" \
-              NO_LIBBPF=1 BUILD_BPF_SKEL=0 NO_LIBPYTHON=1 NO_LIBPERL=1 NO_JEVENTS=1 \
-              EXTRA_CFLAGS=-Wno-error=int-conversion WERROR=0
+          build_perf() {
+              make -s -C linux/tools/perf O="$PWD/$1" -j"$(nproc)" LIBUNWIND=1 LIBUNWIND_DIR="$2" \
+                  NO_LIBBPF=1 BUILD_BPF_SKEL=0 NO_LIBPYTHON=1 NO_LIBPERL=1 NO_JEVENTS=1 \
+                  EXTRA_CFLAGS=-Wno-error=int-conversion WERROR=0
+          }
+          build_perf perf "$STAGE"
+          build_perf perf-ppc64 "$GITHUB_WORKSPACE/target/ppc64-remote-stage"
+      - name: Replay a synthetic PPC64LE stack with perf
+        run: ./scripts/verify-ppc64-perf.py "$RUNNER_TEMP/consumers/perf-ppc64/perf" target/ppc64-remote-stage/lib
       - name: Check perf callchains
         run: |
           sudo sysctl kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0

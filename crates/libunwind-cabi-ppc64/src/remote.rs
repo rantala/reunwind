@@ -194,7 +194,7 @@ impl RemoteCursor {
         };
         match result {
             Ok(stepped) => stepped,
-            Err(UnwindError::NoInfo) => self.frame.step_back_chain(&memory),
+            Err(UnwindError::NoInfo) => self.frame.step_without_info(&memory, &target),
             Err(error) => Err(error),
         }
     }

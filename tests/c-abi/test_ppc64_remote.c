@@ -4,10 +4,12 @@
 /* PPC64 remote ABI and perf-style callbacks in both byte orders. Exercise
    live, r0 and spilled LR reads after stepping or applying a saved row,
    LR and r31 save locations (`ppc64-save-loc`),
-   a back chain, stopped reads, malformed frames and
-   Linux signal recovery at each trampoline instruction (`ppc64-sigtramp`).
-   Check `ppc64-step-retry`, `remote-dyn-cursor-proc-info`,
-   `remote-resume-errors`, `misaligned-ip`
+   a back chain, stopped reads, malformed
+   frames, ELFv2 global entries, GPR, FPR
+   and vector save and restore helpers and Linux signal recovery at each
+   trampoline instruction with and without bctrl (`ppc64-sigtramp`).
+   Check `ppc64-step-retry`, `ppc64-gpr-helpers`, `ppc64-global-entry`,
+   `remote-dyn-cursor-proc-info`, `remote-resume-errors`, `misaligned-ip`
    and the remote resume callback at a zero IP.
    --pinned runs the common native cases under QEMU. */
 #include <assert.h>
@@ -44,7 +46,7 @@ extern int UNW_OBJ(get_func_addr)(unw_addr_space_t, unw_word_t, unw_word_t *, vo
 #define GP (SP + 128 + 232)
 
 struct sample {
-    int big, old_kernel;
+    int big, old_kernel, r12_error;
     unsigned char eh[64];
     unw_word_t regs[UNW_REG_IP + 1], stop, chain, last;
     const uint32_t *insns;
@@ -123,6 +125,8 @@ static int reg(unw_addr_space_t as, int r, unw_word_t *v, int write, void *arg)
 {
     (void)as;
     struct sample *s = arg;
+    if (r == UNW_PPC64_R12 && s->r12_error)
+        return s->r12_error;
     if (r < 0 || (r > 31 && r != UNW_REG_IP && r != UNW_PPC64_LR && r != UNW_PPC64_CTR))
         return -UNW_EBADREG;
     if (write)
@@ -186,6 +190,204 @@ static int copy_row(void *token, void *data, size_t size, unw_word_t start, unw_
         memcpy(*copy, data, size);
     }
     return 0;
+}
+
+/* OpenPOWER ELFv2 §2.3.2.1 and Power ISA Book I, addis and addi.
+   The linker can relax addis r2,r12,ha to lis r2,ha. */
+static void global_entry(unw_addr_space_t as, struct sample *s, int pinned)
+{
+    unw_cursor_t c;
+    const uint32_t setup[][2] = {
+        {0x3c4c0002, 0x38428000},
+        {0x3c401001, 0x38428100},
+    };
+    s->regs[UNW_PPC64_R12] = HELPER;
+    s->regs[UNW_PPC64_LR] = CODE + 8;
+    s->count = 2;
+    for (size_t pair = 0; pair < 2; pair++) {
+        s->insns = setup[pair];
+        for (size_t i = 0; i < 2; i++) {
+            s->regs[UNW_REG_IP] = HELPER + 4 * i;
+            assert(unw_init_remote(&c, as, s) == 0);
+            assert(unw_step(&c) == 1);
+            assert(get(&c, UNW_REG_IP) == (pinned ? CALLER : CODE + 8));
+            assert(get(&c, UNW_REG_SP) == (pinned ? SP + 64 : SP));
+        }
+    }
+    if (!pinned) {
+        /* Probing for r12 is optional, but an explicit stop must be retriable. */
+        s->r12_error = -UNW_EBADREG;
+        assert(unw_init_remote(&c, as, s) == 0);
+        assert(unw_step(&c) == 1 && get(&c, UNW_REG_IP) == CALLER);
+        s->r12_error = -UNW_ESTOPUNWIND;
+        assert(unw_init_remote(&c, as, s) == 0);
+        assert(unw_step(&c) == -UNW_ESTOPUNWIND);
+        assert(get(&c, UNW_REG_IP) == HELPER + 4 && get(&c, UNW_REG_SP) == SP);
+        s->r12_error = 0;
+        assert(unw_step(&c) == 1 && get(&c, UNW_REG_IP) == CODE + 8);
+    }
+    /* The same instructions away from r12, or a truncated pair,
+       must leave the ordinary back chain in control. */
+    s->regs[UNW_PPC64_R12] = HELPER + 4;
+    assert(unw_init_remote(&c, as, s) == 0);
+    assert(unw_step(&c) == 1 && get(&c, UNW_REG_IP) == CALLER);
+    s->regs[UNW_PPC64_R12] = HELPER;
+    s->regs[UNW_REG_IP] = HELPER;
+    s->count = 1;
+    assert(unw_init_remote(&c, as, s) == 0);
+    assert(unw_step(&c) == 1 && get(&c, UNW_REG_IP) == CALLER);
+    s->insns = NULL;
+    s->count = 0;
+}
+
+/* ELFv2 §2.3.3.1 and PowerPC64 ELFv1 §3.5.9. Power ISA Book I:
+   DS-form std/ld, mtspr (mtlr) and bclr (blr). The assembler and linker
+   emit these code sequences in both byte orders. */
+static const uint32_t save[] = {
+    0xfba1ffe8, 0xfbc1fff0, 0xfbe1fff8, 0xf8010010, 0x4e800020,
+};
+static const uint32_t restore[] = {
+    0xe8010010, 0xeba1ffe8, 0x7c0803a6, 0xebc1fff0, 0xebe1fff8, 0x4e800020,
+};
+static const uint32_t restore30[] = {
+    0xebc1fff0, 0xe8010010, 0xebe1fff8, 0x7c0803a6, 0x4e800020,
+};
+
+static void helpers(unw_addr_space_t as, struct sample *s, int pinned)
+{
+    unw_cursor_t c;
+    unw_word_t loop = CODE + 40;
+    const uint32_t *bodies[] = {save, restore, restore30};
+    const size_t lengths[] = {sizeof(save) / sizeof(*save), sizeof(restore) / sizeof(*restore),
+                              sizeof(restore30) / sizeof(*restore30)};
+    s->regs[31] = 0xaaaa;
+    for (size_t body = 0; body < 3; body++) {
+        s->insns = bodies[body];
+        s->count = lengths[body];
+        for (size_t i = 0; i < s->count; i++) {
+            s->regs[UNW_REG_IP] = HELPER + i * 4;
+            /* Only ld r0,16(r1) makes r0 usable during restore. */
+            int before_load = (body == 1 && i == 0) || (body == 2 && i <= 1);
+            s->regs[0] = before_load ? 0xaaaa : loop;
+            int restored = (body == 1 && i >= 3) || (body == 2 && i >= 4);
+            s->regs[UNW_PPC64_LR] = restored ? loop : CODE + 8;
+            assert(unw_init_remote(&c, as, s) == 0);
+            assert(unw_step(&c) == 1);
+            if (pinned) {
+                /* libunwind follows the back chain, skipping the frameless caller. */
+                assert(get(&c, UNW_REG_IP) == CALLER && get(&c, UNW_REG_SP) == SP + 64);
+                continue;
+            }
+            assert(get(&c, UNW_REG_IP) == (body ? loop : CODE + 8));
+            assert(get(&c, UNW_REG_SP) == SP);
+            assert(get(&c, UNW_PPC64_R0) == loop);
+            int pending = (body == 1 && i <= 4) || (body == 2 && i <= 2);
+            assert(get(&c, UNW_PPC64_R31) == (pending ? 0x5555 : 0xaaaa));
+            if (!body) {
+                /* The caller saved its own return address in r0. */
+                assert(unw_step(&c) == 1 && get(&c, UNW_REG_IP) == loop);
+            }
+        }
+    }
+    /* ELFv2 §§2.3.3.1-2.3.3.3: _savegpr1_30 and _restgpr1_30 (base r12),
+       _savefpr_31, _savevr_31 and _restvr_31 (base r0, offset in r12)
+       return to the live LR. */
+    static const uint32_t linked[][4] = {
+        {0xfbccfff0, 0xfbecfff8, 0x4e800020},
+        {0xebccfff0, 0xebecfff8, 0x4e800020},
+        {0xdbe1fff8, 0xf8010010, 0x4e800020},
+        {0x3980fff0, 0x7fec01ce, 0x4e800020},
+        {0x3980fff0, 0x7fec00ce, 0x4e800020},
+    };
+    /* _restfpr_29 and _restfpr_30 return like _restgpr0_N. */
+    static const uint32_t restfpr[][6] = {
+        {0xe8010010, 0xcba1ffe8, 0x7c0803a6, 0xcbc1fff0, 0xcbe1fff8, 0x4e800020},
+        {0xcbc1fff0, 0xe8010010, 0xcbe1fff8, 0x7c0803a6, 0x4e800020},
+    };
+    s->regs[UNW_PPC64_LR] = CODE + 8;
+    s->regs[UNW_PPC64_R12] = SP;
+    s->count = 3;
+    for (size_t body = 0; body < sizeof(linked) / sizeof(*linked); body++) {
+        s->insns = linked[body];
+        for (size_t i = 0; i < s->count; i++) {
+            s->regs[UNW_REG_IP] = HELPER + i * 4;
+            assert(unw_init_remote(&c, as, s) == 0);
+            assert(unw_step(&c) == 1);
+            assert(get(&c, UNW_REG_IP) == (pinned ? CALLER : CODE + 8));
+            assert(get(&c, UNW_REG_SP) == (pinned ? SP + 64 : SP));
+            if (!pinned)
+                assert(get(&c, UNW_PPC64_R31) == (body == 1 && i < 2 ? 0x5555 : 0xaaaa));
+        }
+    }
+    s->fp = 2.5;
+    for (size_t body = 0; body < 2; body++) {
+        s->insns = restfpr[body];
+        s->count = body ? 5 : 6;
+        for (size_t i = 0; i < s->count; i++) {
+            s->regs[UNW_REG_IP] = HELPER + i * 4;
+            s->regs[0] = i <= body ? 0xaaaa : loop;
+            s->regs[UNW_PPC64_LR] = i >= (body ? 4u : 3u) ? loop : CODE + 8;
+            assert(unw_init_remote(&c, as, s) == 0);
+            assert(unw_step(&c) == 1);
+            assert(get(&c, UNW_REG_IP) == (pinned ? CALLER : loop));
+            assert(get(&c, UNW_REG_SP) == (pinned ? SP + 64 : SP));
+            if (pinned)
+                continue;
+            unw_fpreg_t value;
+            uint64_t bits;
+            assert(unw_get_fpreg(&c, UNW_PPC64_F31, &value) == 0);
+            memcpy(&bits, &value, sizeof(bits));
+            if (i <= (body ? 2u : 4u))
+                assert(bits == 0x5555);
+            else
+                assert(value == 2.5);
+        }
+    }
+    if (pinned)
+        return;
+
+    /* _restgpr1_30 returns through LR even if r12 is unavailable. Only
+       the registers still to be loaded are then unknown. */
+    unw_word_t unknown;
+    s->insns = linked[1];
+    s->count = 3;
+    s->regs[UNW_REG_IP] = HELPER;
+    s->regs[UNW_PPC64_LR] = CODE + 8;
+    assert(unw_init_remote(&c, as, s) == 0);
+    s->r12_error = -UNW_ESTOPUNWIND;
+    assert(unw_step(&c) == -UNW_ESTOPUNWIND && get(&c, UNW_REG_IP) == HELPER);
+    s->r12_error = -UNW_EBADREG;
+    assert(unw_step(&c) == 1 && get(&c, UNW_REG_IP) == CODE + 8);
+    assert(unw_get_reg(&c, UNW_PPC64_R31, &unknown) == -UNW_EBADREG);
+    s->r12_error = 0;
+
+    s->insns = restore;
+    s->count = sizeof(restore) / sizeof(*restore);
+    s->regs[UNW_REG_IP] = HELPER;
+    s->regs[UNW_PPC64_LR] = CODE + 8;
+    assert(unw_init_remote(&c, as, s) == 0);
+    s->stop = HELPER + 8;
+    assert(unw_step(&c) == -UNW_ESTOPUNWIND);
+    s->stop = SP + 16;
+    assert(unw_step(&c) == -UNW_ESTOPUNWIND);
+    assert(get(&c, UNW_REG_IP) == HELPER && get(&c, UNW_REG_SP) == SP);
+    s->stop = 0;
+    assert(unw_step(&c) == 1 && get(&c, UNW_REG_IP) == loop);
+
+    /* A missing final blr or a load with the wrong displacement must
+       leave the ordinary back-chain fallback in control. */
+    s->count -= 2;
+    assert(unw_init_remote(&c, as, s) == 0);
+    assert(unw_step(&c) == 1 && get(&c, UNW_REG_IP) == CALLER);
+    uint32_t bad[sizeof(restore) / sizeof(*restore)];
+    memcpy(bad, restore, sizeof(bad));
+    bad[1] ^= 8;
+    s->insns = bad;
+    s->count = sizeof(bad) / sizeof(*bad);
+    assert(unw_init_remote(&c, as, s) == 0);
+    assert(unw_step(&c) == 1 && get(&c, UNW_REG_SP) == SP + 64);
+    s->insns = NULL;
+    s->count = 0;
 }
 
 /* Linux sigtramp64.S: bctrl; addi r1,r1,128; li r0,172; sc.
@@ -338,6 +540,8 @@ static void check(int order, int pinned)
         s.insns = NULL;
         s.count = 0;
     }
+    global_entry(as, &s, pinned);
+    helpers(as, &s, pinned);
     unw_destroy_addr_space(as);
 }
 

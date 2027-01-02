@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Copyright (c) 2027 Tommi Rantala <tt.rantala@gmail.com>
+
+"""Replay synthetic PPC64 samples from the pinned assembly workloads with host perf."""
+
+import argparse
+import os
+from pathlib import Path
+from struct import pack, pack_into
+import subprocess
+from tempfile import TemporaryDirectory
+
+
+SP = 0x20000000
+
+
+def samples(binary, triple):
+    symbols = {}
+    for line in subprocess.check_output([f"{triple}-nm", binary], text=True).splitlines():
+        fields = line.split()
+        if len(fields) == 3:
+            symbols[fields[2]] = int(fields[0], 16)
+
+    # Reconstruct the stacks in src/ppc64le/{edge,savegpr}.S. Both
+    # workloads store LR at caller SP + 16 (ELFv2 §2.2.2).
+    spin = symbols["spin"] + 4
+    if binary.name == "edge":
+        # ELFv2 §2.3.2.1: r12 identifies the global entry. The first
+        # FDE starts at the local entry, after the TOC setup pair.
+        entry = symbols["ppc_entry"]
+        for offset in (0, 4, 8):
+            yield entry + offset, symbols["_start"] + 24, 0, entry, {}, ["ppc_entry", "_start"]
+        slots = {0: SP + 32, 32: SP + 64, 48: symbols["ppc_entry"] + 32,
+                 80: symbols["_start"] + 24}
+        yield spin, symbols["ppc_backchain"] + 16, 0, entry, slots, [
+            "spin", "ppc_backchain", "ppc_entry", "_start"]
+        return
+
+    # In spin, ppc_save_frame has allocated 64 bytes above the loop's 32.
+    frame = symbols["ppc_save_frame"]
+    loop_pc = symbols["ppc_save_loop"] + 20
+    start_pc = symbols["_start"] + 12
+    slots = {0: SP + 64, 64: SP + 96, 80: loop_pc, 112: start_pc}
+    outer = ["ppc_save_loop", "_start"]
+    yield spin, frame + 32, loop_pc, 0, slots, ["spin", "ppc_save_frame", *outer]
+
+    # Sample before each instruction. Neither helper owns a stack frame.
+    # The save routine returns to the instruction after bl. The restore
+    # routine is tail-called and must skip the stale LR until mtlr executes.
+    save, restore = "_savegpr0_29", "_restgpr0_29"
+    for offset in range(0, 20, 4):
+        slots = {0: SP + 32, 48: start_pc}
+        if offset == 16:
+            slots[16] = loop_pc
+        yield symbols[save] + offset, frame + 8, loop_pc, 0, slots, [save, "ppc_save_frame", *outer]
+    for offset in range(0, 24, 4):
+        slots = {0: SP + 32, 16: loop_pc, 48: start_pc}
+        lr = frame + 32 if offset < 12 else loop_pc
+        yield symbols[restore] + offset, lr, loop_pc if offset else 0, 0, slots, [restore, *outer]
+
+
+def recording(arch, binary, base, ip, lr, r0, r12, slots):
+    order = ">" if arch == "ppc64" else "<"
+
+    def words(*values):
+        return pack(f"{order}{len(values)}Q", *values)
+
+    def record(kind, payload):
+        # Linux perf_event.h, perf_event_header and PERF_RECORD_MISC_USER.
+        payload += bytes(-len(payload) % 8)
+        return pack(order + "IHH", kind, 2, 8 + len(payload)) + payload
+
+    stack = bytearray(512)
+    for offset, value in slots.items():
+        pack_into(order + "Q", stack, offset, value)
+
+    # Linux perf_event.h, perf_event_attr (VER7) and PERF_RECORD_SAMPLE.
+    # Software CPU clock, IP, TID, TIME, CALLCHAIN, PERIOD, REGS_USER,
+    # STACK_USER. The recorded callchain is empty, so perf must unwind.
+    attr = bytearray(128 + 16)  # perf_file_attr includes the ID section.
+    sample_type = sum(1 << bit for bit in (0, 1, 2, 5, 8, 12, 13))
+    pack_into(order + "IIQQQ", attr, 0, 1, 128, 0, 1, sample_type)
+    # Linux arch/powerpc/include/uapi/asm/perf_regs.h: R0, R1, R12, NIP, LINK.
+    regs = sum(1 << bit for bit in (0, 1, 12, 32, 36))
+    pack_into(order + "QI", attr, 80, regs, len(stack))
+    ids = pack(order + "II", 123, 123)
+    data = record(3, ids + b"edge\0")  # PERF_RECORD_COMM
+    data += record(1, ids + words(base, 65536, 0) + bytes(binary) + b"\0")  # MMAP
+    # PERF_SAMPLE_REGS_ABI_64 precedes the five registers.
+    sample = words(ip) + ids + words(10**9, 1, 0, 2, r0, SP, r12, ip, lr, len(stack))
+    data += record(9, sample + stack + words(len(stack)))
+
+    # Linux tools/perf/Documentation/perf.data-file-format.txt, file
+    # header and feature sections. perf uses HEADER_HOSTNAME (3) to
+    # detect the bitmap word size for cross-endian data (util/header.c).
+    features = {
+        3: pack(order + "I64s", 64, b"guest"),
+        6: pack(order + "I64s", 64, arch.encode()),  # HEADER_ARCH
+        7: pack(order + "II", 1, 1),  # HEADER_NRCPUS
+    }
+    header_size = 104
+    offset = header_size + len(attr)
+    cursor = offset + len(data) + 16 * len(features)
+    header = words(int.from_bytes(b"PERFILE2", "little"), header_size, len(attr),
+                   header_size, len(attr), offset, len(data), 0, 0,
+                   sum(1 << bit for bit in features), 0, 0, 0)
+    sections = bytearray()
+    for payload in features.values():
+        sections += words(cursor, len(payload))
+        cursor += len(payload)
+    return header + attr + data + sections + b"".join(features.values())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--arch", choices=("ppc64le", "ppc64"), default="ppc64le")
+    parser.add_argument("perf", type=Path)
+    parser.add_argument("libdir", type=Path)
+    args = parser.parse_args()
+    triple = "powerpc64-linux-gnu" if args.arch == "ppc64" else "powerpc64le-linux-gnu"
+    root = Path(__file__).resolve().parents[1]
+    progs = Path(os.environ.get("PROGS", root / "vendor/perf-backtrace-test-progs"))
+    env = dict(os.environ, LD_LIBRARY_PATH=str(args.libdir.resolve()), PERF_CONFIG="/dev/null")
+    # Check the resolved DSO as well as the chain. A system perf with a
+    # different backend could otherwise succeed on exactly this recording.
+    library = args.libdir.resolve() / "libunwind-ppc64.so.11"
+    loaded = subprocess.check_output(["ldd", args.perf.resolve()], env=env, text=True)
+    if f"libunwind-ppc64.so.11 => {library} (" not in loaded:
+        raise SystemExit(f"perf did not load {library}")
+    with TemporaryDirectory() as tmp:
+        data = Path(tmp) / "perf.data"
+        base = 0x10000000
+        for name in ("edge", "savegpr"):
+            binary = Path(tmp) / name
+            subprocess.run([f"{triple}-gcc", "-mabi=elfv2", "-nostdlib", "-static",
+                            f"-Wl,--eh-frame-hdr,-Ttext-segment={base:#x}",
+                            "-o", binary, progs / f"src/ppc64le/{name}.S"], check=True)
+            for ip, lr, r0, r12, slots, expected in samples(binary, triple):
+                data.write_bytes(recording(args.arch, binary, base, ip, lr, r0, r12, slots))
+                output = subprocess.check_output(
+                    [args.perf.resolve(), "script", "--unwind-style=libunwind", "-i", data,
+                     "-F", "ip,sym"], env=env, text=True)
+                chain = [line.split()[-1] for line in output.splitlines() if line.strip()]
+                if chain != expected:
+                    raise SystemExit(f"{name} at {ip:#x}: expected {expected}, got {chain}")
+                print(f"{args.arch} {ip:#x}:", " -> ".join(chain))
+
+
+if __name__ == "__main__":
+    main()

@@ -331,6 +331,36 @@ baselines and walks DWARF and back-chain frames in both byte orders.
 The [reference check](native-targets.md#ppc64-reference-walks) runs the
 common cases under QEMU.
 
+To exercise perf without PowerPC hardware, install `gcc-powerpc64le-linux-gnu`
+and initialize `vendor/perf-backtrace-test-progs`. Build a separate perf
+executable so the x86-64 reference comparisons can still run without the
+PPC64 library.
+
+```sh
+./scripts/verify-remote.sh ppc64
+stage="$PWD/target/ppc64-remote-stage"
+mkdir -p target/perf-ppc64
+make -C ../linux/tools/perf O="$PWD/target/perf-ppc64" LIBUNWIND=1 \
+    LIBUNWIND_DIR="$stage" EXTRA_CFLAGS=-Wno-error=int-conversion
+./scripts/verify-ppc64-perf.py target/perf-ppc64/perf "$stage/lib"
+```
+
+The script compiles `src/ppc64le/edge.S` and `src/ppc64le/savegpr.S`.
+Each synthetic sample has an empty recorded callchain. The first workload
+checks `spin → ppc_backchain → ppc_entry → _start` and samples both TOC
+setup instructions at the global entry of `ppc_entry` and the first
+instruction at its local entry. All three must reach `_start`.
+Before the first DWARF row, the [ELFv2 fallback](deviations.md#ppc64-global-entry-sysv-powerpc64-elfv2-2321)
+uses the live LR only when the two instructions match the ABI sequence
+and r12 identifies the global entry. This also applies to big-endian ELFv2.
+
+The second workload samples `spin` and each instruction of `_savegpr0_29` and `_restgpr0_29`.
+The save helper must return through `ppc_save_frame`. The restore helper
+must return directly to `ppc_save_loop` after the frame is released.
+When CFI is absent, the backend recognizes the standard GPR, FPR and
+vector save and restore helpers in either byte order. The [pinned comparison](deviations.md#ppc64-gpr-helpers-sysv-powerpc64-elfv2-2331)
+checks the callers lost by following the back chain inside these helpers.
+
 Include `libunwind-ppc64.h` directly for a foreign target. The staging
 script adapts the pinned header's target guard and hides native context
 capture on x86-64. Pass host-order integers through the memory accessor.

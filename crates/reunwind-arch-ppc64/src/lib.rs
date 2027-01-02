@@ -4,6 +4,7 @@
 #![no_std]
 #![doc = include_str!("../README.md")]
 
+mod helpers;
 mod linux;
 
 use reunwind_core::{FrameSource, MemoryAccess, UnwindError};

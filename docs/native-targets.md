@@ -14,6 +14,13 @@ repository root after `git submodule update --init vendor/libunwind`.
 - **Recordings from another architecture.** Follow the
   [perf replay guide](perf-replay.md) on x86-64.
 
+## PPC64 reference walks
+
+`./scripts/verify-ppc64-reference.sh` cross-builds pinned libunwind and runs
+the common remote C fixture under qemu-ppc64le and qemu-ppc64. Install
+`g++-powerpc64le-linux-gnu`, `g++-powerpc64-linux-gnu`, `qemu-user`, Meson
+and Ninja.
+
 ## Cross-builds
 
 Install the target C compiler, a GNU/Linux sysroot, QEMU user mode and the

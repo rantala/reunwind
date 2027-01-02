@@ -22,6 +22,21 @@ the common remote C fixture under qemu-ppc64le and qemu-ppc64. Install
 and Ninja. The Linux targets workflow pairs these reference runs with
 `./scripts/verify-remote.sh ppc64` on x86-64.
 
+Both PPC64 guests use a POWER9 pSeries machine with the `hvc0` console.
+Install `qemu-system-ppc` for `qemu-system-ppc64`. Each guest runs Linux
+perf with native libunwind. The reunwind library runs on x86-64.
+
+- Little-endian `ppc64le`
+  uses Ubuntu 24.04 `ppc64el` packages and defaults to the Ubuntu kernel.
+- Big-endian `ppc64`
+  requires `KERNEL_SOURCE`. It builds a big-endian kernel and downloads
+  `busybox-static` and perf dependencies from Debian Ports sid. Set
+  `QEMU_VM_DEBIAN_MIRROR` to use another Debian Ports mirror.
+
+Preparing either guest extracts the ELF and compression libraries into
+`$QEMU_VM_DIR/<guest>/perf/root`. To cross-build perf with those libraries,
+run `scripts/build-ppc64-perf.sh <linux-tree> <guest>`. The default is `ppc64le`.
+
 ## Cross-builds
 
 Install the target C compiler, a GNU/Linux sysroot, QEMU user mode and the
@@ -79,9 +94,10 @@ Ubuntu's `libc6:i386`, because its ptrace and coredump tests run on the host.
 QEMU user mode builds its own signal frames and has no ptrace. To check
 both against a real kernel, run the cross-built tests in a full-system VM.
 [`qemu-vm.sh`](../scripts/qemu-vm.sh) boots Ubuntu 24.04 kernels for Armv7,
-AArch64 with 4 KiB or 64 KiB pages, RV64 and s390x. No KVM is needed. Set
+AArch64 with 4 KiB or 64 KiB pages, PPC64LE, RV64 and s390x. No KVM is needed. Set
 `KERNEL_SOURCE` to [build a kernel](#guests-with-their-own-kernel) for any
-guest, including `aarch64-max`, `loongarch64` and `x86_64`, which require it. For example, with the AArch64 cross tools and `qemu-system-aarch64`:
+guest. The `aarch64-max`, `loongarch64`, `ppc64` and `x86_64` guests require it.
+For example, with the AArch64 cross tools and `qemu-system-aarch64`:
 
 ```sh
 ./scripts/qemu-vm.sh prepare aarch64
@@ -109,7 +125,7 @@ Linux 6.8 (RV64: 7.0). So did the vDSO lookups, with 4 KiB and 64 KiB pages.
 
 Ubuntu has no LoongArch64 kernel, and its AArch64 kernels have SME disabled.
 Setting `KERNEL_SOURCE` makes `prepare` build a minimal kernel for any guest
-(`arm`, `aarch64`, `aarch64-64k`, `aarch64-max`, `loongarch64`, `riscv64`,
+(`arm`, `aarch64`, `aarch64-64k`, `aarch64-max`, `loongarch64`, `ppc64`, `ppc64le`, `riscv64`,
 `s390x` or `x86_64`) with the shared options in
 [`qemu-vm.config`](../scripts/qemu-vm.config) and guest-specific options
 selected in `qemu-vm.sh`. The `arm`, `aarch64` and `aarch64-max` kernels

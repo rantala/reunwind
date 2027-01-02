@@ -610,9 +610,9 @@ Code: `crates/reunwind-arch-x86/src/linux.rs`
 
 ## `x86-64-restorer-syscall` (sigreturn man page)
 
-Recognize both instruction boundaries of the Linux rt_sigreturn sequence.
+Recognize both instruction boundaries of the Linux rt_sigreturn sequence and the saved IP immediately after syscall.
 
-**Why:** At 80cf9885, a sample at syscall loses the interrupted frame if the restorer has no CFI. Require the complete preceding MOV.
+**Why:** At [commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885), a stop or sample at or just after syscall loses the interrupted frame if the restorer has no CFI. Require the complete preceding sequence, and for the post-syscall IP require a saved user cs (with zero uc_link, gs and fs) in the ucontext_t at %rsp so an adjacent function without padding or CFI (such as musl's sigsetjmp) is not mistaken for rt_sigreturn.
 
 Code: `crates/reunwind-arch-x86_64/src/context/linux.rs`
 

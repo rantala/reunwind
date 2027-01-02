@@ -46,6 +46,9 @@
    - x86-64: resuming past a signal handler restores the interrupted RFLAGS
      through both CFI-described and fallback signal trampolines
      (`x86-64-signal-rflags`).
+   - x86-64 on Linux: stopping inside a no-CFI rt_sigreturn restorer just after
+     syscall still recognizes the signal trampoline and recovers the
+     interrupted frame (`x86-64-restorer-syscall`).
    - x86-64 with COMPAT_EXEC: a handle opened before the child execs an
      i386 binary rejects every general register read and write, and each
      rejection preserves the entire NT_PRSTATUS bank. Skips without IA32.
@@ -734,11 +737,18 @@ static void stop_in_x64_handler(int sig)
 
 #ifndef __FreeBSD__
 extern char x64_raw_restorer[];
+extern char x64_after_raw_restorer[];
 __asm__(".pushsection .text, \"ax\", @progbits\n"
         ".p2align 4\n"
         "x64_raw_restorer:\n"
         "mov $15, %rax\n"
         "syscall\n"
+        ".globl x64_after_raw_restorer\n"
+        ".type x64_after_raw_restorer, @function\n"
+        "x64_after_raw_restorer:\n"
+        "int3\n"
+        "ret\n"
+        ".size x64_after_raw_restorer, .-x64_after_raw_restorer\n"
         ".popsection\n");
 
 struct x64_kernel_sigaction {
@@ -942,6 +952,121 @@ static void check_interrupted_rflags(unw_addr_space_t as)
 }
 #endif
 
+#if defined(PTRACE_NATIVE_COMPANION) && defined(__x86_64__) && !defined(__FreeBSD__)
+/* x86-64-restorer-syscall: stop at rt_sigreturn syscall entry (saved RIP just
+   after syscall) inside a restorer with no CFI and verify the walk recovers
+   the interrupted frame. */
+__attribute__((noinline, used))
+static void ptrace_sigreturn_interrupted(void)
+{
+    long pid = getpid(), ret;
+    __asm__ volatile ("syscall"
+                      : "=a"(ret)
+                      : "0"(SYS_tgkill), "D"(pid), "S"(pid), "d"((long)SIGUSR1)
+                      : "rcx", "r11", "memory");
+    (void)ret;
+}
+
+__attribute__((noinline, used))
+static void ptrace_after_restorer_caller(void)
+{
+    ((void (*)(void))x64_after_raw_restorer)();
+    __asm__ volatile ("nop" ::: "memory");
+}
+
+static void check_rt_sigreturn_stop(unw_addr_space_t as)
+{
+    assert((uintptr_t)x64_after_raw_restorer == (uintptr_t)x64_raw_restorer + 9);
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        struct x64_kernel_sigaction ksa = {
+            .handler = noop_signal,
+            .flags = 0x04000000UL,
+            .restorer = x64_raw_restorer,
+            .mask = 0,
+        };
+        assert(syscall(SYS_rt_sigaction, SIGUSR1, &ksa, NULL, 8) == 0);
+        assert(ptrace(PTRACE_TRACEME, 0, NULL, NULL) == 0);
+        raise(SIGSTOP);
+        ptrace_sigreturn_interrupted();
+        _exit(0);
+    }
+    int status = wait_for_child(child);
+    assert(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP);
+    assert(ptrace(PTRACE_SETOPTIONS, child, NULL, (void *)(uintptr_t)PTRACE_O_EXITKILL) == 0);
+    int sig = 0;
+    struct user_regs_struct regs;
+    struct iovec io = {&regs, sizeof(regs)};
+    for (;;) {
+        assert(ptrace(PTRACE_SYSCALL, child, NULL, (void *)(uintptr_t)sig) == 0);
+        sig = 0;
+        status = wait_for_child(child);
+        assert(WIFSTOPPED(status));
+        if (WSTOPSIG(status) == SIGUSR1) {
+            sig = SIGUSR1;
+            continue;
+        }
+        io.iov_len = sizeof(regs);
+        assert(ptrace(PTRACE_GETREGSET, child, (void *)NT_PRSTATUS, &io) == 0);
+        if (regs.orig_rax == SYS_rt_sigreturn)
+            break;
+    }
+    assert(regs.rip == (uintptr_t)x64_raw_restorer + 9);
+    void *ui = _UPT_create(child);
+    assert(ui);
+    unw_cursor_t c;
+    assert(unw_init_remote(&c, as, ui) == 0);
+    assert(unw_is_signal_frame(&c) == 1);
+    assert(unw_step(&c) == 1);
+    assert(unw_is_signal_frame(&c) == 1);
+    char name[128] = {0};
+    unw_word_t off = 0;
+    assert(unw_get_proc_name(&c, name, sizeof(name), &off) == 0);
+    assert(strcmp(name, "ptrace_sigreturn_interrupted") == 0);
+    _UPT_destroy(ui);
+    assert(kill(child, SIGKILL) == 0);
+    assert(WIFSIGNALED(wait_for_child(child)));
+
+    /* Code placed immediately after rt_sigreturn without padding or CFI
+       (such as musl's sigsetjmp) must still unwind through its callers. */
+    child = fork();
+    assert(child >= 0);
+    if (!child) {
+        assert(ptrace(PTRACE_TRACEME, 0, NULL, NULL) == 0);
+        ptrace_after_restorer_caller();
+        _exit(0);
+    }
+    wait_for_trap(child);
+    assert(ptrace(PTRACE_SETOPTIONS, child, NULL, (void *)(uintptr_t)PTRACE_O_EXITKILL) == 0);
+    io.iov_len = sizeof(regs);
+    assert(ptrace(PTRACE_GETREGSET, child, (void *)NT_PRSTATUS, &io) == 0);
+    assert(regs.rip == (uintptr_t)x64_after_raw_restorer + 1);
+    unsigned long long saved_rip = regs.rip;
+    regs.rip = (uintptr_t)x64_after_raw_restorer;
+    io.iov_len = sizeof(regs);
+    assert(ptrace(PTRACE_SETREGSET, child, (void *)NT_PRSTATUS, &io) == 0);
+    ui = _UPT_create(child);
+    assert(ui);
+    assert(unw_init_remote(&c, as, ui) == 0);
+    assert(unw_is_signal_frame(&c) == 0);
+    assert(unw_step(&c) == 1);
+    memset(name, 0, sizeof(name));
+    off = 0;
+    assert(unw_get_proc_name(&c, name, sizeof(name), &off) == 0);
+    assert(strcmp(name, "ptrace_after_restorer_caller") == 0);
+    assert(unw_step(&c) == 1);
+    _UPT_destroy(ui);
+    regs.rip = saved_rip;
+    io.iov_len = sizeof(regs);
+    assert(ptrace(PTRACE_SETREGSET, child, (void *)NT_PRSTATUS, &io) == 0);
+    assert(ptrace(PTRACE_DETACH, child, NULL, NULL) == 0);
+    status = wait_for_child(child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    puts("PASS: recovered interrupted frame from rt_sigreturn syscall stop");
+}
+#endif
+
 #if defined(COMPAT_EXEC) && defined(PTRACE_NATIVE_COMPANION)
 #include <elf.h>
 #include <sys/uio.h>
@@ -1126,6 +1251,9 @@ int main(void)
 #endif
 #if defined(PTRACE_NATIVE_COMPANION) && defined(__x86_64__)
     check_interrupted_rflags(as);
+#ifndef __FreeBSD__
+    check_rt_sigreturn_stop(as);
+#endif
 #endif
 #if defined(PTRACE_NATIVE_COMPANION) && !defined(__FreeBSD__) && \
     (defined(__x86_64__) || defined(__i386__))

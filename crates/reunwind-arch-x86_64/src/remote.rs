@@ -1066,7 +1066,14 @@ pub unsafe fn is_signal_frame(cursor: *mut UnwCursor) -> c_int {
     }
     // SAFETY: The initialized cursor retains its live accessor argument.
     match unsafe { AccessorMemory::from_addr_space(c.as_ptr, c.as_arg) } {
-        Ok(mem) => c_int::from(context::trampoline_context(&mem, c.ip).is_some()),
+        Ok(mem) => c_int::from(
+            context::trampoline_context(&mem, c.ip, || {
+                c.read_loc(c.locs[X86_64Regnum::Rsp as usize])
+            })
+            .ok()
+            .flatten()
+            .is_some(),
+        ),
         Err(_) => 0,
     }
 }
@@ -1393,10 +1400,9 @@ fn compute_cfi_step(
         || has_rflags_rule
         || cfi.reg_rules().any(|(r, _)| extended_index(r).is_some());
     let signal_rflags = if cfi.is_signal_frame && !has_rflags_rule {
-        let watch = StopWatch::new(target_mem);
-        let trampoline = context::trampoline_context(&watch, c.ip);
-        watch.result()?;
-        match trampoline {
+        match context::trampoline_context(target_mem, c.ip, || {
+            read_loc(c.locs[X86_64Regnum::Rsp as usize])
+        })? {
             Some(offset) => read_loc(c.locs[X86_64Regnum::Rsp as usize])
                 .ok()
                 .and_then(|rsp| rsp.checked_add(offset))
@@ -1578,9 +1584,9 @@ fn step_without_unwind_info(c: &mut RemoteCursor) -> Result<bool, UnwindError> {
     if VSYSCALL_PAGE.contains(&c.ip) {
         return step_stack_return(c, &mem);
     }
-    let trampoline = context::trampoline_context(&mem, c.ip);
-    mem.result()?;
-    if let Some(offset) = trampoline {
+    if let Some(offset) = context::trampoline_context(&mem, c.ip, || {
+        c.read_loc(c.locs[X86_64Regnum::Rsp as usize])
+    })? {
         return step_signal_frame(c, offset);
     }
     // DEVIATION(x86-64-mold-plt, AMD64 psABI §5.2): Step through mold stubs.

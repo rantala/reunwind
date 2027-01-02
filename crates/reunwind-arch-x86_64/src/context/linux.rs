@@ -6,7 +6,7 @@
 #[cfg(target_arch = "x86_64")]
 use core::ffi::{c_int, c_void};
 
-use reunwind_core::MemoryAccess;
+use reunwind_core::{MemoryAccess, UnwindError};
 use reunwind_os::mem_validate;
 
 /// `uc_link` follows the eight bytes of `uc_flags`.
@@ -105,30 +105,106 @@ pub(crate) fn unwound_context(rsp: Option<u64>, _rip_slot: Option<u64>) -> u64 {
 /// The CFA of the trampoline is the interrupted stack pointer.
 pub(crate) const SIGNAL_CFA_IS_SP: bool = true;
 
-/// Detect the `__restore_rt` signal trampoline (`mov $15, %rax; syscall`). Returns the distance
-/// from `%rsp` to the `ucontext_t` of its frame, which `%rsp` addresses.
-pub(crate) fn trampoline_context(mem: &dyn MemoryAccess, ip: u64) -> Option<u64> {
-    if ip == 0 {
-        return None;
-    }
-    // DEVIATION(x86-64-restorer-syscall, sigreturn man page): Recognize
-    // both instruction boundaries of the Linux rt_sigreturn sequence.
-    // Why: At 80cf9885, a sample at syscall loses the interrupted frame
-    // if the restorer has no CFI. Require the complete preceding MOV.
-    let start = match mem.read_u8(ip) {
-        Ok(0x48) => ip,
-        Ok(0x0f) if mem.read_u8(ip.saturating_add(1)) == Ok(0x05) => ip.checked_sub(7)?,
-        _ => return None,
+/// Offset of packed `cs`, `gs`, `fs`, `ss` (`REG_CSGSFS = 18` in `<sys/ucontext.h>`,
+/// `sigcontext_64::{cs, gs, fs, ss}` in Linux `arch/x86/include/uapi/asm/sigcontext.h`).
+const CSGSFS_OFFSET: u64 = GREGS_OFFSET + 18 * 8;
+
+/// Whether `uc` matches fields `x64_setup_rt_frame` / `__unsafe_setup_sigcontext` always
+/// write (`arch/x86/kernel/signal_64.c`): `uc_link` is NULL, `cs` is a non-null CPL-3
+/// selector (`RPL == 3`, Intel SDM Vol. 3A §3.4.2), and `gs`/`fs` are zero.
+fn has_signal_cs(mem: &dyn MemoryAccess, uc: u64) -> Result<bool, UnwindError> {
+    let Some(link_addr) = uc.checked_add(LINK_OFFSET) else {
+        return Ok(false);
     };
-    RT_SIGRETURN_INSNS
-        .iter()
-        .enumerate()
-        .all(|(offset, &byte)| {
-            start
-                .checked_add(offset as u64)
-                .is_some_and(|addr| mem.read_u8(addr) == Ok(byte))
-        })
-        .then_some(0)
+    let Some(cs_addr) = uc.checked_add(CSGSFS_OFFSET) else {
+        return Ok(false);
+    };
+    let link = match mem.read_u64(link_addr) {
+        Ok(v) => v,
+        Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+        Err(_) => return Ok(false),
+    };
+    if link != 0 {
+        return Ok(false);
+    }
+    let csgsfs = match mem.read_u64(cs_addr) {
+        Ok(v) => v,
+        Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+        Err(_) => return Ok(false),
+    };
+    let cs = csgsfs as u16;
+    let gs_fs = (csgsfs >> 16) as u32;
+    Ok((cs & !3) != 0 && (cs & 3) == 3 && gs_fs == 0)
+}
+
+/// Detect the `__restore_rt` signal trampoline (`mov $15, %rax; syscall`), including the saved
+/// IP immediately following `syscall`. Returns the distance from `%rsp` to the `ucontext_t` of
+/// its frame, which `%rsp` addresses.
+pub(crate) fn trampoline_context(
+    mem: &dyn MemoryAccess,
+    ip: u64,
+    rsp: impl FnOnce() -> Result<u64, UnwindError>,
+) -> Result<Option<u64>, UnwindError> {
+    if ip == 0 {
+        return Ok(None);
+    }
+    let matches_at = |start: u64| -> Result<bool, UnwindError> {
+        for (offset, &byte) in RT_SIGRETURN_INSNS.iter().enumerate() {
+            let Some(addr) = start.checked_add(offset as u64) else {
+                return Ok(false);
+            };
+            match mem.read_u8(addr) {
+                Ok(b) if b == byte => {}
+                Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+                Ok(_) | Err(_) => return Ok(false),
+            }
+        }
+        Ok(true)
+    };
+    // DEVIATION(x86-64-restorer-syscall, sigreturn man page): Recognize
+    // both instruction boundaries of the Linux rt_sigreturn sequence and
+    // the saved IP immediately after syscall.
+    // Why: At commit 80cf9885, a stop or sample at or just after syscall
+    // loses the interrupted frame if the restorer has no CFI. Require the
+    // complete preceding sequence, and for the post-syscall IP require a
+    // saved user cs (with zero uc_link, gs and fs) in the ucontext_t at
+    // %rsp so an adjacent function without padding or CFI (such as musl's
+    // sigsetjmp) is not mistaken for rt_sigreturn.
+    //
+    // Intel SDM Vol. 2, SYSCALL: %rcx holds the address following syscall,
+    // which Linux saves as pt_regs->ip on kernel entry. Check the trailing
+    // syscall bytes first so ip itself need not be mapped.
+    if let Some(start) = ip.checked_sub(RT_SIGRETURN_INSNS.len() as u64) {
+        let matched = match mem.read_u8(ip - 2) {
+            Ok(b) if b == RT_SIGRETURN_INSNS[7] => match mem.read_u8(ip - 1) {
+                Ok(b) if b == RT_SIGRETURN_INSNS[8] => matches_at(start)?,
+                Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+                Ok(_) | Err(_) => false,
+            },
+            Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+            Ok(_) | Err(_) => false,
+        };
+        if matched {
+            match rsp() {
+                Ok(uc) => {
+                    if has_signal_cs(mem, uc)? {
+                        return Ok(Some(0));
+                    }
+                }
+                Err(UnwindError::StopUnwind) => return Err(UnwindError::StopUnwind),
+                Err(_) => {}
+            }
+        }
+    }
+    match mem.read_u8(ip) {
+        Ok(b) if b == RT_SIGRETURN_INSNS[0] => Ok(matches_at(ip)?.then_some(0)),
+        Ok(b) if b == RT_SIGRETURN_INSNS[7] => match ip.checked_sub(7) {
+            Some(start) => Ok(matches_at(start)?.then_some(0)),
+            None => Ok(None),
+        },
+        Err(UnwindError::StopUnwind) => Err(UnwindError::StopUnwind),
+        Ok(_) | Err(_) => Ok(None),
+    }
 }
 
 // Linux arch/x86/{include/asm/sigframe.h,kernel/signal.c}, get_sigframe:

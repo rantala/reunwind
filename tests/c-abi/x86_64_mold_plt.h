@@ -11,6 +11,7 @@
 #define X86_64_MOLD_PLT_H
 
 static const _Alignas(16) struct {
+    unsigned char pad[16];
     unsigned char resolver[32], first[16], indirect[16], rewritten[16];
     unsigned char canonical[16], ibt_direct[16];
     unsigned char absolute[16], after_absolute[16], ibt_absolute[16];
@@ -33,6 +34,7 @@ static const _Alignas(16) struct {
    mold 2.40.4 instead packs two 8-byte jumps per block. An odd count
    can leave zero alignment fill before .text. */
 static const _Alignas(16) struct {
+    unsigned char pad[16];
     unsigned char ordinary[16], ifunc[16], pair[16], last[16];
 } mold_got = {
     .ordinary = {0xff, 0x25, 0xaa, 0x11, 0, 0, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc},

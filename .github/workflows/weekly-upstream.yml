@@ -401,7 +401,13 @@ jobs:
       - name: Install Rust and cargo-audit
         run: |
           rustup toolchain install stable --profile minimal --component clippy
-          cargo install --locked cargo-audit@0.23.0
+          # RustSec's release avoids building the tool's yanked lockfile entries.
+          archive="$RUNNER_TEMP/cargo-audit.tgz"
+          curl -fsSL --retry 3 -o "$archive" \
+              https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz
+          echo "4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811  $archive" | sha256sum -c
+          tar -xzf "$archive" -C "$RUNNER_TEMP" cargo-audit-x86_64-unknown-linux-musl-v0.23.0/cargo-audit
+          echo "$RUNNER_TEMP/cargo-audit-x86_64-unknown-linux-musl-v0.23.0" >>"$GITHUB_PATH"
       - name: Audit root and fuzz lockfiles
         run: |
           cargo audit

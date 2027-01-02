@@ -636,8 +636,8 @@ Weekly scheduled runs are staggered across Saturday through Monday:
     report compares the two trees directly.
   - Rust `beta` Clippy, tests, docs, and release signal-stack smoke tests on
     `beta` and `nightly`, plus FreeBSD Tier-3 nightly Clippy checks
-  - `cargo audit` on both lockfiles, an unlocked `cargo update` check, and a
-    watched-crate version table
+  - RustSec's checksum-verified `cargo-audit` binary on both lockfiles, an
+    unlocked `cargo update` check, and a watched-crate version table
   - `elf-unwind-audit` on `ubuntu:devel`, `fedora:rawhide`, and `alpine:edge`
     (x86-64), `ubuntu:devel` (AArch64), and `gcc:latest` (`amd64`, `arm64`,
     `arm/v7`, and `s390x`)

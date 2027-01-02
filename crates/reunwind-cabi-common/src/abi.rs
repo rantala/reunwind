@@ -166,9 +166,11 @@ impl<const N: usize, W: CAbiWord, F: Copy> UnwAddrSpace<N, W, F> {
         Self {
             accessors,
             owner_magic: ADDR_SPACE_MAGIC,
-            foreign_flush: ForeignFlush {
-                counters: [const { AtomicU32::new(0) }; FOREIGN_COUNTER_WORDS],
-                rest: UnsafeCell::new([0; FOREIGN_FLUSH_BYTES]),
+            foreign_flush: const {
+                ForeignFlush {
+                    counters: [const { AtomicU32::new(0) }; FOREIGN_COUNTER_WORDS],
+                    rest: UnsafeCell::new([0; FOREIGN_FLUSH_BYTES]),
+                }
             },
             foreign_flush_seen: AtomicU64::new(0),
             caching_policy: AtomicI32::new(UnwCachingPolicy::Global as c_int),

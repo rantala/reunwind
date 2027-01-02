@@ -66,10 +66,14 @@ jobs:
               printf '### Linux HEAD perf (x86-64)\n\n'
               printf -- '- Commit: `%s`\n' "$(git -C linux rev-parse HEAD)"
               printf -- '- Describe: `%s`\n\n' "$(git -C linux describe --tags --always)"
-          } >>"$GITHUB_STEP_SUMMARY"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
           mkdir -p perf
+          # As in checks.yml, GCC 15 can reject the upstream pointer
+          # conversion when system libunwind headers enable the probe.
           make -s -C linux/tools/perf O="$PWD/perf" -j"$(nproc)" LIBUNWIND=1 LIBUNWIND_DIR="$STAGE" \
-              NO_LIBBPF=1 BUILD_BPF_SKEL=0 NO_LIBPYTHON=1 NO_LIBPERL=1 NO_JEVENTS=1 WERROR=0
+              EXTRA_CFLAGS=-Wno-error=int-conversion \
+              NO_LIBBPF=1 BUILD_BPF_SKEL=0 NO_LIBPYTHON=1 NO_LIBPERL=1 NO_JEVENTS=1 \
+              NO_JVMTI=1 NO_RUST=1 WERROR=0
           LD_LIBRARY_PATH="$STAGE/lib" ldd perf/perf | grep -F "$STAGE/lib/libunwind-x86_64.so.11" >/dev/null
       - name: Run perf DWARF, FP, and stack checks
         run: |
@@ -124,13 +128,14 @@ jobs:
               printf '### Linux HEAD perf (AArch64)\n\n'
               printf -- '- Commit: `%s`\n' "$(git -C linux rev-parse HEAD)"
               printf -- '- Describe: `%s`\n\n' "$(git -C linux describe --tags --always)"
-          } >>"$GITHUB_STEP_SUMMARY"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
           mkdir -p perf
           # perf probes AARCH64 but guards cursor creation and stepping with
           # ARM64. Use the same .eh_frame backend as cross-arch replay.
           make -s -C linux/tools/perf O="$PWD/perf" -j"$(nproc)" LIBUNWIND=1 LIBUNWIND_DIR="$STAGE" \
               EXTRA_CFLAGS='-DHAVE_LIBUNWIND_ARM64_SUPPORT -DNO_LIBUNWIND_DEBUG_FRAME_ARM64' \
-              NO_LIBBPF=1 BUILD_BPF_SKEL=0 NO_LIBPYTHON=1 NO_LIBPERL=1 NO_JEVENTS=1 WERROR=0
+              NO_LIBBPF=1 BUILD_BPF_SKEL=0 NO_LIBPYTHON=1 NO_LIBPERL=1 NO_JEVENTS=1 \
+              NO_JVMTI=1 NO_RUST=1 WERROR=0
           LD_LIBRARY_PATH="$STAGE/lib" ldd perf/perf | grep -F "$STAGE/lib/libunwind-aarch64.so.11" >/dev/null
       - name: Test native DWARF unwinding and record cross-arch workload
         run: |
@@ -237,11 +242,13 @@ jobs:
           git -C linux sparse-checkout set tools scripts include/uapi include/linux arch lib kernel/bpf
           git -C linux fetch -q --depth 1 --filter=blob:none https://github.com/torvalds/linux.git master
           git -C linux checkout -q FETCH_HEAD
+          git -C linux rev-parse HEAD
           mkdir -p perf
           make -s -C linux/tools/perf O="$PWD/perf" -j"$(nproc)" LIBUNWIND=1 \
               LIBUNWIND_DIR="$GITHUB_WORKSPACE/target/aarch64-remote-stage" \
-              EXTRA_CFLAGS='-DHAVE_LIBUNWIND_ARM64_SUPPORT -DNO_LIBUNWIND_DEBUG_FRAME_ARM64' \
-              NO_LIBBPF=1 BUILD_BPF_SKEL=0 NO_LIBPYTHON=1 NO_LIBPERL=1 NO_JEVENTS=1 WERROR=0
+              EXTRA_CFLAGS='-DHAVE_LIBUNWIND_ARM64_SUPPORT -DNO_LIBUNWIND_DEBUG_FRAME_ARM64 -Wno-error=int-conversion' \
+              NO_LIBBPF=1 BUILD_BPF_SKEL=0 NO_LIBPYTHON=1 NO_LIBPERL=1 NO_JEVENTS=1 \
+              NO_JVMTI=1 NO_RUST=1 WERROR=0
       - name: Compare cross-arch replay against pinned libunwind
         run: |
           ./scripts/diff-remote-perf.sh aarch64 \
@@ -259,9 +266,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: aarch64, guest: aarch64-max, runner: ubuntu-26.04, packages: 'qemu-system-arm g++-aarch64-linux-gnu', targets: aarch64-unknown-linux-gnu }
+          - { arch: aarch64, guest: aarch64-max, runner: ubuntu-26.04, packages: 'qemu-system-arm g++-aarch64-linux-gnu lld', targets: aarch64-unknown-linux-gnu }
           - { arch: loongarch64, guest: loongarch64, runner: ubuntu-26.04, packages: 'qemu-system-misc qemu-efi-loongarch64 g++-loongarch64-linux-gnu', targets: loongarch64-unknown-linux-gnu }
-          - { arch: aarch64, guest: aarch64-64k, runner: ubuntu-24.04, packages: 'qemu-system-arm g++-aarch64-linux-gnu', targets: aarch64-unknown-linux-gnu }
+          - { arch: aarch64, guest: aarch64-64k, runner: ubuntu-24.04, packages: 'qemu-system-arm g++-aarch64-linux-gnu lld', targets: aarch64-unknown-linux-gnu }
           - { arch: arm, guest: arm, runner: ubuntu-24.04, packages: 'qemu-system-arm g++-arm-linux-gnueabihf', targets: armv7-unknown-linux-gnueabihf }
           - { arch: riscv, guest: riscv64, runner: ubuntu-24.04, packages: 'qemu-system-misc g++-riscv64-linux-gnu', targets: riscv64gc-unknown-linux-gnu }
           - { arch: s390x, guest: s390x, runner: ubuntu-24.04, packages: 'qemu-system-s390x g++-s390x-linux-gnu', targets: s390x-unknown-linux-gnu }
@@ -322,7 +329,7 @@ jobs:
 
   upstream-libunwind:
     name: Upstream libunwind drift watch
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -335,6 +342,8 @@ jobs:
           rustup toolchain install stable --profile minimal
           sudo apt-get update
           sudo apt-get install -y abigail-tools lld meson ninja-build
+      - name: Install mold for live PLT checks on glibc 2.43
+        run: ./scripts/install-ci-mold.sh
       - name: Check upstream libunwind public surface and differential
         run: ./scripts/check-upstream-libunwind.sh --out "$RUNNER_TEMP/upstream-libunwind" --summary "$GITHUB_STEP_SUMMARY"
       - name: Upload drift reports
@@ -381,6 +390,8 @@ jobs:
               CARGO_TARGET_DIR="$RUNNER_TEMP/nightly-target" ./scripts/verify-phase0.sh --smoke
       - name: Lint FreeBSD Tier-3 targets on nightly
         run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
           FREEBSD_TARGET=riscv64gc-unknown-freebsd ./scripts/check-freebsd.sh
           FREEBSD_TARGET=armv7-unknown-freebsd ./scripts/check-freebsd.sh
 
@@ -397,7 +408,13 @@ jobs:
       - name: Install Rust and cargo-audit
         run: |
           rustup toolchain install stable --profile minimal --component clippy
-          cargo install --locked cargo-audit@0.23.0
+          # RustSec's release avoids building the tool's yanked lockfile entries.
+          archive="$RUNNER_TEMP/cargo-audit.tgz"
+          curl -fsSL --retry 3 -o "$archive" \
+              https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz
+          echo "4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811  $archive" | sha256sum -c
+          tar -xzf "$archive" -C "$RUNNER_TEMP" cargo-audit-x86_64-unknown-linux-musl-v0.23.0/cargo-audit
+          echo "$RUNNER_TEMP/cargo-audit-x86_64-unknown-linux-musl-v0.23.0" >>"$GITHUB_PATH"
       - name: Audit root and fuzz lockfiles
         run: |
           cargo audit
@@ -492,7 +509,7 @@ jobs:
               printf '### elf-unwind-audit: `%s`\n\n```text\n' '${{ matrix.name }}'
               cat "$RUNNER_TEMP/audit/summary.txt"
               printf '```\n\n'
-          } >>"$GITHUB_STEP_SUMMARY"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
           docker image rm -f "${{ matrix.image }}" >/dev/null 2>&1 || true
 
   gcc-latest-cabi:
@@ -533,7 +550,7 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup target add x86_64-unknown-linux-musl
           sudo apt-get update
-          sudo apt-get install -y autoconf automake gawk lld musl-tools pkg-config
+          sudo apt-get install -y abigail-tools autoconf automake gawk lld musl-tools pkg-config
       - name: Stage reunwind libraries
         run: |
           ./scripts/verify-phase0.sh --smoke
@@ -593,6 +610,17 @@ jobs:
         run: |
           docker pull alpine:edge
           printf -- '- Alpine: `%s`\n\n' "$(docker image inspect --format '{{index .RepoDigests 0}}' alpine:edge)" >>"$GITHUB_STEP_SUMMARY"
+          # Build against the same musl as the runner. Keep its extra DSOs
+          # with the reference so they cannot affect the reunwind walks.
+          ref="$RUNNER_TEMP/alpine-reference"
+          mkdir -p "$ref"
+          docker run --rm -v "$PWD/vendor/libunwind:/source:ro" -v "$ref:/out" alpine:edge sh -ec '
+              apk add --no-cache build-base linux-headers meson ninja pkgconf libucontext-dev
+              meson setup /build /source -Ddocumentation=disabled -Dptrace=enabled
+              ninja -C /build src/libunwind.so.11.0.0 src/libunwind-x86_64.so.11.0.0 src/libunwind-ptrace.so.0.0.0
+              cp -L /build/src/libunwind.so.11 /build/src/libunwind-x86_64.so.11 /build/src/libunwind-ptrace.so.0 \
+                  /usr/lib/libgcc_s.so.1 /usr/lib/libucontext.so.1 /out/
+          '
           runner="$RUNNER_TEMP/alpine-musl-runner.sh"
           cat >"$runner" <<'SH'
           #!/usr/bin/env bash
@@ -609,7 +637,7 @@ jobs:
               "${mounts[@]}" alpine:edge env "LD_LIBRARY_PATH=$lib" "$prog" "$@"
           SH
           chmod +x "$runner"
-          MUSL_RUNNER="$runner" ./scripts/verify-musl-shared.sh
+          REF_PTRACE_LIBDIR="$ref" MUSL_RUNNER="$runner" ./scripts/verify-musl-shared.sh
 
   perf-matrix-curated:
     name: Curated perf matrix (26.04 and devel)
@@ -632,16 +660,38 @@ jobs:
           ninja -C target/ci-reference src/libunwind.so.11.0.0 src/libunwind-x86_64.so.11.0.0
           ./scripts/verify-phase0.sh --smoke
           echo "STAGE=$PWD/target/abi-smoke" >>"$GITHUB_ENV"
-      - name: Build Linux HEAD perf
+      - name: Build perf with x86-64 debug frame support
         working-directory: ${{ runner.temp }}
         run: |
           git init -q linux
           git -C linux sparse-checkout set tools scripts include/uapi include/linux arch lib kernel/bpf
           git -C linux fetch -q --depth 1 --filter=blob:none https://github.com/torvalds/linux.git master
           git -C linux checkout -q FETCH_HEAD
+          git -C linux rev-parse HEAD
+          # Linux 88b4275ff542 loses the local .debug_frame table format.
+          # Limit the workaround to this disposable matrix checkout and the
+          # known adapter. The other jobs exercise unmodified Linux HEAD.
+          util=linux/tools/perf/util
+          adapter="$util/libunwind-arch/libunwind-x86_64.c"
+          if [[ $(git hash-object "$adapter") == b13e9b1cc7a3ae45502f33a3a6531d91f25bc95b ]]; then
+              echo 'Applying the x86-64 perf .debug_frame workaround for the curated matrix'
+              sed -i '/^struct libarch_unwind__dyn_info {$/a\\tint format;' "$util/libunwind-arch/libunwind-arch.h"
+              sed -i -e '0,/= UNW_INFO_FORMAT_REMOTE_TABLE,/s//= _di->format ?: UNW_INFO_FORMAT_REMOTE_TABLE,/' \
+                     -e '/int ret = dwarf_find_debug_frame(/a\\t_di->format = di.format;' \
+                     -e 's/= di.u.ti.table_data;/= (uintptr_t)di.u.ti.table_data;/' "$adapter"
+              # GCC PIE workloads have a nonzero file offset at the executable map.
+              sed -i -e 's/u64 base = start;/u64 base = start - map__pgoff(map);/' \
+                     -e '/if (libunwind_arch__dwarf_find_debug_frame(/,/map__end(map)))/s/map__end(map)))/map__end(map)) > 0)/' \
+                     "$util/unwind-libunwind.c"
+              git -C linux diff
+          fi
+          # The per-arch debug-frame probe otherwise uses system headers.
           mkdir -p perf
           make -s -C linux/tools/perf O="$PWD/perf" -j"$(nproc)" LIBUNWIND=1 LIBUNWIND_DIR="$STAGE" \
-              NO_LIBBPF=1 BUILD_BPF_SKEL=0 NO_LIBPYTHON=1 NO_LIBPERL=1 NO_JEVENTS=1 WERROR=0
+              FEATURE_CHECK_CFLAGS-libunwind-debug-frame-x86_64="-I$STAGE/include" \
+              FEATURE_CHECK_LDFLAGS-libunwind-debug-frame-x86_64="-L$STAGE/lib -Wl,-rpath-link,$STAGE/lib -lunwind" \
+              NO_LIBBPF=1 BUILD_BPF_SKEL=0 NO_LIBPYTHON=1 NO_LIBPERL=1 NO_JEVENTS=1 \
+              NO_JVMTI=1 NO_RUST=1 WERROR=0
           rm -rf linux
       - name: Run curated matrix for 26.04 and devel
         run: |
@@ -652,7 +702,7 @@ jobs:
           for rel in 26.04 devel; do
               out="$RUNNER_TEMP/matrix/$rel"
               mkdir -p "$out"
-              if ! EVENT=cpu-clock:u LIBDW=0 JOBS=4 OUT="$out" PERF="$perf" \
+              if ! EVENT=cpu-clock:u ROUNDS=5 LIBDW=0 KEEP=1 JOBS=4 OUT="$out" PERF="$perf" \
                   REF_LIB="$PWD/target/ci-reference/src" RUST_LIB="$STAGE/lib" \
                   PROGRAMS="$curated" ./scripts/perf-ubuntu-matrix.sh "$rel"; then
                   failed=1
@@ -664,12 +714,13 @@ jobs:
                       printf '```\n\n'
                   } >>"$GITHUB_STEP_SUMMARY"
               fi
-              if ! python3 - "$out" "$rel" <<'PY'
+              if ! python3 - "$out" "$rel" "$curated" <<'PY'
           import os
           import re
           import sys
 
-          out, rel = sys.argv[1:]
+          out, rel, curated = sys.argv[1:]
+          expected = {entry.replace(":", ".") for entry in curated.split()}
           raw_path = os.path.join(out, "summary.raw")
           programs_path = os.path.join(out, rel, "programs.txt")
           cmp_dir = os.path.join(out, rel, "cmp")
@@ -681,11 +732,16 @@ jobs:
           if not rows:
               sys.exit(f"ERROR: {rel} produced no summary.raw rows")
 
+          frame = re.compile(r"^\t[ \t]*[0-9a-fA-F]+[ \t]+(\S+)", re.M)
           for row in rows:
               if len(row) != 10:
                   errors.append(f"malformed summary.raw row: {' '.join(row)}")
                   continue
-              r_rel, prog, _pset, n, differ, srec, sref, srust, nforeign, foreign = row
+              r_rel, prog, _pset, n, _differ, srec, sref, srust, nforeign, foreign = row
+              if r_rel != rel or prog not in expected:
+                  errors.append(f"{r_rel}/{prog}: unexpected or duplicate result")
+                  continue
+              expected.remove(prog)
               rust_txt = os.path.join(cmp_dir, f"{prog}.rust.txt")
               if int(n) <= 0:
                   errors.append(f"{r_rel}/{prog}: zero samples ({n})")
@@ -696,11 +752,27 @@ jobs:
               if nforeign != "0":
                   errors.append(f"{r_rel}/{prog}: foreign DSO(s): {foreign}")
               if sref != "0":
-                  print(f"NOTE: {r_rel}/{prog}: reference libunwind exited {sref}; reunwind exited {srust}")
-                  if not os.path.isfile(rust_txt) or os.path.getsize(rust_txt) == 0:
-                      errors.append(f"{r_rel}/{prog}: missing or empty reunwind report {rust_txt}")
-              elif int(differ) == int(n) and os.path.isfile(rust_txt) and os.path.getsize(rust_txt) == 0:
-                  errors.append(f"{r_rel}/{prog}: empty reunwind report {rust_txt}")
+                  print(f"::warning::{r_rel}/{prog}: reference libunwind exited {sref}")
+                  stderr = os.path.join(cmp_dir, f"{prog}.ref.err")
+                  if os.path.isfile(stderr):
+                      with open(stderr, errors="replace") as f:
+                          print(f"Reference stderr: {f.read(1000)}")
+              # A TID and timestamp remain even when perf discards every frame.
+              if not os.path.isfile(rust_txt):
+                  errors.append(f"{r_rel}/{prog}: missing reunwind report")
+                  continue
+              with open(rust_txt, errors="replace") as f:
+                  samples = f.read().split("\n\n")
+              chains = [frame.findall(sample) for sample in samples]
+              if not any(chains):
+                  errors.append(f"{r_rel}/{prog}: no reunwind frames")
+              elif prog in ("go", "c-gcc-O2-debugframe-gz", "c-gcc-O2-debugframe-zstd"):
+                  leaf = "main.spin" if prog == "go" else "spin"
+                  if not any(len(c) > 1 and c[0].split("+")[0] == leaf for c in chains):
+                      errors.append(f"{r_rel}/{prog}: no caller of {leaf} recovered from .debug_frame")
+
+          if expected:
+              errors.append(f"{rel}: missing results for {sorted(expected)}")
 
           if not os.path.isfile(programs_path):
               errors.append(f"{rel}: missing {programs_path}")
@@ -783,6 +855,18 @@ jobs:
               docker image rm -f "ru-perf-matrix:$rel" "ubuntu:$rel" >/dev/null 2>&1 || true
           done
           exit "$failed"
+      - name: Keep comparison reports and stderr on success
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: perf-matrix-curated-reports
+          path: |
+            ${{ runner.temp }}/matrix/*/summary.*
+            ${{ runner.temp }}/matrix/*/*/cmp/
+            ${{ runner.temp }}/matrix/*/*/programs.txt
+            ${{ runner.temp }}/matrix/*/*/toolchain.txt
+            ${{ runner.temp }}/matrix/*/*/data/*.err
+          retention-days: 14
+          if-no-files-found: error
       - name: Upload matrix artifacts on failure
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

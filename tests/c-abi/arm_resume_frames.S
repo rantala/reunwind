@@ -2,12 +2,21 @@
 /* Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com> */
 
 /* AAPCS32 §§6.1, 6.2 and EHABI32 §6. Interrupt a known frame without
-   adding a libc wrapper between the signal and the caller to resume. */
+   adding a libc wrapper between the signal and the caller to resume.
+   Also test that ordinary resume restores LR independently of PC. */
 #include "arm_context.h"
 .syntax unified
 .text
 .arm
 .align 2
+/* AAPCS32 §6.3. Return via the restored LR, which can select Thumb. */
+.global arm_return_via_lr
+.type arm_return_via_lr,%function
+arm_return_via_lr:
+    add r0, r0, #1
+    bx lr
+.size arm_return_via_lr, .-arm_return_via_lr
+
 .global arm_interrupt
 .type arm_interrupt,%function
 arm_interrupt:

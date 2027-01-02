@@ -71,11 +71,14 @@ cp "$root/include/libunwind.h" "$api/libunwind-aarch64.h" "$api/libunwind-arm.h"
 patch --silent "$out/libunwind-aarch64.h" <"$root/include/aarch64-fpsimd.patch"
 # The pinned header uses fixed 64-bit types. Permit direct inclusion by
 # x86-64 perf without exposing the PowerPC-only getcontext assembly there.
+# Guard just the getcontext block. The following proc-info type is shared.
 sed -e 's/^#ifndef __powerpc64__$/#if !defined(__powerpc64__) \&\& !defined(__x86_64__)/' \
-    -e '/^#if defined(__linux__) \&\& defined(__GLIBC__)$/i\
-#if defined(__powerpc64__)' \
-    -e '/^#include "libunwind-dynamic.h"/i\
-#endif /* __powerpc64__ */' \
+    -e '/^#if defined(__linux__) \&\& defined(__GLIBC__)$/,/^#endif$/ {
+        /^#if /i\
+#if defined(__powerpc64__)
+        /^#endif$/a\
+#endif /* __powerpc64__ */
+    }' \
     -e 's/^#if defined(__linux__) \&\& !defined(__GLIBC__)$/#if defined(__powerpc64__) \&\& defined(__linux__) \&\& !defined(__GLIBC__)/' \
     "$api/libunwind-ppc64.h" >"$out/libunwind-ppc64.h"
 # Restrict the upstream RISC-V header to RV64. On foreign hosts, use the

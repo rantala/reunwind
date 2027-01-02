@@ -98,6 +98,32 @@ Use a perf binary linked against `libunwind.so.11` and
 checks that the loader resolves both libraries to the files in `REF_LIB`
 and `RUST_LIB` respectively. The two directories must supply distinct files.
 
+### Weekly comparisons
+
+The [weekly job](../.github/workflows/weekly-upstream.yml) requires one
+result per requested workload and at least one frame from reunwind in each
+report. Perf can print TIDs and timestamps even after discarding every
+callchain. The Go and compressed C workloads must also recover a caller
+of `main.spin` or `spin` respectively.
+A reference failure prints its status and stderr. The job saves the frame
+reports, diffs, stderr and toolchain versions for 14 days even on success.
+Failed jobs also retain the captures and their root filesystems.
+
+Linux commit `88b4275ff542` introduced an x86-64 perf adapter that loses
+the local table format on the way from `dwarf_find_debug_frame` to
+`dwarf_search_unwind_table`. If the build probe misses the staged headers,
+perf can also pass a failed lookup's empty IP range to libunwind. The
+curated job points the probe at the staged library and corrects the known
+adapter in its disposable Linux checkout. It checks for a positive lookup,
+preserves the table format and accounts for the executable mapping's file
+offset in the GCC PIE workloads. Both libraries use that same perf binary.
+The separate Linux HEAD jobs build unmodified sources.
+
+With no `.eh_frame_hdr`, perf supplies no index for the C workload. On
+2027-01-02, the x86-64 replay with Linux `4282ca8931bb` preserved the
+sampled IP with reunwind and printed only timestamps with the reference.
+The local ABI fixture separately tests a walk through unindexed `.eh_frame`.
+
 ### Stack dump controls
 
 `cfi-edge:stack_dump` uses `STACK` (65,528 bytes by default) and must
@@ -111,7 +137,11 @@ a subset. A failed build, missing rootfs for recording, or missing or
 failed selected control makes the run exit nonzero. Skipped releases
 contribute no samples to the summary. Other differences remain available
 for inspection. Each checker includes libdw even with `LIBDW=0`, which
-skips only the separate libdw report.
+skips only the separate libdw report. On 2027-01-02, replaying the Ubuntu
+26.04 and devel captures with elfutils 0.194 on x86-64, libdw stopped
+before `main` for `def_cfa_after_expr` and received SIGSEGV for
+`deref_size`. Both failures also reproduced with unmodified Linux perf.
+The weekly job checks the reunwind chains independently of libdw.
 
 Pruning happens after comparison. An empty report, differing samples or
 a failed scenario check retains the recording. A failed recording keeps

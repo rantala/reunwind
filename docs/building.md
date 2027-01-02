@@ -75,7 +75,8 @@ checks after staging the libraries, run
 REUNWIND_MOLD=/path/to/mold ./scripts/diff-test.sh
 ```
 
-The Ubuntu 26.04 CI job runs this check with mold 3.2.0 and glibc 2.43.
+The Ubuntu 26.04 ABI and upstream drift jobs run this check with glibc 2.43.
+Both use [the same checksum-verified mold 3.2.0 release](../scripts/install-ci-mold.sh).
 The fixture samples every `.plt` entry after the resolver in two non-PIE
 executables. It checks each instruction in both ordinary entries and the
 canonical entry for `getpid`, whose address the fixture takes. In the
@@ -217,10 +218,14 @@ out on FreeBSD when panics abort, and a walk from `unw_backtrace` then stops
 in its first frame.
 
 [check-freebsd.sh](../scripts/check-freebsd.sh) lints the packages that
-build for FreeBSD. It needs only the Rust target, because Clippy does not
-link. Set `FREEBSD_TARGET` to check another target than amd64.
+build for FreeBSD. Cross-checks use Clang and LLD to compile C dependencies
+and build the link interfaces for the selected ABI without a FreeBSD sysroot.
+Set `FREEBSD_TARGET` to override the amd64 default. To supply a cross
+compiler, set the target-specific C compiler variable, for example
+`CC_armv7_unknown_freebsd`. The lint job runs no FreeBSD executables.
 
 ```sh
+sudo apt-get install clang lld  # Debian and Ubuntu cross builds
 rustup target add x86_64-unknown-freebsd aarch64-unknown-freebsd
 ./scripts/check-freebsd.sh
 FREEBSD_TARGET=aarch64-unknown-freebsd ./scripts/check-freebsd.sh
@@ -624,21 +629,27 @@ Weekly scheduled runs are staggered across Saturday through Monday:
     `coredump-records --live`
   - clean-room upstream libunwind drift via
     [check-upstream-libunwind.sh](../scripts/check-upstream-libunwind.sh),
-    comparing only `include/api/`, `src/abi/`, `tests/`, and `doc/`
+    comparing only `include/api/`, `src/abi/`, `tests/`, and `doc/`.
+    The script fetches the selected revision with its history to count
+    commits since the pin. Set `UPSTREAM_DIR` to use an existing checkout
+    without fetching. If the pin's ancestry cannot be established, the
+    report compares the two trees directly.
   - Rust `beta` Clippy, tests, docs, and release signal-stack smoke tests on
     `beta` and `nightly`, plus FreeBSD Tier-3 nightly Clippy checks
-  - `cargo audit` on both lockfiles, an unlocked `cargo update` check, and a
-    watched-crate version table
+  - RustSec's checksum-verified `cargo-audit` binary on both lockfiles, an
+    unlocked `cargo update` check, and a watched-crate version table
   - `elf-unwind-audit` on `ubuntu:devel`, `fedora:rawhide`, and `alpine:edge`
     (x86-64), `ubuntu:devel` (AArch64), and `gcc:latest` (`amd64`, `arm64`,
-    `arm/v7`, and `s390x`)
+    `arm/v7`, and `s390x`). Each scan prints its summary in the log and
+    the GitHub job summary.
   - GCC 16 header and C ABI fixture checks inside `gcc:latest` via
     [verify-gcc-container.sh](../scripts/verify-gcc-container.sh) on x86-64
     and AArch64
   - latest `strace` `master`, latest upstream Go, and `verify-musl-shared.sh`
-    under `alpine:edge`
-  - a curated `perf-ubuntu-matrix.sh` run on `26.04` and `devel` with
-    `EVENT=cpu-clock:u`
+    under `alpine:edge`. The job checks both ptrace ABIs with `abidw` and
+    compares the Alpine walk with a pinned libunwind built on Alpine.
+  - the [curated perf matrix](perf-ubuntu-replay.md#weekly-comparisons)
+    on `26.04` and `devel` with `EVENT=cpu-clock:u`
   - deterministic x86-64 telemetry via
     [collect-ci-telemetry.sh](../scripts/collect-ci-telemetry.sh)
     (signal-stack bytes on `1.88.0`, `stable`, and `beta`, release binary

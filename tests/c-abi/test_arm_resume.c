@@ -5,7 +5,8 @@
    against the local libunwind.so.11 and the generic libunwind-arm.so.11, using
    the frames in arm_resume_frames.S. The argument selects the mode.
    - ordinary (default): resume returns to the public capture with an r0
-     override and D8 set through access_fpreg. The generic namespace reports D8
+     override and D8 set through access_fpreg. A separate PC trampoline
+     returns through the restored LR. The generic namespace reports D8
      at its advertised save slot, and the accessor reads that number
      (`arm-local-vfp-alias`). unw_set_fpreg also updates a caller's real D8 spill.
      A call through a null pointer steps, and unless `--pinned-local` backtraces, to
@@ -36,8 +37,10 @@
    the value supplied for r0. Both -marm and -mthumb use the public capture. */
 static volatile sig_atomic_t continued;
 static int pinned_local;
-static void ordinary(void)
+extern void arm_return_via_lr(void);
+static void ordinary(int via_lr)
 {
+    continued = 0;
     unw_context_t uc = {0};
     unw_cursor_t c;
     int value = unw_getcontext(&uc);
@@ -68,7 +71,15 @@ static void ordinary(void)
     fp = 0;
     assert(a->access_fpreg(unw_local_addr_space, loc.u.regnum, &fp, 0, &uc) == 0 && fp == 73.0L);
 #endif
-    assert(unw_set_reg(&c, UNW_ARM_R0, 73) == 0);
+    if (via_lr) {
+        /* AAPCS32 §6.3. The Arm trampoline adds one before returning to
+           the capture in the original instruction set. */
+        unw_word_t pc;
+        assert(unw_get_reg(&c, UNW_REG_IP, &pc) == 0);
+        assert(unw_set_reg(&c, UNW_ARM_R14, pc) == 0);
+        assert(unw_set_reg(&c, UNW_REG_IP, (uintptr_t)arm_return_via_lr) == 0);
+    }
+    assert(unw_set_reg(&c, UNW_ARM_R0, via_lr ? 72 : 73) == 0);
     if (!pinned_local) {
         unw_cursor_t bad;
         assert(unw_init_local(&bad, &uc) == 0);
@@ -259,7 +270,8 @@ int main(int argc, char **argv)
 {
     if (argc == 1 || strcmp(argv[1], "ordinary") == 0) {
         pinned_local = argc > 2 && strcmp(argv[2], "--pinned-local") == 0;
-        ordinary();
+        ordinary(0);
+        ordinary(1);
         check_saved_double();
         check_null_call();
         puts("ordinary resume");

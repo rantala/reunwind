@@ -5,8 +5,11 @@
 // of the AADWARF64 §4.4 opcodes (aarch64-pac-ret-pc) and frames whose CFI
 // uses DW_OP_AARCH64_operation / DW_SUB_OP_AARCH64_sign (aarch64-dw-op-operation,
 // AADWARF64 §4.5). The frames keep their caller's frame pointer, so the
-// frame-record fallback cannot find the caller.
+// frame-record fallback cannot find the caller. Require an indexed header
+// so a linear scan cannot hide a linker dropping the PAC lookup table.
+#define _GNU_SOURCE
 #include <libunwind.h>
+#include <link.h>
 #include <assert.h>
 #include <stdint.h>
 #include <string.h>
@@ -175,8 +178,26 @@ __attribute__((noinline)) static int call(int (*function)(int), const char *end)
     return found;
 }
 
+static int check_index(struct dl_phdr_info *image, size_t size, void *arg)
+{
+    (void)size;
+    (void)arg;
+    // The main executable comes first. LSB Core 5.0 §10.6.2 defines
+    // the count and table encodings at bytes 2 and 3, DW_EH_PE_omit = 0xff.
+    for (ElfW(Half) i = 0; i < image->dlpi_phnum; ++i) {
+        const ElfW(Phdr) *ph = &image->dlpi_phdr[i];
+        if (ph->p_type == PT_GNU_EH_FRAME) {
+            const unsigned char *hdr = (const unsigned char *)(image->dlpi_addr + ph->p_vaddr);
+            assert(ph->p_filesz >= 4 && hdr[2] != 0xff && hdr[3] != 0xff);
+            return 1;
+        }
+    }
+    return -1;
+}
+
 int main(int argc, char **argv)
 {
+    assert(dl_iterate_phdr(check_index, NULL) == 1);
     int pinned = argc == 2 && !strcmp(argv[1], "--pinned");
     assert(call(pac_sp, pac_sp_end));
     // libunwind does not strip this signature. It still finds the caller when

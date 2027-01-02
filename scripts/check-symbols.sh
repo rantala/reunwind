@@ -8,7 +8,7 @@ if [ "$#" -ne 2 ]; then
     echo "       $0 --ptrace[-<arch>] <path/to/libunwind-ptrace.so.0>" >&2
     echo "       $0 --coredump[-<arch>] <path/to/libunwind-coredump.so.0>" >&2
     echo "       $0 --setjmp-<arch> <path/to/libunwind-setjmp.so.0>  (or --setjmp-freebsd-<arch>, or --setjmp-musl on x86-64)" >&2
-    echo "       $0 --{aarch64,arm,loongarch64,riscv,s390x,x86}-remote <path/to/foreign-libunwind.so>" >&2
+    echo "       $0 --{aarch64,arm,loongarch64,ppc64,riscv,s390x,x86}-remote <path/to/foreign-libunwind.so>" >&2
     echo "       $0 --{aarch64,arm,loongarch64,riscv,s390x,x86}-native <path/to/libunwind.so>" >&2
     echo "       $0 --{aarch64,arm,loongarch64,riscv,s390x,x86}-native-generic <path/to/libunwind-arch.so>" >&2
     exit 2
@@ -170,7 +170,7 @@ if [[ "$LIBUNWIND" =~ ^--${architectures}-native$ ]]; then
     exit 0
 fi
 
-if [[ "$LIBUNWIND" =~ ^--${architectures}-(native-generic|remote)$ ]]; then
+if [[ "$LIBUNWIND" == --ppc64-remote || "$LIBUNWIND" =~ ^--${architectures}-(native-generic|remote)$ ]]; then
     arch="${LIBUNWIND#--}"
     arch="${arch%%-*}"
     check_soname "$LIBUNWIND_GENERIC" "libunwind-$arch.so.11"
@@ -182,6 +182,9 @@ if [[ "$LIBUNWIND" =~ ^--${architectures}-(native-generic|remote)$ ]]; then
         fi
     else
         exports=("B _U${arch}_local_addr_space")
+        if [[ "$arch" == ppc64 ]]; then
+            exports+=("T _Uppc64_get_func_addr")
+        fi
     fi
     for name in \
         apply_reg_state create_addr_space destroy_addr_space dwarf_find_unwind_table dwarf_search_unwind_table \

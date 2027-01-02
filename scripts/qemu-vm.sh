@@ -21,12 +21,12 @@
 #                                          ARM_COMPAT_RUNNER: LIBDIR PROGRAM
 #
 # Guests: arm, aarch64, aarch64-64k (64 KiB pages), aarch64-max (SVE and SME), loongarch64,
-# riscv64, s390x and x86_64. The aarch64 guest also runs armhf programs. Files are kept in
+# ppc64, ppc64le, riscv64, s390x and x86_64. The aarch64 guest also runs armhf programs. Files are kept in
 # QEMU_VM_DIR (default: target/qemu-vm).
 # Needs curl, cpio, dpkg-deb, modprobe, zstd and the qemu-system emulator.
 #
 # Set KERNEL_SOURCE to a Linux tree to build a minimal kernel for any guest (required for
-# aarch64-max, loongarch64 and x86_64, which have no Ubuntu 24.04 port kernel here). Override
+# aarch64-max, loongarch64, ppc64 and x86_64, which have no Ubuntu 24.04 port kernel here). Override
 # the compiler with KERNEL_CC. For loongarch64, BUSYBOX overrides the automatic Debian sid
 # busybox-static download, and LOONGARCH64_EFI sets the firmware (default:
 # /usr/share/qemu-efi-loongarch64/QEMU_EFI.fd).
@@ -112,6 +112,35 @@ case "$guest" in
         kernel_build=(loongarch "${KERNEL_CC:-${LOONGARCH64_CC:-loongarch64-linux-gnu-gcc}}"
             arch/loongarch/boot/vmlinux.efi)
         ;;
+    ppc64 | ppc64le)
+        if [[ $guest == ppc64 ]]; then
+            deb=ppc64
+            deb_mirror=${QEMU_VM_DEBIAN_MIRROR:-https://deb.debian.org/debian-ports}
+            deb_suites=(sid)
+            require_kernel_source=1
+            kernel_config=(CONFIG_CPU_BIG_ENDIAN=y)
+        else
+            deb=ppc64el
+            deb_mirror=${QEMU_VM_MIRROR:-https://ports.ubuntu.com}
+            kernel_config=(CONFIG_CPU_LITTLE_ENDIAN=y)
+        fi
+        user=qemu-$guest
+        triplets=("powerpc64${guest#ppc64}-linux-gnu")
+        console=hvc0
+        machine=(qemu-system-ppc64 -M pseries -cpu power9)
+        kernel_build=(powerpc "${KERNEL_CC:-${triplets[0]}-gcc}" vmlinux)
+        kernel_config+=(
+            CONFIG_PPC64=y
+            CONFIG_PPC_PSERIES=y
+            CONFIG_PPC_OF_BOOT_TRAMPOLINE=y
+            CONFIG_PPC_RADIX_MMU=y
+            CONFIG_PPC_RADIX_MMU_DEFAULT=y
+            CONFIG_PPC_64K_PAGES=y
+            CONFIG_HVC_CONSOLE=y
+            CONFIG_ALTIVEC=y
+            CONFIG_VSX=y
+        )
+        ;;
     riscv64)
         deb=riscv64
         user=qemu-riscv64
@@ -183,7 +212,7 @@ fetch() {
     [[ -n $path ]] || die "no package $package for $deb"
     curl -fsS --retry 3 -o "$dir/package.deb" "$mirror/$path"
     echo "$(package_field "$package" SHA256)  $dir/package.deb" | sha256sum -c --quiet
-    dpkg-deb -x "$dir/package.deb" "$dir/root"
+    dpkg-deb -x "$dir/package.deb" "${2:-$dir/root}"
     rm "$dir/package.deb"
 }
 
@@ -207,6 +236,9 @@ build_kernel() {
 prepare() {
     local mirror=$deb_mirror suite image version module
     local initrd="$dir/initrd"
+    if ((require_kernel_source)) && [[ ! -f ${KERNEL_SOURCE:-}/Kbuild ]]; then
+        die "set KERNEL_SOURCE to a Linux source tree for $guest"
+    fi
     rm -rf "${dir:?}/root" "${dir:?}/initrd"
     mkdir -p "$initrd"/{bin,modules}
     # Another guest cannot run a LoongArch64 BusyBox.
@@ -219,6 +251,16 @@ prepare() {
         done >"$dir/packages"
         fetch busybox-static
         cp "$(find "$dir/root" -type f -path '*/bin/busybox' -print -quit)" "$initrd/bin/busybox"
+    fi
+    if [[ $guest == ppc64le || $guest == ppc64 ]]; then
+        # The guest recorder and native replay both use this perf sysroot.
+        # Keep its headers and libraries separate from the initramfs.
+        local pkg
+        rm -rf "${dir:?}/perf/root"
+        mkdir -p "$dir/perf/root"
+        for pkg in libelf-dev libelf1t64 zlib1g-dev zlib1g libzstd-dev libzstd1 liblzma-dev liblzma5; do
+            fetch "$pkg" "$dir/perf/root"
+        done
     fi
     ln -s busybox "$initrd/bin/sh"
     if ((require_kernel_source)) || [[ -n ${KERNEL_SOURCE:-} ]]; then

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com> */
 
-/* Shared check for the AArch64, i386, LoongArch64, RV64 and s390x remote
+/* Shared check for the AArch64, i386, LoongArch64, PPC64, RV64 and s390x remote
  * fixtures. A target registers a UNW_INFO_FORMAT_DYNAMIC procedure and its
  * find_proc_info callback knows nothing. By-IP and cursor queries both return
  * the registered range, GP, handler and flags (`remote-dyn-cursor-proc-info`),
@@ -15,6 +15,7 @@
 #define RU_TEST_REMOTE_DYNAMIC_H
 
 #include <assert.h>
+#include <endian.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -114,7 +115,7 @@ static void check_remote_dynamic(int pinned, int pinned_rc, unw_word_t pinned_le
         .get_dyn_info_list_addr = dyn_list_address,
         .access_mem = dyn_mem, .access_reg = dyn_reg, .access_fpreg = dyn_fpreg,
     };
-    unw_addr_space_t as = unw_create_addr_space(&acc, 0);
+    unw_addr_space_t as = unw_create_addr_space(&acc, big_endian ? BIG_ENDIAN : 0);
     assert(as);
     static const uint32_t states[][2] = {{0, 2}, {0, 3}, {1, 4}, {1, 3}};
     for (size_t i = 0; i < sizeof(states) / sizeof(states[0]); ++i) {

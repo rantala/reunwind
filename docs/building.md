@@ -359,7 +359,7 @@ libraries and fixtures under `CARGO_TARGET_DIR` (default `target`).
 ```
 
 Both runs exercise x86-64 local and remote unwinding, dynamic registration
-through both libraries, and the AArch64, Arm, LoongArch64, RV64, s390x
+through both libraries, and the AArch64, Arm, LoongArch64, PPC64, RV64, s390x
 and i386 remote APIs. Both tools guard released DWARF data, cancelled
 descriptors and unused buffer tails. The tests check that registered
 name lookups stop at the first NUL and that resume finishes reading
@@ -479,7 +479,7 @@ the deviations refer to. Move it in a commit of its own:
 
    ```sh
    scripts/stage-headers.sh /tmp/unwind-headers
-   cp /tmp/unwind-headers/libunwind-{common,aarch64,riscv}.h crates/libunwind-cabi/include/
+   cp /tmp/unwind-headers/libunwind-{common,aarch64,ppc64,riscv}.h crates/libunwind-cabi/include/
    ```
 
    The other headers in that directory are links into the submodule. The script
@@ -559,7 +559,9 @@ The [Linux targets workflow](../.github/workflows/targets.yml) runs
 [verify-target.sh](native-targets.md#all-checks-for-one-target) for AArch64,
 Armv7, i386, LoongArch64, RV64 and s390x under QEMU user mode, and for all but
 i386 and LoongArch64 on a real kernel in an emulated machine. It runs 32-bit
-Arm on the `aarch64` kernel in a separate job.
+Arm on the `aarch64` kernel in a separate job. The PPC64 job runs the
+x86-64 remote fixture and compares its common cases with native libunwind
+under QEMU in both byte orders.
 
 The [extended checks](../.github/workflows/checks.yml) run
 
@@ -576,6 +578,15 @@ The [extended checks](../.github/workflows/checks.yml) run
 - shfmt, ShellCheck at its error level, and actionlint
 
 The perf job uses `cpu-clock:u` and skips generating PMU event tables.
+It also records [PPC64LE workloads](perf-replay.md#ppc64le-guest-recordings)
+in a QEMU guest and compares native and x86-64 remote replay.
+A separate [big-endian PPC64 job](perf-replay.md#big-endian-ppc64-guest-recordings)
+builds the kernel and native perf from Linux v7.3. It checks synthetic
+samples in both byte orders and compares ELFv1 and ELFv2 recordings with
+native replay. Both jobs apply the
+[exec mapping fix](perf-replay.md#ppc64-replay-after-exec) to guest and
+host perf. They also patch host perf to select the recorded
+PPC64 architecture and byte order before the first ELF mapping.
 Linux v7.3 perf implicitly converts a `.debug_frame` table pointer to an
 integer. The job passes `-Wno-error=int-conversion` to perf so GCC 15
 reports the conversion as a warning.

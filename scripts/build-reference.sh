@@ -5,7 +5,7 @@
 # Cross-build libunwind's shared libraries for the REF_*_NATIVE_LIBDIR comparisons.
 #
 # Usage: scripts/build-reference.sh <arch> <build-dir>
-#   arch: aarch64, arm, loongarch64, riscv, s390x or x86
+#   arch: aarch64, arm, loongarch64, ppc64, ppc64le, riscv, s390x or x86
 #
 # Prints nothing on success. The libraries are in <build-dir>/src. Needs Meson, Ninja and
 # the C and C++ cross compilers. CC overrides the compiler (one command without options),
@@ -26,6 +26,8 @@ case "$arch" in
     aarch64) prefix=aarch64-linux-gnu- cpu=aarch64 ;;
     arm) prefix=arm-linux-gnueabihf- cpu=arm ;;
     loongarch64) prefix=loongarch64-linux-gnu- cpu=loongarch64 ;;
+    ppc64) prefix=powerpc64-linux-gnu- cpu=ppc64 endian=big ;;
+    ppc64le) prefix=powerpc64le-linux-gnu- cpu=ppc64 arch=ppc64 ;;
     riscv) prefix=riscv64-linux-gnu- cpu=riscv64 ;;
     s390x) prefix=s390x-linux-gnu- cpu=s390x endian=big ;;
     # An assertion in libunwind stops test_x86_remote.

@@ -14,6 +14,7 @@ process. For example, an i386 process recorded on x86-64 needs the
 | [Armv7](#armv7) | `arm` | EXIDX recordings need perf to forward [`.ARM.exidx`](#armv7). |
 | [i386](#i386) | `x86` | Check how perf detects 32-bit mappings. |
 | [LoongArch64](#loongarch64) | `loongarch64` | Enable the foreign cursor and DWARF lookup. |
+| [PPC64](#ppc64) | `ppc64` | Big-endian replay on x86-64 needs a [host perf patch](#big-endian-ppc64-guest-recordings). |
 | [RV64](#rv64) | `riscv` | Record an LP64D process. |
 | [s390x](#s390x) | `s390x` | Use a native reference for big-endian comparisons. |
 
@@ -321,6 +322,274 @@ make -C ../linux/tools/perf O=/tmp/perf-reunwind-riscv LIBUNWIND=1 LIBUNWIND_DIR
 ./scripts/diff-remote-perf.sh riscv /tmp/perf-reunwind-riscv/perf "$stage/lib" \
     /path/to/upstream-remote/lib /path/to/guest-root /path/to/rv64.perf.data
 ```
+
+## PPC64
+
+On x86-64 Linux, `./scripts/verify-remote.sh ppc64` stages
+`target/ppc64-remote-stage`, checks 35 exports against both pinned ABI
+baselines and walks DWARF and back-chain frames in both byte orders.
+The [reference check](native-targets.md#ppc64-reference-walks) runs the
+common cases under QEMU.
+
+To exercise perf without PowerPC hardware, install `gcc-powerpc64le-linux-gnu`
+and initialize `vendor/perf-backtrace-test-progs`. Build a separate perf
+executable so the x86-64 reference comparisons can still run without the
+PPC64 library.
+
+```sh
+./scripts/verify-remote.sh ppc64
+stage="$PWD/target/ppc64-remote-stage"
+mkdir -p target/perf-ppc64
+make -C ../linux/tools/perf O="$PWD/target/perf-ppc64" LIBUNWIND=1 \
+    LIBUNWIND_DIR="$stage" EXTRA_CFLAGS=-Wno-error=int-conversion
+./scripts/verify-ppc64-perf.py target/perf-ppc64/perf "$stage/lib"
+```
+
+The script compiles `src/ppc64le/edge.S` and `src/ppc64le/savegpr.S`.
+Each synthetic sample has an empty recorded callchain. The first workload
+checks `spin → ppc_backchain → ppc_entry → _start` and samples both TOC
+setup instructions at the global entry of `ppc_entry` and the first
+instruction at its local entry. All three must reach `_start`.
+Before the first DWARF row, the [ELFv2 fallback](deviations.md#ppc64-global-entry-sysv-powerpc64-elfv2-2321)
+uses the live LR only when the two instructions match the ABI sequence
+and r12 identifies the global entry. This also applies to big-endian ELFv2.
+
+The second workload samples `spin` and each instruction of `_savegpr0_29` and `_restgpr0_29`.
+The save helper must return through `ppc_save_frame`. The restore helper
+must return directly to `ppc_save_loop` after the frame is released.
+When CFI is absent, the backend recognizes the standard GPR, FPR and
+vector save and restore helpers in either byte order. The [pinned comparison](deviations.md#ppc64-gpr-helpers-sysv-powerpc64-elfv2-2331)
+checks the callers lost by following the back chain inside these helpers.
+
+The script also builds the pinned `src/c/libwork.c` as a shared library and
+samples each instruction of the linker-generated `lib_inner` PLT stub.
+On PPC64LE it tests both lazy and immediate binding with RELRO. When
+GNU ld places the slot beyond the reach of a single load, the stub
+uses `addis` and `ld` to load the function address in two instructions.
+The [linkage check](deviations.md#ppc64-linkage-sysv-powerpc64-elfv1-3511)
+requires the call target and matching TOC restore at the return address.
+It recovers `lib_outer` with the live LR and unchanged stack pointer.
+At an indirect call it checks CTR against the sampled entry, allowing
+one unconditional tail branch such as `frame_dummy → register_tm_clones`.
+When r12 and CTR agree on an ELFv2 global entry, it can also follow
+that branch after TOC setup or recognize the early return test in
+`__do_global_dtors_aux` before the stack changes.
+
+Include `libunwind-ppc64.h` directly for a foreign target. The staging
+script adapts the pinned header's target guard and hides native context
+capture on x86-64. Pass host-order integers through the memory accessor.
+Zero byte order selects little-endian on this host. Pass `BIG_ENDIAN`
+for big-endian instruction and stack data. Perf uses instruction addresses
+for both ELFv1 and ELFv2. The separate `_Uppc64_get_func_addr` interface
+assumes a big-endian function pointer refers to an ELFv1 descriptor.
+
+After a DWARF step or `unw_apply_reg_state`, `unw_get_reg` can read
+the recovered LR from its register or stack slot. The next ordinary
+frame needs its own rule to return through LR. `unw_get_save_loc` reports
+`UNW_SLT_NONE` for LR and the spill address for a saved r31. On both byte
+orders, [libunwind leaves the location type unchanged](deviations.md#ppc64-save-loc-libunwind-man-page)
+for these queries.
+
+This initial backend handles scalar DWARF saves, the ABI back chain and
+Linux signal frames. A sample can land on the vDSO's call to the handler
+or on any of the three return instructions. The
+[signal step](deviations.md#ppc64-sigtramp-dwarf-5-644) reads the saved
+context directly and accounts for the stack adjustment after the handler.
+Native unwinding, companion libraries and vector saves remain open. The PLT
+check covers GNU ld stubs that save r2 and branch through r12 and CTR.
+The separate `unw_is_plt_entry` query recognizes all four instructions
+of the short little-endian ELFv2 stub without requiring a sampled LR.
+As in libunwind, the query returns zero for the longer `addis` form and
+on big-endian targets even where a step through the stub succeeds.
+
+### PPC64 replay after exec
+
+Linux v7.3 perf copies the parent's mappings at fork and can keep them
+after the child calls `execve`. When the same DSO loads at a higher
+address, perf can choose the parent's lower address as the base for
+`.eh_frame_hdr`. This affects the vDSO, libc and the dynamic loader.
+Even the correct vDSO image then gives the unwinder the wrong addresses.
+
+The [exec mapping patch](../tests/perf/ppc64-exec-maps.patch) drops the
+old user mappings on `PERF_RECORD_MISC_COMM_EXEC`. Apply it to the
+disposable Linux tree used to build **both** replay tools. The pinned
+libunwind stays unchanged. Pass `--check-exec` to the synthetic test to
+map the same image twice across exec. A subsequent plain thread rename
+must preserve the new mapping. Without the patch the walk skips
+`loader_call` in both byte orders.
+
+On the x86-64 host also apply the
+[PPC64 replay patch](../tests/perf/ppc64-cross-endian.patch) for **both**
+byte orders. When the first mapping is `[stack]`, Linux v7.3 perf can
+choose the host architecture from `/proc/<pid>/exe` before it opens any
+recorded ELF image. The patch uses the recording's architecture instead.
+`--check-exec` maps the stack first and uses the running verifier's PID
+to exercise this collision.
+
+### PPC64LE guest recordings
+
+Use the staged libraries above. On Ubuntu install
+`qemu-system-ppc`, `g++-powerpc64le-linux-gnu`, `cpio`, `kmod`, `zstd`,
+`curl`, `xz-utils`, `meson`, `ninja-build`, `bison`, `flex` and `pkg-config`.
+Use the same Linux source tree for both perf executables. The guest kernel
+can be a different version. The default is Ubuntu 24.04's generic kernel.
+
+```sh
+build=$(mktemp -d)
+linux="$build/linux"
+git clone --depth 1 --branch v7.3 https://github.com/torvalds/linux "$linux"
+git -C "$linux" apply --whitespace=error "$PWD/tests/perf/ppc64-exec-maps.patch"
+./scripts/qemu-vm.sh prepare ppc64le
+./scripts/build-ppc64-perf.sh "$linux"
+
+git -C "$linux" apply --whitespace=error "$PWD/tests/perf/ppc64-cross-endian.patch"
+mkdir "$build/perf"
+make -C "$linux/tools/perf" O="$build/perf" -j"$(nproc)" LIBUNWIND=1 \
+    LIBUNWIND_DIR="$stage" EXTRA_CFLAGS=-Wno-error=int-conversion
+./scripts/verify-ppc64-perf.py --check-exec "$build/perf/perf" "$stage/lib"
+./scripts/verify-ppc64-vm.py "$build/perf/perf" "$stage/lib" \
+    "${QEMU_VM_DIR:-target/qemu-vm}/ppc64le/perf"
+```
+
+The verifier boots the [guest](native-targets.md#emulated-machines), records
+both assembly workloads and the [vDSO workload](#ppc64-vdso-replay) with
+`cpu-clock:u` and DWARF stack sampling, and replays each file twice.
+The guest uses pinned native libunwind. The host uses the PPC64 remote
+backend. The test selects samples from raw IPs and requires every leaf
+in the `ppc_local` and `ppc_savegpr` scenarios. If periodic sampling misses
+a leaf, the verifier makes up to three recordings. It checks exact remote
+symbol chains and compares instruction addresses with native replay.
+A mismatched chain fails immediately.
+
+For `_restgpr0_29`, native perf can print a timestamp with no frames.
+The test counts these separately and still requires the remote chain
+`_restgpr0_29 → ppc_save_loop → _start`. The synthetic test also covers
+instruction offsets that QEMU may never sample. The guest stops on exit.
+The executables and `edge.data` and `savegpr.data` remain in the guest
+perf directory under `recordings/`. Keep the executables at their recorded
+paths for further replay.
+
+### Big-endian PPC64 guest recordings
+
+The [big-endian guest](native-targets.md#ppc64-reference-walks) requires a
+kernel source tree. Use the QEMU and build tools above with
+`g++-powerpc64-linux-gnu`, `bc`, `libelf-dev`, `libdw-dev`, `liblzma-dev`
+and `libssl-dev`. Initialize both `vendor/libunwind` and
+`vendor/perf-backtrace-test-progs`.
+
+Stock Linux v7.3 perf on x86-64 can select the host address space before
+opening the first PPC64 executable. It passes zero for byte order and
+reads the `.eh_frame_hdr` count and DSO words in host order. The
+[test patch](../tests/perf/ppc64-cross-endian.patch) selects the recorded
+PPC64 architecture and byte order and converts these fields. Perf already
+swaps the 64-bit registers and stack words in `PERF_RECORD_SAMPLE`.
+Build the guest recorder and native reference with the exec mapping fix
+first. Apply the cross-endian patch **only to the host build**.
+
+```sh
+./scripts/verify-remote.sh ppc64
+stage="$PWD/target/ppc64-remote-stage"
+build=$(mktemp -d)
+linux="$build/linux"
+git clone --depth 1 --branch v7.3 https://github.com/torvalds/linux "$linux"
+KERNEL_SOURCE="$linux" ./scripts/qemu-vm.sh prepare ppc64
+git -C "$linux" apply --whitespace=error "$PWD/tests/perf/ppc64-exec-maps.patch"
+./scripts/build-ppc64-perf.sh "$linux" ppc64
+
+git -C "$linux" apply --whitespace=error "$PWD/tests/perf/ppc64-cross-endian.patch"
+mkdir "$build/perf"
+make -C "$linux/tools/perf" O="$build/perf" -j"$(nproc)" \
+    LIBUNWIND=1 LIBUNWIND_DIR="$stage" NO_LIBBPF=1 BUILD_BPF_SKEL=0 \
+    NO_LIBTRACEEVENT=1 NO_LIBPYTHON=1 NO_LIBPERL=1 NO_JEVENTS=1 \
+    EXTRA_CFLAGS=-Wno-error=int-conversion WERROR=0
+./scripts/verify-ppc64-perf.py --check-exec --arch ppc64 "$build/perf/perf" "$stage/lib"
+./scripts/verify-ppc64-vm.py --arch ppc64 "$build/perf/perf" "$stage/lib" \
+    "${QEMU_VM_DIR:-target/qemu-vm}/ppc64/perf"
+```
+
+The verifier checks the guest's `uname -m` and runs the two freestanding
+assembly workloads as big-endian ELFv2. It builds the
+[vDSO workload](#ppc64-vdso-replay), the pinned `c_shlib` workload and
+`libwork.so` with ELFv1 function descriptors. For each sample in
+`spin`, the symbol, DSO and instruction address must match native
+replay through `spin → shlib_cb → lib_inner → lib_outer → scenario_shlib → main`.
+The `c_shlib` comparison stops at `main` because libc startup frames vary
+by sysroot.
+Keep `workload` and `libwork.so` next to `workload.data` under `recordings/`.
+
+### PPC64 vDSO replay
+
+The kernel supplies the vDSO at runtime. The guest's `[vdso]` MMAP2 event
+has no file build ID, so host perf can substitute its own x86-64 vDSO.
+This can leave an empty call chain even when all the stack bytes are
+available. Both guest verifiers use `perf record --no-buildid-mmap --buildid-all`
+to write the build-ID table and cache the guest images in `recordings/.debug`.
+Keep that directory with the recordings, including its symlinks.
+
+Both guests record one round of the pinned `src/c/corner.c` with
+`libplugin-a.so`. Its `scenario_vdso` loop must yield samples with
+`__kernel_clock_gettime → clock_gettime → scenario_vdso → main`.
+This exercises the vDSO even if sampling misses `__kernel_getrandom`
+during libc startup. Private helper names can vary by kernel.
+
+The verifier selects samples by the `[vdso]` mapping before unwinding.
+Every sampled `__kernel_clock_gettime` in this workload must have that mapping.
+Each chain must leave the vDSO and match native replay at every frame,
+including the sampled IP. Both passes use `--no-inline` to compare physical
+frames without needing `addr2line` in the guest.
+
+For example, replay the big-endian recording with the patched host perf
+from the previous section. Pass the recordings directory as the symbol
+root to `diff-remote-perf.sh` too. Perf looks in `<symfs>/.debug` when
+`--symfs` is set, even for `--symfs /`. For PPC64 the script passes
+`--no-inline` to both `perf script` and `perf report` on each side.
+
+```sh
+out="${QEMU_VM_DIR:-target/qemu-vm}/ppc64/perf/recordings"
+LD_LIBRARY_PATH="$stage/lib" "$build/perf/perf" --buildid-dir "$out/.debug" \
+    script --no-inline --unwind-style=libunwind -i "$out/corner.data"
+```
+
+For a recording made with `--no-buildid`, run
+`perf inject -b -i old.data -o with-ids.data` inside the original guest
+with the same kernel and binaries. Replay the new file with the build-ID
+cache from a verifier run on that guest. Injection alone does not save
+the vDSO image.
+
+### PPC64 loader samples
+
+Linux perf records the user stack starting at r1. Frameless copy routines
+in `ld64.so.1` and `ld64.so.2` save r31 at r1−8. A larger stack dump
+extends the upper end of the sample and still misses this word. A function
+that also saves FPRs keeps r31 below them, for example at r1−32 once its
+epilogue has released the frame. If the caller
+uses r31 as its frame pointer, the [red zone fallback](deviations.md#ppc64-red-zone-cfa-sysv-powerpc64-elfv1-3513)
+reads the back chain at r1. It checks the alignment and minimum frame
+size, then subtracts the fixed frame size to recover r31. This also works
+after a dynamic stack allocation. The DWARF row still locates the saved
+LR at CFA+16 and restores the other registers. A readable spill takes
+precedence. An explicit accessor stop leaves the step retriable.
+
+In `ld64.so.2`, a wrapper can save LR and allocate 48 bytes while leaving
+r31 unchanged. After the wrapper unwinds, the original spill lies 56 bytes
+below the current r1. The cursor tracks that spill through r1-based DWARF
+rows that preserve r31. When a later row needs r31, the cursor reads the
+back chain at the current r1. An explicit new save ends this tracking even
+if it names the same address.
+
+Whole-file comparisons with `diff-remote-perf.sh` can show additional
+frames in reunwind. Pinned native libunwind can lose the entire loader
+chain when r1−8 is unavailable, or skip a caller in a linkage stub.
+The [PPC64 C fixture](../tests/c-abi/test_ppc64_remote.c) checks both
+behaviours against the native reference and repeats the loader walk
+with the missing word supplied.
+
+The synthetic perf test builds [a small loader example](../tests/perf/ppc64_red_zone.S)
+in both byte orders. It expects `loader_leaf → loader_call → _start` for
+the direct call and `loader_leaf → loader_wrapper → loader_call → _start`
+through a 48-byte wrapper. A cyclic back chain or a malformed wrapper row
+that claims a fresh r31 save at the leaf's spill address must stop the
+walk at `loader_call` and keep all known frames.
 
 ## s390x
 

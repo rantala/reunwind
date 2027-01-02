@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com> */
 
-/* Shared checks for the i386, LoongArch64, RV64 and s390x remote fixtures. An
+/* Shared checks for the i386, LoongArch64, PPC64, RV64 and s390x remote fixtures. An
  * initial frame has live registers and no CFI.
  * - unw_create_addr_space(3) defines zero as the only success. A register read,
  *   register write or procedure lookup that returns 1 has no result.

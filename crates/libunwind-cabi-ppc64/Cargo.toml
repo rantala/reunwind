@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Copyright (c) 2027 Tommi Rantala <tt.rantala@gmail.com>
+
+[package]
+name = "libunwind-cabi-ppc64"
+description = "ppc64 libunwind generic C ABI for x86-64 Linux hosts"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+# include/ holds MIT-only libunwind headers.
+license = "(MIT OR Apache-2.0) AND MIT"
+rust-version.workspace = true
+
+[lib]
+name = "unwind_ppc64"
+crate-type = ["cdylib", "staticlib"]
+test = false
+doctest = false
+
+[build-dependencies]
+reunwind-cabi-build.workspace = true
+
+[dependencies]
+reunwind-common-ppc64.workspace = true
+reunwind-arch-ppc64.workspace = true
+reunwind-cabi-common.workspace = true
+reunwind-core.workspace = true
+reunwind-dwarf.workspace = true
+reunwind-panic.workspace = true
+
+[lints]
+workspace = true

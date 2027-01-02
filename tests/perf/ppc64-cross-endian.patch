@@ -1,0 +1,263 @@
+From 42e0c7d6780cb9a8227ac1dcfe925f204ad3f5f0 Mon Sep 17 00:00:00 2001
+From: Tommi Rantala <tt.rantala@gmail.com>
+Date: Sat, 2 Jan 2027 14:45:31 +0200
+Subject: [PATCH 2/2] perf unwind: Use the recorded PPC64 architecture and byte
+ order
+
+When the first mapping is a stack, perf can select an address space
+before opening any recorded ELF file. A matching PID on the replay
+host can then cause perf to select the host architecture.
+
+Use the recorded architecture in that case. Pass its byte order to
+the PPC64 libunwind backend and decode the .eh_frame_hdr count and
+DSO words in that order. Perf already swaps the sampled registers
+and stack words.
+
+Apply this change only to host perf for the PPC64 replay tests
+against Linux v7.3 (c03c1a14507d).
+
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Copyright (c) 2027 Tommi Rantala <tt.rantala@gmail.com>
+# Linux tools/perf context retains its GPL-2.0 license.
+---
+ .../perf/util/libunwind-arch/libunwind-arch.c |  4 +-
+ .../perf/util/libunwind-arch/libunwind-arch.h |  4 +-
+ .../util/libunwind-arch/libunwind-ppc64.c     |  4 +-
+ tools/perf/util/thread.c                      |  7 ++
+ tools/perf/util/unwind-libunwind.c            | 71 ++++++++++++-------
+ 5 files changed, 57 insertions(+), 33 deletions(-)
+
+diff --git a/tools/perf/util/libunwind-arch/libunwind-arch.c b/tools/perf/util/libunwind-arch/libunwind-arch.c
+index 9a74cf3c8729..10a942e39e93 100644
+--- a/tools/perf/util/libunwind-arch/libunwind-arch.c
++++ b/tools/perf/util/libunwind-arch/libunwind-arch.c
+@@ -121,7 +121,7 @@ void libunwind_arch__finish_access(struct maps *maps)
+ 	}
+ }
+ 
+-void *libunwind_arch__create_addr_space(unsigned int e_machine)
++void *libunwind_arch__create_addr_space(unsigned int e_machine, int byte_order)
+ {
+ 	switch (e_machine) {
+ 	case EM_ARM:
+@@ -135,7 +135,7 @@ void *libunwind_arch__create_addr_space(unsigned int e_machine)
+ 	case EM_PPC:
+ 		return __libunwind_arch__create_addr_space_ppc32();
+ 	case EM_PPC64:
+-		return __libunwind_arch__create_addr_space_ppc64();
++		return __libunwind_arch__create_addr_space_ppc64(byte_order);
+ 	case EM_RISCV:
+ 		return __libunwind_arch__create_addr_space_riscv();
+ 	case EM_S390:
+diff --git a/tools/perf/util/libunwind-arch/libunwind-arch.h b/tools/perf/util/libunwind-arch/libunwind-arch.h
+index 74a09cd58f38..04b5baa4f1ef 100644
+--- a/tools/perf/util/libunwind-arch/libunwind-arch.h
++++ b/tools/perf/util/libunwind-arch/libunwind-arch.h
+@@ -74,12 +74,12 @@ void *__libunwind_arch__create_addr_space_arm64(void);
+ void *__libunwind_arch__create_addr_space_loongarch(void);
+ void *__libunwind_arch__create_addr_space_mips(void);
+ void *__libunwind_arch__create_addr_space_ppc32(void);
+-void *__libunwind_arch__create_addr_space_ppc64(void);
++void *__libunwind_arch__create_addr_space_ppc64(int byte_order);
+ void *__libunwind_arch__create_addr_space_riscv(void);
+ void *__libunwind_arch__create_addr_space_s390(void);
+ void *__libunwind_arch__create_addr_space_i386(void);
+ void *__libunwind_arch__create_addr_space_x86_64(void);
+-void *libunwind_arch__create_addr_space(unsigned int e_machine);
++void *libunwind_arch__create_addr_space(unsigned int e_machine, int byte_order);
+ 
+ int __libunwind__find_proc_info(void *as, uint64_t ip, void *pi, int need_unwind_info, void *arg);
+ int __libunwind__access_mem(void *as, uint64_t addr, void *valp_word, int __write, void *arg);
+diff --git a/tools/perf/util/libunwind-arch/libunwind-ppc64.c b/tools/perf/util/libunwind-arch/libunwind-ppc64.c
+index a4c9b6cc3c00..f874c8244b28 100644
+--- a/tools/perf/util/libunwind-arch/libunwind-ppc64.c
++++ b/tools/perf/util/libunwind-arch/libunwind-ppc64.c
+@@ -112,7 +112,7 @@ static int get_proc_name(unw_addr_space_t __maybe_unused as,
+ }
+ #endif
+ 
+-void *__libunwind_arch__create_addr_space_ppc64(void)
++void *__libunwind_arch__create_addr_space_ppc64(int byte_order __maybe_unused)
+ {
+ #ifdef HAVE_LIBUNWIND_PPC64_SUPPORT
+ 	static unw_accessors_t accessors = {
+@@ -127,7 +127,7 @@ void *__libunwind_arch__create_addr_space_ppc64(void)
+ 	};
+ 	unw_addr_space_t addr_space;
+ 
+-	addr_space = unw_create_addr_space(&accessors, /*byte_order=*/0);
++	addr_space = unw_create_addr_space(&accessors, byte_order);
+ 	unw_set_caching_policy(addr_space, UNW_CACHE_GLOBAL);
+ 	return addr_space;
+ #else
+diff --git a/tools/perf/util/thread.c b/tools/perf/util/thread.c
+index e483ffcb5d93..e77a01fcbbbe 100644
+--- a/tools/perf/util/thread.c
++++ b/tools/perf/util/thread.c
+@@ -526,6 +526,13 @@ uint16_t thread__e_machine_endian(struct thread *thread, struct machine *machine
+ 	if (args.e_machine != EM_NONE) {
+ 		e_machine = args.e_machine;
+ 		local_e_flags = args.e_flags;
++	} else if (machine && machine->env && machine->env->arch &&
++		   perf_env__e_machine(machine->env, NULL) == EM_PPC64) {
++		/* The first mmap may not have an open DSO yet. Do not select
++		 * the replay host's address space or read its /proc/<pid>/exe.
++		 */
++		e_machine = EM_PPC64;
++		args.is_big_endian = perf_arch_is_big_endian(machine->env->arch);
+ 	} else {
+ 		/* Maps failed, perhaps we're live with map events disabled. */
+ 		bool is_live = machine->machines == NULL;
+diff --git a/tools/perf/util/unwind-libunwind.c b/tools/perf/util/unwind-libunwind.c
+index 73d191ce51a5..680c51aa58be 100644
+--- a/tools/perf/util/unwind-libunwind.c
++++ b/tools/perf/util/unwind-libunwind.c
+@@ -12,6 +12,7 @@
+ #include "libunwind-arch/libunwind-arch.h"
+ #include <dwarf-regs.h>
+ #include <elf.h>
++#include <endian.h>
+ #include <fcntl.h>
+ #include <gelf.h>
+ #include <inttypes.h>
+@@ -49,18 +50,17 @@
+  * #define DW_EH_PE_datarel       0x30
+  */
+ 
+-#define dw_read(ptr, type, end) ({	\
+-	type *__p = (type *) ptr;	\
+-	type  __v;			\
+-	if ((__p + 1) > (type *) end)	\
+-		return -EINVAL;		\
+-	__v = *__p++;			\
+-	ptr = (typeof(ptr)) __p;	\
+-	__v;				\
++#define dw_read(ptr, type, end, swap) ({		\
++	type __v;					\
++	if ((size_t)((end) - (ptr)) < sizeof(__v))	\
++		return -EINVAL;				\
++	memcpy(&__v, ptr, sizeof(__v));			\
++	(ptr) += sizeof(__v);				\
++	DSO_SWAP_TYPE__SWAP(swap, type, __v);		\
+ 	})
+ 
+ static int __dw_read_encoded_value(u8 **p, u8 *end, u64 *val,
+-				   u8 encoding)
++				   u8 encoding, enum dso_swap_type swap)
+ {
+ 	u8 *cur = *p;
+ 	*val = 0;
+@@ -70,7 +70,7 @@ static int __dw_read_encoded_value(u8 **p, u8 *end, u64 *val,
+ 		*val = 0;
+ 		goto out;
+ 	case DW_EH_PE_ptr:
+-		*val = dw_read(cur, unsigned long, end);
++		*val = dw_read(cur, unsigned long, end, swap);
+ 		goto out;
+ 	default:
+ 		break;
+@@ -91,16 +91,16 @@ static int __dw_read_encoded_value(u8 **p, u8 *end, u64 *val,
+ 
+ 	switch (encoding & DW_EH_PE_FORMAT_MASK) {
+ 	case DW_EH_PE_sdata4:
+-		*val += dw_read(cur, s32, end);
++		*val += dw_read(cur, s32, end, swap);
+ 		break;
+ 	case DW_EH_PE_udata4:
+-		*val += dw_read(cur, u32, end);
++		*val += dw_read(cur, u32, end, swap);
+ 		break;
+ 	case DW_EH_PE_sdata8:
+-		*val += dw_read(cur, s64, end);
++		*val += dw_read(cur, s64, end, swap);
+ 		break;
+ 	case DW_EH_PE_udata8:
+-		*val += dw_read(cur, u64, end);
++		*val += dw_read(cur, u64, end, swap);
+ 		break;
+ 	default:
+ 		return -EINVAL;
+@@ -111,14 +111,6 @@ static int __dw_read_encoded_value(u8 **p, u8 *end, u64 *val,
+ 	return 0;
+ }
+ 
+-#define dw_read_encoded_value(ptr, end, enc) ({			\
+-	u64 __v;						\
+-	if (__dw_read_encoded_value(&ptr, end, &__v, enc)) {	\
+-		return -EINVAL;                                 \
+-	}                                                       \
+-	__v;                                                    \
+-	})
+-
+ static u64 elf_base_address(int fd)
+ {
+ 	Elf *elf = elf_begin(fd, PERF_ELF_C_READ_MMAP, NULL);
+@@ -141,6 +133,15 @@ static u64 elf_base_address(int fd)
+ 	return retval;
+ }
+ 
++static int ppc64_byte_order(struct machine *machine)
++{
++	/* perf_env__arch() normalizes both byte orders to "powerpc". */
++	if (!machine || !machine->env || !machine->env->arch ||
++	    perf_env__e_machine(machine->env, NULL) != EM_PPC64)
++		return __BYTE_ORDER;
++	return perf_arch_is_big_endian(machine->env->arch) ? __BIG_ENDIAN : __LITTLE_ENDIAN;
++}
++
+ static int unwind_spec_ehframe(struct dso *dso, struct machine *machine,
+ 			       u64 offset, u64 *table_data_offset, u64 *fde_count)
+ {
+@@ -171,16 +172,19 @@ static int unwind_spec_ehframe(struct dso *dso, struct machine *machine,
+ 	} __packed hdr;
+ 	u8 *enc = (u8 *) &hdr.enc;
+ 	u8 *end = (u8 *) &hdr.data;
++	enum dso_swap_type swap = ppc64_byte_order(machine) == __BYTE_ORDER ?
++		DSO_SWAP__NO : DSO_SWAP__YES;
++	u64 ignored;
+ 	ssize_t r;
+ 
+ 	r = dso__data_read_offset(dso, machine, offset, (u8 *) &hdr, sizeof(hdr));
+ 	if (r != sizeof(hdr))
+ 		return -EINVAL;
+ 
+-	/* We dont need eh_frame_ptr, just skip it. */
+-	dw_read_encoded_value(enc, end, hdr.eh_frame_ptr_enc);
+-
+-	*fde_count  = dw_read_encoded_value(enc, end, hdr.fde_count_enc);
++	/* LSB, .eh_frame_hdr. Skip the pointer and decode the target count. */
++	if (__dw_read_encoded_value(&enc, end, &ignored, hdr.eh_frame_ptr_enc, swap) ||
++	    __dw_read_encoded_value(&enc, end, fde_count, hdr.fde_count_enc, swap))
++		return -EINVAL;
+ 	*table_data_offset = enc - (u8 *) &hdr;
+ 	return 0;
+ }
+@@ -465,6 +469,18 @@ static int access_dso_mem(struct unwind_info *ui, uint64_t addr, void *data_word
+ 				   (u8 *) data_word,
+ 				   ui->unw_word_t_size);
+ 	map__put(map);
++	/*
++	 * perf_event__all64_swap already converted the sampled stack.
++	 * Reads from the DSO still contain target bytes.
++	 */
++	if (size == (ssize_t)sizeof(u64) && ui->e_machine == EM_PPC64 &&
++	    ppc64_byte_order(ui->machine) != __BYTE_ORDER) {
++		u64 word;
++
++		memcpy(&word, data_word, sizeof(word));
++		word = bswap_64(word);
++		memcpy(data_word, &word, sizeof(word));
++	}
+ 	return !((size_t)size == ui->unw_word_t_size);
+ }
+ 
+@@ -568,7 +584,8 @@ int unwind__prepare_access(struct maps *maps, uint16_t e_machine)
+ 		return 0;
+ 
+ 	maps__set_e_machine(maps, e_machine);
+-	addr_space = libunwind_arch__create_addr_space(e_machine);
++	addr_space = libunwind_arch__create_addr_space(e_machine,
++		e_machine == EM_PPC64 ? ppc64_byte_order(maps__machine(maps)) : 0);
+ 
+ 	maps__set_addr_space(maps, addr_space);
+ 	if (!addr_space) {

@@ -15,7 +15,8 @@ runtime behavior, public headers and pkg-config metadata. See the
   glibc and musl. Also support AArch64, armhf, i386, RV64, LoongArch64 and
   s390x, including ptrace, coredump and setjmp. Non-Linux ports come later.
 - Exclude IA-64, MIPS and RV32. Use RV64 headers, baselines and fixtures for
-  RISC-V. Leave both PPC64 byte orders unimplemented.
+  RISC-V. Support PPC64 remote unwinding on x86-64 Linux, with both
+  byte orders. Keep native PPC64 and companion libraries out of scope for now.
 - Permanently exclude HPPA, SuperH, Alpha, SPARC64, OpenRISC and PPC32.
   Linux perf lacks backends for the first five and PPC32 use is shrinking.
   Do not add code paths, staged headers, baselines or tests for excluded targets.
@@ -51,7 +52,7 @@ and record their provenance. After cloning or changing the pin, run
 `git submodule update --init vendor/libunwind`. The other submodules are
 optional, see [vendor/README.md](vendor/README.md). After upstream header changes, run
 `./scripts/stage-headers.sh <temporary-directory>` and copy the configured
-`libunwind-common.h`, `libunwind-aarch64.h` and `libunwind-riscv.h` into
+`libunwind-common.h`, `libunwind-aarch64.h`, `libunwind-ppc64.h` and `libunwind-riscv.h` into
 `crates/libunwind-cabi/include/`. Keep the other headers linked.
 
 ## Standards precedence and deviation tracking

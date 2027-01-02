@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Copyright (c) 2027 Tommi Rantala <tt.rantala@gmail.com>
+# Unified diff context lines start with a space, even before a tab or newline.
+*.patch whitespace=-blank-at-eol,-space-before-tab

@@ -4,13 +4,13 @@
 set -euo pipefail
 
 usage() {
-    echo "Usage: $0 {arm|aarch64|loongarch64|riscv|s390x|x86} <host-perf> <rust-lib-dir> {<upstream-lib-dir>|--reference-perf <runner>} <symfs> <perf.data>..." >&2
+    echo "Usage: $0 {arm|aarch64|loongarch64|ppc64|riscv|s390x|x86} <host-perf> <rust-lib-dir> {<upstream-lib-dir>|--reference-perf <runner>} <symfs> <perf.data>..." >&2
     exit 2
 }
 
 [[ $# -ge 6 ]] || usage
 arch=$1
-case "$arch" in arm | aarch64 | loongarch64 | riscv | s390x | x86) ;; *) usage ;; esac
+case "$arch" in arm | aarch64 | loongarch64 | ppc64 | riscv | s390x | x86) ;; *) usage ;; esac
 perf=$(realpath "$2")
 rust_lib=$(realpath "$3")
 shift 3
@@ -48,7 +48,13 @@ done
 replay() {
     local output=$1 data=$2
     shift 2
-    "$@" script --unwind-style=libunwind --symfs "$symfs" --ns -i "$data" \
+    local options=(--unwind-style=libunwind --symfs "$symfs")
+    # Compare physical frames as in verify-ppc64-vm.py. The guest may
+    # have a vDSO with inline debug info but no addr2line executable.
+    if [[ $arch == ppc64 ]]; then
+        options+=(--no-inline)
+    fi
+    "$@" script "${options[@]}" --ns -i "$data" \
         -F tid,time,ip,sym,symoff,dso >"$output.script" 2>"$output.trace" || {
             cat "$output.trace" >&2
             return 1
@@ -56,7 +62,7 @@ replay() {
     # Libraries built with the step trace report each step (docs/building.md).
     grep -v '^unwind-step: ' "$output.trace" >&2 || true
     # Exclude only the randomly selected usage tip that perf appends after the report.
-    "$@" report --unwind-style=libunwind --symfs "$symfs" --stdio --no-children \
+    "$@" report "${options[@]}" --stdio --no-children \
         -g graph,0.0,callee,function -i "$data" |
         sed '/^# (Tip:/d' >"$output.report"
 }

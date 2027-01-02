@@ -304,6 +304,51 @@ jobs:
           ./scripts/elf-unwind-audit.sh --jobs 4 --out "$RUNNER_TEMP/audit" /usr/bin /usr/lib/x86_64-linux-gnu
           cat "$RUNNER_TEMP/audit/summary.txt"
 
+  ppc64be:
+    name: Big-endian PPC64 guest perf replay
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    env:
+      # Linux v7.3, the same version as the other perf consumers.
+      LINUX_COMMIT: c03c1a14507dfaf8b856c2608f9ac216021fc222
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: git submodule update --init --depth 1 vendor/libunwind vendor/perf-backtrace-test-progs
+      - name: Install build tools and QEMU
+        run: |
+          rustup toolchain install stable --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y abigail-tools bc bison cpio flex g++-powerpc64-linux-gnu \
+              gcc-powerpc64le-linux-gnu libdw-dev libelf-dev liblzma-dev libssl-dev lld \
+              meson ninja-build pkg-config qemu-system-ppc
+      - name: Prepare the big-endian kernel and native perf
+        run: |
+          linux="$RUNNER_TEMP/linux"
+          git init -q "$linux"
+          git -C "$linux" fetch -q --depth 1 https://github.com/torvalds/linux "$LINUX_COMMIT"
+          git -C "$linux" checkout -q FETCH_HEAD
+          KERNEL_SOURCE="$linux" ./scripts/qemu-vm.sh prepare ppc64
+          git -C "$linux" apply --whitespace=error "$PWD/tests/perf/ppc64-exec-maps.patch"
+          ./scripts/build-ppc64-perf.sh "$linux" ppc64
+      - name: Replay ELFv1 and ELFv2 samples on x86-64
+        run: |
+          ./scripts/verify-remote.sh ppc64
+          stage="$PWD/target/ppc64-remote-stage"
+          # Only the x86-64 build needs cross-endian decoding.
+          git -C "$RUNNER_TEMP/linux" apply --whitespace=error \
+              "$GITHUB_WORKSPACE/tests/perf/ppc64-cross-endian.patch"
+          mkdir "$RUNNER_TEMP/perf-be"
+          make -s -C "$RUNNER_TEMP/linux/tools/perf" O="$RUNNER_TEMP/perf-be" -j"$(nproc)" \
+              LIBUNWIND=1 LIBUNWIND_DIR="$stage" NO_LIBBPF=1 BUILD_BPF_SKEL=0 NO_LIBTRACEEVENT=1 \
+              NO_LIBPYTHON=1 NO_LIBPERL=1 NO_JEVENTS=1 EXTRA_CFLAGS=-Wno-error=int-conversion WERROR=0
+          for arch in ppc64 ppc64le; do
+              ./scripts/verify-ppc64-perf.py --check-exec --arch "$arch" "$RUNNER_TEMP/perf-be/perf" "$stage/lib"
+          done
+          ./scripts/verify-ppc64-vm.py --arch ppc64 "$RUNNER_TEMP/perf-be/perf" \
+              "$stage/lib" target/qemu-vm/ppc64/perf
+
   consumers:
     name: strace, perf and Go
     # verify-perf-fp.sh needs Linux 6.19 or newer.
@@ -326,7 +371,8 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           sudo apt-get update
-          sudo apt-get install -y bison flex libdw-dev libelf-dev libtraceevent-dev lld meson ninja-build pkg-config
+          sudo apt-get install -y bison cpio flex g++-powerpc64le-linux-gnu kmod libdw-dev libelf-dev \
+              libtraceevent-dev lld meson ninja-build pkg-config qemu-system-ppc zstd
       - name: Build the pinned reference libraries for perf
         run: |
           meson setup target/ci-reference vendor/libunwind -Ddocumentation=disabled -Ddebug_frame=enabled
@@ -334,6 +380,7 @@ jobs:
       - name: Stage the libraries
         run: |
           ./scripts/verify-phase0.sh --smoke
+          ./scripts/verify-remote.sh ppc64
           cargo build --locked -p libunwind-ptrace-cabi
           stage="$PWD/target/abi-smoke"
           cp target/debug/libunwind_ptrace.so "$stage/lib/libunwind-ptrace.so.0"
@@ -361,12 +408,28 @@ jobs:
           git -C linux sparse-checkout set tools scripts include/uapi include/linux arch lib kernel/bpf
           git -C linux fetch -q --depth 1 --filter=blob:none https://github.com/torvalds/linux "$LINUX_COMMIT"
           git -C linux checkout -q FETCH_HEAD
-          mkdir perf
+          # Keep the x86-64 reference comparison free of foreign DT_NEEDED entries.
+          mkdir perf perf-ppc64
           # Linux v7.3 assigns the .debug_frame table pointer to uint64_t.
           # GCC 15 treats that conversion as an error even with WERROR=0.
-          make -s -C linux/tools/perf O="$PWD/perf" -j"$(nproc)" LIBUNWIND=1 LIBUNWIND_DIR="$STAGE" \
-              NO_LIBBPF=1 BUILD_BPF_SKEL=0 NO_LIBPYTHON=1 NO_LIBPERL=1 NO_JEVENTS=1 \
-              EXTRA_CFLAGS=-Wno-error=int-conversion WERROR=0
+          build_perf() {
+              make -s -C linux/tools/perf O="$PWD/$1" -j"$(nproc)" LIBUNWIND=1 LIBUNWIND_DIR="$2" \
+                  NO_LIBBPF=1 BUILD_BPF_SKEL=0 NO_LIBPYTHON=1 NO_LIBPERL=1 NO_JEVENTS=1 \
+                  EXTRA_CFLAGS=-Wno-error=int-conversion WERROR=0
+          }
+          build_perf perf "$STAGE"
+          git -C linux apply --whitespace=error "$GITHUB_WORKSPACE/tests/perf/ppc64-exec-maps.patch"
+          "$GITHUB_WORKSPACE/scripts/qemu-vm.sh" prepare ppc64le
+          "$GITHUB_WORKSPACE/scripts/build-ppc64-perf.sh" "$PWD/linux"
+          # Offline replay must select PPC64 even before the first ELF mapping.
+          git -C linux apply --whitespace=error "$GITHUB_WORKSPACE/tests/perf/ppc64-cross-endian.patch"
+          build_perf perf-ppc64 "$GITHUB_WORKSPACE/target/ppc64-remote-stage"
+      - name: Replay synthetic PPC64LE stacks with perf
+        run: ./scripts/verify-ppc64-perf.py --check-exec "$RUNNER_TEMP/consumers/perf-ppc64/perf" target/ppc64-remote-stage/lib
+      - name: Record PPC64LE stacks on a guest kernel and compare native replay
+        run: |
+          ./scripts/verify-ppc64-vm.py "$RUNNER_TEMP/consumers/perf-ppc64/perf" \
+              target/ppc64-remote-stage/lib target/qemu-vm/ppc64le/perf
       - name: Check perf callchains
         run: |
           sudo sysctl kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
@@ -412,7 +475,7 @@ jobs:
           ./scripts/verify-phase0.sh
           ./scripts/verify-ptrace-native.sh
           ./scripts/verify-coredump-native.sh
-          for arch in aarch64 arm loongarch64 riscv s390x x86; do ./scripts/verify-remote.sh "$arch"; done
+          for arch in aarch64 arm loongarch64 ppc64 riscv s390x x86; do ./scripts/verify-remote.sh "$arch"; done
           {
             echo '```text'
             cargo llvm-cov report

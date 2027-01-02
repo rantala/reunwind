@@ -25,6 +25,24 @@ env:
   LOONGARCH64_CC: loongarch64-linux-gnu-gcc-14
 
 jobs:
+  ppc64:
+    name: PPC64 remote and native reference walks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      DEBUGINFOD_URLS: ''
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: git submodule update --init --depth 1 vendor/libunwind
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y abigail-tools meson ninja-build qemu-user g++-powerpc64-linux-gnu g++-powerpc64le-linux-gnu
+      - run: ./scripts/verify-ppc64-reference.sh
+      - run: ./scripts/verify-remote.sh ppc64
+      - run: REUNWIND_PROFILE=release ./scripts/verify-remote.sh ppc64
+
   user-mode:
     name: ${{ matrix.arch }} under QEMU user mode
     runs-on: ubuntu-24.04

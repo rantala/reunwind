@@ -18,6 +18,8 @@ pub enum Architecture {
     Arm,
     /// 64-bit LoongArch.
     LoongArch64,
+    /// Remote 64-bit PowerPC.
+    Ppc64,
     /// 64-bit RISC-V with the LP64D ABI.
     Riscv64,
     /// 64-bit IBM Z.
@@ -35,6 +37,7 @@ impl Architecture {
             Self::Aarch64 => ("aarch64", "aarch64"),
             Self::Arm => ("arm", "arm"),
             Self::LoongArch64 => ("loongarch64", "loongarch64"),
+            Self::Ppc64 => ("powerpc64", "ppc64"),
             Self::Riscv64 => ("riscv64", "riscv"),
             Self::S390x => ("s390x", "s390x"),
             Self::X86 => ("x86", "x86"),
@@ -72,6 +75,7 @@ fn is_supported(architecture: Architecture, os: &str, arch: &str, endian: &str) 
         "little"
     };
     match os {
+        "linux" if architecture == Architecture::Ppc64 => arch == "x86_64",
         "linux" => arch == "x86_64" || (arch == native_arch && endian == native_endian),
         "freebsd" => on_freebsd(architecture) && arch == native_arch && endian == native_endian,
         _ => false,
@@ -605,6 +609,18 @@ mod tests {
         assert!(is_supported(Arm, "linux", "x86_64", "little"));
         assert!(!is_supported(Arm, "linux", "arm", "big"));
         assert!(!is_supported(Arm, "linux", "s390x", "big"));
+        assert!(is_supported(
+            Architecture::Ppc64,
+            "linux",
+            "x86_64",
+            "little"
+        ));
+        assert!(!is_supported(
+            Architecture::Ppc64,
+            "linux",
+            "powerpc64",
+            "little"
+        ));
         assert!(is_supported(S390x, "linux", "s390x", "big"));
         assert!(!is_supported(S390x, "linux", "arm", "little"));
         assert!(!is_supported(Aarch64, "linux", "aarch64", "big"));

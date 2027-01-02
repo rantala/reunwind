@@ -301,7 +301,7 @@ Code: [`libunwind-setjmp-cabi`](../crates/libunwind-setjmp-cabi/src/lib.rs)
 
 ## Remote `unw_resume` at an IP of zero
 
-On x86-64, i386, RV64 and s390x the `resume` callback receives a cursor at
+On x86-64, i386, PPC64, RV64 and s390x the `resume` callback receives a cursor at
 address zero, after its registers have been installed. The callback decides
 whether to continue there. AArch64, Arm and LoongArch64 return an error before
 installing anything ([`resume-zero-ip`](deviations.md)). libunwind has the same

@@ -31,6 +31,7 @@ jobs:
         --workspace
         --exclude libunwind-cabi-arm
         --exclude libunwind-cabi-loongarch64
+        --exclude libunwind-cabi-ppc64
         --exclude libunwind-cabi-riscv
         --exclude libunwind-cabi-s390x
         --exclude libunwind-cabi-x86

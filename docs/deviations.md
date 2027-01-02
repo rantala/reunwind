@@ -38,7 +38,7 @@ Reject misaligned return addresses on Arm, RV64 and LoongArch64. Check remote re
 
 **Why:** A misaligned branch can fault or have unpredictable results. Arm ARM A64 requires a four-byte aligned PC. Arm and Thumb have different alignment and state-bit rules.
 
-Code: `crates/libunwind-cabi-aarch64/src/remote.rs`, `crates/libunwind-cabi-loongarch64/src/remote.rs`, `crates/libunwind-cabi-riscv/src/remote.rs`, `crates/libunwind-cabi-s390x/src/remote.rs`, `crates/reunwind-arch-arm/src/lib.rs`, `crates/reunwind-arch-loongarch64/src/lib.rs`, `crates/reunwind-arch-riscv/src/lib.rs`
+Code: `crates/libunwind-cabi-aarch64/src/remote.rs`, `crates/libunwind-cabi-loongarch64/src/remote.rs`, `crates/libunwind-cabi-ppc64/src/remote.rs`, `crates/libunwind-cabi-riscv/src/remote.rs`, `crates/libunwind-cabi-s390x/src/remote.rs`, `crates/reunwind-arch-arm/src/lib.rs`, `crates/reunwind-arch-loongarch64/src/lib.rs`, `crates/reunwind-arch-riscv/src/lib.rs`
 
 ## `aarch64-resume-write-error` (unw_resume man page)
 
@@ -54,7 +54,7 @@ Interpret only the public accessor table of another implementation's address spa
 
 **Why:** unw_create_addr_space(3) publishes only unw_accessors_t; every later field is private, so a mixed install pairing libunwind's local and generic libraries with this library's would otherwise read cache pointers from unrelated bytes.
 
-Code: `crates/libunwind-cabi-aarch64/src/remote.rs`, `crates/libunwind-cabi-loongarch64/src/remote.rs`, `crates/libunwind-cabi-riscv/src/remote.rs`, `crates/libunwind-cabi-s390x/src/remote.rs`, `crates/libunwind-cabi-x86/src/lib.rs`, `crates/libunwind-cabi/src/arm/metadata.rs`, `crates/libunwind-cabi/src/native64/metadata.rs`, `crates/libunwind-cabi/src/x86/metadata.rs`, `crates/reunwind-arch-x86_64/src/remote.rs`, `crates/reunwind-cabi-common/src/abi.rs`, `crates/reunwind-cabi-common/src/addr_space.rs`, `crates/reunwind-cabi-common/src/dwarf.rs`, `crates/reunwind-cabi-common/src/dwarf/registration.rs`, `crates/reunwind-cabi-common/src/native_generic.rs`, `crates/reunwind-common-arm/src/remote.rs`, `crates/reunwind-common-x86/src/remote.rs`
+Code: `crates/libunwind-cabi-aarch64/src/remote.rs`, `crates/libunwind-cabi-loongarch64/src/remote.rs`, `crates/libunwind-cabi-ppc64/src/remote.rs`, `crates/libunwind-cabi-riscv/src/remote.rs`, `crates/libunwind-cabi-s390x/src/remote.rs`, `crates/libunwind-cabi-x86/src/lib.rs`, `crates/libunwind-cabi/src/arm/metadata.rs`, `crates/libunwind-cabi/src/native64/metadata.rs`, `crates/libunwind-cabi/src/x86/metadata.rs`, `crates/reunwind-arch-x86_64/src/remote.rs`, `crates/reunwind-cabi-common/src/abi.rs`, `crates/reunwind-cabi-common/src/addr_space.rs`, `crates/reunwind-cabi-common/src/dwarf.rs`, `crates/reunwind-cabi-common/src/dwarf/registration.rs`, `crates/reunwind-cabi-common/src/native_generic.rs`, `crates/reunwind-common-arm/src/remote.rs`, `crates/reunwind-common-x86/src/remote.rs`
 
 ## `remote-dyn-cursor-proc-info` (unw_get_proc_info_by_ip man page)
 
@@ -62,7 +62,7 @@ Report the registered range, GP, handler and flags of a remote DYNAMIC procedure
 
 **Why:** unw_get_proc_info_by_ip(3) returns the same kind of information as unw_get_proc_info(), looked up by IP instead of a cursor. Measured against libunwind on every target ([commit 7980a47f](https://github.com/libunwind/libunwind/commit/7980a47f)).
 
-Code: `crates/libunwind-cabi-aarch64/src/remote.rs`, `crates/libunwind-cabi-loongarch64/src/remote.rs`, `crates/libunwind-cabi-riscv/src/remote.rs`, `crates/libunwind-cabi-s390x/src/remote.rs`, `crates/reunwind-arch-x86_64/src/remote.rs`, `crates/reunwind-cabi-common/src/dwarf/registration.rs`, `crates/reunwind-common-arm/src/remote.rs`, `crates/reunwind-common-x86/src/remote.rs`
+Code: `crates/libunwind-cabi-aarch64/src/remote.rs`, `crates/libunwind-cabi-loongarch64/src/remote.rs`, `crates/libunwind-cabi-ppc64/src/remote.rs`, `crates/libunwind-cabi-riscv/src/remote.rs`, `crates/libunwind-cabi-s390x/src/remote.rs`, `crates/reunwind-arch-x86_64/src/remote.rs`, `crates/reunwind-cabi-common/src/dwarf/registration.rs`, `crates/reunwind-common-arm/src/remote.rs`, `crates/reunwind-common-x86/src/remote.rs`
 
 ## `aarch64-fpreg-width` (AADWARF64 §4.1)
 
@@ -78,7 +78,15 @@ Return a register's read or write error without invoking the resume callback, wh
 
 **Why:** libunwind ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) skips unreadable registers and ignores failed writes on RISC-V, LoongArch64 and s390x.
 
-Code: `crates/libunwind-cabi-loongarch64/src/remote.rs`, `crates/libunwind-cabi-riscv/src/remote.rs`, `crates/libunwind-cabi-s390x/src/remote.rs`, `crates/reunwind-common-arm/src/remote.rs`
+Code: `crates/libunwind-cabi-loongarch64/src/remote.rs`, `crates/libunwind-cabi-ppc64/src/remote.rs`, `crates/libunwind-cabi-riscv/src/remote.rs`, `crates/libunwind-cabi-s390x/src/remote.rs`, `crates/reunwind-common-arm/src/remote.rs`
+
+## `ppc64-save-loc` (libunwind man page)
+
+Initialize the save location on success. Report UNW_SLT_NONE for LR even when unw_get_reg can read its spill, and report the saved address for spilled r31.
+
+**Why:** On both byte orders libunwind ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) returns success for LR and r31 but leaves the caller's location type unchanged.
+
+Code: `crates/libunwind-cabi-ppc64/src/remote.rs`
 
 ## `s390x-cross-endian-table` (unw_create_addr_space man page)
 
@@ -423,6 +431,54 @@ Without CFI, scan up to 4 KiB of straight-line LA64 code from the procedure star
 **Why:** the LoongArch port ([commit c5f1d12c](https://github.com/libunwind/libunwind/commit/c5f1d12c)) falls back on nothing when dwarf_step fails; unlike its RISC-V and AArch64 counterparts it has no prologue analysis.
 
 Code: `crates/reunwind-arch-loongarch64/src/prologue.rs`
+
+## `ppc64-gpr-helpers` (SysV PowerPC64 ELFv2 §2.3.3.1)
+
+Keep r1 unchanged in the GPR, FPR and vector save and restore helpers. _restgpr0_N and _restfpr_N return to their caller's caller, even before mtlr installs the saved LR. The others return to the prologue or epilogue through the live LR, with r0 intact.
+
+**Why:** libunwind ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) follows the back chain on both byte orders and skips callers in samples inside the helpers.
+
+Code: `crates/reunwind-arch-ppc64/src/helpers.rs`
+
+## `ppc64-global-entry` (SysV PowerPC64 ELFv2 §2.3.2.1)
+
+Use the live LR and unchanged SP during TOC setup before the local entry.
+
+**Why:** When CFI starts at the local entry, libunwind ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) follows the back chain and skips the immediate caller.
+
+Code: `crates/reunwind-arch-ppc64/src/helpers.rs`
+
+## `ppc64-step-retry` (unw_step man page)
+
+Leave the cursor intact when reading a saved LR fails, so a retry uses the same CFA.
+
+**Why:** After -UNW_ESTOPUNWIND at CFA+16 the pinned libunwind ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) changes the sampled frame before returning.
+
+Code: `crates/reunwind-arch-ppc64/src/lib.rs`
+
+## `ppc64-red-zone-cfa` (SysV PowerPC64 ELFv1 §3.5.13)
+
+Recover a missing r31 from the back chain and fixed frame size, including across wrappers that preserve the leaf's spill. Apply the full DWARF row, including all nonvolatile register saves.
+
+**Why:** When perf cannot read the leaf spill below SP, libunwind ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) computes the CFA from zero and loses the chain.
+
+Code: `crates/reunwind-arch-ppc64/src/lib.rs`
+
+## `ppc64-linkage` (SysV PowerPC64 ELFv1 §3.5.11)
+
+Verify the call and stub without reading an earlier function. At the first std the caller's TOC is still in r2, in either ABI.
+
+**Why:** libunwind ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) can skip a caller if preceding code is unavailable, or read the TOC slot before it is written.
+
+Code: `crates/reunwind-arch-ppc64/src/linkage.rs`
+
+## `ppc64-sigtramp` (DWARF 5 §6.4.4)
+
+Recover the interrupted context at each instruction of the Linux trampoline, including bctrl.
+
+**Why:** Outside the handler's return PC libunwind ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) relies on CFI or the back chain, which can miss the interrupted PC. The vDSO row with VMX saves exceeds our fixed CFI rule capacity.
+
+Code: `crates/reunwind-arch-ppc64/src/linux.rs`
 
 ## `riscv-consumed-ra` (unw_step man page)
 

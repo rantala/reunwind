@@ -63,12 +63,21 @@ if [ -f "$manifest" ]; then
     done <"$manifest"
 fi
 
-headers="libunwind.h libunwind-common.h libunwind-aarch64.h libunwind-arm.h libunwind-loongarch64.h libunwind-riscv.h libunwind-s390x.h
+headers="libunwind.h libunwind-common.h libunwind-aarch64.h libunwind-arm.h libunwind-loongarch64.h libunwind-ppc64.h libunwind-riscv.h libunwind-s390x.h
 libunwind-x86.h libunwind-x86_64.h libunwind-dynamic.h libunwind-ptrace.h libunwind-coredump.h"
 cp "$root/include/libunwind.h" "$api/libunwind-aarch64.h" "$api/libunwind-arm.h" \
     "$api/libunwind-loongarch64.h" "$api/libunwind-s390x.h" "$api/libunwind-x86.h" "$api/libunwind-x86_64.h" "$api/libunwind-dynamic.h" \
     "$api/libunwind-ptrace.h" "$api/libunwind-coredump.h" "$out/"
 patch --silent "$out/libunwind-aarch64.h" <"$root/include/aarch64-fpsimd.patch"
+# The pinned header uses fixed 64-bit types. Permit direct inclusion by
+# x86-64 perf without exposing the PowerPC-only getcontext assembly there.
+sed -e 's/^#ifndef __powerpc64__$/#if !defined(__powerpc64__) \&\& !defined(__x86_64__)/' \
+    -e '/^#if defined(__linux__) \&\& defined(__GLIBC__)$/i\
+#if defined(__powerpc64__)' \
+    -e '/^#include "libunwind-dynamic.h"/i\
+#endif /* __powerpc64__ */' \
+    -e 's/^#if defined(__linux__) \&\& !defined(__GLIBC__)$/#if defined(__powerpc64__) \&\& defined(__linux__) \&\& !defined(__GLIBC__)/' \
+    "$api/libunwind-ppc64.h" >"$out/libunwind-ppc64.h"
 # Restrict the upstream RISC-V header to RV64. On foreign hosts, use the
 # LP64D ABI so consumers such as perf can include the header directly.
 sed -e '/^#if __riscv_xlen == 32$/,/^#elif __riscv_xlen == 64$/c\

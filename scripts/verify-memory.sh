@@ -42,7 +42,7 @@ else
     runner=(valgrind --tool=memcheck --track-origins=yes --error-exitcode=1 --leak-check=full)
 fi
 
-remote=(aarch64 arm loongarch64 riscv s390x x86)
+remote=(aarch64 arm loongarch64 ppc64 riscv s390x x86)
 packages=(-p libunwind-cabi -p libunwind-cabi-x86_64)
 for arch in "${remote[@]}"; do
     packages+=(-p "libunwind-cabi-$arch")

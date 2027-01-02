@@ -3,8 +3,8 @@
 # Copyright (c) 2026 Tommi Rantala <tt.rantala@gmail.com>
 set -euo pipefail
 
-if [[ "$#" -ne 1 || ("$1" != arm && "$1" != aarch64 && "$1" != loongarch64 && "$1" != riscv && "$1" != s390x && "$1" != x86) ]]; then
-    echo "Usage: $0 {arm|aarch64|loongarch64|riscv|s390x|x86}" >&2
+if [[ "$#" -ne 1 || ("$1" != arm && "$1" != aarch64 && "$1" != loongarch64 && "$1" != ppc64 && "$1" != riscv && "$1" != s390x && "$1" != x86) ]]; then
+    echo "Usage: $0 {arm|aarch64|loongarch64|ppc64|riscv|s390x|x86}" >&2
     exit 2
 fi
 arch="$1"
@@ -43,7 +43,10 @@ if command -v abidw >/dev/null 2>&1; then
     if [[ "$arch" == riscv ]]; then
         baseline_dir="$baseline_dir/64"
     fi
-    baseline="$baseline_dir/libunwind-$arch.abi"
+    baselines=("$baseline_dir/libunwind-$arch.abi")
+    if [[ "$arch" == ppc64 ]]; then
+        baselines=("$baseline_dir"/{le,be}/libunwind-ppc64.abi)
+    fi
     abidw "$lib" --no-architecture --no-show-locs --no-comp-dir-path --no-corpus-path \
         --drop-undefined-syms --drop-private-types --out-file "$stage/libunwind-$arch.abi"
     # This ELF runs on x86-64. Compare SONAME and defined symbols with the target baseline
@@ -53,10 +56,12 @@ if command -v abidw >/dev/null 2>&1; then
         sed -n -e "s/.*soname='\([^']*\)'.*/SONAME \1/p" \
             -e "/<elf-symbol /{ /is-defined='yes'/p; }" "$@" | LC_ALL=C sort
     }
-    diff -u \
-        <(sed "/_U${arch}_local_addr_space/s/size='4'/size='8'/" "$baseline" | abi_exports |
-            grep -Ev "name='(_U${arch}_(dwarf_find_debug_frame|get_exe_image_path|init_local2)|_UI${arch}_debug_level)'") \
-        <(abi_exports "$stage/libunwind-$arch.abi")
+    for baseline in "${baselines[@]}"; do
+        diff -u \
+            <(sed "/_U${arch}_local_addr_space/s/size='4'/size='8'/" "$baseline" | abi_exports |
+                grep -Ev "name='(_U${arch}_(dwarf_find_debug_frame|get_exe_image_path|init_local2)|_UI${arch}_debug_level)'") \
+            <(abi_exports "$stage/libunwind-$arch.abi")
+    done
     echo "OK: Remote SONAME and defined symbols match the projected upstream ABI"
 else
     echo "SKIP: Install abidw to compare the remote ABI descriptors"

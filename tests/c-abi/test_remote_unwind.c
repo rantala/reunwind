@@ -60,10 +60,10 @@
  *  12. RBP frame-pointer fallback when no CFI is available.
  *  13. Zeroed ordinary return-address slot with CFI (mirroring x86-64 CET shstk_ra) stops
  *      cleanly without fabricating a caller from RBP.
- *  14. Vsyscall and lazy PLT entries: zero and unreadable return addresses, stack pointer
- *      overflow, and a return PC on a function boundary, where the next lookup uses the
- *      preceding byte while the cursor reports the actual return PC. A vsyscall frame steps
- *      to the return address at the top of the stack (`vsyscall-step-updates-ip`). Lazy PLT
+ *  14. Vsyscall, lazy PLT and mold PLT entries (x86-64-mold-plt): zero and unreadable
+ *      return addresses, stack pointer overflow and a return PC on a function boundary. Lookup
+ *      uses the preceding byte while the cursor reports the actual PC. A vsyscall frame steps
+ *      to the return address at the top of the stack (`vsyscall-step-updates-ip`). PLT
  *      classification is compared with stepping, and repeated pops report the final RBX
  *      save (`x86-64-last-pop`).
  *  15. FP register requests are rejected before either accessor is invoked.
@@ -976,13 +976,23 @@ static void test_page_edge_prologue(void) {
     assert(munmap(area, 2 * pg) == 0);
 }
 
+/* mold 3.2 x86-64 PLT, before and after glibc rewriting (AMD64 psABI §5.2).
+   Intel SDM Vol. 2: MOV imm32 to R11D, JMP through the GOT or rel32, INT3. */
+static const _Alignas(16) uint8_t mold_plt[][16] = {
+    {0x41, 0xbb, 1, 0, 0, 0, 0xff, 0x25, 0x24, 0x11, 0, 0, 0xcc, 0xcc, 0xcc, 0xcc},
+    {0xe9, 0x12, 0x34, 0, 0, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc},
+};
+
 static void test_leaf_fallbacks(void) {
     /* AMD64 psABI §5.3.1, Figure 5.2. jmp *GOT(%rip), push index, jmp PLT0. */
     static const _Alignas(unw_word_t) uint8_t plt[16] = {
         0xff, 0x25, 0, 0, 0, 0, 0x68, 0, 0, 0, 0, 0xe9, 0, 0, 0, 0
     };
     /* Linux asm/vsyscall.h, VSYSCALL_ADDR. See vsyscall-step-updates-ip. */
-    const unw_word_t entries[] = {0xffffffffff600400ULL, (uintptr_t)plt};
+    const unw_word_t entries[] = {
+        0xffffffffff600400ULL, (uintptr_t)plt,
+        (uintptr_t)mold_plt[0], (uintptr_t)mold_plt[0] + 6, (uintptr_t)mold_plt[1],
+    };
     for (size_t i = 0; i < sizeof(entries) / sizeof(entries[0]); ++i) {
         unw_word_t slot = 0;
         struct remote_ctx ctx = {.force_no_cfi = true};
@@ -993,11 +1003,18 @@ static void test_leaf_fallbacks(void) {
         assert(unw_init_remote(&cursor, g_as, &ctx) == 0);
         assert(unw_step(&cursor) == 0);
 
-        if (entries[i] == (uintptr_t)plt) {
+        if (i != 0) {
             assert(unw_init_remote(&cursor, g_as, &ctx) == 0);
             assert(unw_is_plt_entry(&cursor) == 1);
         }
         slot = 0x3000;
+        if (entries[i] == (uintptr_t)mold_plt[0] || entries[i] == (uintptr_t)mold_plt[1]) {
+            /* The second word holds part of the jump or its padding. */
+            ctx.unreadable_addr = entries[i] + sizeof(unw_word_t);
+            assert(unw_init_remote(&cursor, g_as, &ctx) == 0);
+            assert(unw_is_plt_entry(&cursor) == 0);
+            assert(unw_step(&cursor) == 0);
+        }
         ctx.unreadable_addr = (uintptr_t)&slot;
         assert(unw_init_remote(&cursor, g_as, &ctx) == 0);
         assert(unw_step(&cursor) == 0);
@@ -1007,6 +1024,11 @@ static void test_leaf_fallbacks(void) {
         assert(unw_step(&cursor) == 1);
         unw_word_t ip;
         assert(unw_get_reg(&cursor, UNW_REG_IP, &ip) == 0 && ip == 0x3000);
+        unw_word_t sp;
+        unw_save_loc_t ra;
+        assert(unw_get_reg(&cursor, UNW_REG_SP, &sp) == 0 && sp == (uintptr_t)(&slot + 1));
+        assert(unw_get_save_loc(&cursor, UNW_REG_IP, &ra) == 0);
+        assert(ra.type == UNW_SLT_MEMORY && ra.u.addr == (uintptr_t)&slot);
         /* Look up the call site even if the return PC starts another function. */
         ctx.stop_at_lookup = 0x2fff;
         assert(unw_step(&cursor) == -UNW_ESTOPUNWIND);
@@ -2116,6 +2138,10 @@ static void test_fallback_stops(void) {
     stack[0] = caller;
     FALLBACK_CTX(plt, text + 49);
     check_stops(&plt, caller);
+    FALLBACK_CTX(indirect, mold_plt[0] + 6);
+    check_stops(&indirect, caller);
+    FALLBACK_CTX(rewritten, mold_plt[1]);
+    check_stops(&rewritten, caller);
     FALLBACK_CTX(vsyscall, 0xffffffffff600400ULL);
     check_stops(&vsyscall, caller);
     FALLBACK_CTX(null_call, 0);

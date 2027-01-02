@@ -4,10 +4,8 @@
 //! Instruction decoders for x86-64 frames that have no DWARF unwind info.
 //!
 //! When `find_proc_info` has nothing for an IP, the caller can still often be found from the
-//! machine code around it: a lazy-binding PLT entry, or the epilogue or prologue of the
-//! function a signal interrupted. libunwind's x86-64 unwinder recognises these sequences, and
-//! perf's DWARF callchains depend on which frames they produce, so reunwind recognises the
-//! same ones. [`crate::remote`] decides when each decoder applies.
+//! machine code around it, including PLT entries and the epilogue or prologue of the
+//! function a signal interrupted. [`crate::remote`] decides when each decoder applies.
 //!
 //! Encodings are from the Intel 64 and IA-32 Architectures Software Developer's Manual,
 //! Volume 2 (instruction set reference): `PUSH r64` `50+rd` and `POP r64` `58+rd`, with a
@@ -111,8 +109,77 @@ pub fn follows_call(mem: &impl CodeMemory, ra: u64) -> bool {
 /// Whether `ip` is at a lazy-binding PLT entry: `jmp *GOT(%rip)` (`FF 25 disp32`), then
 /// `push $index` (`68 id`), then `jmp PLT0` (`E9 cd`) (AMD64 psABI v1.0 §5.3.1, Figure 5.2).
 pub fn is_lazy_plt_entry(mem: &impl CodeMemory, ip: u64) -> bool {
+    mem.byte(ip) == Some(0xff) && lazy_plt_tail(mem, ip)
+}
+
+fn lazy_plt_tail(mem: &impl CodeMemory, ip: u64) -> bool {
     let at = |off: u64| ip.checked_add(off).and_then(|addr| mem.byte(addr));
-    at(0) == Some(0xff) && at(1) == Some(0x25) && at(6) == Some(0x68) && at(11) == Some(0xe9)
+    at(1) == Some(0x25) && at(6) == Some(0x68) && at(11) == Some(0xe9)
+}
+
+/// Recognize only instruction boundaries where the return address is still at
+/// (%rsp) (AMD64 psABI §3.2.2). PLT0 itself can already have pushed two words.
+pub(crate) fn is_plt_entry(mem: &impl CodeMemory, ip: u64) -> bool {
+    // DEVIATION(x86-64-mold-plt, AMD64 psABI §5.2): Recognize mold's indirect
+    // and rewritten x86-64 PLT entries in remote `unw_is_plt_entry` and in
+    // local and remote `unw_step`. This recovers the caller in perf samples
+    // even without CFI or a frame pointer.
+    // Why: libunwind's PLT fallback (commit f252f5ff) and query (commit 9fd5fe66)
+    // recognize the traditional lazy stub but miss these instruction sequences
+    // at commit 80cf9885.
+    let offset = ip % 16;
+    match (offset, mem.byte(ip)) {
+        (_, Some(0xff)) if lazy_plt_tail(mem, ip) => true,
+        (0, Some(0x41)) | (6, Some(0xff)) => {
+            plt_slot(mem, ip - offset).is_some_and(|slot| mold_indirect(&slot))
+        }
+        (0, Some(0xe9)) => {
+            plt_slot(mem, ip).is_some_and(|slot| rewritten(&slot)) && follows_plt_slot(mem, ip)
+        }
+        _ => false,
+    }
+}
+
+// mold 3.2 uses aligned 16-byte entries. Require the complete slot, including
+// the padding. A remote accessor may supply the file bytes even after rewriting.
+fn plt_slot(mem: &impl CodeMemory, start: u64) -> Option<[u8; 16]> {
+    let mut slot = [0; 16];
+    for (i, byte) in slot.iter_mut().enumerate() {
+        *byte = mem.byte(start.checked_add(i as u64)?)?;
+    }
+    Some(slot)
+}
+
+// Intel SDM Vol. 2, MOV (REX.B B8+rd id), JMP (FF /4), INT3 (CC).
+// mov $index,%r11d followed by jmp *GOT(%rip).
+fn mold_indirect(slot: &[u8; 16]) -> bool {
+    slot[..2] == [0x41, 0xbb] && slot[6..8] == [0xff, 0x25] && slot[12..] == [0xcc; 4]
+}
+
+// AMD64 psABI §5.2, DT_X86_64_PLT. glibc 2.43 replaces the entry with
+// JMP rel32 (Intel SDM Vol. 2, E9 cd) and fills the remainder with INT3.
+fn rewritten(slot: &[u8; 16]) -> bool {
+    slot[0] == 0xe9 && slot[5..] == [0xcc; 11]
+}
+
+// An isolated padded tail jump is ambiguous. Require a preceding PLT slot
+// or, for the first entry, mold's 32-byte resolver header. Intel SDM Vol. 2:
+// ENDBR64, PUSH %r11, PUSH r/m64 (FF /6), JMP r/m64 (FF /4), INT3 padding.
+fn follows_plt_slot(mem: &impl CodeMemory, ip: u64) -> bool {
+    let Some(prev) = ip.checked_sub(16).and_then(|addr| plt_slot(mem, addr)) else {
+        return false;
+    };
+    if mold_indirect(&prev) || rewritten(&prev) {
+        return true;
+    }
+    prev[2..] == [0xcc; 14]
+        && ip
+            .checked_sub(32)
+            .and_then(|addr| plt_slot(mem, addr))
+            .is_some_and(|head| {
+                head[..8] == [0xf3, 0x0f, 0x1e, 0xfa, 0x41, 0x53, 0xff, 0x35]
+                    && head[12..14] == [0xff, 0x25]
+            })
 }
 
 impl DecodedFrame {
@@ -486,27 +553,118 @@ mod tests {
             0xff, 0x25, 0xe2, 0x2f, 0x00, 0x00, 0x68, 0x00, 0x00, 0x00, 0x00, 0xe9, 0xe0, 0xff,
             0xff, 0xff,
         ];
-        assert!(is_lazy_plt_entry(
-            &Code {
-                base: 0x400,
-                bytes: &entry
-            },
-            0x400
-        ));
-        assert!(!is_lazy_plt_entry(
-            &Code {
-                base: 0x400,
-                bytes: &entry
-            },
-            0x406
-        ));
-        assert!(!is_lazy_plt_entry(
-            &Code {
-                base: 0x400,
-                bytes: &entry[..11]
-            },
-            0x400
-        ));
+        // A traditional stub needs neither alignment nor an earlier slot.
+        for base in [0x400, 0x406] {
+            let code = Code {
+                base,
+                bytes: &entry,
+            };
+            assert!(is_lazy_plt_entry(&code, base));
+            assert!(is_plt_entry(&code, base));
+            assert!(!is_lazy_plt_entry(&code, base + 6));
+            assert!(!is_plt_entry(&code, base + 6));
+            let short = Code {
+                base,
+                bytes: &entry[..11],
+            };
+            assert!(!is_lazy_plt_entry(&short, base));
+            assert!(!is_plt_entry(&short, base));
+        }
+    }
+
+    // mold 3.2 and glibc 2.43 sequences described by the decoder above.
+    const INDIRECT: [u8; 16] = [
+        0x41, 0xbb, 1, 0, 0, 0, 0xff, 0x25, 0x24, 0x11, 0, 0, 0xcc, 0xcc, 0xcc, 0xcc,
+    ];
+    const DIRECT: [u8; 16] = [
+        0xe9, 1, 2, 3, 4, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
+    ];
+
+    fn plt_at(base: u64, bytes: &[u8], ip: u64) -> bool {
+        is_plt_entry(&Code { base, bytes }, ip)
+    }
+
+    #[test]
+    fn mold_plt_instruction_boundaries() {
+        for len in 0..=INDIRECT.len() {
+            for offset in 0..16 {
+                assert_eq!(
+                    plt_at(0, &INDIRECT[..len], offset),
+                    len == 16 && matches!(offset, 0 | 6),
+                    "length {len}, offset {offset}"
+                );
+            }
+        }
+        // Only the relocation index and GOT displacement may vary.
+        for pos in 0..16 {
+            let mut slot = INDIRECT;
+            slot[pos] ^= 0xff;
+            for ip in [0, 6] {
+                assert_eq!(
+                    plt_at(0, &slot, ip),
+                    matches!(pos, 2..=5 | 8..=11),
+                    "byte {pos}"
+                );
+            }
+        }
+        for offset in [0, 6] {
+            assert!(!plt_at(1, &INDIRECT, 1 + offset));
+            let last = u64::MAX - 15;
+            assert!(plt_at(last, &INDIRECT, last + offset));
+        }
+    }
+
+    #[test]
+    fn rewritten_plt_requires_a_predecessor() {
+        for prev in [INDIRECT, DIRECT] {
+            let mut pair = [0; 32];
+            pair[..16].copy_from_slice(&prev);
+            pair[16..].copy_from_slice(&DIRECT);
+            for start in 0..=16 {
+                assert_eq!(plt_at(start, &pair[start as usize..], 16), start == 0);
+            }
+            for end in 16..=32 {
+                assert_eq!(plt_at(0, &pair[..end], 16), end == 32);
+            }
+            assert!(!plt_at(1, &pair, 17));
+            for ip in 17..32 {
+                assert!(!plt_at(0, &pair, ip));
+            }
+            // Only the rel32 operand may vary in a rewritten slot.
+            for pos in 0..16 {
+                let mut changed = pair;
+                changed[16 + pos] ^= 0xff;
+                assert_eq!(plt_at(0, &changed, 16), matches!(pos, 1..=4), "byte {pos}");
+            }
+        }
+        assert!(!plt_at(0, &DIRECT, 0));
+    }
+
+    #[test]
+    fn first_rewritten_plt_entry_follows_the_resolver() {
+        let mut bytes = [0xcc; 48];
+        bytes[..18].copy_from_slice(&[
+            0xf3, 0x0f, 0x1e, 0xfa, 0x41, 0x53, 0xff, 0x35, 0x34, 0x11, 0, 0, 0xff, 0x25, 0x36,
+            0x11, 0, 0,
+        ]);
+        bytes[32..].copy_from_slice(&DIRECT);
+        for ip in 0..48 {
+            assert_eq!(plt_at(0, &bytes, ip), ip == 32);
+        }
+        // Check the whole header, except for the two RIP-relative displacements.
+        for pos in 0..32 {
+            let mut changed = bytes;
+            changed[pos] ^= 0xff;
+            assert_eq!(
+                plt_at(0, &changed, 32),
+                matches!(pos, 8..=11 | 14..=17),
+                "byte {pos}"
+            );
+        }
+        for start in 1..=32 {
+            assert!(!plt_at(start, &bytes[start as usize..], 32));
+        }
+        assert!(!plt_at(0, &bytes[16..], 16));
     }
 
     #[test]

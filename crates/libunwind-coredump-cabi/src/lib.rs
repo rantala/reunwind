@@ -79,6 +79,8 @@ struct Image {
     file: MappedElf,
     debug: OnceCell<Option<MappedElf>>,
     index: FrameIndexCheck,
+    checked: [Cell<Option<(u64, u64, bool)>>; 4],
+    next_checked: Cell<u8>,
 }
 struct Module<'a> {
     elf: NativeElf<'a>,
@@ -171,6 +173,8 @@ impl Image {
             file,
             debug: OnceCell::new(),
             index: FrameIndexCheck::default(),
+            checked: [const { Cell::new(None) }; 4],
+            next_checked: Cell::new(0),
         })
     }
 }
@@ -230,9 +234,100 @@ impl<'a> Handle<'a> {
         })
     }
 
+    fn header_addr_for(&self, m: &FileMapping<'_>, addr: u64, image: &Image) -> Option<u64> {
+        if m.offset == 0 {
+            return Some(m.start);
+        }
+        let mut best_below = None;
+        let mut first = None;
+        let mut consider = |cand: FileMapping<'_>| {
+            if cand.path != m.path || cand.offset != 0 {
+                return;
+            }
+            if !self.mapping(cand.start).is_some_and(|resolved| {
+                resolved.path == m.path && resolved.offset == 0 && resolved.start == cand.start
+            }) {
+                return;
+            }
+            if cand.start <= m.start {
+                if best_below.is_none_or(|prev| cand.start > prev) {
+                    best_below = Some(cand.start);
+                }
+            } else {
+                first.get_or_insert(cand.start);
+            }
+        };
+        for cand in self.files.iter().flat_map(|maps| *maps) {
+            consider(cand);
+        }
+        for exp in self.explicit.iter() {
+            consider(FileMapping {
+                start: exp.start,
+                end: exp.end,
+                offset: exp.offset,
+                path: &exp.path[..exp.len],
+            });
+        }
+        if let Some(hdr) = best_below.or(first) {
+            return Some(hdr);
+        }
+        let elf = NativeElf::parse(image.file.as_slice())?;
+        let bias = elf.load_offset(
+            Word::try_from(m.start).ok()?,
+            Word::try_from(m.offset).ok()?,
+            Word::try_from(addr).ok()?,
+        )?;
+        #[cfg(target_pointer_width = "64")]
+        let ph0_vaddr = elf
+            .program_headers()
+            .find(|ph| ph.p_type == PT_LOAD && ph.p_offset == 0 && ph.p_filesz != 0)?
+            .p_vaddr;
+        #[cfg(target_pointer_width = "32")]
+        let ph0_vaddr = (0..elf.program_header_count())
+            .filter_map(|i| elf.phdr(i))
+            .find(|ph| ph.kind == PT_LOAD && ph.file_offset == 0 && ph.file_size != 0)?
+            .vaddr;
+        Some(u64::from(ph0_vaddr.wrapping_add(bias)))
+    }
+
+    fn verified_image(&self, m: &FileMapping<'_>, addr: u64) -> Option<&Image> {
+        // DEVIATION(coredump-backing-build-id, libunwind-coredump man page): Reject a
+        // core backing file when the core dumps the mapping's ELF header with a GNU
+        // build ID and the file on disk does not carry the same build ID. libunwind
+        // reads symbols, unwind tables and undumped bytes from any file at the path.
+        // Why: Like separate debuginfo before build-ID verification (commit 80cf9885),
+        // the pinned core reader opens NT_FILE and explicit backing paths without
+        // comparing their NT_GNU_BUILD_ID against the ELF header preserved in PT_LOAD.
+        let image = self.image(m.path)?;
+        for slot in &image.checked {
+            if let Some((start, offset, ok)) = slot.get()
+                && start == m.start
+                && offset == m.offset
+            {
+                return ok.then_some(image);
+            }
+        }
+        let ok = match self
+            .header_addr_for(m, addr, image)
+            .and_then(|hdr_addr| self.core.dumped_build_id(hdr_addr))
+        {
+            Some(expected_id) => {
+                NativeElf::parse(image.file.as_slice()).and_then(|elf| elf.gnu_build_id())
+                    == Some(expected_id)
+            }
+            None => true,
+        };
+        let idx = usize::from(image.next_checked.get()) % image.checked.len();
+        image.checked[idx].set(Some((m.start, m.offset, ok)));
+        image
+            .next_checked
+            .set(((idx + 1) % image.checked.len()) as u8);
+        ok.then_some(image)
+    }
+
     fn module(&self, ip: u64) -> Option<Module<'_>> {
         if let Some(m) = self.mapping(ip)
-            && let Some(image) = self.image(m.path)
+            && let Some(image) = self.verified_image(&m, ip)
             && let Some(elf) = NativeElf::parse(image.file.as_slice())
         {
             return Some(Module {
@@ -276,7 +371,7 @@ impl<'a> Handle<'a> {
             let m = self.mapping(addr)?;
             let pos = m.offset.checked_add(addr - m.start)?;
             let bytes = self
-                .image(m.path)?
+                .verified_image(&m, addr)?
                 .file
                 .as_slice()
                 .get(usize::try_from(pos).ok()?..)?;

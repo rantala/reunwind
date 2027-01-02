@@ -144,6 +144,14 @@ Read the .eh_frame section of an i386 file that has no .eh_frame_hdr. libunwind 
 
 Code: `crates/libunwind-cabi/src/native32/elf.rs`
 
+## `coredump-backing-build-id` (libunwind-coredump man page)
+
+Reject a core backing file when the core dumps the mapping's ELF header with a GNU build ID and the file on disk does not carry the same build ID. libunwind reads symbols, unwind tables and undumped bytes from any file at the path.
+
+**Why:** Like separate debuginfo before build-ID verification ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)), the pinned core reader opens NT_FILE and explicit backing paths without comparing their NT_GNU_BUILD_ID against the ELF header preserved in PT_LOAD.
+
+Code: `crates/libunwind-coredump-cabi/src/lib.rs`
+
 ## `coredump-incomplete-prstatus` (libunwind-coredump man page)
 
 Omit a thread whose native PRSTATUS record is incomplete. The pinned reader counts even an empty record. Later complete threads remain selectable.

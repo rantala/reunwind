@@ -256,6 +256,125 @@ impl<'a> CoreFile<'a> {
         Some((seg, seg.bytes(self.bytes)?))
     }
 
+    fn dumped_bytes_from(self, address: u64) -> Option<&'a [u8]> {
+        let (seg, bytes) = self.dumped_segment(address)?;
+        bytes.get(usize::try_from(address - seg.address).ok()?..)
+    }
+
+    /// Return the GNU build ID from the live ELF header and `PT_NOTE` segment dumped
+    /// starting at `header_address`, without requiring section headers at EOF.
+    pub fn dumped_build_id(self, header_address: u64) -> Option<&'a [u8]> {
+        let header = self.dumped_bytes_from(header_address)?;
+        if self.word_size == 8 {
+            let (hdr, order) = super::Elf64Header::parse_live(header)?;
+            // System V gABI Ch. 4: ET_EXEC (2) or ET_DYN (3).
+            if order != self.order
+                || !matches!(hdr.e_type, 2 | 3)
+                || usize::from(hdr.e_phentsize) < super::ELF64_PHDR_SIZE
+            {
+                return None;
+            }
+            let phoff = usize::try_from(hdr.e_phoff).ok()?;
+            let phentsize = usize::from(hdr.e_phentsize);
+            let phnum = usize::from(hdr.e_phnum);
+            let phdr_at = |i: usize| {
+                let off = phoff.checked_add(i.checked_mul(phentsize)?)?;
+                let end = off.checked_add(super::ELF64_PHDR_SIZE)?;
+                super::Elf64Phdr::parse(header.get(off..end)?, order)
+            };
+            let mut bias = None;
+            for i in 0..phnum {
+                let ph = phdr_at(i)?;
+                if ph.p_type == PT_LOAD && ph.p_offset == 0 && ph.p_filesz != 0 {
+                    bias = Some(header_address.wrapping_sub(ph.p_vaddr));
+                    break;
+                }
+            }
+            let bias = bias?;
+            for i in 0..phnum {
+                let ph = phdr_at(i)?;
+                if ph.p_type != PT_NOTE || ph.p_filesz == 0 {
+                    continue;
+                }
+                let note_addr = bias.wrapping_add(ph.p_vaddr);
+                let Ok(len) = usize::try_from(ph.p_filesz) else {
+                    continue;
+                };
+                if let Some(notes) = self.dumped_bytes_from(note_addr).and_then(|b| b.get(..len))
+                    && let Some(id) = super::find_gnu_build_id(order, notes, ph.p_align)
+                {
+                    return Some(id);
+                }
+            }
+            None
+        } else {
+            // System V gABI Ch. 4: 52-byte Elf32_Ehdr.
+            if header.len() < 52
+                || header[0..4] != super::ELF_MAGIC
+                || header[4] != super::ELFCLASS32
+                || header[6] != super::EV_CURRENT
+            {
+                return None;
+            }
+            let order = match header[5] {
+                super::ELFDATA2LSB => ByteOrder::Little,
+                super::ELFDATA2MSB => ByteOrder::Big,
+                _ => return None,
+            };
+            // System V gABI Ch. 4: e_type (16), e_phoff (28), e_phentsize (42), e_phnum (44).
+            let e_type = order.u16(header, 16)?;
+            let e_phnum = order.u16(header, 44)?;
+            let phentsize = usize::from(order.u16(header, 42)?);
+            if order != self.order
+                || !matches!(e_type, 2 | 3)
+                || e_phnum == super::PN_XNUM
+                || phentsize < 32
+            {
+                return None;
+            }
+            let phoff = usize::try_from(order.u32(header, 28)?).ok()?;
+            let phnum = usize::from(e_phnum);
+            // System V gABI Ch. 4: 32-byte Elf32_Phdr: p_type (0), p_offset (4),
+            // p_vaddr (8), p_filesz (16), p_align (28).
+            let phdr_at = |i: usize| {
+                let off = phoff.checked_add(i.checked_mul(phentsize)?)?;
+                let bytes = header.get(off..off.checked_add(32)?)?;
+                Some((
+                    order.u32(bytes, 0)?,
+                    order.u32(bytes, 4)?,
+                    order.u32(bytes, 8)?,
+                    order.u32(bytes, 16)?,
+                    order.u32(bytes, 28)?,
+                ))
+            };
+            let mut bias = None;
+            for i in 0..phnum {
+                let (p_type, p_offset, p_vaddr, p_filesz, _) = phdr_at(i)?;
+                if p_type == PT_LOAD && p_offset == 0 && p_filesz != 0 {
+                    bias = Some(header_address.wrapping_sub(u64::from(p_vaddr)));
+                    break;
+                }
+            }
+            let bias = bias?;
+            for i in 0..phnum {
+                let (p_type, _, p_vaddr, p_filesz, p_align) = phdr_at(i)?;
+                if p_type != PT_NOTE || p_filesz == 0 {
+                    continue;
+                }
+                let note_addr = bias.wrapping_add(u64::from(p_vaddr));
+                let Ok(len) = usize::try_from(p_filesz) else {
+                    continue;
+                };
+                if let Some(notes) = self.dumped_bytes_from(note_addr).and_then(|b| b.get(..len))
+                    && let Some(id) = super::find_gnu_build_id(order, notes, u64::from(p_align))
+                {
+                    return Some(id);
+                }
+            }
+            None
+        }
+    }
+
     /// Read the complete records in a PT_NOTE range. A missing or malformed
     /// suffix yields one None so consumers can discard the current thread.
     pub fn note_records_in(
@@ -779,6 +898,115 @@ mod tests {
         let core2 = CoreFile::parse(&interleaved).unwrap();
         assert!(!core2.contiguous_ordered_loads);
         assert_eq!(core2.dumped_segment(0x2000).unwrap().1, b"YYYY");
+    }
+
+    #[test]
+    fn dumped_build_id_handles_elf64_and_elf32_without_sections() {
+        fn build_id_note(id: &[u8]) -> [u8; 24] {
+            let mut n = [0u8; 24];
+            n[0..4].copy_from_slice(&4u32.to_le_bytes());
+            n[4..8].copy_from_slice(&(id.len() as u32).to_le_bytes());
+            n[8..12].copy_from_slice(&crate::NT_GNU_BUILD_ID.to_le_bytes());
+            n[12..16].copy_from_slice(b"GNU\0");
+            n[16..16 + id.len()].copy_from_slice(id);
+            n
+        }
+        let id = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x11, 0x22];
+        let note = build_id_note(&id);
+
+        // ELF64 relocated PIE first page with SHN_XINDEX and missing section table at EOF.
+        let mut page64 = [0u8; 256];
+        page64[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        page64[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        page64[18..20].copy_from_slice(&62u16.to_le_bytes());
+        page64[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+        page64[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        page64[40..48].copy_from_slice(&0x10000u64.to_le_bytes()); // missing e_shoff
+        page64[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        page64[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum
+        page64[62..64].copy_from_slice(&crate::SHN_XINDEX.to_le_bytes());
+        // phdr 0: PT_LOAD at offset 0, vaddr 0, filesz 256.
+        page64[64..68].copy_from_slice(&PT_LOAD.to_le_bytes());
+        page64[96..104].copy_from_slice(&256u64.to_le_bytes());
+        // phdr 1: PT_NOTE at offset 192, vaddr 192, filesz 24, align 4.
+        page64[120..124].copy_from_slice(&PT_NOTE.to_le_bytes());
+        page64[128..136].copy_from_slice(&192u64.to_le_bytes());
+        page64[136..144].copy_from_slice(&192u64.to_le_bytes());
+        page64[152..160].copy_from_slice(&24u64.to_le_bytes());
+        page64[168..176].copy_from_slice(&4u64.to_le_bytes());
+        page64[192..216].copy_from_slice(&note);
+
+        let pie_base = 0x5555_5555_4000u64;
+        let mut core64 = [0u8; 64 + 56 + 256];
+        core64[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        core64[16..18].copy_from_slice(&4u16.to_le_bytes());
+        core64[18..20].copy_from_slice(&62u16.to_le_bytes());
+        core64[32..40].copy_from_slice(&64u64.to_le_bytes());
+        core64[54..56].copy_from_slice(&56u16.to_le_bytes());
+        core64[56..58].copy_from_slice(&1u16.to_le_bytes());
+        core64[64..68].copy_from_slice(&PT_LOAD.to_le_bytes());
+        core64[72..80].copy_from_slice(&120u64.to_le_bytes());
+        core64[80..88].copy_from_slice(&pie_base.to_le_bytes());
+        core64[96..104].copy_from_slice(&256u64.to_le_bytes());
+        core64[104..112].copy_from_slice(&4096u64.to_le_bytes());
+        core64[120..].copy_from_slice(&page64);
+
+        let parsed64 = CoreFile::parse(&core64).unwrap();
+        assert_eq!(parsed64.dumped_build_id(pie_base), Some(id.as_slice()));
+        assert_eq!(parsed64.dumped_build_id(pie_base + 0x1000), None);
+
+        // Dumpless PT_LOAD returns None.
+        core64[96..104].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(
+            CoreFile::parse(&core64).unwrap().dumped_build_id(pie_base),
+            None
+        );
+
+        // ELF32 non-PIE first page with vaddr 0x400000 and truncated section table.
+        let mut page32 = [0u8; 256];
+        page32[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
+        page32[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        page32[18..20].copy_from_slice(&3u16.to_le_bytes());
+        page32[20..24].copy_from_slice(&1u32.to_le_bytes());
+        page32[28..32].copy_from_slice(&52u32.to_le_bytes()); // e_phoff
+        page32[32..36].copy_from_slice(&0x10000u32.to_le_bytes()); // missing e_shoff
+        page32[42..44].copy_from_slice(&32u16.to_le_bytes()); // e_phentsize
+        page32[44..46].copy_from_slice(&2u16.to_le_bytes()); // e_phnum
+        page32[50..52].copy_from_slice(&crate::SHN_XINDEX.to_le_bytes());
+        // phdr 0: PT_LOAD at offset 0, vaddr 0x400000, filesz 256.
+        page32[52..56].copy_from_slice(&PT_LOAD.to_le_bytes());
+        page32[60..64].copy_from_slice(&0x40_0000u32.to_le_bytes());
+        page32[68..72].copy_from_slice(&256u32.to_le_bytes());
+        // phdr 1: PT_NOTE at offset 128, vaddr 0x400080, filesz 24, align 4.
+        page32[84..88].copy_from_slice(&PT_NOTE.to_le_bytes());
+        page32[88..92].copy_from_slice(&128u32.to_le_bytes());
+        page32[92..96].copy_from_slice(&0x40_0080u32.to_le_bytes());
+        page32[100..104].copy_from_slice(&24u32.to_le_bytes());
+        page32[112..116].copy_from_slice(&4u32.to_le_bytes());
+        page32[128..152].copy_from_slice(&note);
+
+        let mut core32 = [0u8; 52 + 32 + 256];
+        core32[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
+        core32[16..18].copy_from_slice(&4u16.to_le_bytes());
+        core32[18..20].copy_from_slice(&3u16.to_le_bytes());
+        core32[28..32].copy_from_slice(&52u32.to_le_bytes());
+        core32[42..44].copy_from_slice(&32u16.to_le_bytes());
+        core32[44..46].copy_from_slice(&1u16.to_le_bytes());
+        core32[52..56].copy_from_slice(&PT_LOAD.to_le_bytes());
+        core32[56..60].copy_from_slice(&84u32.to_le_bytes());
+        core32[60..64].copy_from_slice(&0x40_0000u32.to_le_bytes());
+        core32[68..72].copy_from_slice(&256u32.to_le_bytes());
+        core32[72..76].copy_from_slice(&4096u32.to_le_bytes());
+        core32[84..].copy_from_slice(&page32);
+
+        let parsed32 = CoreFile::parse(&core32).unwrap();
+        assert_eq!(parsed32.dumped_build_id(0x40_0000), Some(id.as_slice()));
+        // Truncated PT_NOTE returns None.
+        core32[84 + 100..84 + 104].copy_from_slice(&512u32.to_le_bytes());
+        assert_eq!(
+            CoreFile::parse(&core32).unwrap().dumped_build_id(0x40_0000),
+            None
+        );
     }
 }
 

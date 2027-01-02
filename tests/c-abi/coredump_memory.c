@@ -8,7 +8,9 @@
    file appears (`coredump-partial-word`), and a truncated ELF header is
    rejected. Also reject FIFO and character device paths as backing files.
    A function of the test program itself, in Thumb state on Arm, checks name
-   lookup through an explicit backing file.
+   lookup through an explicit backing file. On native runs, a copied image
+   with a flipped GNU build ID is rejected for names, unwind info and
+   undumped memory reads (`coredump-backing-build-id`).
    --reference runs only the missing-memory and truncation checks.
 
    Register notes for 67 threads exercise per-thread selection across several
@@ -414,6 +416,196 @@ static void check_names(ElfW(Ehdr) eh)
     assert(unlink(path) == 0);
 }
 
+#ifndef NT_GNU_BUILD_ID
+#define NT_GNU_BUILD_ID 3
+#endif
+
+/* Flip the first byte of the GNU build ID note descriptor in a copied ELF. */
+static int flip_copy_build_id(const char *path)
+{
+    FILE *f = fopen(path, "r+b");
+    if (!f)
+        return 0;
+    ElfW(Ehdr) eh;
+    if (fread(&eh, sizeof(eh), 1, f) != 1 || eh.e_phnum == PN_XNUM) {
+        fclose(f);
+        return 0;
+    }
+    int flipped = 0;
+    for (size_t i = 0; i < eh.e_phnum && !flipped; ++i) {
+        ElfW(Phdr) ph;
+        if (fseek(f, (long)(eh.e_phoff + i * eh.e_phentsize), SEEK_SET) != 0 ||
+            fread(&ph, sizeof(ph), 1, f) != 1 || ph.p_type != PT_NOTE || ph.p_filesz < 16)
+            continue;
+        size_t off = 0;
+        while (off + 12 <= ph.p_filesz) {
+            uint32_t hdr[3];
+            if (fseek(f, (long)(ph.p_offset + off), SEEK_SET) != 0 ||
+                fread(hdr, sizeof(hdr), 1, f) != 1)
+                break;
+            size_t name_off = off + 12;
+            size_t desc_off = name_off + ((hdr[0] + 3u) & ~3u);
+            size_t next_off = desc_off + ((hdr[1] + 3u) & ~3u);
+            if (next_off > ph.p_filesz)
+                break;
+            if (hdr[0] == 4 && hdr[1] > 0 && hdr[2] == NT_GNU_BUILD_ID) {
+                char owner[4];
+                unsigned char first;
+                if (fread(owner, 1, 4, f) == 4 && memcmp(owner, "GNU", 4) == 0 &&
+                    fseek(f, (long)(ph.p_offset + desc_off), SEEK_SET) == 0 &&
+                    fread(&first, 1, 1, f) == 1) {
+                    first ^= 1;
+                    assert(fseek(f, (long)(ph.p_offset + desc_off), SEEK_SET) == 0);
+                    assert(fwrite(&first, 1, 1, f) == 1);
+                    flipped = 1;
+                    break;
+                }
+            }
+            off = next_off;
+        }
+    }
+    fclose(f);
+    return flipped;
+}
+
+/* coredump-backing-build-id: reject an NT_FILE backing image whose build ID
+   differs from the ELF header dumped in the core. */
+static void check_build_id_mismatch(ElfW(Ehdr) eh)
+{
+    const uintptr_t entry = (uintptr_t)core_named_function, at = (entry & ~(uintptr_t)1) + 4;
+    struct {
+        unsigned long start, end, off;
+    } maps[8];
+    size_t nmaps = 0, hdr_idx = 0;
+    unsigned long hdr_start = 0;
+    char exe[4096], line[4096 + 128];
+    FILE *f = fopen("/proc/self/maps", "r");
+    assert(f);
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long s, e, o;
+        char p[4096];
+        if (sscanf(line, "%lx-%lx %*s %lx %*s %*s %4095[^\n]", &s, &e, &o, p) != 4)
+            continue;
+        if (at - s < e - s) {
+            memcpy(exe, p, sizeof(exe));
+            break;
+        }
+    }
+    assert(exe[0] == '/');
+    rewind(f);
+    while (fgets(line, sizeof(line), f) && nmaps < 8) {
+        unsigned long s, e, o;
+        char p[4096];
+        if (sscanf(line, "%lx-%lx %*s %lx %*s %*s %4095[^\n]", &s, &e, &o, p) != 4)
+            continue;
+        if (strcmp(p, exe) != 0)
+            continue;
+        if (o == 0 && !hdr_start) {
+            hdr_start = s;
+            hdr_idx = nmaps;
+        }
+        maps[nmaps].start = s;
+        maps[nmaps].end = e;
+        maps[nmaps].off = o;
+        ++nmaps;
+    }
+    fclose(f);
+    assert(nmaps > 0 && hdr_start);
+    unsigned char first_page[4096];
+    memcpy(first_page, (const void *)hdr_start, sizeof(first_page));
+
+    char copy_path[] = "./ucd-bid-exe-XXXXXX", core_path[] = "./ucd-bid-core-XXXXXX";
+    int cfd = mkstemp(copy_path);
+    assert(cfd >= 0);
+    FILE *src = fopen(exe, "rb"), *dst = fdopen(cfd, "wb");
+    assert(src && dst);
+    unsigned char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), src)) > 0)
+        assert(fwrite(buf, 1, n, dst) == n);
+    fclose(src);
+    fclose(dst);
+
+    char abs_copy[4096];
+    assert(realpath(copy_path, abs_copy));
+    const size_t path_len = strlen(abs_copy) + 1;
+    unsigned char desc[sizeof(unsigned long) * (2 + 3 * 8) + sizeof(abs_copy) * 8];
+    unsigned long *hdr = (unsigned long *)desc;
+    hdr[0] = nmaps;
+    hdr[1] = 4096;
+    size_t names_off = sizeof(unsigned long) * (2 + 3 * nmaps);
+    size_t desc_len = names_off;
+    for (size_t i = 0; i < nmaps; ++i) {
+        hdr[2 + 3 * i] = maps[i].start;
+        hdr[3 + 3 * i] = maps[i].end;
+        hdr[4 + 3 * i] = maps[i].off / 4096;
+        memcpy(desc + desc_len, abs_copy, path_len);
+        desc_len += path_len;
+    }
+
+    eh.e_phnum = (ElfW(Half))(1 + nmaps);
+    ElfW(Phdr) ph[9];
+    memset(ph, 0, sizeof(ph));
+    ph[0].p_type = PT_NOTE;
+    ph[0].p_align = 4;
+    for (size_t i = 0; i < nmaps; ++i) {
+        ph[1 + i].p_type = PT_LOAD;
+        ph[1 + i].p_flags = PF_R | PF_X;
+        ph[1 + i].p_vaddr = maps[i].start;
+        ph[1 + i].p_filesz = (i == hdr_idx) ? sizeof(first_page) : 0;
+        ph[1 + i].p_memsz = maps[i].end - maps[i].start;
+        ph[1 + i].p_align = 1;
+    }
+    int fd = mkstemp(core_path);
+    assert(fd >= 0 && (f = fdopen(fd, "wb")));
+    size_t ph_bytes = eh.e_phnum * sizeof(ElfW(Phdr));
+    assert(fseek(f, (long)(sizeof(eh) + ph_bytes), SEEK_SET) == 0);
+    thread(f, 17);
+    note(f, "CORE", NT_FILE, desc, desc_len);
+    ph[0].p_offset = sizeof(eh) + ph_bytes;
+    ph[0].p_filesz = (size_t)ftell(f) - ph[0].p_offset;
+    ph[1 + hdr_idx].p_offset = ph[0].p_offset + ph[0].p_filesz;
+    emit(f, first_page, sizeof(first_page));
+    rewind(f);
+    emit(f, &eh, sizeof(eh));
+    emit(f, ph, ph_bytes);
+    fclose(f);
+
+    unw_addr_space_t as = unw_create_addr_space(&_UCD_accessors, 0);
+    assert(as);
+
+    /* Matching build ID: symbol resolution, unwind info and undumped read work. */
+    struct UCD_info *core = _UCD_create(core_path);
+    assert(core);
+    char name[64];
+    unw_word_t off = 0, word = 0;
+    assert(_UCD_get_proc_name(as, at, name, sizeof(name), &off, core) == 0);
+    assert(!strcmp(name, "core_named_function") && off == at - entry);
+    unw_proc_info_t pi;
+    assert(_UCD_find_proc_info(as, at, &pi, 0, core) == 0);
+    if (at >= hdr_start + sizeof(first_page))
+        assert(_UCD_access_mem(as, at, &word, 0, core) == 0);
+    _UCD_destroy(core);
+
+    /* Mismatched build ID: reject backing file while keeping dumped page 0. */
+    if (!flip_copy_build_id(copy_path)) {
+        puts("SKIP: executable has no GNU build ID");
+    } else {
+        core = _UCD_create(core_path);
+        assert(core);
+        assert(_UCD_get_proc_name(as, at, name, sizeof(name), &off, core) == -UNW_ENOINFO);
+        assert(_UCD_find_proc_info(as, at, &pi, 0, core) == -UNW_ENOINFO);
+        if (at >= hdr_start + sizeof(first_page))
+            assert(_UCD_access_mem(as, at, &word, 0, core) == -UNW_EINVAL);
+        assert(_UCD_access_mem(as, hdr_start, &word, 0, core) == 0);
+        assert(memcmp(&word, ELFMAG, SELFMAG) == 0);
+        _UCD_destroy(core);
+    }
+    unw_destroy_addr_space(as);
+    assert(unlink(core_path) == 0);
+    assert(unlink(copy_path) == 0);
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 1 || (argc == 2 && !strcmp(argv[1], "--reference")));
@@ -484,6 +676,7 @@ int main(int argc, char **argv)
         assert(_UCD_access_mem(NULL, base + width + 1, &word, 0, core) < 0);
         assert(unlink(back) == 0);
         check_names(eh);
+        check_build_id_mismatch(eh);
     }
     _UCD_destroy(core);
     assert(truncate(path, sizeof(eh) - 1) == 0 && !_UCD_create(path));

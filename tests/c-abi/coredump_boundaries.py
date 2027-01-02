@@ -314,3 +314,34 @@ for vbase in copy_bases:
 unw._Ux86_64_destroy_addr_space(space)
 lib._UCD_destroy(core)
 print("PASS: unindexed .eh_frame scan in 5 core-owned vDSO images without .eh_frame_hdr")
+
+# coredump-backing-build-id: reject an NT_FILE backing image when its GNU
+# build ID differs from the ELF header dumped in PT_LOAD.
+bid_base = 0x400000
+bid_note = struct.pack("<III", 4, 8, 3) + b"GNU\0" + b"\x01\x02\x03\x04\x05\x06\x07\x08"
+bid_file = bytearray(0x2000)
+bid_file[:16] = b"\x7fELF\x02\x01\x01" + bytes(9)
+struct.pack_into("<HHIQQQIHHHHHH", bid_file, 16, 3, 62, 1, 0, 64, 0, 0, 64, 56, 2, 0, 0, 0)
+struct.pack_into("<II6Q", bid_file, 64, 1, 5, 0, 0, 0, 0x2000, 0x2000, 0x1000)
+struct.pack_into("<II6Q", bid_file, 120, 4, 4, 0x100, 0x100, 0, len(bid_note), len(bid_note), 4)
+bid_file[0x100:0x100 + len(bid_note)] = bid_note
+bid_file[0x1000:0x1008] = b"TEXTDATA"
+bid_bin = out / "bid-image"
+bid_bin.write_bytes(bid_file)
+bid_maps = (struct.pack("<5Q", 1, 4096, bid_base, bid_base + 0x2000, 0)
+            + bytes(bid_bin) + b"\0")
+bid_notes = note(1, bytes(336)) + note(0x46494C45, bid_maps)
+bid_core = (header + phdr.pack(4, 0, offset, 0, 0, len(bid_notes), 0, 4)
+            + phdr.pack(1, 5, offset + len(bid_notes), bid_base, 0, 0x1000, 0x2000, 1)
+            + bid_notes + bytes(bid_file[:0x1000]))
+path.write_bytes(bid_core)
+core = lib._UCD_create(bytes(path))
+assert core and read(core, bid_base + 0x1000) == b"TEXTDATA"
+lib._UCD_destroy(core)
+bid_file[0x100 + 16] ^= 1
+bid_bin.write_bytes(bid_file)
+core = lib._UCD_create(bytes(path))
+assert core and read(core, bid_base + 0x1000) is None
+assert read(core, bid_base) == b"\x7fELF\x02\x01\x01\0"
+lib._UCD_destroy(core)
+print("PASS: rejected core backing file with mismatched GNU build ID")

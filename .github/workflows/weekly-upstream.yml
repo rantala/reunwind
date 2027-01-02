@@ -543,7 +543,7 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup target add x86_64-unknown-linux-musl
           sudo apt-get update
-          sudo apt-get install -y autoconf automake gawk lld musl-tools pkg-config
+          sudo apt-get install -y abigail-tools autoconf automake gawk lld musl-tools pkg-config
       - name: Stage reunwind libraries
         run: |
           ./scripts/verify-phase0.sh --smoke
@@ -603,6 +603,17 @@ jobs:
         run: |
           docker pull alpine:edge
           printf -- '- Alpine: `%s`\n\n' "$(docker image inspect --format '{{index .RepoDigests 0}}' alpine:edge)" >>"$GITHUB_STEP_SUMMARY"
+          # Build against the same musl as the runner. Keep its extra DSOs
+          # with the reference so they cannot affect the reunwind walks.
+          ref="$RUNNER_TEMP/alpine-reference"
+          mkdir -p "$ref"
+          docker run --rm -v "$PWD/vendor/libunwind:/source:ro" -v "$ref:/out" alpine:edge sh -ec '
+              apk add --no-cache build-base linux-headers meson ninja pkgconf libucontext-dev
+              meson setup /build /source -Ddocumentation=disabled -Dptrace=enabled
+              ninja -C /build src/libunwind.so.11.0.0 src/libunwind-x86_64.so.11.0.0 src/libunwind-ptrace.so.0.0.0
+              cp -L /build/src/libunwind.so.11 /build/src/libunwind-x86_64.so.11 /build/src/libunwind-ptrace.so.0 \
+                  /usr/lib/libgcc_s.so.1 /usr/lib/libucontext.so.1 /out/
+          '
           runner="$RUNNER_TEMP/alpine-musl-runner.sh"
           cat >"$runner" <<'SH'
           #!/usr/bin/env bash
@@ -619,7 +630,7 @@ jobs:
               "${mounts[@]}" alpine:edge env "LD_LIBRARY_PATH=$lib" "$prog" "$@"
           SH
           chmod +x "$runner"
-          MUSL_RUNNER="$runner" ./scripts/verify-musl-shared.sh
+          REF_PTRACE_LIBDIR="$ref" MUSL_RUNNER="$runner" ./scripts/verify-musl-shared.sh
 
   perf-matrix-curated:
     name: Curated perf matrix (26.04 and devel)

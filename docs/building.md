@@ -646,7 +646,8 @@ Weekly scheduled runs are staggered across Saturday through Monday:
     [verify-gcc-container.sh](../scripts/verify-gcc-container.sh) on x86-64
     and AArch64
   - latest `strace` `master`, latest upstream Go, and `verify-musl-shared.sh`
-    under `alpine:edge`
+    under `alpine:edge`. The job checks both ptrace ABIs with `abidw` and
+    compares the Alpine walk with a pinned libunwind built on Alpine.
   - a curated `perf-ubuntu-matrix.sh` run on `26.04` and `devel` with
     `EVENT=cpu-clock:u`
   - deterministic x86-64 telemetry via

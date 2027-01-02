@@ -109,6 +109,8 @@ mod tests {
         // DWARF 5 §7.6 Table 7.7 examples + boundary values
         let cases: &[(&[u8], u64)] = &[
             (&[0x00], 0),
+            (&[0x80, 0x00], 0),
+            (&[0x81, 0x00], 1),
             (&[0x02], 2),
             (&[0x7f], 127),
             (&[0x80, 0x01], 128),
@@ -155,6 +157,15 @@ mod tests {
             read_uleb128(&mem, &mut addr, Some(2)),
             Err(UnwindError::BadFrame)
         );
+
+        // Unterminated (> 10 continuation bytes)
+        let unterminated = [0x80; 12];
+        let mem = SliceMemory::new(0, &unterminated);
+        let mut addr = 0;
+        assert_eq!(
+            read_uleb128(&mem, &mut addr, Some(unterminated.len() as u64)),
+            Err(UnwindError::BadFrame)
+        );
     }
 
     #[test]
@@ -162,6 +173,8 @@ mod tests {
         // DWARF 5 §7.6 Table 7.8 examples + min/max boundaries
         let cases: &[(&[u8], i64)] = &[
             (&[0x00], 0),
+            (&[0x80, 0x00], 0),
+            (&[0x81, 0x00], 1),
             (&[0x02], 2),
             (&[0x7e], -2),
             (&[0xff, 0x00], 127),
@@ -180,6 +193,8 @@ mod tests {
                 i64::MIN,
             ),
             (&[0x7f], -1),
+            (&[0xff, 0x7f], -1),
+            (&[0xff, 0xff, 0x7f], -1),
         ];
 
         for &(bytes, expected) in cases {
@@ -193,10 +208,34 @@ mod tests {
 
     #[test]
     fn sleb128_errors() {
-        // Invalid sign bits in 10th byte
-        let bad_sign = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01];
-        let mem = SliceMemory::new(0, &bad_sign);
-        let mut addr = 0;
+        // Invalid sign bits in 10th byte (positive/negative overflow and
+        // continuation bit set), truncated sequence, and >10-byte run.
+        let cases: &[&[u8]] = &[
+            &[],
+            &[0x80, 0x80],
+            &[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01],
+            &[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x7e],
+            &[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80],
+            &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+            &[0x80; 12],
+        ];
+        for bytes in cases {
+            let mem = SliceMemory::new(0, bytes);
+            let mut addr = 0;
+            assert_eq!(
+                read_sleb128(&mem, &mut addr, Some(bytes.len() as u64)),
+                Err(UnwindError::BadFrame)
+            );
+        }
+
+        // Address wrap at u64::MAX must fail cleanly.
+        let mem = SliceMemory::new(u64::MAX, &[0x00]);
+        let mut addr = u64::MAX;
+        assert_eq!(
+            read_uleb128(&mem, &mut addr, None),
+            Err(UnwindError::BadFrame)
+        );
+        let mut addr = u64::MAX;
         assert_eq!(
             read_sleb128(&mem, &mut addr, None),
             Err(UnwindError::BadFrame)

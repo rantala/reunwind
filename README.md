@@ -16,7 +16,7 @@ for known differences from the pinned upstream library.
 
 ## Supported platforms
 
-All seven Linux targets have local and generic C libraries, ptrace, coredump
+The seven native Linux targets have local and generic C libraries, ptrace, coredump
 and setjmp companions. On x86-64 the generic backends can also unwind
 [recordings from the other six targets](docs/perf-replay.md).
 
@@ -29,6 +29,11 @@ and setjmp companions. On x86-64 the generic backends can also unwind
 | RV64 LP64D | [reunwind-arch-riscv](crates/reunwind-arch-riscv/README.md) | [libunwind-riscv.so.11](crates/libunwind-cabi-riscv/README.md) |
 | LoongArch64 LP64D | [reunwind-arch-loongarch64](crates/reunwind-arch-loongarch64/README.md) | [libunwind-loongarch64.so.11](crates/libunwind-cabi-loongarch64/README.md) |
 | s390x | [reunwind-arch-s390x](crates/reunwind-arch-s390x/README.md) | [libunwind-s390x.so.11](crates/libunwind-cabi-s390x/README.md) |
+
+On x86-64 Linux, the [PPC64 remote library](crates/libunwind-cabi-ppc64/README.md)
+also walks PowerPC64 samples. Its [Rust cursor](crates/reunwind-arch-ppc64/README.md)
+supports both byte orders. See [PPC64 perf replay](docs/perf-replay.md#ppc64)
+for the current limits.
 
 The local and generic libraries and the companions also run on FreeBSD amd64, arm64,
 riscv64 and armv7. See [building for FreeBSD](docs/building.md#freebsd).

@@ -25,6 +25,7 @@ members = [
     "crates/libunwind-cabi-loongarch64",
     "crates/reunwind-arch-ppc64",
     "crates/reunwind-common-ppc64",
+    "crates/libunwind-cabi-ppc64",
     "crates/reunwind-arch-riscv",
     "crates/reunwind-arch-s390x",
     "crates/reunwind-common-s390x",

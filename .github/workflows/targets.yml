@@ -40,6 +40,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y abigail-tools meson ninja-build qemu-user g++-powerpc64-linux-gnu g++-powerpc64le-linux-gnu
       - run: ./scripts/verify-ppc64-reference.sh
+      - run: ./scripts/verify-remote.sh ppc64
+      - run: REUNWIND_PROFILE=release ./scripts/verify-remote.sh ppc64
 
   user-mode:
     name: ${{ matrix.arch }} under QEMU user mode

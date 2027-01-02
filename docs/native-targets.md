@@ -19,7 +19,8 @@ repository root after `git submodule update --init vendor/libunwind`.
 `./scripts/verify-ppc64-reference.sh` cross-builds pinned libunwind and runs
 the common remote C fixture under qemu-ppc64le and qemu-ppc64. Install
 `g++-powerpc64le-linux-gnu`, `g++-powerpc64-linux-gnu`, `qemu-user`, Meson
-and Ninja.
+and Ninja. The Linux targets workflow pairs these reference runs with
+`./scripts/verify-remote.sh ppc64` on x86-64.
 
 ## Cross-builds
 

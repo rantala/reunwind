@@ -322,6 +322,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "libunwind-cabi-ppc64"
+version = "0.1.0"
+dependencies = [
+ "reunwind-arch-ppc64",
+ "reunwind-cabi-build",
+ "reunwind-cabi-common",
+ "reunwind-common-ppc64",
+ "reunwind-core",
+ "reunwind-dwarf",
+ "reunwind-panic",
+]
+
+[[package]]
 name = "libunwind-cabi-riscv"
 version = "0.1.0"
 dependencies = [

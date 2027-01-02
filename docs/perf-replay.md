@@ -14,6 +14,7 @@ process. For example, an i386 process recorded on x86-64 needs the
 | [Armv7](#armv7) | `arm` | EXIDX recordings need perf to forward [`.ARM.exidx`](#armv7). |
 | [i386](#i386) | `x86` | Check how perf detects 32-bit mappings. |
 | [LoongArch64](#loongarch64) | `loongarch64` | Enable the foreign cursor and DWARF lookup. |
+| [PPC64](#ppc64) | `ppc64` | Big-endian replay on x86-64 needs a [host perf patch](#big-endian-ppc64-guest-recordings). |
 | [RV64](#rv64) | `riscv` | Record an LP64D process. |
 | [s390x](#s390x) | `s390x` | Use a native reference for big-endian comparisons. |
 
@@ -321,6 +322,36 @@ make -C ../linux/tools/perf O=/tmp/perf-reunwind-riscv LIBUNWIND=1 LIBUNWIND_DIR
 ./scripts/diff-remote-perf.sh riscv /tmp/perf-reunwind-riscv/perf "$stage/lib" \
     /path/to/upstream-remote/lib /path/to/guest-root /path/to/rv64.perf.data
 ```
+
+## PPC64
+
+On x86-64 Linux, `./scripts/verify-remote.sh ppc64` stages
+`target/ppc64-remote-stage`, checks 35 exports against both pinned ABI
+baselines and walks DWARF and back-chain frames in both byte orders.
+The [reference check](native-targets.md#ppc64-reference-walks) runs the
+common cases under QEMU.
+
+Include `libunwind-ppc64.h` directly for a foreign target. The staging
+script adapts the pinned header's target guard and hides native context
+capture on x86-64. Pass host-order integers through the memory accessor.
+Zero byte order selects little-endian on this host. Pass `BIG_ENDIAN`
+for big-endian instruction and stack data. Perf uses instruction addresses
+for both ELFv1 and ELFv2. The separate `_Uppc64_get_func_addr` interface
+assumes a big-endian function pointer refers to an ELFv1 descriptor.
+
+After a DWARF step or `unw_apply_reg_state`, `unw_get_reg` can read
+the recovered LR from its register or stack slot. The next ordinary
+frame needs its own rule to return through LR. `unw_get_save_loc` reports
+`UNW_SLT_NONE` for LR and the spill address for a saved r31. On both byte
+orders, [libunwind leaves the location type unchanged](deviations.md#ppc64-save-loc-libunwind-man-page)
+for these queries.
+
+This initial backend handles scalar DWARF saves, the ABI back chain and
+Linux signal frames. A sample can land on the vDSO's call to the handler
+or on any of the three return instructions. The
+[signal step](deviations.md#ppc64-sigtramp-dwarf-5-644) reads the saved
+context directly and accounts for the stack adjustment after the handler.
+Native unwinding, companion libraries and vector saves remain open.
 
 ## s390x
 

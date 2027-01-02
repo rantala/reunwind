@@ -359,7 +359,7 @@ libraries and fixtures under `CARGO_TARGET_DIR` (default `target`).
 ```
 
 Both runs exercise x86-64 local and remote unwinding, dynamic registration
-through both libraries, and the AArch64, Arm, LoongArch64, RV64, s390x
+through both libraries, and the AArch64, Arm, LoongArch64, PPC64, RV64, s390x
 and i386 remote APIs. Both tools guard released DWARF data, cancelled
 descriptors and unused buffer tails. The tests check that registered
 name lookups stop at the first NUL and that resume finishes reading
@@ -559,7 +559,9 @@ The [Linux targets workflow](../.github/workflows/targets.yml) runs
 [verify-target.sh](native-targets.md#all-checks-for-one-target) for AArch64,
 Armv7, i386, LoongArch64, RV64 and s390x under QEMU user mode, and for all but
 i386 and LoongArch64 on a real kernel in an emulated machine. It runs 32-bit
-Arm on the `aarch64` kernel in a separate job.
+Arm on the `aarch64` kernel in a separate job. The PPC64 job runs the
+x86-64 remote fixture and compares its common cases with native libunwind
+under QEMU in both byte orders.
 
 The [extended checks](../.github/workflows/checks.yml) run
 

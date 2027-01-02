@@ -412,7 +412,7 @@ jobs:
           ./scripts/verify-phase0.sh
           ./scripts/verify-ptrace-native.sh
           ./scripts/verify-coredump-native.sh
-          for arch in aarch64 arm loongarch64 riscv s390x x86; do ./scripts/verify-remote.sh "$arch"; done
+          for arch in aarch64 arm loongarch64 ppc64 riscv s390x x86; do ./scripts/verify-remote.sh "$arch"; done
           {
             echo '```text'
             cargo llvm-cov report

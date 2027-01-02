@@ -27,17 +27,29 @@ fn native_register_layout() {
         assert!(native::register(reg, false).is_none() && native::register(reg, true).is_none());
     }
     #[cfg(target_arch = "x86_64")]
-    for (reg, index) in if cfg!(target_os = "freebsd") {
-        // `struct reg` in FreeBSD's <x86/reg.h>. The trap number and the segment registers
-        // take the words 15 and 16.
-        [14, 12, 13, 11, 9, 8, 10, 20, 7, 6, 5, 4, 3, 2, 1, 0, 17]
-    } else {
-        [10, 12, 11, 5, 13, 14, 4, 19, 9, 8, 7, 6, 3, 2, 1, 0, 16]
-    }
-    .into_iter()
-    .enumerate()
     {
-        general(reg as i32, index * 8);
+        for (reg, index) in if cfg!(target_os = "freebsd") {
+            // `struct reg` in FreeBSD's <x86/reg.h>. The trap number and the segment registers
+            // take the words 15 and 16.
+            [14, 12, 13, 11, 9, 8, 10, 20, 7, 6, 5, 4, 3, 2, 1, 0, 17]
+        } else {
+            [10, 12, 11, 5, 13, 14, 4, 19, 9, 8, 7, 6, 3, 2, 1, 0, 16]
+        }
+        .into_iter()
+        .enumerate()
+        {
+            general(reg as i32, index * 8);
+        }
+        let rflags = native::rflags();
+        let expected = if cfg!(target_os = "freebsd") {
+            152
+        } else {
+            144
+        };
+        assert_eq!(
+            (rflags.note, rflags.offset, rflags.size),
+            (NT_PRSTATUS, expected, 8)
+        );
     }
 
     #[cfg(target_arch = "x86")]

@@ -55,6 +55,10 @@ pub(crate) const REG_OFFSETS: [u64; 17] = {
     offsets
 };
 
+/// Offset of `uc_mcontext.gregs[REG_EFL]` (`sigcontext_64::flags`, `REG_EFL = 17`,
+/// Linux `arch/x86/include/uapi/asm/sigcontext.h`).
+pub(crate) const RFLAGS_OFFSET: u64 = GREGS_OFFSET + 17 * 8;
+
 /// Offset of `uc_mcontext.fpregs`, the pointer to the saved FPU state, in
 /// `ucontext_t`: `uc_mcontext` (40) + `gregs[NGREG = 23]` (glibc and musl `sys/ucontext.h`;
 /// `fpstate` in Linux `struct sigcontext_64`).

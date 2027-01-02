@@ -27,6 +27,18 @@ pub const GREG_SIZE: usize = 216;
 #[cfg(target_os = "freebsd")]
 pub const GREG_SIZE: usize = 176;
 
+/// Byte offset of `user_regs_struct::flags` (word 18, Linux UAPI `asm/user_64.h`).
+#[cfg(not(target_os = "freebsd"))]
+pub const RFLAGS_OFFSET: usize = 144;
+/// Byte offset of `struct reg::r_rflags` (word 19, FreeBSD `<x86/reg.h>`).
+#[cfg(target_os = "freebsd")]
+pub const RFLAGS_OFFSET: usize = 152;
+
+/// `NT_PRSTATUS` slot for `%rflags`, which `libunwind-x86_64.h` does not number.
+pub fn rflags() -> Slot {
+    Slot::general(RFLAGS_OFFSET)
+}
+
 /// Accessor number of the PC (`UNW_X86_64_RIP`).
 pub const PC: i32 = 16;
 /// Writes to the PC since the tracee last resumed.

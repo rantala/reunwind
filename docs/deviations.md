@@ -680,6 +680,14 @@ Keep the cached IP and its backing location intact on a failed write.
 
 Code: `crates/reunwind-arch-x86_64/src/remote.rs`, `crates/reunwind-common-x86/src/remote.rs`
 
+## `x86-64-signal-rflags` (unw_resume man page)
+
+Restore the interrupted RFLAGS through the ptrace companion when resuming remotely into a signal-interrupted frame or a frame with a DWARF column-49 save. libunwind leaves the signal handler's flags in place because libunwind-x86_64.h defines no public RFLAGS register.
+
+**Why:** libunwind's x86-64 register enum ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) stops at RIP, so a resumed conditional branch in the interrupted frame can take the wrong path. Remote unw_resume does not modify the tracee's signal mask (unw_resume(3); see docs/intended-behaviour.md).
+
+Code: `crates/reunwind-arch-x86_64/src/remote.rs`
+
 ## `x86-64-scratch-saves` (DWARF 5 §6.4.2.3)
 
 Report scratch locations recovered from explicit register rules or a signal context.

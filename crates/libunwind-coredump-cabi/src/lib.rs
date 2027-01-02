@@ -45,7 +45,7 @@ use reunwind_cabi_common::abi::TargetHandle;
 use reunwind_cabi_common::companion::*;
 use reunwind_cabi_common::frame_scan::FrameIndexCheck;
 #[cfg(target_arch = "x86_64")]
-use reunwind_cabi_common::x86_64_extended::ExtendedRegister;
+use reunwind_cabi_common::x86_64_extended::{COMPANION_RFLAGS, ExtendedRegister};
 use reunwind_core::{ByteOrder, ElfImage, UnwindError};
 #[cfg(target_pointer_width = "32")]
 use reunwind_elf::Elf32File as NativeElf;
@@ -643,6 +643,19 @@ pub unsafe extern "C" fn _UCD_access_reg(
     // and APX registers of the thread's XSAVE note under private numbers.
     // Why: libunwind (commit 80cf9885) ends its register set at RIP, so a walk stops at a frame
     // with its CFA or return address in such a register.
+    #[cfg(target_arch = "x86_64")]
+    if reg == COMPANION_RFLAGS {
+        let Some(val) = thread
+            .general
+            .get(native::RFLAGS_OFFSET..native::RFLAGS_OFFSET + size_of::<Word>())
+            .and_then(|b| h.core.order.unsigned(b))
+        else {
+            return UnwindError::BadReg.to_c_return();
+        };
+        // SAFETY: out points to a native output word.
+        unsafe { out.write(val as Word) };
+        return 0;
+    }
     #[cfg(target_arch = "x86_64")]
     if let Some(register) = ExtendedRegister::from_companion_number(reg) {
         let (number, index) = register.xsave_slot();

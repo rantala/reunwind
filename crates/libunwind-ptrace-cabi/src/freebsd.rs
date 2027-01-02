@@ -167,7 +167,15 @@ pub(crate) unsafe fn transfer(
         }
         return 0;
     }
-    let slot = match native::register(reg, fp) {
+    #[cfg(target_arch = "x86_64")]
+    let slot = if !fp && reg == reunwind_cabi_common::x86_64_extended::COMPANION_RFLAGS {
+        Some(Register::Slot(native::rflags()))
+    } else {
+        native::register(reg, fp)
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let slot = native::register(reg, fp);
+    let slot = match slot {
         Some(Register::Slot(slot)) => slot,
         #[cfg(target_arch = "riscv64")]
         Some(Register::Zero) => {

@@ -35,6 +35,9 @@ pub(crate) const REG_OFFSETS: [u64; 17] = [
     MCONTEXT + 160, // 16: RIP
 ];
 
+/// Offset of `mc_rflags` inside `ucontext_t` (`mcontext_t` in `<x86/ucontext.h>`).
+pub(crate) const RFLAGS_OFFSET: u64 = MCONTEXT + 176;
+
 /// Offset of `mc_len`, which `setcontext(2)` and `sigreturn(2)` compare with the size of
 /// `mcontext_t`.
 const LEN_OFFSET: u64 = MCONTEXT + 200;
@@ -76,6 +79,7 @@ const _: () = {
         assert!(MCONTEXT + offsets[reg] as u64 == REG_OFFSETS[reg]);
         reg += 1;
     }
+    assert!(MCONTEXT + offset_of!(mcontext_t, mc_rflags) as u64 == RFLAGS_OFFSET);
     assert!(MCONTEXT + offset_of!(mcontext_t, mc_len) as u64 == LEN_OFFSET);
     assert!(MCONTEXT + offset_of!(mcontext_t, mc_ownedfp) as u64 == OWNEDFP_OFFSET);
     assert!(MCONTEXT + offset_of!(mcontext_t, mc_fpstate) as u64 == FPSTATE_OFFSET);

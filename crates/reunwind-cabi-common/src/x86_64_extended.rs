@@ -18,6 +18,11 @@ const APX_GPRS: u64 = 16;
 /// `libunwind-x86_64.h` assigns. No other accessor ever receives these numbers.
 const COMPANION_BASE: i32 = 0x5258_0000;
 
+/// AMD64 psABI §3.6.2: `%rflags` is DWARF column 49.
+pub const RFLAGS_COLUMN: u64 = 49;
+/// Private companion `access_reg` number for `%rflags`, outside `libunwind-x86_64.h`.
+pub const COMPANION_RFLAGS: i32 = COMPANION_BASE + RFLAGS_COLUMN as i32;
+
 /// A register of the opmask or APX bank.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ExtendedRegister {
@@ -103,11 +108,17 @@ mod tests {
             );
         }
         assert_eq!(ExtendedRegister::from_index(ExtendedRegister::COUNT), None);
-        for column in [0, 16, 17, 117, 126, 129, 146, u64::MAX] {
+        for column in [0, 16, 17, RFLAGS_COLUMN, 117, 126, 129, 146, u64::MAX] {
             assert_eq!(ExtendedRegister::from_column(column), None);
         }
         // Neither a public number nor a plain DWARF column reaches the private bank.
-        for number in (-1..=200).chain([i32::MIN, i32::MAX, COMPANION_BASE - 1, COMPANION_BASE]) {
+        for number in (-1..=200).chain([
+            i32::MIN,
+            i32::MAX,
+            COMPANION_BASE - 1,
+            COMPANION_BASE,
+            COMPANION_RFLAGS,
+        ]) {
             assert_eq!(ExtendedRegister::from_companion_number(number), None);
         }
     }

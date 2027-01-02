@@ -65,7 +65,8 @@
  *      uses the preceding byte while the cursor reports the actual PC. A vsyscall frame steps
  *      to the return address at the top of the stack (`vsyscall-step-updates-ip`). PLT
  *      classification is compared with stepping, and repeated pops report the final RBX
- *      save (`x86-64-last-pop`).
+ *      save (`x86-64-last-pop`). A signal interrupting a mold stub returns through the PLT
+ *      to the caller's CFI. Unconfirmed jumps leave the frame-pointer walk intact.
  *  15. FP register requests are rejected before either accessor is invoked.
  *  16. Rejected and repeated IP writes to the live RIP register and a stack return word,
  *      checking both the cursor and the backing storage after each attempt, including the
@@ -1038,6 +1039,69 @@ static void test_leaf_fallbacks(void) {
         CONTEXT_REGS(&ctx.uc)[REG_RSP] = (greg_t)UINT64_MAX;
         assert(unw_init_remote(&cursor, g_as, &ctx) == 0);
         assert(unw_step(&cursor) == -UNW_EBADFRAME);
+    }
+}
+
+/* x86-64-mold-plt: a signal interrupts a PLT call with RBP zero. The caller
+   has pushed RBX, so only its CFI can recover the next return address. */
+static void test_interrupted_plt(void) {
+    static const _Alignas(16) uint8_t trampoline[16] = {TRAMPOLINE};
+    const unw_word_t entries[] = {
+        (uintptr_t)mold_plt[0], (uintptr_t)mold_plt[0] + 6, (uintptr_t)mold_plt[1],
+    };
+    unw_word_t stack[] = {
+        (uintptr_t)(shstk_ra_fixture_site + 1), 0x1234, (uintptr_t)(ordinary_row + 1), 0,
+    };
+    for (size_t i = 0; i < sizeof(entries) / sizeof(entries[0]); ++i) {
+        struct signal_frame saved = {0};
+        CONTEXT_REGS(&saved.uc)[REG_RIP] = entries[i];
+        CONTEXT_REGS(&saved.uc)[REG_RSP] = (uintptr_t)stack;
+        CONTEXT_REGS(&saved.uc)[REG_RBX] = 0x5678;
+        struct remote_ctx ctx = {.force_no_cfi = true};
+        CONTEXT_REGS(&ctx.uc)[REG_RIP] = (uintptr_t)trampoline;
+        CONTEXT_REGS(&ctx.uc)[REG_RSP] = (uintptr_t)&saved;
+        unw_cursor_t c;
+        unw_word_t value;
+        unw_flush_cache(g_as, 0, 0);
+        assert(unw_init_remote(&c, g_as, &ctx) == 0);
+        assert(unw_step(&c) == 1 && unw_is_signal_frame(&c) > 0);
+        assert(unw_get_reg(&c, UNW_REG_IP, &value) == 0 && value == entries[i]);
+        assert(unw_is_plt_entry(&c) == 1);
+        assert(unw_step(&c) == 1);
+        ctx.force_no_cfi = false;
+        assert(unw_is_signal_frame(&c) == 0);
+        assert(unw_get_reg(&c, UNW_REG_IP, &value) == 0 && value == stack[0]);
+        assert(unw_get_reg(&c, UNW_X86_64_RBX, &value) == 0 && value == 0x5678);
+        assert(unw_step(&c) == 1);
+        assert(unw_get_reg(&c, UNW_REG_IP, &value) == 0 && value == stack[2]);
+        assert(unw_get_reg(&c, UNW_REG_SP, &value) == 0 && value == (uintptr_t)&stack[3]);
+        assert(unw_get_reg(&c, UNW_X86_64_RBX, &value) == 0 && value == stack[1]);
+        assert(unw_step(&c) == 0);
+    }
+}
+
+/* A padded JMP rel32 alone must not consume the word at RSP. Exercise both
+   a non-PLT predecessor and a perf short read of a genuine preceding slot. */
+static void test_unconfirmed_plt_jump(void) {
+    _Alignas(16) uint8_t code[2][16] = {0};
+    memcpy(code[1], mold_plt[1], sizeof(code[1]));
+    unw_word_t stack[6] = {0x1111, 0, (uintptr_t)&stack[4], 0x2222};
+    for (int short_read = 0; short_read <= 1; ++short_read) {
+        struct remote_ctx ctx = {.force_no_cfi = true, .short_read = short_read};
+        if (short_read) {
+            ctx.unreadable_addr = (uintptr_t)code[0];
+            memcpy(code[0], mold_plt[0], sizeof(code[0]));
+        }
+        CONTEXT_REGS(&ctx.uc)[REG_RIP] = (uintptr_t)code[1];
+        CONTEXT_REGS(&ctx.uc)[REG_RSP] = (uintptr_t)stack;
+        CONTEXT_REGS(&ctx.uc)[REG_RBP] = (uintptr_t)&stack[2];
+        unw_cursor_t c;
+        unw_word_t value;
+        assert(unw_init_remote(&c, g_as, &ctx) == 0);
+        assert(unw_is_plt_entry(&c) == 0);
+        assert(unw_step(&c) == 1);
+        assert(unw_get_reg(&c, UNW_REG_IP, &value) == 0 && value == stack[3]);
+        assert(unw_get_reg(&c, UNW_REG_SP, &value) == 0 && value == (uintptr_t)&stack[4]);
     }
 }
 
@@ -2278,6 +2342,8 @@ int main(void) {
     /* 4b. Step out of the legacy vsyscall page. */
     test_vsyscall_step();
     test_leaf_fallbacks();
+    test_interrupted_plt();
+    test_unconfirmed_plt_jump();
     test_repeated_pop();
     test_page_edge_prologue();
     test_shstk_zeroed_return_slot();

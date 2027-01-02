@@ -47,6 +47,18 @@ Setting `REF_PTRACE_LIBDIR` also runs the x86-64 generic library against
 libunwind's local library to check JIT list traversal and rejection of
 a foreign address space at cursor initialization.
 
+The [odd process states fixture](../tests/c-abi/test_odd_states.c) probes
+`process_vm_readv` before exhausting file descriptors. If the host denies
+the probe, that case prints `SKIP`. The two seccomp cases run independently
+and report skips if the host prevents installing the filter or using a
+required pipe. Once setup succeeds, a failed walk with a working memory
+probe or a child killed by a signal fails the test.
+
+The damaged image and core fixtures require walks to end before 64 steps.
+Changing the outer frame's RIP rule from `DW_CFA_undefined` to
+`DW_CFA_same_value` is the one exception. These walks must keep the same
+IP and advance SP by eight bytes on every step through the outer frame.
+
 With Meson and Ninja installed, [diff-test.sh](../scripts/diff-test.sh)
 builds the pinned reference out of tree with debug-frame support. Set
 `REF_LIBUNWIND_SO` to use an existing reference shared object. Without

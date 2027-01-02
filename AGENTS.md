@@ -52,7 +52,7 @@ and record their provenance. After cloning or changing the pin, run
 `git submodule update --init vendor/libunwind`. The other submodules are
 optional, see [vendor/README.md](vendor/README.md). After upstream header changes, run
 `./scripts/stage-headers.sh <temporary-directory>` and copy the configured
-`libunwind-common.h`, `libunwind-aarch64.h` and `libunwind-riscv.h` into
+`libunwind-common.h`, `libunwind-aarch64.h`, `libunwind-ppc64.h` and `libunwind-riscv.h` into
 `crates/libunwind-cabi/include/`. Keep the other headers linked.
 
 ## Standards precedence and deviation tracking

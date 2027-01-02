@@ -666,6 +666,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "reunwind-common-ppc64"
+version = "0.1.0"
+dependencies = [
+ "reunwind-cabi-common",
+ "reunwind-core",
+]
+
+[[package]]
 name = "reunwind-common-riscv"
 version = "0.1.0"
 dependencies = [

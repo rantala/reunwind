@@ -479,7 +479,7 @@ the deviations refer to. Move it in a commit of its own:
 
    ```sh
    scripts/stage-headers.sh /tmp/unwind-headers
-   cp /tmp/unwind-headers/libunwind-{common,aarch64,riscv}.h crates/libunwind-cabi/include/
+   cp /tmp/unwind-headers/libunwind-{common,aarch64,ppc64,riscv}.h crates/libunwind-cabi/include/
    ```
 
    The other headers in that directory are links into the submodule. The script

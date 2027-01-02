@@ -2,12 +2,14 @@
 /* Copyright (c) 2027 Tommi Rantala <tt.rantala@gmail.com> */
 
 /* Local x86-64 libunwind: sample the first live mold PLT slot before and
-   after glibc rewriting (x86-64-mold-plt). With --pinned the reference
-   misses the slot and stops without a frame pointer. */
+   after glibc rewriting, plus ordinary and IFUNC .plt.got entries
+   (x86-64-mold-plt). With --pinned the reference misses these stubs
+   and stops without a frame pointer. */
 
 #define _GNU_SOURCE
 #include <assert.h>
 #include <libunwind.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -15,6 +17,10 @@
 
 /* mold 3.2 defines this symbol at the start of its 32-byte PLT0. */
 extern const unsigned char _PROCEDURE_LINKAGE_TABLE_[];
+
+static int implementation(void) { return 7; }
+__attribute__((used)) static int (*resolve(void))(void) { return implementation; }
+int selected(void) __attribute__((ifunc("resolve")));
 
 static void check_step(const unsigned char *pc, int pinned)
 {
@@ -52,6 +58,24 @@ int main(int argc, char **argv)
         check_step(entry + 6, pinned);
     }
     check_step(entry, pinned);
-    printf("PASS: live mold PLT (%s, %s)\n", argv[1], pinned ? "pinned" : "reunwind");
+
+    /* AMD64 psABI §4.4.1: request both PLT32 and GOTPCREL relocations
+       for puts so mold places the jump in .plt.got. Ask for the IFUNC
+       stub explicitly since Clang can fold selected to implementation.
+       Intel SDM Vol. 2: ENDBR64 and JMP r/m64. */
+    const unsigned char *ordinary, *ifunc;
+    const void *got;
+    __asm__("lea selected@PLT(%%rip), %0" : "=r"(ifunc));
+    __asm__("lea puts@PLT(%%rip), %0\n\t"
+            "lea puts@GOTPCREL(%%rip), %1" : "=r"(ordinary), "=r"(got));
+    assert(ordinary[0] == 0xff && ordinary[1] == 0x25);
+    int32_t disp;
+    memcpy(&disp, ordinary + 2, sizeof(disp));
+    assert((uintptr_t)ordinary + 6 + disp == (uintptr_t)got);
+    assert(selected() == 7 && !memcmp(ifunc, "\xf3\x0f\x1e\xfa\xff\x25", 6));
+    check_step(ordinary, pinned);
+    check_step(ifunc, pinned);
+    check_step(ifunc + 4, pinned);
+    printf("PASS: live mold PLT and .plt.got (%s, %s)\n", argv[1], pinned ? "pinned" : "reunwind");
     return 0;
 }

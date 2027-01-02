@@ -55,8 +55,9 @@ installed library in legacy mode. See [documented deviations](deviations.md)
 for intentional differences.
 
 To check real x86-64 mold PLT entries, set `REUNWIND_MOLD` to the absolute
-path of the mold executable. To repeat just the differential checks after
-staging the libraries, run
+path of mold 3.2 or newer. The live checks require `-z mark-plt` and a
+loader that rewrites marked entries. To repeat just the differential
+checks after staging the libraries, run
 
 ```sh
 REUNWIND_MOLD=/path/to/mold ./scripts/diff-test.sh
@@ -66,6 +67,8 @@ The Ubuntu 26.04 CI job runs this check with mold 3.2.0 and glibc 2.43.
 The fixture samples the first entry after the resolver in two non-PIE
 executables. It checks both instructions of the ordinary entry and the
 direct jump that glibc writes in the executable linked with `-z mark-plt`.
+Both binaries also test the `.plt.got` jump for `puts` and both the
+`ENDBR64` and jump of a local IFUNC stub, with no frame pointer.
 The verifier requests low mappings so the target fits a relative jump.
 If the loader leaves the marked entry indirect, the test fails. When
 `REUNWIND_MOLD` is unset, the verifier reports a skip for the live test

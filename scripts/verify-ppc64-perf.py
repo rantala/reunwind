@@ -22,6 +22,30 @@ def samples(binary, triple):
         if len(fields) == 3:
             symbols[fields[2]] = int(fields[0], 16)
 
+    if binary.name == "red_zone":
+        # ppc64-red-zone-cfa: r31 is saved below the sample. The fixed
+        # and dynamic allocations are 32 bytes each. Only the original
+        # back chain leads to the saved LR at CFA+16 (ELFv2 §2.2.2).
+        leaf = symbols["loader_leaf"] + 8
+        lr = symbols["loader_call"] + 32
+        chain = ["loader_leaf", "loader_call"]
+        slots = {0: SP + 64, 80: symbols["_start"] + 4}
+        yield leaf, lr, 0, 0, slots, [*chain, "_start"]
+        # With no usable back chain, retain only the known frames.
+        yield leaf, lr, 0, 0, {0: SP}, chain
+
+        # A wrapper saves LR but passes r31 through. By the time loader_call
+        # needs r31, the spill at sampled SP-8 is 56 bytes below its r1.
+        lr = symbols["loader_wrapper"] + 16
+        chain = ["loader_leaf", "loader_wrapper", "loader_call"]
+        slots = {0: SP + 48, 48: SP + 112,
+                 64: symbols["loader_call"] + 36, 128: symbols["_start"] + 4}
+        yield leaf, lr, 0, 0, slots, [*chain, "_start"]
+        yield leaf, lr, 0, 0, {**slots, 48: SP + 48}, chain
+        # The next call has an explicit, invalid r31 save at the same address.
+        yield leaf, lr + 4, 0, 0, slots, chain
+        return
+
     # Reconstruct the stacks in src/ppc64le/{edge,savegpr}.S. Both
     # workloads store LR at caller SP + 16 (ELFv2 §2.2.2).
     spin = symbols["spin"] + 4
@@ -162,7 +186,7 @@ def main():
     with TemporaryDirectory() as tmp:
         data = Path(tmp) / "perf.data"
         base = 0x10000000
-        workloads = ["edge", "savegpr", "libwork.so"]
+        workloads = ["edge", "savegpr", "red_zone", "libwork.so"]
         if args.arch == "ppc64le":
             workloads.append("libwork-now.so")
         for name in workloads:
@@ -177,9 +201,11 @@ def main():
                                 "-o", binary, progs / "src/c/libwork.c"], check=True)
                 cases = linkage_samples(binary, triple, base)
             else:
+                source = (root / "tests/perf/ppc64_red_zone.S" if name == "red_zone"
+                          else progs / f"src/ppc64le/{name}.S")
                 subprocess.run([f"{triple}-gcc", "-mabi=elfv2", "-nostdlib", "-static",
                                 f"-Wl,--eh-frame-hdr,-Ttext-segment={base:#x}",
-                                "-o", binary, progs / f"src/ppc64le/{name}.S"], check=True)
+                                "-o", binary, source], check=True)
                 cases = samples(binary, triple)
             for ip, lr, r0, r12, slots, expected in cases:
                 data.write_bytes(recording(args.arch, binary, base, ip, lr, r0, r12, slots))

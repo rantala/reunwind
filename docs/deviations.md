@@ -456,6 +456,14 @@ Leave the cursor intact when reading a saved LR fails, so a retry uses the same 
 
 Code: `crates/reunwind-arch-ppc64/src/lib.rs`
 
+## `ppc64-red-zone-cfa` (SysV PowerPC64 ELFv1 §3.5.13)
+
+Recover a missing r31 from the back chain and fixed frame size, including across wrappers that preserve the leaf's spill. Apply the full DWARF row, including all nonvolatile register saves.
+
+**Why:** When perf cannot read the leaf spill below SP, libunwind ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) computes the CFA from zero and loses the chain.
+
+Code: `crates/reunwind-arch-ppc64/src/lib.rs`
+
 ## `ppc64-linkage` (SysV PowerPC64 ELFv1 §3.5.11)
 
 Verify the call and stub without reading an earlier function. At the first std the caller's TOC is still in r2, in either ABI.

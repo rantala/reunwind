@@ -402,6 +402,41 @@ of the short little-endian ELFv2 stub without requiring a sampled LR.
 As in libunwind, the query returns zero for the longer `addis` form and
 on big-endian targets even where a step through the stub succeeds.
 
+### PPC64 loader samples
+
+Linux perf records the user stack starting at r1. Frameless copy routines
+in `ld64.so.1` and `ld64.so.2` save r31 at r1−8. A larger stack dump
+extends the upper end of the sample and still misses this word. A function
+that also saves FPRs keeps r31 below them, for example at r1−32 once its
+epilogue has released the frame. If the caller
+uses r31 as its frame pointer, the [red zone fallback](deviations.md#ppc64-red-zone-cfa-sysv-powerpc64-elfv1-3513)
+reads the back chain at r1. It checks the alignment and minimum frame
+size, then subtracts the fixed frame size to recover r31. This also works
+after a dynamic stack allocation. The DWARF row still locates the saved
+LR at CFA+16 and restores the other registers. A readable spill takes
+precedence. An explicit accessor stop leaves the step retriable.
+
+In `ld64.so.2`, a wrapper can save LR and allocate 48 bytes while leaving
+r31 unchanged. After the wrapper unwinds, the original spill lies 56 bytes
+below the current r1. The cursor tracks that spill through r1-based DWARF
+rows that preserve r31. When a later row needs r31, the cursor reads the
+back chain at the current r1. An explicit new save ends this tracking even
+if it names the same address.
+
+Whole-file comparisons with `diff-remote-perf.sh` can show additional
+frames in reunwind. Pinned native libunwind can lose the entire loader
+chain when r1−8 is unavailable, or skip a caller in a linkage stub.
+The [PPC64 C fixture](../tests/c-abi/test_ppc64_remote.c) checks both
+behaviours against the native reference and repeats the loader walk
+with the missing word supplied.
+
+The synthetic perf test builds [a small loader example](../tests/perf/ppc64_red_zone.S)
+in both byte orders. It expects `loader_leaf → loader_call → _start` for
+the direct call and `loader_leaf → loader_wrapper → loader_call → _start`
+through a 48-byte wrapper. A cyclic back chain or a malformed wrapper row
+that claims a fresh r31 save at the leaf's spill address must stop the
+walk at `loader_call` and keep all known frames.
+
 ## s390x
 
 On x86-64, `./scripts/verify-remote.sh s390x` checks the 34 foreign exports

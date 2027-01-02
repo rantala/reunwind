@@ -267,7 +267,11 @@ impl Cursor {
             }
         }
         let pc = current.read(ra)?;
-        self.advance_without_info(next, pc, sp)
+        // A load of r31 that is still pending reads below the sampled SP.
+        let leaf_r31 = next[31] == Loc::Mem(sp.wrapping_sub(8));
+        let stepped = self.advance_without_info(next, pc, sp)?;
+        self.leaf_r31 = leaf_r31;
+        Ok(stepped)
     }
 }
 

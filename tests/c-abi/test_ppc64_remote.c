@@ -8,6 +8,8 @@
    frames, ELFv2 global entries, PLT queries and indirect calls, GPR, FPR
    and vector save and restore helpers and Linux signal recovery at each
    trampoline instruction with and without bctrl (`ppc64-sigtramp`).
+   Exercise `ppc64-red-zone-cfa` with and without the loader leaf's saved
+   r31, both directly and across a wrapper that preserves r31.
    Check `ppc64-step-retry`, `ppc64-gpr-helpers`, `ppc64-global-entry`, `ppc64-linkage`,
    `remote-dyn-cursor-proc-info`, `remote-resume-errors`, `misaligned-ip`
    and the remote resume callback at a zero IP.
@@ -46,9 +48,9 @@ extern int UNW_OBJ(get_func_addr)(unw_addr_space_t, unw_word_t, unw_word_t *, vo
 #define GP (SP + 128 + 232)
 
 struct sample {
-    int big, old_kernel, r12_error, preceding_return;
+    int big, old_kernel, r12_error, preceding_return, spill_error, wrapped;
     unsigned char eh[64];
-    unw_word_t regs[UNW_REG_IP + 1], stop, chain, last;
+    unw_word_t regs[UNW_REG_IP + 1], stop, chain, last, spill, spill_addr;
     const uint32_t *insns;
     size_t count;
     double fp;
@@ -107,15 +109,21 @@ static int mem(unw_addr_space_t as, unw_word_t addr, unw_word_t *v, int write, v
         *v = 0;
     else if (addr == GP + 36 * 8)
         *v = CALLER;
-    else if (addr == SP)
+    else if (s->wrapped && addr == SP)
+        *v = SP + 32;
+    else if (s->wrapped && addr == SP + 48)
+        *v = CODE + 20;
+    else if (addr == SP || (s->wrapped && addr == SP + 32))
         *v = s->chain;
     else if (addr == SP + 16)
         *v = CODE + 40;
     else if (addr == SP + (s->big ? 40 : 24))
         *v = 0x2222;
-    else if (addr == SP - 8)
-        *v = 0x5555;
-    else if (addr == SP + 56)
+    else if (addr == s->spill_addr) {
+        /* Linux perf __libunwind__access_mem clears an unsampled word. */
+        *v = s->spill_error ? 0 : s->spill;
+        return s->spill_error;
+    } else if (addr == SP + 56 || (addr == SP + 48 && !s->wrapped))
         *v = 0x1234;
     else if (addr == SP + 80)
         *v = CALLER;
@@ -577,6 +585,103 @@ static void linkage(unw_addr_space_t as, struct sample *s, int pinned)
     s->count = 0;
 }
 
+/* A frameless loader leaf spills r31 below SP and PERF_SAMPLE_STACK_USER.
+   It is at SP-8, or lower if the function also saves FPRs (ELFv2 §2.2.2).
+   The r31-based frame has 32 bytes of fixed storage. The next 32 bytes
+   are either dynamic space or a wrapper's frame with its own LR save.
+   PowerPC64 ELFv1 §§3.2.2, 3.5.13 and DWARF 5 §6.4.2. */
+static void red_zone(const unw_accessors_t *acc, int order, struct sample *s, int pinned,
+                     int wrapped, int fprs)
+{
+    /* A fresh address space, because the FDE at CODE changes. */
+    unw_addr_space_t as = unw_create_addr_space((unw_accessors_t *)acc, order);
+    assert(as);
+    /* Factored CFA offsets of r31 in the leaf and in the r31-based frame. */
+    const unsigned char leaf = fprs ? 4 : 1, outer = fprs && !wrapped ? 2 : 1;
+    /* DWARF 5 §6.4.2. Three rows with data alignment -8. */
+    const unsigned char rules[] = {
+        /* leaf: def_cfa r1,0 (or r12 as in a stack clash probe loop),
+           offset r31,-8 or -32 */
+        0x0c,fprs ? 12 : 1,0, 0x9f,leaf,
+        0x48, 0x08,31, 0x0c,1,32,     /* +8: same_value r31, def_cfa r1,32 */
+        0x11,65,0x7e,                 /* offset_extended_sf LR,16 */
+        0x48, 0x0c,31,32, 0x9f,outer, /* +16: def_cfa r31,32, offset r31,-8 or -16 */
+    };
+    put32(s, 20, 36); /* LSB Core §10.6.1: FDE length with padding. */
+    memset(s->eh + 37, 0, sizeof(s->eh) - 37);
+    memcpy(s->eh + 37, rules, sizeof(rules));
+    s->wrapped = wrapped;
+    s->spill_error = 0;
+    s->regs[UNW_REG_IP] = CODE;
+    s->regs[UNW_PPC64_LR] = CODE + (wrapped ? 12 : 20);
+    s->regs[UNW_PPC64_R12] = SP;
+    s->regs[UNW_PPC64_R31] = 0x71; /* overwritten by the leaf */
+    s->spill = SP + 32;
+    s->spill_addr = SP - 8 * leaf;
+    unw_cursor_t c;
+    assert(unw_init_remote(&c, as, s) == 0);
+    assert(unw_step(&c) == 1 && get(&c, UNW_REG_IP) == s->regs[UNW_PPC64_LR]);
+    assert(get(&c, UNW_REG_SP) == SP);
+    if (wrapped)
+        assert(unw_step(&c) == 1 && get(&c, UNW_REG_IP) == CODE + 20);
+    const unw_word_t frame_sp = SP + (wrapped ? 32 : 0);
+    assert(get(&c, UNW_REG_SP) == frame_sp);
+    unw_cursor_t caller = c;
+    /* Complete memory takes precedence over the back chain. */
+    s->chain = 0;
+    assert(unw_step(&c) == 1 && get(&c, UNW_REG_IP) == CALLER);
+    assert(get(&c, UNW_REG_SP) == SP + 64 && get(&c, UNW_PPC64_R31) == 0x1234);
+
+    s->chain = SP + 64;
+    s->spill_error = 1;
+    c = caller;
+    if (pinned) {
+        assert(unw_step(&c) < 0);
+        unw_destroy_addr_space(as);
+        return;
+    }
+    void *row = NULL;
+    assert(unw_reg_states_iterate(&c, copy_row, &row) == 0 && row);
+    s->spill_error = -UNW_EINVAL;
+    assert(unw_step(&c) == -UNW_EINVAL && get(&c, UNW_REG_IP) == CODE + 20);
+    s->spill_error = 1;
+    /* A stopped read must never trigger a different recovery path. */
+    const unw_word_t stops[] = {s->spill_addr, frame_sp, SP + 80};
+    for (size_t i = 0; i < sizeof(stops) / sizeof(*stops); i++) {
+        s->stop = stops[i];
+        assert(unw_step(&c) == -UNW_ESTOPUNWIND);
+        assert(get(&c, UNW_REG_IP) == CODE + 20 && get(&c, UNW_REG_SP) == frame_sp);
+    }
+    s->stop = 0;
+    /* Reject a cyclic, undersized, unaligned or wrapping frame. */
+    const unw_word_t invalid[] = {frame_sp, frame_sp + 16, frame_sp + 40, UINT64_MAX - 15};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(*invalid); i++) {
+        s->chain = invalid[i];
+        assert(unw_step(&c) == 0 && get(&c, UNW_REG_IP) == CODE + 20);
+    }
+    s->chain = SP + 64;
+    assert(unw_step(&c) == 1 && get(&c, UNW_REG_IP) == CALLER);
+    assert(get(&c, UNW_REG_SP) == SP + 64 && get(&c, UNW_PPC64_R31) == 0x1234);
+    assert(unw_apply_reg_state(&caller, row) == 1);
+    free(row);
+    assert(get(&caller, UNW_REG_IP) == CALLER && get(&caller, UNW_REG_SP) == SP + 64);
+    assert(get(&caller, UNW_PPC64_R31) == 0x1234);
+    if (!wrapped && !fprs) {
+        /* The same spill is pending in _restgpr0_30 at ld r31,-8(r1). */
+        s->insns = restore30;
+        s->count = sizeof(restore30) / sizeof(*restore30);
+        s->regs[UNW_REG_IP] = HELPER + 8;
+        s->regs[0] = CODE + 20;
+        assert(unw_init_remote(&c, as, s) == 0);
+        assert(unw_step(&c) == 1 && get(&c, UNW_REG_IP) == CODE + 20);
+        assert(unw_step(&c) == 1 && get(&c, UNW_REG_IP) == CALLER);
+        assert(get(&c, UNW_REG_SP) == SP + 64 && get(&c, UNW_PPC64_R31) == 0x1234);
+        s->insns = NULL;
+        s->count = 0;
+    }
+    unw_destroy_addr_space(as);
+}
+
 /* Linux sigtramp64.S: bctrl; addi r1,r1,128; li r0,172; sc.
    Only the handler's return address is a positive signal query. */
 static void signal_walk(unw_addr_space_t as, struct sample *s, int pinned)
@@ -631,7 +736,7 @@ static void check(int order, int pinned)
        CIE: CFA=r1, RA=LR. After mflr r0, LR is in r0. After std r0,16(r1)
        it is at CFA+16 (offset_extended_sf). Then allocate 64 and spill r31. */
     struct sample s = {
-        .big = order == BIG_ENDIAN, .chain = SP + 64,
+        .big = order == BIG_ENDIAN, .chain = SP + 64, .spill = 0x5555, .spill_addr = SP - 8,
         .regs = {[UNW_REG_SP] = SP, [UNW_PPC64_LR] = CODE + 96, [0] = CODE + 100},
         .eh = {[8] = 1,'z','R',0, 1,0x78,65,1, 0x1b,0x0c,1,0,
                [36] = 0,0x44,0x09,65,0,0x44,0x11,65,0x7e,0x44,0x0e,64,0x9f,1},
@@ -731,6 +836,8 @@ static void check(int order, int pinned)
     helpers(as, &s, pinned);
     linkage(as, &s, pinned);
     unw_destroy_addr_space(as);
+    for (int i = 0; i < 4; i++)
+        red_zone(&acc, order, &s, pinned, i & 1, i >> 1);
 }
 
 int main(int argc, char **argv)

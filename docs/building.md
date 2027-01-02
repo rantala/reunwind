@@ -155,6 +155,11 @@ scripts/bench-crates.py --cpu 0 --compare /tmp/baseline.json
 scripts/bench-crates.py --cpu 0 --baseline-rev origin/master
 ```
 
+Pass `--markdown` to emit GitHub-flavored Markdown tables suitable for
+`$GITHUB_STEP_SUMMARY`. The [benchmarks workflow](../.github/workflows/benchmarks.yml)
+runs weekly snapshots on x86-64 and AArch64 (and supports manual
+`workflow_dispatch` A/B comparisons via `baseline_rev`).
+
 ### Format and lint shell scripts and workflows
 
 Format shell scripts with [shfmt](https://github.com/mvdan/sh) 3.15.0 (four-space

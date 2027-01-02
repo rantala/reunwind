@@ -271,8 +271,29 @@ def fmt_ns(ns: float) -> str:
     return f"{ns / 1_000_000.0:.2f} ms"
 
 
-def print_snapshot(snapshot: dict) -> None:
+def md_cell(value: object) -> str:
+    return str(value).replace("|", r"\|")
+
+
+def print_snapshot(snapshot: dict, markdown: bool = False) -> None:
     results = snapshot["results"]
+    if markdown:
+        print(
+            f"### Crate benchmarks (`{md_cell(snapshot['arch'])}`, "
+            f"`{md_cell(snapshot['git_rev'])}`)\n"
+        )
+        print(f"- CPU: `{md_cell(snapshot['cpu_model'])}`")
+        print(f"- Compiler: `{md_cell(snapshot['rustc'])}`\n")
+        print("| Benchmark | Median | MAD | 95% CI |")
+        print("| --- | ---: | ---: | ---: |")
+        for key in sorted(results):
+            e = results[key]
+            ci = f"[{fmt_ns(e['ci_low_ns'])}, {fmt_ns(e['ci_high_ns'])}]"
+            print(
+                f"| `{md_cell(key)}` | `{fmt_ns(e['median_ns'])}` "
+                f"| `{fmt_ns(e['mad_ns'])}` | `{ci}` |"
+            )
+        return
     print(f"# rev={snapshot['git_rev']} arch={snapshot['arch']} cpu={snapshot['cpu_model']}")
     print(f"{'benchmark':<62} {'median':>11} {'mad':>10} {'95% CI':>25}")
     for key in sorted(results):
@@ -288,6 +309,7 @@ def compare_snapshots(
     current: dict,
     threshold_pct: float,
     min_delta_ns: float,
+    markdown: bool = False,
 ) -> int:
     base_res = baseline["results"]
     cur_res = current["results"]
@@ -295,11 +317,22 @@ def compare_snapshots(
     if not keys:
         print("No overlapping benchmarks between baseline and current.", file=sys.stderr)
         return 1
-    print(
-        f"# baseline={baseline.get('git_rev', '?')} vs current={current.get('git_rev', '?')} "
-        f"(threshold={threshold_pct:.1f}% min={min_delta_ns:.2f} ns)"
-    )
-    print(f"{'benchmark':<60} {'baseline':>10} {'current':>10} {'delta':>8}  status")
+    if markdown:
+        print(f"### Crate benchmark comparison (`{md_cell(current.get('arch', '?'))}`)\n")
+        print(
+            f"- Baseline: `{md_cell(baseline.get('git_rev', '?'))}` vs "
+            f"current: `{md_cell(current.get('git_rev', '?'))}` "
+            f"(threshold `{threshold_pct:.1f}%`, min `{min_delta_ns:.2f} ns`)"
+        )
+        print(f"- CPU: `{md_cell(current.get('cpu_model', '?'))}`\n")
+        print("| Benchmark | Baseline | Current | Delta | Status |")
+        print("| --- | ---: | ---: | ---: | --- |")
+    else:
+        print(
+            f"# baseline={baseline.get('git_rev', '?')} vs current={current.get('git_rev', '?')} "
+            f"(threshold={threshold_pct:.1f}% min={min_delta_ns:.2f} ns)"
+        )
+        print(f"{'benchmark':<60} {'baseline':>10} {'current':>10} {'delta':>8}  status")
     regressions = 0
     for key in keys:
         b_ns = float(base_res[key]["median_ns"])
@@ -312,9 +345,15 @@ def compare_snapshots(
             regressions += 1
         elif pct < -threshold_pct and -diff_ns >= min_delta_ns:
             status = "faster"
-        print(
-            f"{key:<60} {fmt_ns(b_ns):>10} {fmt_ns(c_ns):>10} {pct:+7.1f}%  {status}"
-        )
+        if markdown:
+            print(
+                f"| `{md_cell(key)}` | `{fmt_ns(b_ns)}` | `{fmt_ns(c_ns)}` "
+                f"| `{pct:+0.1f}%` | `{status}` |"
+            )
+        else:
+            print(
+                f"{key:<60} {fmt_ns(b_ns):>10} {fmt_ns(c_ns):>10} {pct:+7.1f}%  {status}"
+            )
     if regressions:
         print(f"\nFAIL: {regressions} benchmark regression(s) detected.", file=sys.stderr)
         return 1
@@ -393,6 +432,11 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=1.0,
         help="minimum absolute timing increase in ns to fail (default: 1.0)",
+    )
+    parser.add_argument(
+        "--markdown",
+        action="store_true",
+        help="emit snapshot or comparison output as a GitHub-flavored Markdown table",
     )
     parser.add_argument("--target-dir", type=Path, help="CARGO_TARGET_DIR for current build")
     return parser.parse_args()
@@ -483,7 +527,11 @@ def main() -> int:
     if args.compare:
         baseline = json.loads(args.compare.read_text())
         return compare_snapshots(
-            baseline, current, args.threshold, args.min_delta_ns
+            baseline,
+            current,
+            args.threshold,
+            args.min_delta_ns,
+            markdown=args.markdown,
         )
     if args.baseline_rev:
         try:
@@ -492,9 +540,13 @@ def main() -> int:
             print(f"error: {exc}", file=sys.stderr)
             return 1
         return compare_snapshots(
-            baseline, current, args.threshold, args.min_delta_ns
+            baseline,
+            current,
+            args.threshold,
+            args.min_delta_ns,
+            markdown=args.markdown,
         )
-    print_snapshot(current)
+    print_snapshot(current, markdown=args.markdown)
     return 0
 
 

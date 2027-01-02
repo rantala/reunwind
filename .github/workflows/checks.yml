@@ -44,6 +44,8 @@ jobs:
         run: shfmt -i 4 -ci -d scripts/*.sh
       - name: Look for errors in the scripts
         run: shellcheck --severity=error scripts/*.sh
+      - name: Check Python benchmark driver syntax
+        run: PYTHONPYCACHEPREFIX="$RUNNER_TEMP/pycache" python3 -m py_compile scripts/bench-crates.py
       - name: Check the workflows
         env:
           SHELLCHECK_OPTS: --severity=warning

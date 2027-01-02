@@ -75,7 +75,8 @@ checks after staging the libraries, run
 REUNWIND_MOLD=/path/to/mold ./scripts/diff-test.sh
 ```
 
-The Ubuntu 26.04 CI job runs this check with mold 3.2.0 and glibc 2.43.
+The Ubuntu 26.04 ABI and upstream drift jobs run this check with glibc 2.43.
+Both use [the same checksum-verified mold 3.2.0 release](../scripts/install-ci-mold.sh).
 The fixture samples every `.plt` entry after the resolver in two non-PIE
 executables. It checks each instruction in both ordinary entries and the
 canonical entry for `getpid`, whose address the fixture takes. In the

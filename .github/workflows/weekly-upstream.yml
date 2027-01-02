@@ -322,7 +322,7 @@ jobs:
 
   upstream-libunwind:
     name: Upstream libunwind drift watch
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -335,6 +335,8 @@ jobs:
           rustup toolchain install stable --profile minimal
           sudo apt-get update
           sudo apt-get install -y abigail-tools lld meson ninja-build
+      - name: Install mold for live PLT checks on glibc 2.43
+        run: ./scripts/install-ci-mold.sh
       - name: Check upstream libunwind public surface and differential
         run: ./scripts/check-upstream-libunwind.sh --out "$RUNNER_TEMP/upstream-libunwind" --summary "$GITHUB_STEP_SUMMARY"
       - name: Upload drift reports

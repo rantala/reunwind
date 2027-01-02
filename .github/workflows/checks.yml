@@ -79,13 +79,7 @@ jobs:
           sudo apt-get install -y abigail-tools gdb lld meson ninja-build
       - name: Install mold for live PLT checks on glibc 2.43
         if: matrix.live_mold
-        run: |
-          archive="$RUNNER_TEMP/mold.tar.gz"
-          curl -fsSL --retry 3 -o "$archive" \
-              https://github.com/rui314/mold/releases/download/v3.2.0/mold-3.2.0-x86_64-linux.tar.gz
-          echo "3174680d11e98014a3e40f4c9e7746bdb895154762d711d017cf55fd2e5ca02d  $archive" | sha256sum -c
-          tar -xzf "$archive" -C "$RUNNER_TEMP" mold-3.2.0-x86_64-linux/bin
-          echo "REUNWIND_MOLD=$RUNNER_TEMP/mold-3.2.0-x86_64-linux/bin/mold" >>"$GITHUB_ENV"
+        run: ./scripts/install-ci-mold.sh
       - name: Build the pinned reference libraries
         run: |
           meson setup target/ci-reference vendor/libunwind -Ddocumentation=disabled -Ddebug_frame=enabled -Dptrace=enabled -Dcoredump=enabled

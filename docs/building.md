@@ -628,7 +628,11 @@ Weekly scheduled runs are staggered across Saturday through Monday:
     `coredump-records --live`
   - clean-room upstream libunwind drift via
     [check-upstream-libunwind.sh](../scripts/check-upstream-libunwind.sh),
-    comparing only `include/api/`, `src/abi/`, `tests/`, and `doc/`
+    comparing only `include/api/`, `src/abi/`, `tests/`, and `doc/`.
+    The script fetches the selected revision with its history to count
+    commits since the pin. Set `UPSTREAM_DIR` to use an existing checkout
+    without fetching. If the pin's ancestry cannot be established, the
+    report compares the two trees directly.
   - Rust `beta` Clippy, tests, docs, and release signal-stack smoke tests on
     `beta` and `nightly`, plus FreeBSD Tier-3 nightly Clippy checks
   - `cargo audit` on both lockfiles, an unlocked `cargo update` check, and a

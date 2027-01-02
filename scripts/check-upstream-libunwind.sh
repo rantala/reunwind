@@ -93,7 +93,9 @@ else
     up="$work/upstream"
     git init -q "$up"
     git -C "$up" remote add origin "$upstream_url"
-    git -C "$up" fetch -q --depth 1 origin "$upstream_ref"
+    # Fetch the selected tip with its ancestry so the count stays accurate
+    # even when many commits separate it from the pin.
+    git -C "$up" fetch -q --no-tags origin "$upstream_ref"
     git -C "$up" checkout -q FETCH_HEAD
 fi
 
@@ -107,9 +109,6 @@ if [[ $up_sha == "$pin_sha" ]]; then
     printf 'Upstream matches pinned commit %s (%s).\n' "${pin_sha:0:12}" "$up_date" >"$surface_log"
     record "Upstream revision" "PASS" "At pin \`${pin_sha:0:12}\` ($up_date)"
 else
-    if ! git -C "$up" cat-file -e "${pin_sha}^{commit}" 2>/dev/null; then
-        git -C "$up" fetch -q --depth 100 origin "$pin_sha" 2>/dev/null || true
-    fi
     if git -C "$up" merge-base --is-ancestor "$pin_sha" HEAD 2>/dev/null; then
         count=$(git -C "$up" rev-list --count "$pin_sha..HEAD")
         {
@@ -122,13 +121,13 @@ else
     else
         {
             printf 'Pin:      %s\n' "$pin_sha"
-            printf 'Upstream: %s (%s, pin not an ancestor in shallow history)\n\n' "$up_sha" "$up_date"
+            printf 'Upstream: %s (%s, pin ancestry unconfirmed)\n\n' "$up_sha" "$up_date"
             printf 'Public surface tree differences (include/api, src/abi, tests, doc):\n'
             for dir in "${public_dirs[@]}"; do
                 diff -rq "$root/vendor/libunwind/$dir" "$up/$dir" || true
             done
         } >"$surface_log"
-        record "Upstream revision" "WARN" "Moved \`${pin_sha:0:12}\` -> \`${up_sha:0:12}\` ($up_date, shallow diff)"
+        record "Upstream revision" "WARN" "Moved \`${pin_sha:0:12}\` -> \`${up_sha:0:12}\` ($up_date, tree comparison)"
     fi
 fi
 

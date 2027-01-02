@@ -232,6 +232,14 @@ Update the active SVE state too. There is none if the regset holds only the FPSI
 
 Code: `crates/libunwind-ptrace-cabi/src/freebsd.rs`, `crates/libunwind-ptrace-cabi/src/linux.rs`, `crates/reunwind-ptrace/src/native/aarch64.rs`, `crates/reunwind-ptrace/src/sve.rs`
 
+## `ptrace-syscall-restart` (unw_resume man page)
+
+Cancel pending Linux syscall restart on x86-64, i386, LoongArch64 and s390x when a register write changed the PC before _UPT_resume continues the tracee. libunwind leaves the kernel's restart state armed, so resuming out of an interrupted syscall rewinds the target PC by one syscall instruction and overwrites the return register. On s390x, clearing NT_S390_SYSTEM_CALL cancels restart at signal-delivery and PTRACE_ATTACH stops (after arch_do_signal_or_restart snapshots thread.system_call; PTRACE_SYSCALL exit stops precede that snapshot and expose no regset for PIF_SYSCALL).
+
+**Why:** Linux x86, LoongArch and s390 apply -ERESTART* adjustments after ptrace stop without comparing the resumed PC, and libunwind's _UPT_resume ([commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885)) issues PTRACE_CONT directly.
+
+Code: `crates/libunwind-ptrace-cabi/src/linux.rs`, `crates/reunwind-ptrace/src/lib.rs`
+
 ## `setjmp-extended-frame` (libunwind-setjmp man page)
 
 libunwind accepts only a frame whose stack pointer still equals the saved one, and aborts otherwise. Accept a frame that has grown since setjmp, so a jump past alloca works as with the C library's longjmp.

@@ -244,7 +244,7 @@ pub(crate) unsafe fn transfer(
 // reverse. FreeBSD's `set_regs` in sys/arm/arm/machdep_kdb.c takes only the condition flags of
 // the new CPSR.
 #[cfg(target_arch = "arm")]
-pub(crate) fn select_instruction_set(handle: &mut Handle) -> bool {
+pub(crate) fn prepare_resume(handle: &mut Handle) -> bool {
     let Some(write) = handle.pc_write else {
         return true;
     };

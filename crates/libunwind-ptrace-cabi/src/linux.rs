@@ -362,19 +362,35 @@ pub(crate) unsafe fn transfer(
         }
         _ => input,
     };
-    #[cfg(target_arch = "arm")]
-    let old_pc = (!fp && reg == native::PC).then(|| [field[0], field[1], field[2], field[3]]);
+    #[cfg(any(
+        target_arch = "arm",
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "loongarch64",
+        target_arch = "s390x"
+    ))]
+    let old_pc = if !fp && reg == native::PC {
+        field.first_chunk::<{ size_of::<PcWord>() }>().copied()
+    } else {
+        None
+    };
     field.copy_from_slice(input);
     // SAFETY: io retains the length reported by GETREGSET.
     if unsafe { libc::ptrace(libc::PTRACE_SETREGSET as _, pid, slot.note, &raw mut io) } == 0 {
-        #[cfg(target_arch = "arm")]
+        #[cfg(any(
+            target_arch = "arm",
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "loongarch64",
+            target_arch = "s390x"
+        ))]
         if let Some(old) = old_pc {
             // SAFETY: value holds the word that was just written, and arg is live.
             unsafe {
                 let write = &mut (*arg.cast::<Handle>()).pc_write;
                 *write = Some(native::PcWrite {
-                    original: write.map_or(u32::from_ne_bytes(old), |write| write.original),
-                    written: value.cast::<u32>().read_unaligned(),
+                    original: write.map_or(PcWord::from_ne_bytes(old), |write| write.original),
+                    written: value.cast::<PcWord>().read_unaligned(),
                 });
             }
         }
@@ -417,16 +433,45 @@ pub(crate) fn read_extended(pid: c_int, register: ExtendedRegister) -> Option<u6
     )
 }
 
+#[cfg(any(target_arch = "arm", target_arch = "x86"))]
+type PcWord = u32;
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "loongarch64",
+    target_arch = "s390x"
+))]
+type PcWord = u64;
+
 // DEVIATION(arm-ptrace-instruction-set, AAPCS32 §6.3): Continue in the instruction set that bit 0
 // of the written PC selects, as an interworking return does.
 // Why: libunwind (commit 80cf9885) leaves CPSR.T alone, so Thumb code runs as Arm code or the
 // reverse.
-#[cfg(target_arch = "arm")]
-pub(crate) fn select_instruction_set(handle: &mut Handle) -> bool {
+//
+// DEVIATION(ptrace-syscall-restart, unw_resume man page): Cancel pending Linux
+// syscall restart on x86-64, i386, LoongArch64 and s390x when a register write
+// changed the PC before _UPT_resume continues the tracee. libunwind leaves the
+// kernel's restart state armed, so resuming out of an interrupted syscall rewinds
+// the target PC by one syscall instruction and overwrites the return register.
+// On s390x, clearing NT_S390_SYSTEM_CALL cancels restart at signal-delivery and
+// PTRACE_ATTACH stops (after arch_do_signal_or_restart snapshots
+// thread.system_call; PTRACE_SYSCALL exit stops precede that snapshot and expose
+// no regset for PIF_SYSCALL).
+// Why: Linux x86, LoongArch and s390 apply -ERESTART* adjustments after ptrace
+// stop without comparing the resumed PC, and libunwind's _UPT_resume (commit
+// 80cf9885) issues PTRACE_CONT directly.
+#[cfg(any(
+    target_arch = "arm",
+    target_arch = "x86_64",
+    target_arch = "x86",
+    target_arch = "loongarch64",
+    target_arch = "s390x"
+))]
+pub(crate) fn prepare_resume(handle: &mut Handle) -> bool {
     let Some(write) = handle.pc_write else {
         return true;
     };
-    let mut registers = [0u32; native::GREG_SIZE / 4];
+    let mut registers: [PcWord; native::GREG_SIZE / size_of::<PcWord>()] =
+        [0; native::GREG_SIZE / size_of::<PcWord>()];
     let mut io = libc::iovec {
         iov_base: registers.as_mut_ptr().cast(),
         iov_len: native::GREG_SIZE,
@@ -434,14 +479,68 @@ pub(crate) fn select_instruction_set(handle: &mut Handle) -> bool {
     let note = reunwind_ptrace_backend::NT_PRSTATUS;
     // SAFETY: io describes the writable registers.
     let rc = unsafe { libc::ptrace(libc::PTRACE_GETREGSET as _, handle.pid, note, &raw mut io) };
-    if rc != 0 || io.iov_len != native::GREG_SIZE {
+    if rc != 0 {
         return false;
     }
-    if write.select_instruction_set(&mut registers) {
+    if io.iov_len != native::GREG_SIZE {
+        handle.pc_write = None;
+        return true;
+    }
+    #[cfg(target_arch = "arm")]
+    let update = write.select_instruction_set(&mut registers);
+    #[cfg(target_arch = "x86_64")]
+    let update = reunwind_ptrace_backend::cancel_x86_64_restart(write, &mut registers);
+    #[cfg(target_arch = "x86")]
+    let update = reunwind_ptrace_backend::cancel_x86_restart(write, &mut registers);
+    #[cfg(target_arch = "loongarch64")]
+    let update = reunwind_ptrace_backend::cancel_loongarch64_restart(write, &mut registers);
+    #[cfg(target_arch = "s390x")]
+    let update = false;
+    if update {
         // SAFETY: io describes the initialized registers.
         if unsafe { libc::ptrace(libc::PTRACE_SETREGSET as _, handle.pid, note, &raw mut io) } != 0
         {
             return false;
+        }
+    }
+    #[cfg(target_arch = "s390x")]
+    if reunwind_ptrace_backend::s390x_pc_changed(write, &registers) {
+        let mut syscall = [0u8; size_of::<u32>()];
+        let mut sys_io = libc::iovec {
+            iov_base: syscall.as_mut_ptr().cast(),
+            iov_len: syscall.len(),
+        };
+        let sys_note = reunwind_ptrace_backend::NT_S390_SYSTEM_CALL;
+        // SAFETY: sys_io describes the 4-byte NT_S390_SYSTEM_CALL buffer.
+        let rc = unsafe {
+            libc::ptrace(
+                libc::PTRACE_GETREGSET as _,
+                handle.pid,
+                sys_note,
+                &raw mut sys_io,
+            )
+        };
+        if rc != 0 || sys_io.iov_len != syscall.len() {
+            return false;
+        }
+        if u32::from_ne_bytes(syscall) != 0 {
+            let mut zero = 0u32.to_ne_bytes();
+            let mut zero_io = libc::iovec {
+                iov_base: zero.as_mut_ptr().cast(),
+                iov_len: zero.len(),
+            };
+            // SAFETY: zero_io describes the initialized 4-byte zero value.
+            if unsafe {
+                libc::ptrace(
+                    libc::PTRACE_SETREGSET as _,
+                    handle.pid,
+                    sys_note,
+                    &raw mut zero_io,
+                )
+            } != 0
+            {
+                return false;
+            }
         }
     }
     handle.pc_write = None;

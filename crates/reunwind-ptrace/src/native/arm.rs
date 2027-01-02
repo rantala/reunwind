@@ -46,13 +46,7 @@ const CPSR_T: u32 = 1 << 5;
 const CPSR_IT: u32 = 0x0600_fc00;
 
 /// Writes to the PC since the tracee last resumed.
-#[derive(Clone, Copy, Debug)]
-pub struct PcWrite {
-    /// The PC before the first write.
-    pub original: u32,
-    /// The PC from the last write.
-    pub written: u32,
-}
+pub type PcWrite = crate::PcWrite<u32>;
 
 impl PcWrite {
     /// Move bit 0 of a written PC to CPSR.T, as an interworking return does (AAPCS32 §6.3).
@@ -61,7 +55,7 @@ impl PcWrite {
         let pc = registers[PC as usize];
         // The kernel reports a Thumb PC without bit 0. Restoring that value must keep the
         // state, and so must a PC that someone wrote without the accessors.
-        if pc != self.written || pc == self.original {
+        if !self.changed_pc(pc) {
             return false;
         }
         registers[PC as usize] = pc & !1;

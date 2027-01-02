@@ -138,9 +138,206 @@ pub enum Register {
     Slot(Slot),
 }
 
+/// Writes to the PC since the tracee last resumed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PcWrite<W = usize> {
+    /// The PC before the first write.
+    pub original: W,
+    /// The PC from the last write.
+    pub written: W,
+}
+
+impl<W: Copy + Eq> PcWrite<W> {
+    /// Whether the tracee's current PC reflects an active change made through the accessors.
+    pub fn changed_pc(self, current: W) -> bool {
+        current == self.written && current != self.original
+    }
+}
+
+/// Linux UAPI `linux/elf.h`: s390 system call restart data regset.
+pub const NT_S390_SYSTEM_CALL: usize = 0x307;
+
+// DEVIATION(ptrace-syscall-restart, unw_resume man page): Architecture helpers
+// for _UPT_resume pending syscall restart cancellation.
+/// Cancel a pending x86-64 syscall restart if `write` changed `ip` (Linux UAPI
+/// `asm/user_64.h`: `orig_ax` at word 15, `ip` at word 16; `arch/x86/kernel/signal.c`).
+pub fn cancel_x86_64_restart(write: PcWrite<u64>, regs: &mut [u64; 27]) -> bool {
+    if write.changed_pc(regs[16]) && regs[15] != u64::MAX {
+        regs[15] = u64::MAX;
+        true
+    } else {
+        false
+    }
+}
+
+/// Cancel a pending i386 syscall restart if `write` changed `ip` (Linux UAPI
+/// `asm/user_32.h`: `orig_ax` at word 11, `ip` at word 12; `arch/x86/kernel/signal.c`).
+pub fn cancel_x86_restart(write: PcWrite<u32>, regs: &mut [u32; 17]) -> bool {
+    if write.changed_pc(regs[12]) && regs[11] != u32::MAX {
+        regs[11] = u32::MAX;
+        true
+    } else {
+        false
+    }
+}
+
+/// Cancel a pending LoongArch64 syscall restart if `write` changed `csr_era` (Linux UAPI
+/// `arch/loongarch/include/uapi/asm/ptrace.h`: `regs[0]` at word 0, `csr_era` at word 33;
+/// `arch/loongarch/kernel/signal.c`).
+pub fn cancel_loongarch64_restart(write: PcWrite<u64>, regs: &mut [u64; 45]) -> bool {
+    if write.changed_pc(regs[33]) && regs[0] != 0 {
+        regs[0] = 0;
+        true
+    } else {
+        false
+    }
+}
+
+/// Whether `write` changed s390x `psw.addr` (Linux UAPI
+/// `arch/s390/include/uapi/asm/ptrace.h`: `psw.addr` at word 1).
+pub fn s390x_pc_changed(write: PcWrite<u64>, regs: &[u64; 27]) -> bool {
+    write.changed_pc(regs[1])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancel_syscall_restart_helpers() {
+        // x86-64: orig_ax=15, ip=16.
+        let mut x64 = [0u64; 27];
+        x64[15] = 0;
+        x64[16] = 0x2000;
+        assert!(!cancel_x86_64_restart(
+            PcWrite {
+                original: 0x2000,
+                written: 0x2000,
+            },
+            &mut x64
+        ));
+        assert_eq!(x64[15], 0);
+        assert!(!cancel_x86_64_restart(
+            PcWrite {
+                original: 0x1000,
+                written: 0x3000,
+            },
+            &mut x64
+        ));
+        assert_eq!(x64[15], 0);
+        assert!(cancel_x86_64_restart(
+            PcWrite {
+                original: 0x1000,
+                written: 0x2000,
+            },
+            &mut x64
+        ));
+        assert_eq!(x64[15], u64::MAX);
+        assert!(!cancel_x86_64_restart(
+            PcWrite {
+                original: 0x1000,
+                written: 0x2000,
+            },
+            &mut x64
+        ));
+
+        // i386: orig_ax=11, ip=12.
+        let mut x86 = [0u32; 17];
+        x86[11] = 3;
+        x86[12] = 0x2000;
+        assert!(!cancel_x86_restart(
+            PcWrite {
+                original: 0x2000,
+                written: 0x2000,
+            },
+            &mut x86
+        ));
+        assert_eq!(x86[11], 3);
+        assert!(!cancel_x86_restart(
+            PcWrite {
+                original: 0x1000,
+                written: 0x3000,
+            },
+            &mut x86
+        ));
+        assert_eq!(x86[11], 3);
+        assert!(cancel_x86_restart(
+            PcWrite {
+                original: 0x1000,
+                written: 0x2000,
+            },
+            &mut x86
+        ));
+        assert_eq!(x86[11], u32::MAX);
+        assert!(!cancel_x86_restart(
+            PcWrite {
+                original: 0x1000,
+                written: 0x2000,
+            },
+            &mut x86
+        ));
+
+        // LoongArch64: regs[0]=0, csr_era=33.
+        let mut la = [0u64; 45];
+        la[0] = 1;
+        la[33] = 0x2000;
+        assert!(!cancel_loongarch64_restart(
+            PcWrite {
+                original: 0x2000,
+                written: 0x2000,
+            },
+            &mut la
+        ));
+        assert_eq!(la[0], 1);
+        assert!(!cancel_loongarch64_restart(
+            PcWrite {
+                original: 0x1000,
+                written: 0x3000,
+            },
+            &mut la
+        ));
+        assert_eq!(la[0], 1);
+        assert!(cancel_loongarch64_restart(
+            PcWrite {
+                original: 0x1000,
+                written: 0x2000,
+            },
+            &mut la
+        ));
+        assert_eq!(la[0], 0);
+        assert!(!cancel_loongarch64_restart(
+            PcWrite {
+                original: 0x1000,
+                written: 0x2000,
+            },
+            &mut la
+        ));
+
+        // s390x: psw.addr=1.
+        let mut s390 = [0u64; 27];
+        s390[1] = 0x2000;
+        assert!(!s390x_pc_changed(
+            PcWrite {
+                original: 0x2000,
+                written: 0x2000,
+            },
+            &s390
+        ));
+        assert!(!s390x_pc_changed(
+            PcWrite {
+                original: 0x1000,
+                written: 0x3000,
+            },
+            &s390
+        ));
+        assert!(s390x_pc_changed(
+            PcWrite {
+                original: 0x1000,
+                written: 0x2000,
+            },
+            &s390
+        ));
+    }
 
     #[test]
     fn loongarch_sp_and_pc_are_distinct_from_ra_and_orig_a0() {

@@ -130,7 +130,18 @@ pub(crate) struct Handle {
     target: TargetHandle,
     loans: *mut Loan,
     cache: maps::RemoteImageCache<Module>,
-    #[cfg(target_arch = "arm")]
+    #[cfg(any(
+        target_arch = "arm",
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "loongarch64",
+                target_arch = "s390x"
+            )
+        )
+    ))]
     pub(crate) pc_write: Option<native::PcWrite>,
 }
 
@@ -154,7 +165,18 @@ pub extern "C" fn _UPT_create(pid: c_int) -> *mut c_void {
             target: TargetHandle::default(),
             loans: ptr::null_mut(),
             cache: maps::RemoteImageCache::default(),
-            #[cfg(target_arch = "arm")]
+            #[cfg(any(
+                target_arch = "arm",
+                all(
+                    target_os = "linux",
+                    any(
+                        target_arch = "x86_64",
+                        target_arch = "x86",
+                        target_arch = "loongarch64",
+                        target_arch = "s390x"
+                    )
+                )
+            ))]
             pc_write: None,
         })
     };
@@ -313,9 +335,20 @@ pub unsafe extern "C" fn _UPT_resume(
     if arg.is_null() {
         return INVALID;
     }
-    #[cfg(target_arch = "arm")]
+    #[cfg(any(
+        target_arch = "arm",
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "loongarch64",
+                target_arch = "s390x"
+            )
+        )
+    ))]
     // SAFETY: arg is a live handle that no other call uses.
-    if !unsafe { system::select_instruction_set(&mut *arg.cast::<Handle>()) } {
+    if !unsafe { system::prepare_resume(&mut *arg.cast::<Handle>()) } {
         return UnwindError::BadReg.to_c_return();
     }
     // SAFETY: arg is a live handle.

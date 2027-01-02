@@ -39,6 +39,10 @@
      resume, verified at the next trap. Setting the interrupted carry flag
      leaves the handler's EFLAGS unchanged until resume
      (`x86-signal-eflags`).
+   - x86-64 and i386 on Linux: resuming past an interrupted blocking syscall
+     or rewriting the PC at a signal delivery stop cancels pending kernel
+     syscall restart so execution lands at the exact requested address and
+     keeps the restored accumulator register (`ptrace-syscall-restart`).
    - x86-64 with COMPAT_EXEC: a handle opened before the child execs an
      i386 binary rejects every general register read and write, and each
      rejection preserves the entire NT_PRSTATUS bank. Skips without IA32.
@@ -510,6 +514,211 @@ static void check_resume_to_caller(unw_addr_space_t as, void *ui, pid_t child, c
 }
 #endif
 
+#if defined(PTRACE_NATIVE_COMPANION) && !defined(__FreeBSD__) && \
+    (defined(__x86_64__) || defined(__i386__))
+#include <elf.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <sys/user.h>
+#include <time.h>
+
+#ifdef __x86_64__
+#define ACCUM_REG UNW_X86_64_RAX
+#define ACCUM_FIELD(r) ((r).rax)
+#define ORIG_ACCUM_FIELD(r) ((r).orig_rax)
+#define IP_FIELD(r) ((r).rip)
+#else
+#define ACCUM_REG UNW_X86_EAX
+#define ACCUM_FIELD(r) ((r).eax)
+#define ORIG_ACCUM_FIELD(r) ((r).orig_eax)
+#define IP_FIELD(r) ((r).eip)
+#endif
+
+extern const char ptrace_restart_target[];
+__asm__(".pushsection .text, \"ax\", @progbits\n"
+        ".p2align 4\n"
+        "int3\n"
+        "int3\n"
+        "ptrace_restart_target:\n"
+        "int3\n"
+        "int3\n"
+        ".popsection\n");
+
+__attribute__((noinline, used))
+static long blocked_read(int fd)
+{
+    char b;
+    long r;
+#ifdef __x86_64__
+    __asm__ volatile ("syscall"
+                      : "=a"(r)
+                      : "0"(SYS_read), "D"((long)fd), "S"(&b), "d"(1L)
+                      : "rcx", "r11", "memory");
+#else
+    __asm__ volatile ("int $0x80"
+                      : "=a"(r)
+                      : "0"(SYS_read), "b"(fd), "c"(&b), "d"(1)
+                      : "memory");
+#endif
+    return r;
+}
+
+__attribute__((noinline))
+static void syscall_caller(int fd)
+{
+#ifdef __x86_64__
+    __asm__ volatile ("call *%1\n\t"
+                      "int3\n\t"
+                      "int3\n\t"
+                      :: "D"(fd), "r"(blocked_read)
+                      : "memory");
+#else
+    __asm__ volatile ("push %0\n\t"
+                      "call *%1\n\t"
+                      "int3\n\t"
+                      "int3\n\t"
+                      :: "a"(fd), "d"(blocked_read)
+                      : "memory");
+#endif
+    _exit(2);
+}
+
+static void noop_signal(int sig)
+{
+    (void)sig;
+}
+
+static void wait_until_sleeping(pid_t child)
+{
+    char path[64], buf[512];
+    snprintf(path, sizeof(path), "/proc/%ld/stat", (long)child);
+    struct timespec delay = {.tv_sec = 0, .tv_nsec = 1000000};
+    for (int attempt = 0; attempt < 2000; ++attempt) {
+        FILE *f = fopen(path, "r");
+        if (f) {
+            size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+            fclose(f);
+            buf[n] = '\0';
+            char *end = strrchr(buf, ')');
+            if (end && end[1] == ' ' && end[2] == 'S')
+                return;
+        }
+        nanosleep(&delay, NULL);
+    }
+    assert(0 && "child did not enter sleeping syscall state");
+}
+
+/* ptrace-syscall-restart: verify unw_resume cancels pending Linux syscall
+   restart both when stepping out of a blocked syscall and when rewriting
+   the PC at a signal delivery stop interrupting read(). */
+static void check_syscall_resume(unw_addr_space_t as)
+{
+    /* Case 1: attach to a child blocked in read(), step to caller, resume. */
+    int fds[2], ready[2];
+    assert(pipe(fds) == 0 && pipe(ready) == 0);
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        close(fds[1]);
+        close(ready[0]);
+        char byte = 1;
+        assert(write(ready[1], &byte, 1) == 1);
+        close(ready[1]);
+        syscall_caller(fds[0]);
+        _exit(3);
+    }
+    close(fds[0]);
+    close(ready[1]);
+    char byte = 0;
+    assert(read(ready[0], &byte, 1) == 1);
+    close(ready[0]);
+    wait_until_sleeping(child);
+    assert(ptrace(PTRACE_ATTACH, child, NULL, NULL) == 0);
+    int status = wait_for_child(child);
+    assert(WIFSTOPPED(status));
+    assert(ptrace(PTRACE_SETOPTIONS, child, NULL, (void *)(uintptr_t)PTRACE_O_EXITKILL) == 0);
+    struct user_regs_struct regs;
+    struct iovec io = {&regs, sizeof(regs)};
+    assert(ptrace(PTRACE_GETREGSET, child, (void *)NT_PRSTATUS, &io) == 0);
+    assert(io.iov_len == sizeof(regs));
+    assert((long)ORIG_ACCUM_FIELD(regs) == SYS_read &&
+           ((long)ACCUM_FIELD(regs) == -512 || (long)ACCUM_FIELD(regs) == -514));
+    void *ui = _UPT_create(child);
+    assert(ui);
+    unw_cursor_t c;
+    assert(unw_init_remote(&c, as, ui) == 0);
+    assert(unw_step(&c) == 1);
+    unw_word_t caller_ip = read_reg(&c, UNW_REG_IP);
+    const unw_word_t sentinel = 0x12345678UL;
+    assert(unw_set_reg(&c, ACCUM_REG, sentinel) == 0);
+    assert(unw_resume(&c) == 0);
+    wait_for_trap(child);
+    io.iov_len = sizeof(regs);
+    assert(ptrace(PTRACE_GETREGSET, child, (void *)NT_PRSTATUS, &io) == 0);
+    assert((unw_word_t)IP_FIELD(regs) == caller_ip + 1);
+    assert((unw_word_t)ACCUM_FIELD(regs) == sentinel);
+    _UPT_destroy(ui);
+    assert(kill(child, SIGKILL) == 0);
+    assert(WIFSIGNALED(wait_for_child(child)));
+    close(fds[1]);
+
+    /* Case 2: rewrite PC at a SIGUSR1 delivery stop interrupting read().
+       Loop past libc syscalls after raise(SIGSTOP) (musl unblocks signals
+       with rt_sigprocmask before returning to the caller). */
+    assert(pipe(fds) == 0);
+    child = fork();
+    assert(child >= 0);
+    if (!child) {
+        close(fds[1]);
+        struct sigaction action = {.sa_handler = noop_signal};
+        sigemptyset(&action.sa_mask);
+        assert(sigaction(SIGUSR1, &action, NULL) == 0);
+        assert(ptrace(PTRACE_TRACEME, 0, NULL, NULL) == 0);
+        raise(SIGSTOP);
+        blocked_read(fds[0]);
+        _exit(3);
+    }
+    close(fds[0]);
+    status = wait_for_child(child);
+    assert(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP);
+    assert(ptrace(PTRACE_SETOPTIONS, child, NULL, (void *)(uintptr_t)PTRACE_O_EXITKILL) == 0);
+    for (;;) {
+        assert(ptrace(PTRACE_SYSCALL, child, NULL, NULL) == 0);
+        status = wait_for_child(child);
+        assert(WIFSTOPPED(status) && WSTOPSIG(status) == SIGTRAP);
+        io.iov_len = sizeof(regs);
+        assert(ptrace(PTRACE_GETREGSET, child, (void *)NT_PRSTATUS, &io) == 0);
+        if ((long)ORIG_ACCUM_FIELD(regs) == SYS_read)
+            break;
+    }
+    assert(kill(child, SIGUSR1) == 0);
+    assert(ptrace(PTRACE_CONT, child, NULL, NULL) == 0);
+    status = wait_for_child(child);
+    assert(WIFSTOPPED(status) && WSTOPSIG(status) == SIGUSR1);
+    io.iov_len = sizeof(regs);
+    assert(ptrace(PTRACE_GETREGSET, child, (void *)NT_PRSTATUS, &io) == 0);
+    assert((long)ORIG_ACCUM_FIELD(regs) >= 0 &&
+           ((long)ACCUM_FIELD(regs) == -514 || (long)ACCUM_FIELD(regs) == -512));
+    ui = _UPT_create(child);
+    assert(ui);
+    assert(unw_init_remote(&c, as, ui) == 0);
+    assert(unw_set_reg(&c, UNW_REG_IP, (uintptr_t)ptrace_restart_target) == 0);
+    const unw_word_t sentinel2 = 0x2468ace0UL;
+    assert(unw_set_reg(&c, ACCUM_REG, sentinel2) == 0);
+    assert(unw_resume(&c) == 0);
+    wait_for_trap(child);
+    io.iov_len = sizeof(regs);
+    assert(ptrace(PTRACE_GETREGSET, child, (void *)NT_PRSTATUS, &io) == 0);
+    assert((unw_word_t)IP_FIELD(regs) == (uintptr_t)ptrace_restart_target + 1);
+    assert((unw_word_t)ACCUM_FIELD(regs) == sentinel2);
+    _UPT_destroy(ui);
+    assert(kill(child, SIGKILL) == 0);
+    assert(WIFSIGNALED(wait_for_child(child)));
+    close(fds[1]);
+    puts("PASS: cancelled pending Linux syscall restart on PC change");
+}
+#endif
+
 #if defined(COMPAT_EXEC) && defined(PTRACE_NATIVE_COMPANION)
 #include <elf.h>
 #include <sys/uio.h>
@@ -691,6 +900,10 @@ int main(void)
 #if defined(PTRACE_NATIVE_COMPANION) && defined(__i386__)
     if (__builtin_cpu_supports("sse2"))
         check_interrupted_xmm(as);
+#endif
+#if defined(PTRACE_NATIVE_COMPANION) && !defined(__FreeBSD__) && \
+    (defined(__x86_64__) || defined(__i386__))
+    check_syscall_resume(as);
 #endif
 #if defined(COMPAT_EXEC) && defined(PTRACE_NATIVE_COMPANION)
     check_compat_exec(as);

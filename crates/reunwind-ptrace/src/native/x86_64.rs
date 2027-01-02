@@ -26,3 +26,8 @@ pub const GREG_SIZE: usize = 216;
 /// Size of FreeBSD's `struct reg`.
 #[cfg(target_os = "freebsd")]
 pub const GREG_SIZE: usize = 176;
+
+/// Accessor number of the PC (`UNW_X86_64_RIP`).
+pub const PC: i32 = 16;
+/// Writes to the PC since the tracee last resumed.
+pub type PcWrite = crate::PcWrite<u64>;

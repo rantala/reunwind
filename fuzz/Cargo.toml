@@ -13,9 +13,17 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "=0.4.13"
+reunwind-arch-aarch64 = { path = "../crates/reunwind-arch-aarch64" }
+reunwind-arch-arm = { path = "../crates/reunwind-arch-arm" }
+reunwind-arch-loongarch64 = { path = "../crates/reunwind-arch-loongarch64" }
+reunwind-arch-riscv = { path = "../crates/reunwind-arch-riscv" }
+reunwind-arch-s390x = { path = "../crates/reunwind-arch-s390x" }
+reunwind-arch-x86 = { path = "../crates/reunwind-arch-x86" }
+reunwind-arch-x86_64 = { path = "../crates/reunwind-arch-x86_64" }
 reunwind-core = { path = "../crates/reunwind-core" }
 reunwind-dwarf = { path = "../crates/reunwind-dwarf" }
 reunwind-elf = { path = "../crates/reunwind-elf" }
+reunwind-os = { path = "../crates/reunwind-os" }
 
 [workspace]
 
@@ -46,3 +54,15 @@ path = "fuzz_targets/expr_eval.rs"
 [[bin]]
 name = "elf_parse"
 path = "fuzz_targets/elf_parse.rs"
+
+[[bin]]
+name = "arch_step"
+path = "fuzz_targets/arch_step.rs"
+
+[[bin]]
+name = "mappings"
+path = "fuzz_targets/mappings.rs"
+
+[[bin]]
+name = "minidebuginfo"
+path = "fuzz_targets/minidebuginfo.rs"

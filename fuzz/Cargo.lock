@@ -3,6 +3,12 @@
 version = 4
 
 [[package]]
+name = "adler2"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
+
+[[package]]
 name = "arbitrary"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -70,10 +76,100 @@ dependencies = [
 ]
 
 [[package]]
+name = "miniz_oxide"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
+dependencies = [
+ "adler2",
+]
+
+[[package]]
 name = "r-efi"
 version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
+
+[[package]]
+name = "reunwind-arch-aarch64"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "reunwind-core",
+ "reunwind-dwarf",
+ "reunwind-elf",
+ "reunwind-os",
+]
+
+[[package]]
+name = "reunwind-arch-arm"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "reunwind-core",
+ "reunwind-dwarf",
+]
+
+[[package]]
+name = "reunwind-arch-loongarch64"
+version = "0.1.0"
+dependencies = [
+ "reunwind-core",
+ "reunwind-dwarf",
+ "reunwind-os",
+]
+
+[[package]]
+name = "reunwind-arch-riscv"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "reunwind-core",
+ "reunwind-dwarf",
+ "reunwind-os",
+]
+
+[[package]]
+name = "reunwind-arch-s390x"
+version = "0.1.0"
+dependencies = [
+ "reunwind-core",
+ "reunwind-dwarf",
+ "reunwind-os",
+]
+
+[[package]]
+name = "reunwind-arch-x86"
+version = "0.1.0"
+dependencies = [
+ "reunwind-core",
+ "reunwind-dwarf",
+]
+
+[[package]]
+name = "reunwind-arch-x86_64"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "reunwind-cabi-common",
+ "reunwind-core",
+ "reunwind-dwarf",
+ "reunwind-elf",
+ "reunwind-os",
+]
+
+[[package]]
+name = "reunwind-cabi-common"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "miniz_oxide",
+ "reunwind-core",
+ "reunwind-dwarf",
+ "reunwind-elf",
+ "reunwind-os",
+ "zstd-zero",
+]
 
 [[package]]
 name = "reunwind-core"
@@ -98,9 +194,28 @@ name = "reunwind-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
+ "reunwind-arch-aarch64",
+ "reunwind-arch-arm",
+ "reunwind-arch-loongarch64",
+ "reunwind-arch-riscv",
+ "reunwind-arch-s390x",
+ "reunwind-arch-x86",
+ "reunwind-arch-x86_64",
  "reunwind-core",
  "reunwind-dwarf",
  "reunwind-elf",
+ "reunwind-os",
+]
+
+[[package]]
+name = "reunwind-os"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "reunwind-core",
+ "reunwind-dwarf",
+ "reunwind-elf",
+ "xz4rust",
 ]
 
 [[package]]
@@ -108,3 +223,15 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "xz4rust"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "606930b71bad6379f366994e4e6252a3462fa28bfc3695c33b07bef8f967d6d6"
+
+[[package]]
+name = "zstd-zero"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c9e7d61d9b0d8286f3a001c7dd673e2c2d1f51c157dd8f1e1e566b9cb50ab9e"

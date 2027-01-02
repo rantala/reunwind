@@ -225,7 +225,7 @@ Add the checks that match the change.
   loops under `#[cfg(miri)]`, and reuse large constant test buffers with
   `OnceLock`.
 - Public APIs of `reunwind-core`, `reunwind-dwarf` or `reunwind-elf`, or fuzz
-  corpus seeds: `cargo check --locked --manifest-path fuzz/Cargo.toml` (outside
+  corpus seeds: `cargo test --locked --manifest-path fuzz/Cargo.toml` (outside
   the workspace) and confirm with deterministic tests that every seed reaches
   its intended parser branch.
 - Local lookup, live ELF headers, private mappings or signal safety:

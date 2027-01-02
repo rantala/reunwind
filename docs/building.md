@@ -64,13 +64,15 @@ REUNWIND_MOLD=/path/to/mold ./scripts/diff-test.sh
 ```
 
 The Ubuntu 26.04 CI job runs this check with mold 3.2.0 and glibc 2.43.
-The fixture samples the first entry after the resolver in two non-PIE
-executables. It checks both instructions of the ordinary entry and the
-direct jump that glibc writes in the executable linked with `-z mark-plt`.
-Both binaries also test the `.plt.got` jump for `puts` and both the
-`ENDBR64` and jump of a local IFUNC stub, with no frame pointer.
-The verifier requests low mappings so the target fits a relative jump.
-If the loader leaves the marked entry indirect, the test fails. When
+The fixture samples every `.plt` entry after the resolver in two non-PIE
+executables. It checks each instruction in both ordinary entries and the
+canonical entry for `getpid`, whose address the fixture takes. In the
+executable linked with `-z mark-plt` it checks the direct jumps that
+glibc writes and any `ENDBR64` it preserves for indirect branch tracking.
+Both binaries also test the `.plt.got` jump for `puts` and the two
+instructions of a local IFUNC stub, with no frame pointer.
+The verifier requests low mappings so the targets fit relative jumps.
+If the loader leaves a marked entry indirect, the test fails. When
 `REUNWIND_MOLD` is unset, the verifier reports a skip for the live test
 and still runs the synthetic local and remote checks.
 

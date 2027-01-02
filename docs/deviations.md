@@ -546,7 +546,7 @@ Code: `crates/reunwind-arch-x86_64/src/context/linux.rs`
 
 ## `x86-64-mold-plt` (AMD64 psABI §5.2)
 
-Recognize mold's indirect and rewritten `.plt` entries and its ordinary and IFUNC `.plt.got` stubs in remote `unw_is_plt_entry` and in local and remote `unw_step`. This recovers the caller in perf samples even without CFI or a frame pointer.
+Recognize mold's ordinary, canonical and rewritten `.plt` entries and its ordinary and IFUNC `.plt.got` stubs in remote `unw_is_plt_entry` and in local and remote `unw_step`. This recovers the caller in perf samples even without CFI or a frame pointer.
 
 **Why:** libunwind's PLT fallback ([commit f252f5ff](https://github.com/libunwind/libunwind/commit/f252f5ff)) and query ([commit 9fd5fe66](https://github.com/libunwind/libunwind/commit/9fd5fe66)) recognize the traditional lazy stub but miss these instruction sequences at [commit 80cf9885](https://github.com/libunwind/libunwind/commit/80cf9885).
 

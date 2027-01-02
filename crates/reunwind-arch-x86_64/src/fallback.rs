@@ -120,24 +120,34 @@ fn lazy_plt_tail(mem: &impl CodeMemory, ip: u64) -> bool {
 /// Recognize only instruction boundaries where the return address is still at
 /// (%rsp) (AMD64 psABI §3.2.2). PLT0 itself can already have pushed two words.
 pub(crate) fn is_plt_entry(mem: &impl CodeMemory, ip: u64) -> bool {
-    // DEVIATION(x86-64-mold-plt, AMD64 psABI §5.2): Recognize mold's indirect
-    // and rewritten `.plt` entries and its ordinary and IFUNC `.plt.got`
-    // stubs in remote `unw_is_plt_entry` and in
-    // local and remote `unw_step`. This recovers the caller in perf samples
-    // even without CFI or a frame pointer.
+    // DEVIATION(x86-64-mold-plt, AMD64 psABI §5.2): Recognize mold's ordinary,
+    // canonical and rewritten `.plt` entries and its ordinary and IFUNC
+    // `.plt.got` stubs in remote `unw_is_plt_entry` and in local and remote
+    // `unw_step`. This recovers the caller in perf samples even without CFI
+    // or a frame pointer.
     // Why: libunwind's PLT fallback (commit f252f5ff) and query (commit 9fd5fe66)
     // recognize the traditional lazy stub but miss these instruction sequences
     // at commit 80cf9885.
     let offset = ip % 16;
+    let start = ip - offset;
     match (offset, mem.byte(ip)) {
+        // The canonical JMP ends exactly at the slot boundary. Check it
+        // before a lazy probe can ask the accessor for the next page.
+        (10, Some(0xff)) => {
+            plt_slot(mem, start).is_some_and(|slot| mold_canonical(&slot)) || lazy_plt_tail(mem, ip)
+        }
         (_, Some(0xff)) if lazy_plt_tail(mem, ip) => true,
         (0, Some(0x41)) | (6, Some(0xff)) => {
-            plt_slot(mem, ip - offset).is_some_and(|slot| mold_indirect(&slot))
+            plt_slot(mem, start).is_some_and(|slot| mold_indirect(&slot))
         }
-        (0, Some(0xf3)) | (4, Some(0xff)) => {
-            plt_slot(mem, ip - offset).is_some_and(|slot| mold_ifunc(&slot))
+        (0, Some(0xf3)) | (4, Some(0x41 | 0xff | 0xe9)) => {
+            plt_slot(mem, start).is_some_and(|slot| {
+                mold_canonical(&slot)
+                    || mold_ifunc(&slot)
+                    || (rewritten_ibt(&slot) && follows_plt_slot(mem, start))
+            })
         }
-        (0 | 8, Some(0xff)) => mold_plt_got(mem, ip - offset, offset),
+        (0 | 8, Some(0xff)) => mold_plt_got(mem, start, offset),
         (0, Some(0xe9)) => {
             plt_slot(mem, ip).is_some_and(|slot| rewritten(&slot)) && follows_plt_slot(mem, ip)
         }
@@ -159,6 +169,13 @@ fn plt_slot(mem: &impl CodeMemory, start: u64) -> Option<[u8; 16]> {
 // mov $index,%r11d followed by jmp *GOT(%rip).
 fn mold_indirect(slot: &[u8; 16]) -> bool {
     slot[..2] == [0x41, 0xbb] && slot[6..8] == [0xff, 0x25] && slot[12..] == [0xcc; 4]
+}
+
+// A canonical PLT address can be an indirect branch target. ENDBR64
+// precedes the MOV and JMP and leaves no room for padding (Intel SDM
+// Vol. 2: ENDBR64, MOV imm32 to R11D, JMP r/m64).
+fn mold_canonical(slot: &[u8; 16]) -> bool {
+    slot[..6] == [0xf3, 0x0f, 0x1e, 0xfa, 0x41, 0xbb] && slot[10..12] == [0xff, 0x25]
 }
 
 // mold 3.1 and 3.2 give IFUNC addresses an indirect branch landing pad.
@@ -198,7 +215,9 @@ fn mold_plt_got(mem: &impl CodeMemory, start: u64, offset: u64) -> bool {
                 .checked_sub(16)
                 .and_then(|addr| plt_slot(mem, addr))
                 .is_some_and(|prev| {
-                    mold_indirect(&prev) || (compact_jump(&prev[..8]) && compact_jump(&prev[8..]))
+                    mold_indirect(&prev)
+                        || mold_canonical(&prev)
+                        || (compact_jump(&prev[..8]) && compact_jump(&prev[8..]))
                 }))
 }
 
@@ -208,6 +227,12 @@ fn rewritten(slot: &[u8; 16]) -> bool {
     slot[0] == 0xe9 && slot[5..] == [0xcc; 11]
 }
 
+// With indirect branch tracking enabled, glibc keeps ENDBR64 and
+// rewrites the instruction after it (AMD64 psABI §5.2, DT_X86_64_PLT).
+fn rewritten_ibt(slot: &[u8; 16]) -> bool {
+    slot[..5] == [0xf3, 0x0f, 0x1e, 0xfa, 0xe9] && slot[9..] == [0xcc; 7]
+}
+
 // An isolated padded tail jump is ambiguous. Require a preceding PLT slot
 // or, for the first entry, mold's 32-byte resolver header. Intel SDM Vol. 2:
 // ENDBR64, PUSH %r11, PUSH r/m64 (FF /6), JMP r/m64 (FF /4), INT3 padding.
@@ -215,7 +240,7 @@ fn follows_plt_slot(mem: &impl CodeMemory, ip: u64) -> bool {
     let Some(prev) = ip.checked_sub(16).and_then(|addr| plt_slot(mem, addr)) else {
         return false;
     };
-    if mold_indirect(&prev) || rewritten(&prev) {
+    if mold_indirect(&prev) || mold_canonical(&prev) || rewritten(&prev) || rewritten_ibt(&prev) {
         return true;
     }
     prev[2..] == [0xcc; 14]
@@ -600,7 +625,7 @@ mod tests {
             0xff, 0xff,
         ];
         // A traditional stub needs neither alignment nor an earlier slot.
-        for base in [0x400, 0x406] {
+        for base in [0x400, 0x406, 0x40a] {
             let code = Code {
                 base,
                 bytes: &entry,
@@ -622,6 +647,12 @@ mod tests {
     const INDIRECT: [u8; 16] = [
         0x41, 0xbb, 1, 0, 0, 0, 0xff, 0x25, 0x24, 0x11, 0, 0, 0xcc, 0xcc, 0xcc, 0xcc,
     ];
+    const CANONICAL: [u8; 16] = [
+        0xf3, 0x0f, 0x1e, 0xfa, 0x41, 0xbb, 5, 0, 0, 0, 0xff, 0x25, 0xc0, 0x11, 0, 0,
+    ];
+    const IBT_DIRECT: [u8; 16] = [
+        0xf3, 0x0f, 0x1e, 0xfa, 0xe9, 1, 2, 3, 4, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
+    ];
     const DIRECT: [u8; 16] = [
         0xe9, 1, 2, 3, 4, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
     ];
@@ -631,33 +662,17 @@ mod tests {
     }
 
     #[test]
-    fn mold_plt_instruction_boundaries() {
-        for len in 0..=INDIRECT.len() {
-            for offset in 0..16 {
-                assert_eq!(
-                    plt_at(0, &INDIRECT[..len], offset),
-                    len == 16 && matches!(offset, 0 | 6),
-                    "length {len}, offset {offset}"
-                );
+    fn canonical_plt_jump_stays_within_the_slot() {
+        // At +10 a lazy-stub probe would read the following page. A
+        // recognized canonical entry needs only its own two words.
+        struct LastSlot;
+        impl CodeMemory for LastSlot {
+            fn byte(&self, addr: u64) -> Option<u8> {
+                assert!((0xff0..0x1000).contains(&addr));
+                Some(CANONICAL[(addr - 0xff0) as usize])
             }
         }
-        // Only the relocation index and GOT displacement may vary.
-        for pos in 0..16 {
-            let mut slot = INDIRECT;
-            slot[pos] ^= 0xff;
-            for ip in [0, 6] {
-                assert_eq!(
-                    plt_at(0, &slot, ip),
-                    matches!(pos, 2..=5 | 8..=11),
-                    "byte {pos}"
-                );
-            }
-        }
-        for offset in [0, 6] {
-            assert!(!plt_at(1, &INDIRECT, 1 + offset));
-            let last = u64::MAX - 15;
-            assert!(plt_at(last, &INDIRECT, last + offset));
-        }
+        assert!(is_plt_entry(&LastSlot, 0xffa));
     }
 
     // Intel SDM Vol. 2: JMP *disp32(%rip), ENDBR64 and INT3. The first
@@ -673,8 +688,14 @@ mod tests {
     ];
 
     #[test]
-    fn mold_plt_got_requires_a_complete_block_at_instruction_boundaries() {
-        for (block, starts) in [(GOT, &[0][..]), (IFUNC, &[0, 4]), (COMPACT, &[0, 8])] {
+    fn mold_plt_requires_a_complete_block_at_instruction_boundaries() {
+        for (block, starts) in [
+            (INDIRECT, &[0, 6][..]),
+            (CANONICAL, &[0, 4, 10]),
+            (GOT, &[0]),
+            (IFUNC, &[0, 4]),
+            (COMPACT, &[0, 8]),
+        ] {
             for len in 0..=16 {
                 for ip in 0..16 {
                     assert_eq!(
@@ -705,9 +726,11 @@ mod tests {
     }
 
     #[test]
-    fn mold_plt_got_only_displacements_vary() {
+    fn mold_plt_only_indices_and_displacements_vary() {
         for (block, starts, operands) in [
-            (GOT, &[0][..], &[2, 3, 4, 5][..]),
+            (INDIRECT, &[0, 6][..], &[2, 3, 4, 5, 8, 9, 10, 11][..]),
+            (CANONICAL, &[0, 4, 10], &[6, 7, 8, 9, 12, 13, 14, 15]),
+            (GOT, &[0], &[2, 3, 4, 5]),
             (IFUNC, &[0, 4], &[6, 7, 8, 9]),
             (COMPACT, &[0, 8], &[2, 3, 4, 5, 10, 11, 12, 13]),
         ] {
@@ -733,7 +756,7 @@ mod tests {
         bytes[16..24].copy_from_slice(&GOT[..8]);
         assert!(!plt_at(0, &bytes, 16));
         assert!(!plt_at(0, &bytes[16..], 0));
-        for prev in [INDIRECT, COMPACT] {
+        for prev in [INDIRECT, CANONICAL, COMPACT] {
             bytes[..16].copy_from_slice(&prev);
             for start in 0..=16 {
                 assert_eq!(plt_at(start, &bytes[start as usize..], 16), start == 0);
@@ -751,7 +774,7 @@ mod tests {
 
     #[test]
     fn rewritten_plt_requires_a_predecessor() {
-        for prev in [INDIRECT, DIRECT] {
+        for prev in [INDIRECT, CANONICAL, DIRECT, IBT_DIRECT] {
             let mut pair = [0; 32];
             pair[..16].copy_from_slice(&prev);
             pair[16..].copy_from_slice(&DIRECT);
@@ -773,6 +796,34 @@ mod tests {
             }
         }
         assert!(!plt_at(0, &DIRECT, 0));
+    }
+
+    #[test]
+    fn rewritten_plt_with_ibt_preserves_the_landing_pad() {
+        let mut pair = [0; 32];
+        pair[..16].copy_from_slice(&CANONICAL);
+        pair[16..].copy_from_slice(&IBT_DIRECT);
+        for ip in 16..32 {
+            assert_eq!(plt_at(0, &pair, ip), matches!(ip, 16 | 20));
+        }
+        for ip in [16, 20] {
+            for start in 1..=16 {
+                assert!(!plt_at(start, &pair[start as usize..], ip));
+            }
+            for end in 16..32 {
+                assert!(!plt_at(0, &pair[..end], ip));
+            }
+            for pos in 0..16 {
+                let mut changed = pair;
+                changed[16 + pos] ^= 0xff;
+                assert_eq!(plt_at(0, &changed, ip), matches!(pos, 5..=8), "byte {pos}");
+            }
+            assert!(!plt_at(1, &pair, ip + 1));
+        }
+        // An E9 in the displacement of an ordinary jump is not a second jump.
+        pair[16..].copy_from_slice(&DIRECT);
+        pair[20] = 0xe9;
+        assert!(!plt_at(0, &pair, 20));
     }
 
     #[test]

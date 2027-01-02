@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
 /* Copyright (c) 2027 Tommi Rantala <tt.rantala@gmail.com> */
 
-/* Local x86-64 libunwind: sample the first live mold PLT slot before and
+/* Local x86-64 libunwind: sample every live mold .plt entry before and
    after glibc rewriting, plus ordinary and IFUNC .plt.got entries
    (x86-64-mold-plt). With --pinned the reference misses these stubs
    and stops without a frame pointer. */
@@ -9,6 +9,7 @@
 #define _GNU_SOURCE
 #include <assert.h>
 #include <libunwind.h>
+#include <link.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -40,24 +41,53 @@ static void check_step(const unsigned char *pc, int pinned)
     }
 }
 
+static void check_plt(int rewritten, int pinned)
+{
+    /* An address reference (AMD64 psABI §4.4.1, R_X86_64_PC32) forces a
+       canonical PLT entry for getpid in this non-PIE. */
+    const unsigned char *canonical;
+    __asm__("lea getpid(%%rip), %0" : "=r"(canonical));
+
+    /* System V gABI, Dynamic Section: DT_PLTRELSZ counts bytes. mold
+       emits a 32-byte PLT0 then one 16-byte slot per JUMP_SLOT relocation
+       (AMD64 psABI §5.2). */
+    size_t count = 0;
+    for (const Elf64_Dyn *d = _DYNAMIC; d->d_tag != DT_NULL; ++d)
+        if (d->d_tag == DT_PLTRELSZ)
+            count = d->d_un.d_val / sizeof(Elf64_Rela);
+    int found = 0, ordinary = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const unsigned char *entry = _PROCEDURE_LINKAGE_TABLE_ + 32 + 16 * i;
+        found |= entry == canonical;
+        /* Intel SDM Vol. 2: ENDBR64, MOV and JMP. With IBT enabled
+           glibc keeps ENDBR64 and rewrites the branch at offset four. */
+        const int endbr = !memcmp(entry, "\xf3\x0f\x1e\xfa", 4);
+        const unsigned char *branch = entry + (endbr ? 4 : 0);
+        if (endbr)
+            check_step(entry, pinned);
+        if (rewritten) {
+            if (branch[0] != 0xe9)
+                fprintf(stderr, "expected glibc to rewrite PLT slot %zu, got %#x\n", i, branch[0]);
+            assert(branch[0] == 0xe9);
+        } else {
+            if (entry == canonical)
+                assert(endbr);
+            ordinary |= !endbr;
+            assert(branch[0] == 0x41 && branch[1] == 0xbb);
+            assert(branch[6] == 0xff && branch[7] == 0x25);
+            check_step(branch + 6, pinned);
+        }
+        check_step(branch, pinned);
+    }
+    assert(found && (rewritten || ordinary));
+}
+
 int main(int argc, char **argv)
 {
     const int pinned = argc == 3 && !strcmp(argv[2], "--pinned");
     assert(argc == 2 || pinned);
-    const unsigned char *entry = _PROCEDURE_LINKAGE_TABLE_ + 32;
-    /* AMD64 psABI §5.2, Intel SDM Vol. 2, MOV and JMP. A marked binary
-       alone does not guarantee that the loader could use JMP rel32. */
-    if (!strcmp(argv[1], "rewritten")) {
-        if (entry[0] != 0xe9) {
-            fprintf(stderr, "expected glibc to rewrite the first mold PLT entry, got %#x\n", entry[0]);
-            return 1;
-        }
-    } else {
-        assert(!strcmp(argv[1], "indirect"));
-        assert(entry[0] == 0x41 && entry[1] == 0xbb && entry[6] == 0xff && entry[7] == 0x25);
-        check_step(entry + 6, pinned);
-    }
-    check_step(entry, pinned);
+    assert(!strcmp(argv[1], "indirect") || !strcmp(argv[1], "rewritten"));
+    check_plt(!strcmp(argv[1], "rewritten"), pinned);
 
     /* AMD64 psABI §4.4.1: request both PLT32 and GOTPCREL relocations
        for puts so mold places the jump in .plt.got. Ask for the IFUNC

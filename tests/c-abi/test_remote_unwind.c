@@ -1107,6 +1107,8 @@ static void test_non_plt_frames(void) {
     check_non_plt_frame(code[1], NULL);
     check_non_plt_frame(mold_plt.rewritten, mold_plt.indirect);
     check_non_plt_frame(mold_plt.first, mold_plt.resolver);
+    check_non_plt_frame(mold_plt.canonical + 10, mold_plt.canonical);
+    check_non_plt_frame(mold_plt.ibt_direct + 4, mold_plt.canonical);
 
     /* A damaged .plt.got stub, an isolated short jump and missing
        evidence for either half of a compact pair must not pop the stack. */

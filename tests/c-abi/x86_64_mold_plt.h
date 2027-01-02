@@ -2,7 +2,8 @@
 /* Copyright (c) 2027 Tommi Rantala <tt.rantala@gmail.com> */
 
 /* x86-64-mold-plt: local and remote samples in a partially rewritten
-   mold 3.2 PLT (AMD64 psABI §5.2). Intel SDM Vol. 2: ENDBR64, PUSH,
+   mold 3.2 PLT and in .plt.got (AMD64 psABI §5.2).
+   Intel SDM Vol. 2: ENDBR64, PUSH,
    MOV imm32 to R11D, JMP through the GOT or rel32, INT3 padding. */
 #ifndef X86_64_MOLD_PLT_H
 #define X86_64_MOLD_PLT_H
@@ -18,5 +19,24 @@ static const _Alignas(16) struct {
     .indirect = {0x41, 0xbb, 1, 0, 0, 0, 0xff, 0x25, 0x1c, 0x11, 0, 0, 0xcc, 0xcc, 0xcc, 0xcc},
     .rewritten = {0xe9, 5, 6, 7, 8, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc},
 };
+
+/* mold 3.2 uses separate 16-byte slots for ordinary and IFUNC jumps.
+   mold 2.40.4 instead packs two 8-byte jumps per block. An odd count
+   can leave zero alignment fill before .text. */
+static const _Alignas(16) struct {
+    unsigned char ordinary[16], ifunc[16], pair[16], last[16];
+} mold_got = {
+    .ordinary = {0xff, 0x25, 0xaa, 0x11, 0, 0, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc},
+    .ifunc = {0xf3, 0x0f, 0x1e, 0xfa, 0xff, 0x25, 0xae, 0x11, 0, 0, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc},
+    .pair = {0xff, 0x25, 0xd2, 0x11, 0, 0, 0xcc, 0xcc, 0xff, 0x25, 0xda, 0x11, 0, 0, 0xcc, 0xcc},
+    .last = {0xff, 0x25, 0x7a, 0x13, 0, 0, 0xcc, 0xcc},
+};
+
+static const unsigned char *const mold_entries[] = {
+    mold_plt.first, mold_plt.indirect, mold_plt.indirect + 6, mold_plt.rewritten,
+    mold_got.ordinary, mold_got.ifunc, mold_got.ifunc + 4,
+    mold_got.pair, mold_got.pair + 8, mold_got.last,
+};
+#define MOLD_ENTRY_COUNT (sizeof(mold_entries) / sizeof(mold_entries[0]))
 
 #endif

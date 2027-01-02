@@ -45,9 +45,15 @@ or a failure reading the primary candidate still propagates.
 Without CFI, a step at either instruction of a mold x86-64 `.plt` entry
 can recover the return address from the top of the stack. For a direct
 jump rewritten by glibc, the decoder also checks the preceding slot or
-the resolver header. An isolated padded jump is insufficient. The
-resolver itself changes the stack and is outside this fallback. The
-separate `.plt.got` stubs also fall outside this decoder.
+the resolver header. The resolver itself changes the stack and is
+outside this fallback.
+
+For mold 3.1 and 3.2 `.plt.got` entries, the decoder recognizes the
+indirect jump and, for IFUNCs, the preceding `ENDBR64`. It checks the
+whole aligned 16-byte block, including the trap padding. Older 8-byte
+entries need a matching pair in the block or, for a final entry with
+zero alignment fill, a preceding mold PLT entry or pair. An isolated
+short jump is ambiguous and leaves the other fallbacks available.
 
 For a remote address space, supply `UnwAccessors` callbacks for target
 memory, registers, and metadata. Keep their context and the address space

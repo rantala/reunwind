@@ -46,16 +46,18 @@ line coverage and exclude the test modules and C fixtures.
 Run `cargo llvm-cov --locked -p reunwind-arch-x86_64 --lib --lcov -- plt`
 to measure the PLT decoder in [fallback.rs](../crates/reunwind-arch-x86_64/src/fallback.rs).
 On January 2, 2027, Rust 1.101.0 and cargo-llvm-cov 0.9.4 recorded hits on
-all 42 instrumented lines from `is_lazy_plt_entry` through `follows_plt_slot`.
+all 71 instrumented lines from `is_lazy_plt_entry` through `follows_plt_slot`.
 The tests change each byte of a mold entry and its resolver header in turn
 to distinguish fixed instructions and padding from variable operands.
-They also check truncated slots and both kinds of predecessor for a
-rewritten jump.
+They also check truncated slots, both kinds of predecessor for a
+rewritten jump and every byte offset in ordinary, IFUNC and paired
+compact `.plt.got` blocks. A lone compact jump with zero fill needs a
+recognizable predecessor.
 
 The [C fixtures](test-fixtures.md) separately check the caller's registers,
 signal state, continued stepping through DWARF, accessor stops and retries.
-The remote fixture stops each read at the indirect jump and at the first
-rewritten entry, including reads of its resolver. The query returns zero
+The remote fixture stops each read at every supported mold instruction,
+including reads of the resolver and adjacent entries. The query returns zero
 without another read, while a step reports `-UNW_ESTOPUNWIND`.
 Both operations can retry on the same cursor. Every resolver instruction
 and an unconfirmed jump must leave the frame-pointer walk intact.

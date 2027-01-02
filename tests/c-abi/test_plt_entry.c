@@ -4,8 +4,8 @@
 /* unw_is_plt_entry on an IFUNC stub that LLD places in .iplt
    (x86-64-plt-sections). Link with -fuse-ld=lld -no-pie, so that the
    address of an IFUNC is its stub in the executable. --pinned expects the
-   reference to recognize only a lazy binding stub. Also step from both
-   forms of a mold entry without CFI or a frame pointer (x86-64-mold-plt). */
+   reference to recognize only a lazy binding stub. Also step from mold
+   .plt and .plt.got without CFI or a frame pointer (x86-64-mold-plt). */
 
 #define _GNU_SOURCE
 #include <assert.h>
@@ -54,9 +54,7 @@ int main(int argc, char **argv)
     assert(is_plt(stub) == !pinned);
     assert(is_plt(body) == 0);
 
-    check_step((unw_word_t)mold_plt.first, pinned);
-    check_step((unw_word_t)mold_plt.indirect, pinned);
-    check_step((unw_word_t)mold_plt.indirect + 6, pinned);
-    check_step((unw_word_t)mold_plt.rewritten, pinned);
+    for (size_t i = 0; i < MOLD_ENTRY_COUNT; ++i)
+        check_step((unw_word_t)mold_entries[i], pinned);
     return 0;
 }

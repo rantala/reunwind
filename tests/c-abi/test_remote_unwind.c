@@ -67,7 +67,7 @@
  *      classification is compared with stepping, and repeated pops report the final RBX
  *      save (`x86-64-last-pop`). A signal interrupting a mold stub returns through the PLT
  *      to the caller's CFI. PLT0 and unconfirmed jumps leave the frame-pointer walk
- *      intact. Stopped queries at the first rewritten entry and the indirect jump
+ *      intact. Stopped queries at every supported mold .plt and .plt.got instruction
  *      return zero and can retry without losing the frame.
  *  15. FP register requests are rejected before either accessor is invoked.
  *  16. Rejected and repeated IP writes to the live RIP register and a stack return word,
@@ -986,15 +986,13 @@ static void test_leaf_fallbacks(void) {
         0xff, 0x25, 0, 0, 0, 0, 0x68, 0, 0, 0, 0, 0xe9, 0, 0, 0, 0
     };
     /* Linux asm/vsyscall.h, VSYSCALL_ADDR. See vsyscall-step-updates-ip. */
-    const unw_word_t entries[] = {
-        0xffffffffff600400ULL, (uintptr_t)plt,
-        (uintptr_t)mold_plt.first, (uintptr_t)mold_plt.indirect,
-        (uintptr_t)mold_plt.indirect + 6, (uintptr_t)mold_plt.rewritten,
-    };
-    for (size_t i = 0; i < sizeof(entries) / sizeof(entries[0]); ++i) {
+    const unw_word_t other[] = {0xffffffffff600400ULL, (uintptr_t)plt};
+    const size_t n_other = sizeof(other) / sizeof(other[0]);
+    for (size_t i = 0; i < n_other + MOLD_ENTRY_COUNT; ++i) {
+        const unw_word_t entry = i < n_other ? other[i] : (uintptr_t)mold_entries[i - n_other];
         unw_word_t slot = 0;
         struct remote_ctx ctx = {.force_no_cfi = true};
-        CONTEXT_REGS(&ctx.uc)[REG_RIP] = (greg_t)entries[i];
+        CONTEXT_REGS(&ctx.uc)[REG_RIP] = (greg_t)entry;
         CONTEXT_REGS(&ctx.uc)[REG_RSP] = (greg_t)(uintptr_t)&slot;
         unw_flush_cache(g_as, 0, 0);
         unw_cursor_t cursor;
@@ -1006,11 +1004,11 @@ static void test_leaf_fallbacks(void) {
             assert(unw_is_plt_entry(&cursor) == 1);
         }
         slot = 0x3000;
-        if (entries[i] == (uintptr_t)mold_plt.first ||
-            entries[i] == (uintptr_t)mold_plt.indirect ||
-            entries[i] == (uintptr_t)mold_plt.rewritten) {
-            /* The second word holds part of the jump or its padding. */
-            ctx.unreadable_addr = entries[i] + sizeof(unw_word_t);
+        if (i >= n_other) {
+            /* Deny the other word in the block. The IP itself must stay
+               readable or the bad-call-target fallback would apply. */
+            const unw_word_t block = entry & ~(unw_word_t)15;
+            ctx.unreadable_addr = entry < block + 8 ? block + 8 : block;
             assert(unw_init_remote(&cursor, g_as, &ctx) == 0);
             assert(unw_is_plt_entry(&cursor) == 0);
             assert(unw_step(&cursor) == 0);
@@ -1045,16 +1043,12 @@ static void test_leaf_fallbacks(void) {
    has pushed RBX, so only its CFI can recover the next return address. */
 static void test_interrupted_plt(void) {
     static const _Alignas(16) uint8_t trampoline[16] = {TRAMPOLINE};
-    const unw_word_t entries[] = {
-        (uintptr_t)mold_plt.first, (uintptr_t)mold_plt.indirect,
-        (uintptr_t)mold_plt.indirect + 6, (uintptr_t)mold_plt.rewritten,
-    };
     unw_word_t stack[] = {
         (uintptr_t)(shstk_ra_fixture_site + 1), 0x1234, (uintptr_t)(ordinary_row + 1), 0,
     };
-    for (size_t i = 0; i < sizeof(entries) / sizeof(entries[0]); ++i) {
+    for (size_t i = 0; i < MOLD_ENTRY_COUNT; ++i) {
         struct signal_frame saved = {0};
-        CONTEXT_REGS(&saved.uc)[REG_RIP] = entries[i];
+        CONTEXT_REGS(&saved.uc)[REG_RIP] = (uintptr_t)mold_entries[i];
         CONTEXT_REGS(&saved.uc)[REG_RSP] = (uintptr_t)stack;
         CONTEXT_REGS(&saved.uc)[REG_RBX] = 0x5678;
         struct remote_ctx ctx = {.force_no_cfi = true};
@@ -1065,7 +1059,7 @@ static void test_interrupted_plt(void) {
         unw_flush_cache(g_as, 0, 0);
         assert(unw_init_remote(&c, g_as, &ctx) == 0);
         assert(unw_step(&c) == 1 && unw_is_signal_frame(&c) > 0);
-        assert(unw_get_reg(&c, UNW_REG_IP, &value) == 0 && value == entries[i]);
+        assert(unw_get_reg(&c, UNW_REG_IP, &value) == 0 && value == (uintptr_t)mold_entries[i]);
         assert(unw_is_plt_entry(&c) == 1);
         assert(unw_step(&c) == 1);
         ctx.force_no_cfi = false;
@@ -1113,6 +1107,18 @@ static void test_non_plt_frames(void) {
     check_non_plt_frame(code[1], NULL);
     check_non_plt_frame(mold_plt.rewritten, mold_plt.indirect);
     check_non_plt_frame(mold_plt.first, mold_plt.resolver);
+
+    /* A damaged .plt.got stub, an isolated short jump and missing
+       evidence for either half of a compact pair must not pop the stack. */
+    memcpy(code[1], mold_got.ordinary, sizeof(code[1]));
+    code[1][15] = 0x90; /* Intel SDM Vol. 2: NOP instead of INT3 */
+    check_non_plt_frame(code[1], NULL);
+    memcpy(code[1], mold_got.last, sizeof(code[1]));
+    check_non_plt_frame(code[1], NULL);
+    check_non_plt_frame(mold_got.ifunc + 4, mold_got.ifunc + 8);
+    check_non_plt_frame(mold_got.pair, mold_got.pair + 8);
+    check_non_plt_frame(mold_got.pair + 8, mold_got.pair);
+    check_non_plt_frame(mold_got.last, mold_got.pair);
 }
 
 static void test_failed_cfi_step(void) {
@@ -2238,14 +2244,11 @@ static void test_fallback_stops(void) {
     stack[0] = caller;
     FALLBACK_CTX(plt, text + 49);
     check_stops(&plt, caller);
-    FALLBACK_CTX(first, mold_plt.first);
-    check_stops(&first, caller);
-    check_plt_query_stops(&first, caller);
-    FALLBACK_CTX(indirect, mold_plt.indirect + 6);
-    check_stops(&indirect, caller);
-    check_plt_query_stops(&indirect, caller);
-    FALLBACK_CTX(rewritten, mold_plt.rewritten);
-    check_stops(&rewritten, caller);
+    for (size_t i = 0; i < MOLD_ENTRY_COUNT; ++i) {
+        FALLBACK_CTX(mold, mold_entries[i]);
+        check_stops(&mold, caller);
+        check_plt_query_stops(&mold, caller);
+    }
     FALLBACK_CTX(vsyscall, 0xffffffffff600400ULL);
     check_stops(&vsyscall, caller);
     FALLBACK_CTX(null_call, 0);

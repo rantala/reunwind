@@ -121,7 +121,8 @@ fn lazy_plt_tail(mem: &impl CodeMemory, ip: u64) -> bool {
 /// (%rsp) (AMD64 psABI §3.2.2). PLT0 itself can already have pushed two words.
 pub(crate) fn is_plt_entry(mem: &impl CodeMemory, ip: u64) -> bool {
     // DEVIATION(x86-64-mold-plt, AMD64 psABI §5.2): Recognize mold's indirect
-    // and rewritten x86-64 PLT entries in remote `unw_is_plt_entry` and in
+    // and rewritten `.plt` entries and its ordinary and IFUNC `.plt.got`
+    // stubs in remote `unw_is_plt_entry` and in
     // local and remote `unw_step`. This recovers the caller in perf samples
     // even without CFI or a frame pointer.
     // Why: libunwind's PLT fallback (commit f252f5ff) and query (commit 9fd5fe66)
@@ -133,6 +134,10 @@ pub(crate) fn is_plt_entry(mem: &impl CodeMemory, ip: u64) -> bool {
         (0, Some(0x41)) | (6, Some(0xff)) => {
             plt_slot(mem, ip - offset).is_some_and(|slot| mold_indirect(&slot))
         }
+        (0, Some(0xf3)) | (4, Some(0xff)) => {
+            plt_slot(mem, ip - offset).is_some_and(|slot| mold_ifunc(&slot))
+        }
+        (0 | 8, Some(0xff)) => mold_plt_got(mem, ip - offset, offset),
         (0, Some(0xe9)) => {
             plt_slot(mem, ip).is_some_and(|slot| rewritten(&slot)) && follows_plt_slot(mem, ip)
         }
@@ -140,7 +145,7 @@ pub(crate) fn is_plt_entry(mem: &impl CodeMemory, ip: u64) -> bool {
     }
 }
 
-// mold 3.2 uses aligned 16-byte entries. Require the complete slot, including
+// mold aligns .plt and .plt.got to 16 bytes. Require the complete block, including
 // the padding. A remote accessor may supply the file bytes even after rewriting.
 fn plt_slot(mem: &impl CodeMemory, start: u64) -> Option<[u8; 16]> {
     let mut slot = [0; 16];
@@ -154,6 +159,47 @@ fn plt_slot(mem: &impl CodeMemory, start: u64) -> Option<[u8; 16]> {
 // mov $index,%r11d followed by jmp *GOT(%rip).
 fn mold_indirect(slot: &[u8; 16]) -> bool {
     slot[..2] == [0x41, 0xbb] && slot[6..8] == [0xff, 0x25] && slot[12..] == [0xcc; 4]
+}
+
+// mold 3.1 and 3.2 give IFUNC addresses an indirect branch landing pad.
+// Neither instruction touches the stack (Intel SDM Vol. 2: ENDBR64,
+// JMP r/m64 via RIP-relative disp32, INT3 padding).
+fn mold_ifunc(slot: &[u8; 16]) -> bool {
+    slot[..6] == [0xf3, 0x0f, 0x1e, 0xfa, 0xff, 0x25] && slot[10..] == [0xcc; 6]
+}
+
+// Intel SDM Vol. 2: JMP *disp32(%rip) and two INT3 bytes. This is both
+// the start of a 16-byte .plt.got entry and the entire older 8-byte form.
+fn compact_jump(bytes: &[u8]) -> bool {
+    matches!(bytes, [0xff, 0x25, _, _, _, _, 0xcc, 0xcc])
+}
+
+fn mold_plt_got(mem: &impl CodeMemory, start: u64, offset: u64) -> bool {
+    let Some(slot) = plt_slot(mem, start) else {
+        return false;
+    };
+    if !compact_jump(&slot[..8]) {
+        return false;
+    }
+    // Through mold 3.0 two entries can share one aligned block. Only
+    // accept a jump at +8 when the first half is another complete entry.
+    if compact_jump(&slot[8..]) {
+        return true;
+    }
+    if offset != 0 {
+        return false;
+    }
+    // mold 3.1 and later fill the rest of the entry with INT3. An odd
+    // final compact entry can have zero alignment fill before .text.
+    // Require a preceding mold .plt entry or compact pair in that case.
+    slot[8..] == [0xcc; 8]
+        || (slot[8..] == [0; 8]
+            && start
+                .checked_sub(16)
+                .and_then(|addr| plt_slot(mem, addr))
+                .is_some_and(|prev| {
+                    mold_indirect(&prev) || (compact_jump(&prev[..8]) && compact_jump(&prev[8..]))
+                }))
 }
 
 // AMD64 psABI §5.2, DT_X86_64_PLT. glibc 2.43 replaces the entry with
@@ -611,6 +657,95 @@ mod tests {
             assert!(!plt_at(1, &INDIRECT, 1 + offset));
             let last = u64::MAX - 15;
             assert!(plt_at(last, &INDIRECT, last + offset));
+        }
+    }
+
+    // Intel SDM Vol. 2: JMP *disp32(%rip), ENDBR64 and INT3. The first
+    // two layouts are from mold 3.2. mold 2.40.4 packs two jumps per block.
+    const GOT: [u8; 16] = [
+        0xff, 0x25, 0xaa, 0x11, 0, 0, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
+    ];
+    const IFUNC: [u8; 16] = [
+        0xf3, 0x0f, 0x1e, 0xfa, 0xff, 0x25, 0xae, 0x11, 0, 0, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
+    ];
+    const COMPACT: [u8; 16] = [
+        0xff, 0x25, 0xd2, 0x11, 0, 0, 0xcc, 0xcc, 0xff, 0x25, 0xda, 0x11, 0, 0, 0xcc, 0xcc,
+    ];
+
+    #[test]
+    fn mold_plt_got_requires_a_complete_block_at_instruction_boundaries() {
+        for (block, starts) in [(GOT, &[0][..]), (IFUNC, &[0, 4]), (COMPACT, &[0, 8])] {
+            for len in 0..=16 {
+                for ip in 0..16 {
+                    assert_eq!(
+                        plt_at(0, &block[..len], ip),
+                        len == 16 && starts.contains(&ip),
+                        "block {block:x?}, length {len}, offset {ip}"
+                    );
+                }
+            }
+            for &ip in starts {
+                assert!(!is_lazy_plt_entry(
+                    &Code {
+                        base: 0,
+                        bytes: &block
+                    },
+                    ip
+                ));
+                for base in 1..16 {
+                    assert!(!plt_at(base, &block, base + ip));
+                }
+                let last = u64::MAX - 15;
+                assert!(plt_at(last, &block, last + ip));
+                for skip in 1..=ip {
+                    assert!(!plt_at(skip, &block[skip as usize..], ip));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mold_plt_got_only_displacements_vary() {
+        for (block, starts, operands) in [
+            (GOT, &[0][..], &[2, 3, 4, 5][..]),
+            (IFUNC, &[0, 4], &[6, 7, 8, 9]),
+            (COMPACT, &[0, 8], &[2, 3, 4, 5, 10, 11, 12, 13]),
+        ] {
+            for pos in 0..16 {
+                let mut changed = block;
+                changed[pos] ^= 0xff;
+                for &ip in starts {
+                    assert_eq!(
+                        plt_at(0, &changed, ip),
+                        operands.contains(&pos),
+                        "block {block:x?}, byte {pos}, offset {ip}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mold_plt_got_unpaired_short_jump_needs_a_predecessor() {
+        // A final 8-byte entry can be followed by zero alignment fill.
+        // On its own the jump with just two INT3 bytes is too ambiguous.
+        let mut bytes = [0; 32];
+        bytes[16..24].copy_from_slice(&GOT[..8]);
+        assert!(!plt_at(0, &bytes, 16));
+        assert!(!plt_at(0, &bytes[16..], 0));
+        for prev in [INDIRECT, COMPACT] {
+            bytes[..16].copy_from_slice(&prev);
+            for start in 0..=16 {
+                assert_eq!(plt_at(start, &bytes[start as usize..], 16), start == 0);
+            }
+            for end in 16..=32 {
+                assert_eq!(plt_at(0, &bytes[..end], 16), end == 32);
+            }
+            for pos in 24..32 {
+                let mut changed = bytes;
+                changed[pos] = 0xcc;
+                assert!(!plt_at(0, &changed, 16));
+            }
         }
     }
 

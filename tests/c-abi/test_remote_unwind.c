@@ -66,7 +66,8 @@
  *      to the return address at the top of the stack (`vsyscall-step-updates-ip`). PLT
  *      classification is compared with stepping, and repeated pops report the final RBX
  *      save (`x86-64-last-pop`). A signal interrupting a mold stub returns through the PLT
- *      to the caller's CFI. Unconfirmed jumps leave the frame-pointer walk intact.
+ *      to the caller's CFI. PLT0 and unconfirmed jumps leave the frame-pointer walk
+ *      intact. A stopped query at the first rewritten entry returns zero and can retry.
  *  15. FP register requests are rejected before either accessor is invoked.
  *  16. Rejected and repeated IP writes to the live RIP register and a stack return word,
  *      checking both the cursor and the backing storage after each attempt, including the
@@ -104,6 +105,7 @@
 
 #include "asan.h"
 #include "x86_64_context.h"
+#include "x86_64_mold_plt.h"
 
 #ifdef __FreeBSD__
 /* getcontext(2) is a system call. Its context is inside libsys's stub, whose frame is gone
@@ -977,13 +979,6 @@ static void test_page_edge_prologue(void) {
     assert(munmap(area, 2 * pg) == 0);
 }
 
-/* mold 3.2 x86-64 PLT, before and after glibc rewriting (AMD64 psABI §5.2).
-   Intel SDM Vol. 2: MOV imm32 to R11D, JMP through the GOT or rel32, INT3. */
-static const _Alignas(16) uint8_t mold_plt[][16] = {
-    {0x41, 0xbb, 1, 0, 0, 0, 0xff, 0x25, 0x24, 0x11, 0, 0, 0xcc, 0xcc, 0xcc, 0xcc},
-    {0xe9, 0x12, 0x34, 0, 0, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc},
-};
-
 static void test_leaf_fallbacks(void) {
     /* AMD64 psABI §5.3.1, Figure 5.2. jmp *GOT(%rip), push index, jmp PLT0. */
     static const _Alignas(unw_word_t) uint8_t plt[16] = {
@@ -992,7 +987,8 @@ static void test_leaf_fallbacks(void) {
     /* Linux asm/vsyscall.h, VSYSCALL_ADDR. See vsyscall-step-updates-ip. */
     const unw_word_t entries[] = {
         0xffffffffff600400ULL, (uintptr_t)plt,
-        (uintptr_t)mold_plt[0], (uintptr_t)mold_plt[0] + 6, (uintptr_t)mold_plt[1],
+        (uintptr_t)mold_plt.first, (uintptr_t)mold_plt.indirect,
+        (uintptr_t)mold_plt.indirect + 6, (uintptr_t)mold_plt.rewritten,
     };
     for (size_t i = 0; i < sizeof(entries) / sizeof(entries[0]); ++i) {
         unw_word_t slot = 0;
@@ -1009,7 +1005,9 @@ static void test_leaf_fallbacks(void) {
             assert(unw_is_plt_entry(&cursor) == 1);
         }
         slot = 0x3000;
-        if (entries[i] == (uintptr_t)mold_plt[0] || entries[i] == (uintptr_t)mold_plt[1]) {
+        if (entries[i] == (uintptr_t)mold_plt.first ||
+            entries[i] == (uintptr_t)mold_plt.indirect ||
+            entries[i] == (uintptr_t)mold_plt.rewritten) {
             /* The second word holds part of the jump or its padding. */
             ctx.unreadable_addr = entries[i] + sizeof(unw_word_t);
             assert(unw_init_remote(&cursor, g_as, &ctx) == 0);
@@ -1047,7 +1045,8 @@ static void test_leaf_fallbacks(void) {
 static void test_interrupted_plt(void) {
     static const _Alignas(16) uint8_t trampoline[16] = {TRAMPOLINE};
     const unw_word_t entries[] = {
-        (uintptr_t)mold_plt[0], (uintptr_t)mold_plt[0] + 6, (uintptr_t)mold_plt[1],
+        (uintptr_t)mold_plt.first, (uintptr_t)mold_plt.indirect,
+        (uintptr_t)mold_plt.indirect + 6, (uintptr_t)mold_plt.rewritten,
     };
     unw_word_t stack[] = {
         (uintptr_t)(shstk_ra_fixture_site + 1), 0x1234, (uintptr_t)(ordinary_row + 1), 0,
@@ -1080,29 +1079,39 @@ static void test_interrupted_plt(void) {
     }
 }
 
-/* A padded JMP rel32 alone must not consume the word at RSP. Exercise both
-   a non-PLT predecessor and a perf short read of a genuine preceding slot. */
-static void test_unconfirmed_plt_jump(void) {
-    _Alignas(16) uint8_t code[2][16] = {0};
-    memcpy(code[1], mold_plt[1], sizeof(code[1]));
+/* A false PLT match would consume stack[0] instead of the frame-pointer record. */
+static void check_non_plt_frame(const uint8_t *ip, const uint8_t *unreadable) {
     unw_word_t stack[6] = {0x1111, 0, (uintptr_t)&stack[4], 0x2222};
-    for (int short_read = 0; short_read <= 1; ++short_read) {
-        struct remote_ctx ctx = {.force_no_cfi = true, .short_read = short_read};
-        if (short_read) {
-            ctx.unreadable_addr = (uintptr_t)code[0];
-            memcpy(code[0], mold_plt[0], sizeof(code[0]));
-        }
-        CONTEXT_REGS(&ctx.uc)[REG_RIP] = (uintptr_t)code[1];
-        CONTEXT_REGS(&ctx.uc)[REG_RSP] = (uintptr_t)stack;
-        CONTEXT_REGS(&ctx.uc)[REG_RBP] = (uintptr_t)&stack[2];
-        unw_cursor_t c;
-        unw_word_t value;
-        assert(unw_init_remote(&c, g_as, &ctx) == 0);
-        assert(unw_is_plt_entry(&c) == 0);
-        assert(unw_step(&c) == 1);
-        assert(unw_get_reg(&c, UNW_REG_IP, &value) == 0 && value == stack[3]);
-        assert(unw_get_reg(&c, UNW_REG_SP, &value) == 0 && value == (uintptr_t)&stack[4]);
-    }
+    struct remote_ctx ctx = {
+        .force_no_cfi = true,
+        .short_read = unreadable != NULL,
+        .unreadable_addr = (uintptr_t)unreadable,
+    };
+    CONTEXT_REGS(&ctx.uc)[REG_RIP] = (uintptr_t)ip;
+    CONTEXT_REGS(&ctx.uc)[REG_RSP] = (uintptr_t)stack;
+    CONTEXT_REGS(&ctx.uc)[REG_RBP] = (uintptr_t)&stack[2];
+    unw_cursor_t c;
+    unw_word_t value;
+    assert(unw_init_remote(&c, g_as, &ctx) == 0);
+    assert(unw_is_plt_entry(&c) == 0);
+    assert(unw_step(&c) == 1);
+    assert(unw_get_reg(&c, UNW_REG_IP, &value) == 0 && value == stack[3]);
+    assert(unw_get_reg(&c, UNW_REG_SP, &value) == 0 && value == (uintptr_t)&stack[4]);
+}
+
+static void test_non_plt_frames(void) {
+    /* PLT0 changes the stack. Probe ENDBR64, both pushes and the final JMP. */
+    const unsigned offsets[] = {0, 4, 6, 12};
+    for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i)
+        check_non_plt_frame(mold_plt.resolver + offsets[i], NULL);
+
+    /* A padded JMP rel32 alone is ambiguous. Try a non-PLT predecessor and
+       a perf short read of either the preceding entry or the resolver. */
+    _Alignas(16) uint8_t code[2][16] = {0};
+    memcpy(code[1], mold_plt.rewritten, sizeof(code[1]));
+    check_non_plt_frame(code[1], NULL);
+    check_non_plt_frame(mold_plt.rewritten, mold_plt.indirect);
+    check_non_plt_frame(mold_plt.first, mold_plt.resolver);
 }
 
 static void test_failed_cfi_step(void) {
@@ -2163,6 +2172,29 @@ static void check_stops(struct remote_ctx *ctx, unw_word_t caller) {
     }
 }
 
+/* Unlike unw_step, unw_is_plt_entry returns zero on an accessor stop.
+   The first rewritten entry requires reading both halves of PLT0. */
+static void check_plt_query_stops(struct remote_ctx *ctx, unw_word_t caller) {
+    unw_cursor_t start;
+    assert(unw_init_remote(&start, g_as, ctx) == 0);
+    unw_cursor_t cursor = start;
+    ctx->calls = 0;
+    assert(unw_is_plt_entry(&cursor) == 1);
+    const unsigned calls = ctx->calls;
+    assert(calls > 0);
+    for (unsigned stop = 1; stop <= calls; ++stop) {
+        ctx->calls = 0;
+        ctx->stop_call = stop;
+        assert(unw_is_plt_entry(&cursor) == 0);
+        ctx->stop_call = 0;
+        check_same_frame(&cursor, &start);
+        assert(unw_is_plt_entry(&cursor) == 1);
+    }
+    unw_word_t ip;
+    assert(unw_step(&cursor) == 1);
+    assert(unw_get_reg(&cursor, UNW_REG_IP, &ip) == 0 && ip == caller);
+}
+
 static void test_fallback_stops(void) {
     /* Intel SDM Vol. 2: CALL rel32 ends at each return address. The odd
        addresses also check that instruction probes read aligned words. */
@@ -2202,9 +2234,12 @@ static void test_fallback_stops(void) {
     stack[0] = caller;
     FALLBACK_CTX(plt, text + 49);
     check_stops(&plt, caller);
-    FALLBACK_CTX(indirect, mold_plt[0] + 6);
+    FALLBACK_CTX(first, mold_plt.first);
+    check_stops(&first, caller);
+    check_plt_query_stops(&first, caller);
+    FALLBACK_CTX(indirect, mold_plt.indirect + 6);
     check_stops(&indirect, caller);
-    FALLBACK_CTX(rewritten, mold_plt[1]);
+    FALLBACK_CTX(rewritten, mold_plt.rewritten);
     check_stops(&rewritten, caller);
     FALLBACK_CTX(vsyscall, 0xffffffffff600400ULL);
     check_stops(&vsyscall, caller);
@@ -2343,7 +2378,7 @@ int main(void) {
     test_vsyscall_step();
     test_leaf_fallbacks();
     test_interrupted_plt();
-    test_unconfirmed_plt_jump();
+    test_non_plt_frames();
     test_repeated_pop();
     test_page_edge_prologue();
     test_shstk_zeroed_return_slot();

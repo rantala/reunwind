@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "x86_64_context.h"
+#include "x86_64_mold_plt.h"
 
 static int implementation(void) { return 7; }
 __attribute__((used)) static int (*resolve(void))(void) { return implementation; }
@@ -53,16 +54,9 @@ int main(int argc, char **argv)
     assert(is_plt(stub) == !pinned);
     assert(is_plt(body) == 0);
 
-    /* mold 3.2 PLT0, a rewritten first entry and an indirect second entry
-       (AMD64 psABI §5.2, Intel SDM Vol. 2: ENDBR64, PUSH, JMP, INT3, MOV). */
-    static const _Alignas(16) unsigned char plt[][16] = {
-        {0xf3, 0x0f, 0x1e, 0xfa, 0x41, 0x53, 0xff, 0x35, 0x34, 0x11, 0, 0, 0xff, 0x25, 0x36, 0x11},
-        {0, 0, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc},
-        {0xe9, 1, 2, 3, 4, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc},
-        {0x41, 0xbb, 1, 0, 0, 0, 0xff, 0x25, 0x1c, 0x11, 0, 0, 0xcc, 0xcc, 0xcc, 0xcc},
-    };
-    check_step((unw_word_t)plt[2], pinned);
-    check_step((unw_word_t)plt[3], pinned);
-    check_step((unw_word_t)plt[3] + 6, pinned);
+    check_step((unw_word_t)mold_plt.first, pinned);
+    check_step((unw_word_t)mold_plt.indirect, pinned);
+    check_step((unw_word_t)mold_plt.indirect + 6, pinned);
+    check_step((unw_word_t)mold_plt.rewritten, pinned);
     return 0;
 }

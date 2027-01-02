@@ -111,16 +111,16 @@ def linkage_samples(binary, triple, base):
     raise SystemExit(f"missing final branch in {stub}")
 
 
-def recording(arch, binary, base, ip, lr, r0, r12, slots):
+def recording(arch, binary, base, ip, lr, r0, r12, slots, *, check_exec=False):
     order = ">" if arch == "ppc64" else "<"
 
     def words(*values):
         return pack(f"{order}{len(values)}Q", *values)
 
-    def record(kind, payload):
+    def record(kind, payload, flags=0):
         # Linux perf_event.h, perf_event_header and PERF_RECORD_MISC_USER.
         payload += bytes(-len(payload) % 8)
-        return pack(order + "IHH", kind, 2, 8 + len(payload)) + payload
+        return pack(order + "IHH", kind, 2 | flags, 8 + len(payload)) + payload
 
     stack = bytearray(512)
     for offset, value in slots.items():
@@ -135,13 +135,30 @@ def recording(arch, binary, base, ip, lr, r0, r12, slots):
     # Linux arch/powerpc/include/uapi/asm/perf_regs.h: R0, R1, R12, NIP, LINK.
     regs = sum(1 << bit for bit in (0, 1, 12, 32, 36))
     pack_into(order + "QI", attr, 80, regs, len(stack))
-    ids = pack(order + "II", 123, 123)
-    data = record(3, ids + b"edge\0")  # PERF_RECORD_COMM
-    data += record(1, ids + words(base, 65536, 0) + bytes(binary) + b"\0")  # MMAP
+    # Force a collision with a live host PID. Offline replay must use
+    # HEADER_ARCH even if /proc/<pid>/exe is readable on the host.
+    pid = os.getpid() if check_exec else 123
+    ids = pack(order + "II", pid, pid)
+
+    def mapping(start):
+        return record(1, ids + words(start, 65536, 0) + bytes(binary) + b"\0")  # MMAP
+
     # Linux PERF_RECORD_MMAP. The stack mapping extends below r1, but
     # PERF_SAMPLE_STACK_USER does not. Perf distinguishes a missing
     # word in a known mapping from an address with no mapping at all.
-    data += record(1, ids + words(SP - 65536, 131072, 0) + b"[stack]\0")
+    stack_map = record(1, ids + words(SP - 65536, 131072, 0) + b"[stack]\0")
+    data = record(3, ids + b"edge\0")  # PERF_RECORD_COMM
+    after_exec = check_exec and binary.name == "red_zone"
+    if after_exec:
+        # Linux perf_event.h, PERF_RECORD_MISC_COMM_EXEC. An old mapping
+        # below the new one must not supply the .eh_frame_hdr base.
+        data += mapping(base - 65536)
+        data += record(3, ids + b"exec\0", 1 << 13)
+    # A real exec can map the stack before the first ELF image.
+    image = mapping(base)
+    data += stack_map + image if check_exec else image + stack_map
+    if after_exec:
+        data += record(3, ids + b"renamed\0")  # A plain COMM preserves the map.
     # PERF_SAMPLE_REGS_ABI_64 precedes the five registers.
     sample = words(ip) + ids + words(10**9, 1, 0, 2, r0, SP, r12, ip, lr, len(stack))
     data += record(9, sample + stack + words(len(stack)))
@@ -170,6 +187,8 @@ def recording(arch, binary, base, ip, lr, r0, r12, slots):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arch", choices=("ppc64le", "ppc64"), default="ppc64le")
+    parser.add_argument("--check-exec", action="store_true",
+                        help="map the stack first and check that exec replaces old mappings")
     parser.add_argument("perf", type=Path)
     parser.add_argument("libdir", type=Path)
     args = parser.parse_args()
@@ -208,7 +227,8 @@ def main():
                                 "-o", binary, source], check=True)
                 cases = samples(binary, triple)
             for ip, lr, r0, r12, slots, expected in cases:
-                data.write_bytes(recording(args.arch, binary, base, ip, lr, r0, r12, slots))
+                data.write_bytes(recording(args.arch, binary, base, ip, lr, r0, r12, slots,
+                                           check_exec=args.check_exec))
                 output = subprocess.check_output(
                     [args.perf.resolve(), "script", "--unwind-style=libunwind", "-i", data,
                      "-F", "ip,sym"], env=env, text=True)

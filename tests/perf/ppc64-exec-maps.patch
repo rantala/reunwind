@@ -1,0 +1,54 @@
+From f1fe1fb28b50ef18fff48df64dee68610da9f3c0 Mon Sep 17 00:00:00 2001
+From: Tommi Rantala <tt.rantala@gmail.com>
+Date: Sat, 2 Jan 2027 14:45:30 +0200
+Subject: [PATCH 1/2] perf machine: Discard inherited user mappings on exec
+
+A fork copies the parent's mappings. After exec, perf can still use
+the parent's lower load address to locate .eh_frame_hdr in the child's
+vDSO, dynamic loader or libc. This loses callers during DWARF replay.
+
+Clear the thread's user mappings on PERF_RECORD_MISC_COMM_EXEC. Keep
+them across ordinary thread renames.
+
+Apply this change to both guest and host perf for the PPC64 replay
+tests against Linux v7.3 (c03c1a14507d).
+
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Copyright (c) 2027 Tommi Rantala <tt.rantala@gmail.com>
+# Linux tools/perf context retains its GPL-2.0 license.
+---
+ tools/perf/util/machine.c | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/tools/perf/util/machine.c b/tools/perf/util/machine.c
+index f86b3b7df742..694940faebe9 100644
+--- a/tools/perf/util/machine.c
++++ b/tools/perf/util/machine.c
+@@ -610,6 +610,11 @@ struct comm *machine__thread_exec_comm(struct machine *machine,
+ 		return thread__comm(thread);
+ }
+ 
++static bool discard_exec_map(struct map *map __maybe_unused, void *data __maybe_unused)
++{
++	return true;
++}
++
+ int machine__process_comm_event(struct machine *machine, union perf_event *event,
+ 				struct perf_sample *sample)
+ {
+@@ -619,8 +624,12 @@ int machine__process_comm_event(struct machine *machine, union perf_event *event
+ 	bool exec = event->header.misc & PERF_RECORD_MISC_COMM_EXEC;
+ 	int err = 0;
+ 
+-	if (exec)
++	if (exec) {
+ 		machine->comm_exec = true;
++		/* execve(2) replaces all user mappings. A plain rename keeps them. */
++		if (thread && thread__maps(thread))
++			maps__remove_maps(thread__maps(thread), discard_exec_map, NULL);
++	}
+ 
+ 	if (dump_trace)
+ 		perf_event__fprintf_comm(event, stdout);
+
+base-commit: c03c1a14507dfaf8b856c2608f9ac216021fc222

@@ -402,6 +402,30 @@ of the short little-endian ELFv2 stub without requiring a sampled LR.
 As in libunwind, the query returns zero for the longer `addis` form and
 on big-endian targets even where a step through the stub succeeds.
 
+### PPC64 replay after exec
+
+Linux v7.3 perf copies the parent's mappings at fork and can keep them
+after the child calls `execve`. When the same DSO loads at a higher
+address, perf can choose the parent's lower address as the base for
+`.eh_frame_hdr`. This affects the vDSO, libc and the dynamic loader.
+Even the correct vDSO image then gives the unwinder the wrong addresses.
+
+The [exec mapping patch](../tests/perf/ppc64-exec-maps.patch) drops the
+old user mappings on `PERF_RECORD_MISC_COMM_EXEC`. Apply it to the
+disposable Linux tree used to build **both** replay tools. The pinned
+libunwind stays unchanged. Pass `--check-exec` to the synthetic test to
+map the same image twice across exec. A subsequent plain thread rename
+must preserve the new mapping. Without the patch the walk skips
+`loader_call` in both byte orders.
+
+On the x86-64 host also apply the
+[PPC64 replay patch](../tests/perf/ppc64-cross-endian.patch) for **both**
+byte orders. When the first mapping is `[stack]`, Linux v7.3 perf can
+choose the host architecture from `/proc/<pid>/exe` before it opens any
+recorded ELF image. The patch uses the recording's architecture instead.
+`--check-exec` maps the stack first and uses the running verifier's PID
+to exercise this collision.
+
 ### PPC64 loader samples
 
 Linux perf records the user stack starting at r1. Frameless copy routines

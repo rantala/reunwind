@@ -372,9 +372,12 @@ jobs:
                   EXTRA_CFLAGS=-Wno-error=int-conversion WERROR=0
           }
           build_perf perf "$STAGE"
+          git -C linux apply --whitespace=error "$GITHUB_WORKSPACE/tests/perf/ppc64-exec-maps.patch"
+          # Offline replay must select PPC64 even before the first ELF mapping.
+          git -C linux apply --whitespace=error "$GITHUB_WORKSPACE/tests/perf/ppc64-cross-endian.patch"
           build_perf perf-ppc64 "$GITHUB_WORKSPACE/target/ppc64-remote-stage"
-      - name: Replay a synthetic PPC64LE stack with perf
-        run: ./scripts/verify-ppc64-perf.py "$RUNNER_TEMP/consumers/perf-ppc64/perf" target/ppc64-remote-stage/lib
+      - name: Replay synthetic PPC64LE stacks with perf
+        run: ./scripts/verify-ppc64-perf.py --check-exec "$RUNNER_TEMP/consumers/perf-ppc64/perf" target/ppc64-remote-stage/lib
       - name: Check perf callchains
         run: |
           sudo sysctl kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0

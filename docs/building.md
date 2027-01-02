@@ -122,6 +122,39 @@ so that references survive changes to the chapter numbering.
 See [Test coverage](test-coverage.md) for collecting and comparing
 coverage from the Rust tests and the [external C fixtures](test-fixtures.md).
 
+### Crate benchmarks
+
+The six performance-critical crates ship [Criterion](https://docs.rs/criterion/0.8.2/criterion/)
+`0.8.2` benchmark suites (`cargo_bench_support`, default features disabled):
+`reunwind-dwarf`, `reunwind-elf`, `reunwind-cabi-common`, `reunwind-os`,
+`reunwind-arch-x86_64`, and `reunwind-arch-aarch64`.
+
+```sh
+RUSTFLAGS=-Cforce-unwind-tables=yes cargo bench --workspace --locked
+```
+
+Criterion supports named baselines and quick runs directly through Cargo:
+
+```sh
+RUSTFLAGS=-Cforce-unwind-tables=yes cargo bench --workspace --locked -- --save-baseline before
+RUSTFLAGS=-Cforce-unwind-tables=yes cargo bench --workspace --locked -- --baseline before --quick
+```
+
+Without `--bench` (such as `cargo test --workspace --benches --locked`),
+Criterion executes each benchmark once in test mode to verify correctness
+without slowing down test runs.
+
+Use [scripts/bench-crates.py](../scripts/bench-crates.py) to pin runs to a
+CPU, save JSON snapshots from Criterion's `estimates.json`, compare against a
+saved baseline or Git revision, and exit non-zero on timing regressions
+(default `15%`, minimum `1.0 ns`):
+
+```sh
+scripts/bench-crates.py --cpu 0 --save /tmp/baseline.json
+scripts/bench-crates.py --cpu 0 --compare /tmp/baseline.json
+scripts/bench-crates.py --cpu 0 --baseline-rev origin/master
+```
+
 ### Format and lint shell scripts and workflows
 
 Format shell scripts with [shfmt](https://github.com/mvdan/sh) 3.15.0 (four-space

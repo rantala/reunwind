@@ -107,7 +107,7 @@ gotos.
 | Cross-compile or test on a target kernel | [Native Linux targets](docs/native-targets.md) |
 | Compare stopped-child walks and syscall counts | [Ptrace baselines](docs/ptrace-baselines.md) |
 | Compare perf callchains with libunwind and libdw | [Perf replay](docs/perf-replay.md) · [Ubuntu replay study](docs/perf-ubuntu-replay.md) |
-| Measure replay time and memory use | [Perf benchmark](docs/perf-benchmark.md) |
+| Measure replay time and memory use | [Perf benchmark](docs/perf-benchmark.md) · [Crate benchmarks](docs/building.md#crate-benchmarks) |
 | Inspect binaries and unwind tables | [ELF inspection](crates/reunwind-elf/README.md#inspect-elf-files) · [Unwind table audit](tools/elf-unwind-audit/README.md) |
 | Check compatibility and test results | [Deviations](docs/deviations.md) · [Test fixtures](docs/test-fixtures.md) · [Test coverage](docs/test-coverage.md) · [Intended behaviour](docs/intended-behaviour.md) |
 | Contribute | [Clean-room rules](AGENTS.md#clean-room-implementation-and-licensing) · [Open work](TODO.md) |

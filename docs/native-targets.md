@@ -26,12 +26,20 @@ Both PPC64 guests use a POWER9 pSeries machine with the `hvc0` console.
 Install `qemu-system-ppc` for `qemu-system-ppc64`. Each guest runs Linux
 perf with native libunwind. The reunwind library runs on x86-64.
 
-- Little-endian `ppc64le`
+- [Little-endian](perf-replay.md#ppc64le-guest-recordings) `ppc64le`
   uses Ubuntu 24.04 `ppc64el` packages and defaults to the Ubuntu kernel.
-- Big-endian `ppc64`
+- [Big-endian](perf-replay.md#big-endian-ppc64-guest-recordings) `ppc64`
   requires `KERNEL_SOURCE`. It builds a big-endian kernel and downloads
   `busybox-static` and perf dependencies from Debian Ports sid. Set
   `QEMU_VM_DEBIAN_MIRROR` to use another Debian Ports mirror.
+
+The verifier checks `uname -m` before recording. Linux selects the big-endian
+kernel with `CONFIG_CPU_BIG_ENDIAN`. As described in
+`arch/powerpc/Kconfig`, `CONFIG_PPC64_BIG_ENDIAN_ELF_ABI_V2` controls the
+kernel's internal calling convention. The same guest runs both ELFv1 and
+ELFv2 userspace. Both guests compare complete assembly call chains and
+[vDSO samples](perf-replay.md#ppc64-vdso-replay). The big-endian guest
+also checks the C callback chain through `main`.
 
 Preparing either guest extracts the ELF and compression libraries into
 `$QEMU_VM_DIR/<guest>/perf/root`. To cross-build perf with those libraries,

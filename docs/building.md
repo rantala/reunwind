@@ -578,6 +578,15 @@ The [extended checks](../.github/workflows/checks.yml) run
 - shfmt, ShellCheck at its error level, and actionlint
 
 The perf job uses `cpu-clock:u` and skips generating PMU event tables.
+It also records [PPC64LE workloads](perf-replay.md#ppc64le-guest-recordings)
+in a QEMU guest and compares native and x86-64 remote replay.
+A separate [big-endian PPC64 job](perf-replay.md#big-endian-ppc64-guest-recordings)
+builds the kernel and native perf from Linux v7.3. It checks synthetic
+samples in both byte orders and compares ELFv1 and ELFv2 recordings with
+native replay. Both jobs apply the
+[exec mapping fix](perf-replay.md#ppc64-replay-after-exec) to guest and
+host perf. They also patch host perf to select the recorded
+PPC64 architecture and byte order before the first ELF mapping.
 Linux v7.3 perf implicitly converts a `.debug_frame` table pointer to an
 integer. The job passes `-Wno-error=int-conversion` to perf so GCC 15
 reports the conversion as a warning.

@@ -426,6 +426,136 @@ recorded ELF image. The patch uses the recording's architecture instead.
 `--check-exec` maps the stack first and uses the running verifier's PID
 to exercise this collision.
 
+### PPC64LE guest recordings
+
+Use the staged libraries above. On Ubuntu install
+`qemu-system-ppc`, `g++-powerpc64le-linux-gnu`, `cpio`, `kmod`, `zstd`,
+`curl`, `xz-utils`, `meson`, `ninja-build`, `bison`, `flex` and `pkg-config`.
+Use the same Linux source tree for both perf executables. The guest kernel
+can be a different version. The default is Ubuntu 24.04's generic kernel.
+
+```sh
+build=$(mktemp -d)
+linux="$build/linux"
+git clone --depth 1 --branch v7.3 https://github.com/torvalds/linux "$linux"
+git -C "$linux" apply --whitespace=error "$PWD/tests/perf/ppc64-exec-maps.patch"
+./scripts/qemu-vm.sh prepare ppc64le
+./scripts/build-ppc64-perf.sh "$linux"
+
+git -C "$linux" apply --whitespace=error "$PWD/tests/perf/ppc64-cross-endian.patch"
+mkdir "$build/perf"
+make -C "$linux/tools/perf" O="$build/perf" -j"$(nproc)" LIBUNWIND=1 \
+    LIBUNWIND_DIR="$stage" EXTRA_CFLAGS=-Wno-error=int-conversion
+./scripts/verify-ppc64-perf.py --check-exec "$build/perf/perf" "$stage/lib"
+./scripts/verify-ppc64-vm.py "$build/perf/perf" "$stage/lib" \
+    "${QEMU_VM_DIR:-target/qemu-vm}/ppc64le/perf"
+```
+
+The verifier boots the [guest](native-targets.md#emulated-machines), records
+both assembly workloads and the [vDSO workload](#ppc64-vdso-replay) with
+`cpu-clock:u` and DWARF stack sampling, and replays each file twice.
+The guest uses pinned native libunwind. The host uses the PPC64 remote
+backend. The test selects samples from raw IPs and requires every leaf
+in the `ppc_local` and `ppc_savegpr` scenarios. If periodic sampling misses
+a leaf, the verifier makes up to three recordings. It checks exact remote
+symbol chains and compares instruction addresses with native replay.
+A mismatched chain fails immediately.
+
+For `_restgpr0_29`, native perf can print a timestamp with no frames.
+The test counts these separately and still requires the remote chain
+`_restgpr0_29 → ppc_save_loop → _start`. The synthetic test also covers
+instruction offsets that QEMU may never sample. The guest stops on exit.
+The executables and `edge.data` and `savegpr.data` remain in the guest
+perf directory under `recordings/`. Keep the executables at their recorded
+paths for further replay.
+
+### Big-endian PPC64 guest recordings
+
+The [big-endian guest](native-targets.md#ppc64-reference-walks) requires a
+kernel source tree. Use the QEMU and build tools above with
+`g++-powerpc64-linux-gnu`, `bc`, `libelf-dev`, `libdw-dev`, `liblzma-dev`
+and `libssl-dev`. Initialize both `vendor/libunwind` and
+`vendor/perf-backtrace-test-progs`.
+
+Stock Linux v7.3 perf on x86-64 can select the host address space before
+opening the first PPC64 executable. It passes zero for byte order and
+reads the `.eh_frame_hdr` count and DSO words in host order. The
+[test patch](../tests/perf/ppc64-cross-endian.patch) selects the recorded
+PPC64 architecture and byte order and converts these fields. Perf already
+swaps the 64-bit registers and stack words in `PERF_RECORD_SAMPLE`.
+Build the guest recorder and native reference with the exec mapping fix
+first. Apply the cross-endian patch **only to the host build**.
+
+```sh
+./scripts/verify-remote.sh ppc64
+stage="$PWD/target/ppc64-remote-stage"
+build=$(mktemp -d)
+linux="$build/linux"
+git clone --depth 1 --branch v7.3 https://github.com/torvalds/linux "$linux"
+KERNEL_SOURCE="$linux" ./scripts/qemu-vm.sh prepare ppc64
+git -C "$linux" apply --whitespace=error "$PWD/tests/perf/ppc64-exec-maps.patch"
+./scripts/build-ppc64-perf.sh "$linux" ppc64
+
+git -C "$linux" apply --whitespace=error "$PWD/tests/perf/ppc64-cross-endian.patch"
+mkdir "$build/perf"
+make -C "$linux/tools/perf" O="$build/perf" -j"$(nproc)" \
+    LIBUNWIND=1 LIBUNWIND_DIR="$stage" NO_LIBBPF=1 BUILD_BPF_SKEL=0 \
+    NO_LIBTRACEEVENT=1 NO_LIBPYTHON=1 NO_LIBPERL=1 NO_JEVENTS=1 \
+    EXTRA_CFLAGS=-Wno-error=int-conversion WERROR=0
+./scripts/verify-ppc64-perf.py --check-exec --arch ppc64 "$build/perf/perf" "$stage/lib"
+./scripts/verify-ppc64-vm.py --arch ppc64 "$build/perf/perf" "$stage/lib" \
+    "${QEMU_VM_DIR:-target/qemu-vm}/ppc64/perf"
+```
+
+The verifier checks the guest's `uname -m` and runs the two freestanding
+assembly workloads as big-endian ELFv2. It builds the
+[vDSO workload](#ppc64-vdso-replay), the pinned `c_shlib` workload and
+`libwork.so` with ELFv1 function descriptors. For each sample in
+`spin`, the symbol, DSO and instruction address must match native
+replay through `spin → shlib_cb → lib_inner → lib_outer → scenario_shlib → main`.
+The `c_shlib` comparison stops at `main` because libc startup frames vary
+by sysroot.
+Keep `workload` and `libwork.so` next to `workload.data` under `recordings/`.
+
+### PPC64 vDSO replay
+
+The kernel supplies the vDSO at runtime. The guest's `[vdso]` MMAP2 event
+has no file build ID, so host perf can substitute its own x86-64 vDSO.
+This can leave an empty call chain even when all the stack bytes are
+available. Both guest verifiers use `perf record --no-buildid-mmap --buildid-all`
+to write the build-ID table and cache the guest images in `recordings/.debug`.
+Keep that directory with the recordings, including its symlinks.
+
+Both guests record one round of the pinned `src/c/corner.c` with
+`libplugin-a.so`. Its `scenario_vdso` loop must yield samples with
+`__kernel_clock_gettime → clock_gettime → scenario_vdso → main`.
+This exercises the vDSO even if sampling misses `__kernel_getrandom`
+during libc startup. Private helper names can vary by kernel.
+
+The verifier selects samples by the `[vdso]` mapping before unwinding.
+Every sampled `__kernel_clock_gettime` in this workload must have that mapping.
+Each chain must leave the vDSO and match native replay at every frame,
+including the sampled IP. Both passes use `--no-inline` to compare physical
+frames without needing `addr2line` in the guest.
+
+For example, replay the big-endian recording with the patched host perf
+from the previous section. Pass the recordings directory as the symbol
+root to `diff-remote-perf.sh` too. Perf looks in `<symfs>/.debug` when
+`--symfs` is set, even for `--symfs /`. For PPC64 the script passes
+`--no-inline` to both `perf script` and `perf report` on each side.
+
+```sh
+out="${QEMU_VM_DIR:-target/qemu-vm}/ppc64/perf/recordings"
+LD_LIBRARY_PATH="$stage/lib" "$build/perf/perf" --buildid-dir "$out/.debug" \
+    script --no-inline --unwind-style=libunwind -i "$out/corner.data"
+```
+
+For a recording made with `--no-buildid`, run
+`perf inject -b -i old.data -o with-ids.data` inside the original guest
+with the same kernel and binaries. Replay the new file with the build-ID
+cache from a verifier run on that guest. Injection alone does not save
+the vDSO image.
+
 ### PPC64 loader samples
 
 Linux perf records the user stack starting at r1. Frameless copy routines

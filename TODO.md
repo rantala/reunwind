@@ -89,8 +89,6 @@ kernels and retain the existing paths where the interfaces are unavailable.
       callchains by `compare.py`'s expected chains. Its `--expect-current`
       lists describe upstream libunwind and libdw bugs, never the expected
       reunwind output. RV32 `c_jal` stays out of scope.
-  - [ ] Record the ppc64le `savegpr` and local-entry fixtures and compare
-        replay on x86-64 with native libunwind.
   - [ ] Record `apx_ra` and `apx_cfa` on hardware that supports
         [Linux 7.4's R16–R31 and SSP sampling](https://github.com/torvalds/linux/blob/v7.4/arch/x86/include/uapi/asm/perf_regs.h#L33).
         Check `PERF_SAMPLE_REGS_ABI_SIMD` because the masks overlap XMM.

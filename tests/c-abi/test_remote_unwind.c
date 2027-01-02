@@ -1100,15 +1100,23 @@ static void test_non_plt_frames(void) {
     for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i)
         check_non_plt_frame(mold_plt.resolver + offsets[i], NULL);
 
-    /* A padded JMP rel32 alone is ambiguous. Try a non-PLT predecessor and
-       a perf short read of either the preceding entry or the resolver. */
+    /* A padded JMP rel32 or JMPABS alone is ambiguous. Try a non-PLT
+       predecessor and a perf short read of either the preceding entry or
+       the resolver. */
     _Alignas(16) uint8_t code[2][16] = {0};
     memcpy(code[1], mold_plt.rewritten, sizeof(code[1]));
     check_non_plt_frame(code[1], NULL);
+    memcpy(code[1], mold_plt.absolute, sizeof(code[1]));
+    check_non_plt_frame(code[1], NULL);
+    memcpy(code[1], mold_plt.ibt_absolute, sizeof(code[1]));
+    check_non_plt_frame(code[1], NULL);
+    check_non_plt_frame(code[1] + 4, NULL);
     check_non_plt_frame(mold_plt.rewritten, mold_plt.indirect);
     check_non_plt_frame(mold_plt.first, mold_plt.resolver);
     check_non_plt_frame(mold_plt.canonical + 10, mold_plt.canonical);
     check_non_plt_frame(mold_plt.ibt_direct + 4, mold_plt.canonical);
+    check_non_plt_frame(mold_plt.absolute, mold_plt.ibt_direct);
+    check_non_plt_frame(mold_plt.ibt_absolute + 4, mold_plt.after_absolute);
 
     /* A damaged .plt.got stub, an isolated short jump and missing
        evidence for either half of a compact pair must not pop the stack. */

@@ -166,6 +166,33 @@ for fixture in test_eh_frame_hdr test_expression_stack test_native_cache test_pl
     fi
 done
 
+# Use the requested mold for these two non-PIEs only. A marked binary may
+# retain an indirect jump if glibc maps the target outside rel32 range.
+if [[ -n ${REUNWIND_MOLD:-} ]]; then
+    if [[ ! -f $REUNWIND_MOLD || ! -x $REUNWIND_MOLD ]]; then
+        echo "ERROR: REUNWIND_MOLD must name a mold executable: $REUNWIND_MOLD" >&2
+        exit 1
+    fi
+    ln -s "$(realpath "$REUNWIND_MOLD")" "$WORKDIR/ld.mold"
+    tunables=glibc.cpu.prefer_map_32bit_exec=1:glibc.cpu.plt_rewrite=1
+    for kind in indirect rewritten; do
+        extra=()
+        if [[ $kind == rewritten ]]; then extra=(-Wl,-z,mark-plt); fi
+        bin="$WORKDIR/mold-$kind"
+        cc "${CFLAGS[@]}" -B"$WORKDIR" -fuse-ld=mold -fno-pie -no-pie \
+            -Wl,--fatal-warnings,-z,now,-z,separate-code "${extra[@]}" \
+            -DUNW_LOCAL_ONLY -I"$STAGE/include" "$ROOT/tests/c-abi/test_mold_plt.c" \
+            -L"$STAGE/lib" -Wl,-rpath,"$STAGE/lib" -lunwind -o "$bin"
+        GLIBC_TUNABLES="$tunables" LD_LIBRARY_PATH="$STAGE/lib" "$bin" "$kind"
+        if [[ $MODE == strict && $REF_SONAME == libunwind.so.11 ]]; then
+            check_loaded "$bin" "$REF_SONAME" "$REF_DIR"
+            GLIBC_TUNABLES="$tunables" LD_LIBRARY_PATH="$REF_DIR" "$bin" "$kind" --pinned
+        fi
+    done
+else
+    echo "SKIP: live mold PLT checks (REUNWIND_MOLD unset)"
+fi
+
 LD_LIBRARY_PATH="$STAGE/lib" "$WORKDIR/oracle-rust" >"$WORKDIR/out-rust.txt"
 LD_LIBRARY_PATH="$REF_DIR" "$WORKDIR/oracle-ref" >"$WORKDIR/out-ref.txt"
 
